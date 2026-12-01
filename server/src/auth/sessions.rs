@@ -58,3 +58,68 @@ pub async fn revoke_session(pool: &PgPool, token: &str) -> Result<()> {
     .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::hash_password;
+    use crate::users::{self, NewUser};
+    use sqlx::postgres::PgPoolOptions;
+
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn session_roundtrip() -> Result<()> {
+        let pool = PgPoolOptions::new()
+            .connect(&std::env::var("DATABASE_URL")?)
+            .await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        let suffix = Uuid::now_v7().simple().to_string();
+        let user = users::create(
+            &pool,
+            &NewUser {
+                username: format!("auth_{}", &suffix[12..]),
+                display_name: "Auth Test".into(),
+                email: None,
+            },
+        )
+        .await?;
+
+        assert!(issue_session(&pool, user.id).await.is_err());
+        let hash = hash_password("a lengthy test passphrase".into()).await?;
+        sqlx::query("INSERT INTO user_credentials (user_id, password_hash) VALUES ($1, $2)")
+            .bind(user.id)
+            .bind(hash)
+            .execute(&pool)
+            .await?;
+
+        let token = issue_session(&pool, user.id).await?;
+        assert_eq!(resolve_session(&pool, &token).await?, Some(user.id));
+        assert_eq!(resolve_session(&pool, "invalid").await?, None);
+        revoke_session(&pool, &token).await?;
+        assert_eq!(resolve_session(&pool, &token).await?, None);
+
+        let token = issue_session(&pool, user.id).await?;
+        sqlx::query(
+            "UPDATE user_sessions SET created_at = now() - interval '2 days',
+             expires_at = now() - interval '1 day' WHERE token_hash = $1",
+        )
+        .bind(token_hash(&token))
+        .execute(&pool)
+        .await?;
+        assert_eq!(resolve_session(&pool, &token).await?, None);
+
+        let token = issue_session(&pool, user.id).await?;
+        sqlx::query("UPDATE users SET status = 'suspended' WHERE id = $1")
+            .bind(user.id)
+            .execute(&pool)
+            .await?;
+        assert_eq!(resolve_session(&pool, &token).await?, None);
+        assert!(issue_session(&pool, user.id).await.is_err());
+
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user.id)
+            .execute(&pool)
+            .await?;
+        Ok(())
+    }
+}
