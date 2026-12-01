@@ -55,6 +55,8 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
         run: cargo test --locked
+      - name: PostgreSQL integration tests
+        run: cargo test --locked identity_survives_reinitialization -- --ignored
       - name: Build
         run: cargo build --locked
       - name: Install RustSec audit tool

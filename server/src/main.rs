@@ -1,4 +1,5 @@
 mod config;
+mod db;
 mod health;
 mod storage;
 
@@ -37,6 +38,9 @@ async fn main() -> Result<()> {
         .context("PostgreSQL connection failed")?;
 
     tracing::info!("PostgreSQL connection established");
+
+    let instance_id = db::initialize(&db).await?;
+    tracing::info!(%instance_id, "Instance identity initialized");
 
     let storage = storage::initialize(&config).await?;
 
