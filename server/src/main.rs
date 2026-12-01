@@ -1,3 +1,4 @@
+mod admin;
 mod config;
 mod db;
 mod health;
@@ -20,6 +21,12 @@ pub struct AppState {
 #[tokio::main]
 async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let create_admin = match args.as_slice() {
+        [] => false,
+        [command] if command == "create-admin" => true,
+        _ => anyhow::bail!("Usage: muster-server [create-admin]"),
+    };
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -41,6 +48,10 @@ async fn main() -> Result<()> {
 
     let instance_id = db::initialize(&db).await?;
     tracing::info!(%instance_id, "Instance identity initialized");
+
+    if create_admin {
+        return admin::bootstrap(&db).await;
+    }
 
     let storage = storage::initialize(&config).await?;
 
