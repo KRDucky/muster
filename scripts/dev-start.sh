@@ -6,9 +6,11 @@ choose_docker
 compose up -d --wait
 
 # Keep processes in the foreground so Ctrl+C shuts down the dev session.
-(cd server && exec cargo run --locked) &
+(cd server && cargo build --locked)
+[[ -x app/node_modules/.bin/vite ]] || die "Run bash scripts/dev-setup.sh first."
+(cd server && exec target/debug/muster-server) &
 backend=$!
-(cd app && exec npm run dev -- --host 127.0.0.1) &
+(cd app && exec node node_modules/vite/bin/vite.js --host 127.0.0.1 --strictPort) &
 frontend=$!
 cleanup() {
     kill -TERM "$backend" "$frontend" 2>/dev/null || true
