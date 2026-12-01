@@ -73,7 +73,10 @@ mod user_tests {
         assert_eq!(user.id.get_version_num(), 7);
         assert_eq!(user.status, "active");
         assert!(!user.is_instance_admin);
-        assert_eq!(users::find_by_id(&pool, user.id).await?.unwrap().id, user.id);
+        assert_eq!(
+            users::find_by_id(&pool, user.id).await?.unwrap().id,
+            user.id
+        );
         assert_eq!(
             users::find_by_username(&pool, &input.username)
                 .await?
