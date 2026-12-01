@@ -44,3 +44,6 @@ Thumbs.db
 
 # Local agent configuration
 .claude/settings.local.json
+
+# Runtime server data
+/server/data/
