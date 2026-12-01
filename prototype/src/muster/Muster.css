@@ -1,0 +1,37 @@
+
+:root,[data-theme]{--h:192;--bg0:#0f1214;--bg1:#161a1d;--bg2:#1d2226;--bg3:#272d32;--line:#262c31;--line2:#363e45;--tx:#e4e9eb;--tx2:#b4bdc3;--tx3:#97a1a9;--ok:oklch(0.76 0.13 155);--warn:oklch(0.8 0.12 80);--err:oklch(0.7 0.16 25);--live:oklch(0.66 0.19 22);--acL:0.78;--acC:0.11;--acTx:#061719;--shadow:0 18px 50px rgba(0,0,0,.5);--rp:5px}
+[data-theme="light"]{--bg0:#e4e8ea;--bg1:#fafbfb;--bg2:#eff2f3;--bg3:#e1e6e9;--line:#d6dce0;--line2:#bfc8ce;--tx:#13181b;--tx2:#3f4a51;--tx3:#55616a;--ok:oklch(0.55 0.13 155);--warn:oklch(0.58 0.12 70);--err:oklch(0.55 0.18 25);--live:oklch(0.55 0.2 22);--acL:0.52;--acC:0.1;--acTx:#ffffff;--shadow:0 14px 40px rgba(20,30,40,.18)}
+[data-theme="oled"]{--bg0:#000;--bg1:#050606;--bg2:#0e1011;--bg3:#181b1d;--line:#1a1e21;--line2:#2c3236}
+[data-theme="contrast"]{--bg0:#000;--bg1:#000;--bg2:#161616;--bg3:#2a2a2a;--line:#8f9aa1;--line2:#d4dadd;--tx:#fff;--tx2:#ececec;--tx3:#cfcfcf;--acL:0.87;--acC:0.14}
+[data-accent="amber"]{--h:72}[data-accent="violet"]{--h:292}[data-accent="lime"]{--h:135}[data-accent="rose"]{--h:12}
+[data-theme]{--ac:oklch(var(--acL) var(--acC) var(--h));--acSoft:oklch(var(--acL) var(--acC) var(--h) / 0.15);--mention:oklch(var(--acL) var(--acC) var(--h) / 0.08)}
+[data-cb="true"]{--ok:oklch(0.72 0.13 245);--err:oklch(0.76 0.15 62);--live:oklch(0.76 0.15 62)}
+[data-density="compact"]{--rp:2px}[data-density="spacious"]{--rp:8px}
+[data-motion="reduce"] *{transition:none!important;animation:none!important;scroll-behavior:auto!important}
+html,body{margin:0;height:100%;overflow:hidden;background:#0f1214}
+*{box-sizing:border-box}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+button:disabled{cursor:not-allowed;opacity:.45}
+a{color:var(--ac);text-decoration:none}a:hover{text-decoration:underline}
+:focus-visible{outline:2px solid var(--ac);outline-offset:-2px}
+::placeholder{color:var(--tx3)}
+input[type=range],input[type=checkbox]{accent-color:var(--ac)}
+option{background:var(--bg2);color:var(--tx)}
+::-webkit-scrollbar{width:10px;height:10px}::-webkit-scrollbar-thumb{background:var(--line2);border-radius:6px;border:3px solid transparent;background-clip:padding-box}::-webkit-scrollbar-track{background:transparent}
+
+/* pseudo-state classes generated from style-hover / style-focus */
+.dc-hover0:hover{background:var(--bg2) !important;color:var(--tx) !important}
+.dc-hover1:hover{border-color:var(--line2) !important}
+.dc-hover2:hover{border-color:var(--line2) !important;color:var(--tx2) !important}
+.dc-hover3:hover{background:var(--bg2) !important}
+.dc-hover4:hover{background:#c42b1c !important;color:#fff !important}
+.dc-hover5:hover{color:var(--tx) !important}
+.dc-hover6:hover{background:var(--bg3) !important;color:var(--tx) !important}
+.dc-hover7:hover{background:var(--bg2) !important;color:var(--err) !important}
+.dc-focus8:focus{border-color:var(--ac) !important}
+.dc-hover9:hover{filter:brightness(1.15) !important}
+.dc-hover10:hover{color:var(--ac) !important}
+.dc-hover11:hover{background:var(--acSoft) !important}
+.dc-hover12:hover{background:var(--bg3) !important}
+.dc-hover13:hover{border-color:var(--ac) !important}

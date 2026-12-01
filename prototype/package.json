@@ -1,0 +1,29 @@
+{
+  "name": "muster-prototype",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Faithful, runtime-free port of the approved Muster design prototype (React + Vite). Reference implementation, not the production architecture.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "convert": "node tools/convert-dc.mjs",
+    "typecheck": "tsc --noEmit",
+    "lint": "echo \"Prototype port is plain JS; lint lives in ../app\"",
+    "test": "echo \"Behaviour reference only; tests live in ../app\""
+  },
+  "dependencies": {
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^6.3.0",
+    "typescript": "^5.6.3",
+    "vite": "^8.4.0"
+  },
+  "allowScripts": {
+    "esbuild@0.21.5": true
+  }
+}

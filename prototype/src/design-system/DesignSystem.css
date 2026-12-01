@@ -1,0 +1,6 @@
+
+html,body{margin:0;background:#0f1214}*{box-sizing:border-box}
+a{color:oklch(0.78 0.11 192);text-decoration:none}a:hover{text-decoration:underline}
+
+/* pseudo-state classes generated from style-hover / style-focus */
+

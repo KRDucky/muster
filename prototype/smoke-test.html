@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Port smoke test (no build step)</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..24,300..500,0..1,0&display=block">
+<link rel="stylesheet" href="src/muster/Muster.css">
+<script src="https://unpkg.com/react@18.3.1/umd/react.development.js"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js"></script>
+<script src="https://unpkg.com/@babel/standalone@7.26.4/babel.min.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<script>
+// Loads the ported sources without Vite, to prove they run outside Claude Design.
+(async () => {
+  const strip = (s) => s.replace(/^import .*$/gm, '').replace(/export default class/g, 'class').replace(/export function/g, 'function');
+  const [t, l] = await Promise.all(['src/muster/MusterTemplate.jsx', 'src/muster/Muster.jsx'].map((p) => fetch(p).then((r) => r.text())));
+  const code = strip(t) + '\n' + strip(l) + '\nReactDOM.createRoot(document.getElementById("root")).render(React.createElement(Muster));';
+  const out = Babel.transform(code, { presets: ['react'] }).code;
+  new Function('React', 'ReactDOM', out)(React, ReactDOM);
+})().catch((e) => { document.body.textContent = 'Port failed: ' + e.message; console.error(e); });
+</script>
+</body>
+</html>

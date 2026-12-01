@@ -1,0 +1,284 @@
+export type Id = string;
+export type IsoDateTime = string;
+export type Presence = 'online' | 'idle' | 'dnd' | 'offline' | 'invisible';
+export type TrustLevel = 'trusted' | 'unverified' | 'limited' | 'self-hosted' | 'blocked';
+export type FederationState = 'federating' | 'limited' | 'private';
+/** An independently hosted server. Owns accounts and hosts communities. */
+export interface Instance {
+    id: Id;
+    host: string;
+    name: string;
+    region: string;
+    trust: TrustLevel;
+    federation: FederationState;
+    latencyMs: number | null;
+    communityCount: number;
+    userCount: number;
+    isHome: boolean;
+}
+export interface User {
+    id: Id;
+    handle: string;
+    instanceHost: string;
+    displayName: string;
+    presence: Presence;
+    activity: string | null;
+}
+export type RecruitmentStatus = 'open' | 'application' | 'closed';
+export interface Community {
+    id: Id;
+    instanceId: Id;
+    name: string;
+    tag: string;
+    description: string;
+    memberCount: number;
+    onlineCount: number;
+    myRole: string | null;
+    recruitment: RecruitmentStatus;
+    games: string[];
+    language: string;
+    region: string;
+    featured: boolean;
+    affiliatedCommunityIds: Id[];
+}
+/** Independently organised subdivision of a community with its own channels, roles and members. */
+export interface GameGroup {
+    id: Id;
+    communityId: Id;
+    name: string;
+    game: string | null;
+    categories: Category[];
+}
+export interface Category {
+    id: Id;
+    name: string;
+    channelIds: Id[];
+}
+export declare const CHANNEL_TYPES: readonly ['text', 'announcement', 'forum', 'voice', 'stream', 'welcome', 'rules', 'calendar', 'scheduling', 'application', 'form', 'poll', 'blog', 'media', 'list', 'documents', 'dm', 'group-dm'];
+export type ChannelType = (typeof CHANNEL_TYPES)[number];
+export interface Channel {
+    id: Id;
+    type: ChannelType;
+    name: string;
+    topic: string;
+    communityId: Id | null;
+    groupId: Id | null;
+    categoryId: Id | null;
+    archived: boolean;
+    unreadCount: number;
+    mentionCount: number;
+    participantIds?: Id[];
+}
+export interface Reaction {
+    emoji: string;
+    count: number;
+    byMe: boolean;
+}
+export interface Attachment {
+    id: Id;
+    name: string;
+    sizeBytes: number;
+    kind: 'image' | 'video' | 'file';
+    url: string;
+}
+export interface LinkEmbed {
+    url: string;
+    title: string;
+    host: string;
+    description: string;
+    internalDocId?: Id;
+}
+export type MessageMarkup = 'markdown' | 'bbcode';
+export interface Message {
+    id: Id;
+    channelId: Id;
+    authorId: Id;
+    body: string;
+    markup: MessageMarkup;
+    createdAt: IsoDateTime;
+    editedAt: IsoDateTime | null;
+    replyToId: Id | null;
+    threadReplyCount: number;
+    pinned: boolean;
+    reactions: Reaction[];
+    attachments: Attachment[];
+    embeds: LinkEmbed[];
+}
+export interface VoiceRoom {
+    id: Id;
+    channelId: Id;
+    name: string;
+    participantIds: Id[];
+    limit: number | null;
+    temporary: boolean;
+    requiredRole: string | null;
+    prioritySpeakerIds: Id[];
+}
+export type StreamMethod = 'external' | 'p2p' | 'relay';
+export type StreamProvider = 'twitch' | 'youtube' | 'kick' | 'owncast' | 'p2p' | 'relay';
+export interface LiveStream {
+    id: Id;
+    title: string;
+    broadcasterId: Id;
+    communityId: Id;
+    channelId: Id | null;
+    method: StreamMethod;
+    provider: StreamProvider;
+    /** External embeds are public on their platform regardless of channel permissions. */
+    publicOnProvider: boolean;
+    embedUrl: string | null;
+    viewerCount: number;
+    game: string;
+    startedAt: IsoDateTime;
+}
+export type Rsvp = 'going' | 'maybe' | 'declined' | null;
+export type Recurrence = 'none' | 'weekly' | 'monthly';
+export interface CalendarEvent {
+    id: Id;
+    title: string;
+    description: string;
+    communityId: Id | null;
+    calendar: string;
+    start: IsoDateTime;
+    durationMinutes: number;
+    recurrence: Recurrence;
+    location: string;
+    hostId: Id;
+    participantLimit: number | null;
+    goingCount: number;
+    maybeCount: number;
+    myRsvp: Rsvp;
+}
+export interface AvailabilitySlot {
+    day: string;
+    hour: number;
+    availableCount: number;
+    memberCount: number;
+    mine: boolean;
+}
+export type DocumentStatus = 'draft' | 'published';
+export interface DocumentNode {
+    id: Id;
+    spaceId: Id;
+    parentId: Id | null;
+    title: string;
+    status: DocumentStatus;
+    updatedAt: IsoDateTime;
+}
+export interface DocumentContent {
+    id: Id;
+    markdown: string;
+    revision: number;
+}
+export interface DocumentRevision {
+    revision: number;
+    authorId: Id;
+    createdAt: IsoDateTime;
+    note: string;
+}
+export interface DocumentComment {
+    id: Id;
+    authorId: Id;
+    anchor: string;
+    body: string;
+    createdAt: IsoDateTime;
+}
+export interface ForumThread {
+    id: Id;
+    channelId: Id;
+    title: string;
+    tags: string[];
+    authorId: Id;
+    replyCount: number;
+    lastActivityAt: IsoDateTime;
+    pinned: boolean;
+}
+export interface TaskItem {
+    id: Id;
+    channelId: Id | null;
+    title: string;
+    assigneeId: Id | null;
+    due: string | null;
+    priority: 'high' | 'medium' | 'low';
+    done: boolean;
+}
+export interface Poll {
+    id: Id;
+    channelId: Id;
+    question: string;
+    options: {
+        label: string;
+        votes: number;
+    }[];
+    myVote: number | null;
+    closesAt: IsoDateTime | null;
+    closed: boolean;
+}
+export type NotificationKind = 'mention' | 'dm' | 'event' | 'event-invite' | 'approval' | 'announcement' | 'live' | 'document' | 'task' | 'friend-request' | 'community-invite';
+export interface AppNotification {
+    id: Id;
+    kind: NotificationKind;
+    title: string;
+    body: string;
+    createdAt: IsoDateTime;
+    read: boolean;
+    snoozedUntil: IsoDateTime | null;
+    target: {
+        channelId?: Id;
+        eventId?: Id;
+        streamId?: Id;
+        documentId?: Id;
+    };
+}
+export interface Role {
+    id: Id;
+    communityId: Id;
+    name: string;
+    color: string;
+    position: number;
+    memberCount: number;
+    groupId: Id | null;
+    permissions: string[];
+}
+export interface MemberApplication {
+    id: Id;
+    communityId: Id;
+    applicantName: string;
+    game: string;
+    timezone: string;
+    submittedAt: IsoDateTime;
+    status: 'pending' | 'approved' | 'denied';
+    answers: {
+        question: string;
+        answer: string;
+    }[];
+}
+export interface ModerationLogEntry {
+    id: Id;
+    at: IsoDateTime;
+    moderatorId: Id;
+    action: string;
+    target: string;
+    reason: string;
+}
+export type FormFieldKind = 'text' | 'textarea' | 'choice';
+export interface FormField {
+    id: string;
+    label: string;
+    kind: FormFieldKind;
+    required: boolean;
+    help?: string;
+    options?: string[];
+    minLength?: number;
+}
+/** Application questionnaires and general forms share one schema. */
+export interface FormDefinition {
+    id: Id;
+    channelId: Id;
+    title: string;
+    description: string;
+    kind: 'application' | 'form';
+    fields: FormField[];
+    myResponse: Record<string, string> | null;
+    responseCount: number;
+}

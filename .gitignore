@@ -1,0 +1,46 @@
+node_modules
+dist
+.vite
+*.local
+coverage
+app/src-tauri/target
+app/src-tauri/gen
+
+# Node.js
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.vite/
+.npm/
+
+# Rust and Tauri
+target/
+*.rs.bk
+
+# Testing
+playwright-report/
+test-results/
+
+# Temporary files
+*.log
+*.bak
+*.tmp
+dependency-tree.txt
+
+# Environment and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Editors
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Local agent configuration
+.claude/settings.local.json

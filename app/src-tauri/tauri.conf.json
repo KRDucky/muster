@@ -1,0 +1,20 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Muster",
+  "version": "0.1.0",
+  "identifier": "app.muster.desktop",
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://localhost:1420",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "windows": [
+      { "label": "main", "title": "Muster", "width": 1440, "height": 900, "minWidth": 1100, "minHeight": 640, "decorations": false }
+    ],
+    "security": { "csp": "default-src 'self'; img-src 'self' data: https:; frame-src https://player.twitch.tv https://www.youtube-nocookie.com https://player.kick.com; connect-src 'self' https: wss:" },
+    "trayIcon": { "iconPath": "icons/icon.png", "iconAsTemplate": true }
+  },
+  "bundle": { "active": true, "targets": "all", "icon": ["icons/icon.png"] }
+}
