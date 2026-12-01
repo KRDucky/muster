@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Muster · Administration</title>
+  <link rel="stylesheet" href="/admin/style.css">
+  <script src="/admin/app.js" defer></script>
+</head>
+<body>
+  <header><strong>MUSTER</strong><span>Instance administration</span><button id="logout" hidden>Sign out</button></header>
+  <main>
+    <section id="login">
+      <h1>Administrator sign in</h1>
+      <p>Manage your self-hosted Muster instance.</p>
+      <form id="login-form">
+        <label for="username">Username</label>
+        <input id="username" autocomplete="username" required maxlength="32">
+        <label for="password">Password</label>
+        <input id="password" type="password" autocomplete="current-password" required maxlength="1024">
+        <button type="submit">Sign in</button>
+      </form>
+    </section>
+    <p id="message" role="status" aria-live="polite"></p>
+    <section id="dashboard" hidden>
+      <h1>Instance overview</h1>
+      <p id="identity"></p>
+      <div class="metrics">
+        <article><span>Accounts</span><strong id="count"></strong></article>
+        <article><span>Active accounts</span><strong id="active"></strong></article>
+        <article><span>Administrators</span><strong id="admins"></strong></article>
+      </div>
+      <p id="version"></p>
+      <div class="section-heading"><h2>Accounts</h2><button id="refresh">Refresh</button></div>
+      <p>First 100 accounts, sorted by username. Read-only preview.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th scope="col">Username</th><th scope="col">Display name</th><th scope="col">Status</th><th scope="col">Role</th></tr></thead>
+        <tbody id="accounts"></tbody>
+      </table></div>
+    </section>
+  </main>
+</body>
+</html>
