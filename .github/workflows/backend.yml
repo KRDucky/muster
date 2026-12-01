@@ -1,0 +1,81 @@
+name: Backend CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Backend validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: server
+    env:
+      DATABASE_URL: postgresql://muster:ci-only-password@127.0.0.1:5432/muster
+      MUSTER_BIND: 127.0.0.1:8780
+      MUSTER_STORAGE_BACKEND: fs
+      MUSTER_STORAGE_ROOT: ./data/media
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_DB: muster
+          POSTGRES_USER: muster
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U muster -d muster"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup show
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Compile
+        run: cargo check --locked
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --locked
+      - name: Install RustSec audit tool
+        run: cargo install cargo-audit --locked
+      - name: Security audit
+        run: cargo audit --deny warnings
+      - name: HTTP integration smoke test
+        run: |
+          target/debug/muster-server > server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; cat server.log' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --silent --fail --max-time 5 http://127.0.0.1:8780/health/live > live.json; then
+              break
+            fi
+            kill -0 "$pid"
+            sleep 1
+          done
+          jq -e '.status == "ok" and .service == "muster-server"' live.json
+          curl --silent --show-error --fail --max-time 10 http://127.0.0.1:8780/health/ready |
+            jq -e '.status == "ready" and .database == "ok" and .storage == "ok"'
+          kill -TERM "$pid"
+          wait "$pid"
+          trap - EXIT
