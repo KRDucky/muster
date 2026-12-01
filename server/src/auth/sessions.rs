@@ -12,6 +12,11 @@ pub async fn issue_session(pool: &PgPool, user_id: Uuid) -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|error| anyhow!("Random source failed: {error}"))?;
     let token = hex::encode(bytes);
+    let mut tx = pool.begin().await?;
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
     let result = sqlx::query(
         "INSERT INTO user_sessions (id, user_id, token_hash, expires_at)
          SELECT $1, users.id, $2, now() + interval '7 days'
@@ -21,12 +26,13 @@ pub async fn issue_session(pool: &PgPool, user_id: Uuid) -> Result<String> {
     .bind(Uuid::now_v7())
     .bind(token_hash(&token))
     .bind(user_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     ensure!(
         result.rows_affected() == 1,
         "Account is not eligible for a session"
     );
+    tx.commit().await?;
     Ok(token)
 }
 
