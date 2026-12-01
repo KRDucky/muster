@@ -44,12 +44,14 @@ async fn main() -> Result<()> {
 
     let storage = storage::initialize(&config).await?;
 
+    let auth = muster_server::auth::router(db.clone()).await?;
     let state = AppState { db, storage };
 
     let app = Router::new()
         .route("/health/live", get(health::live))
         .route("/health/ready", get(health::ready))
         .with_state(state)
+        .merge(auth)
         .layer(TraceLayer::new_for_http());
 
     let listener = tokio::net::TcpListener::bind(config.bind)
@@ -62,9 +64,12 @@ async fn main() -> Result<()> {
         "Muster server started"
     );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     tracing::info!("Muster server stopped");
 
