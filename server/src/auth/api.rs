@@ -134,7 +134,10 @@ fn bearer(headers: &HeaderMap) -> Result<&str, StatusCode> {
     Ok(token)
 }
 
-async fn logout(State(state): State<AuthState>, headers: HeaderMap) -> Result<StatusCode, StatusCode> {
+async fn logout(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
     let token = bearer(&headers)?;
     revoke_session(&state.pool, token).await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
