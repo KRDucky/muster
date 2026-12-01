@@ -1,4 +1,5 @@
 mod admin;
+mod admin_web;
 mod config;
 mod db;
 mod health;
@@ -56,6 +57,7 @@ async fn main() -> Result<()> {
     let storage = storage::initialize(&config).await?;
 
     let auth = muster_server::auth::router(db.clone()).await?;
+    let admin_web = admin_web::router(db.clone(), instance_id);
     let state = AppState { db, storage };
 
     let app = Router::new()
@@ -63,6 +65,7 @@ async fn main() -> Result<()> {
         .route("/health/ready", get(health::ready))
         .with_state(state)
         .merge(auth)
+        .merge(admin_web)
         .layer(TraceLayer::new_for_http());
 
     let listener = tokio::net::TcpListener::bind(config.bind)
