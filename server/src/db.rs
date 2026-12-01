@@ -25,7 +25,6 @@ pub async fn initialize(pool: &PgPool) -> Result<Uuid> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use muster_server::users::{self, NewUser};
     use sqlx::postgres::PgPoolOptions;
 
     #[tokio::test]
