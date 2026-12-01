@@ -91,7 +91,17 @@ jobs:
           token=$(curl -fsS -H 'Content-Type: application/json' -d '{"username":"ci_admin","password":"ci-only-test-password"}' "$base/login" | jq -er '.access_token')
           curl -fsS -H "Authorization: Bearer $token" "$base/me" |
             jq -e '.username == "ci_admin" and .is_instance_admin == true'
+          admin=http://127.0.0.1:8780/api/v1/admin
+          curl -fsS http://127.0.0.1:8780/admin | grep -F 'Administrator sign in'
+          curl -fsS http://127.0.0.1:8780/admin/app.js > /dev/null
+          curl -fsS http://127.0.0.1:8780/admin/style.css > /dev/null
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$admin/users")" = 401
+          curl -fsS -H "Authorization: Bearer $token" "$admin/overview" |
+            jq -e '.accounts == 1 and .administrators == 1'
+          curl -fsS -H "Authorization: Bearer $token" "$admin/users" |
+            jq -e 'length == 1 and .[0].username == "ci_admin" and .[0].is_instance_admin'
           test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $token" "$base/logout")" = 204
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$admin/users")" = 401
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$base/me")" = 401
           kill -TERM "$pid"
           wait "$pid"
