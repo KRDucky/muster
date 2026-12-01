@@ -1,12 +1,14 @@
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse},
     routing::get,
 };
 use serde::Serialize;
 use sqlx::PgPool;
+
+mod users;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -29,6 +31,7 @@ struct Account {
     id: Uuid,
     username: String,
     display_name: String,
+    email: Option<String>,
     status: String,
     is_instance_admin: bool,
 }
@@ -40,7 +43,11 @@ pub fn router(pool: PgPool, instance_id: Uuid) -> Router {
         .route("/admin/app.js", get(script))
         .route("/admin/style.css", get(styles))
         .route("/api/v1/admin/overview", get(overview))
-        .route("/api/v1/admin/users", get(accounts))
+        .route("/api/v1/admin/users", get(accounts).post(users::create))
+        .route("/api/v1/admin/users/{id}", axum::routing::patch(users::update))
+        .route("/api/v1/admin/users/{id}/sessions/revoke", axum::routing::post(users::revoke))
+        .route("/api/v1/admin/audit", get(users::audit_log))
+        .layer(DefaultBodyLimit::max(8192))
         .layer(axum::middleware::from_fn(security_headers))
         .with_state(AdminState { pool, instance_id })
 }
@@ -91,7 +98,7 @@ fn internal(error: sqlx::Error) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
-async fn require_admin(pool: &PgPool, headers: &HeaderMap) -> Result<(), StatusCode> {
+async fn require_admin(pool: &PgPool, headers: &HeaderMap) -> Result<Uuid, StatusCode> {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -117,7 +124,7 @@ async fn require_admin(pool: &PgPool, headers: &HeaderMap) -> Result<(), StatusC
     if !admin {
         return Err(StatusCode::FORBIDDEN);
     }
-    Ok(())
+    Ok(id)
 }
 
 async fn overview(
@@ -147,7 +154,7 @@ async fn accounts(
 ) -> Result<Json<Vec<Account>>, StatusCode> {
     require_admin(&state.pool, &headers).await?;
     let rows = sqlx::query_as::<_, Account>(
-        "SELECT id, username, display_name, status, is_instance_admin
+        "SELECT id, username, display_name, email, status, is_instance_admin
          FROM users ORDER BY username LIMIT 100",
     )
     .fetch_all(&state.pool)
