@@ -44,8 +44,14 @@ pub fn router(pool: PgPool, instance_id: Uuid) -> Router {
         .route("/admin/style.css", get(styles))
         .route("/api/v1/admin/overview", get(overview))
         .route("/api/v1/admin/users", get(accounts).post(users::create))
-        .route("/api/v1/admin/users/{id}", axum::routing::patch(users::update))
-        .route("/api/v1/admin/users/{id}/sessions/revoke", axum::routing::post(users::revoke))
+        .route(
+            "/api/v1/admin/users/{id}",
+            axum::routing::patch(users::update),
+        )
+        .route(
+            "/api/v1/admin/users/{id}/sessions/revoke",
+            axum::routing::post(users::revoke),
+        )
         .route("/api/v1/admin/audit", get(users::audit_log))
         .layer(DefaultBodyLimit::max(8192))
         .layer(axum::middleware::from_fn(security_headers))
