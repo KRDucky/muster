@@ -120,6 +120,10 @@ jobs:
           member_token=$(curl -fsS -H 'Content-Type: application/json' -d '{"username":"ci_member","password":"ci-member-reset-password"}' "$base/login" | jq -er '.accessToken')
           curl -fsS -H "Authorization: Bearer $member_token" "$base/sessions" |
             jq -e '(.items | length) == 1 and .items[0].current == true'
+          # No trusted proxies are configured, so a forged X-Forwarded-For is ignored.
+          forged_token=$(curl -fsS -H 'X-Forwarded-For: 203.0.113.99' -H 'Content-Type: application/json' -d '{"username":"ci_admin","password":"ci-only-test-password"}' "$base/login" | jq -er '.accessToken')
+          curl -fsS -H "Authorization: Bearer $forged_token" "$base/sessions" |
+            jq -e 'any(.items[]; .current and .ipAddress == "127.0.0.1")'
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $member_token" -H 'Content-Type: application/json' -d '{"currentPassword":"ci-member-reset-password","newPassword":"ci-member-changed-password"}' "$base/password")" = 204
           curl -fsS -H "Authorization: Bearer $token" "$admin/audit" |
             jq -e '(.items | length) == 5 and any(.items[]; .action == "account.password.reset")'

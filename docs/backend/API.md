@@ -66,10 +66,10 @@ Responses carry `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 | --- | --- |
 | Lifetime | 7 days from sign-in, fixed (not sliding). `expiresIn` in the login response says so. |
 | Per-account cap | 50 unexpired sessions. Signing in beyond that revokes the oldest. |
-| Device list | `GET /api/v1/auth/sessions` returns the caller's active sessions with `id`, `createdAt`, `lastUsedAt` (refreshed at most every 5 minutes), `expiresAt`, `userAgent` (as sent at sign-in, untrusted, ≤256 chars) and `current`. Always one page. |
+| Device list | `GET /api/v1/auth/sessions` returns the caller's active sessions with `id`, `createdAt`, `lastUsedAt` (refreshed at most every 5 minutes), `expiresAt`, `userAgent` (as sent at sign-in, untrusted, ≤256 chars), `ipAddress` (client address at sign-in, after trusted-proxy resolution; may be `null`) and `current`. Always one page. |
 | Sign out a device | `DELETE /api/v1/auth/sessions/{id}`. Another account's session id returns `404`, like a missing one. |
 | Sign out everywhere else | `POST /api/v1/auth/sessions/revoke-others`. |
-| Password change | `POST /api/v1/auth/password` with `{ currentPassword, newPassword }`. Signs out every other session; the current one stays valid. A wrong current password is `validation_failed` on `currentPassword` (not `401`, which would make clients sign out). Rate limited like login. |
+| Password change | `POST /api/v1/auth/password` with `{ currentPassword, newPassword }`. Signs out every other session; the current one stays valid. A wrong current password is `validation_failed` on `currentPassword` (not `401`, which would make clients sign out). Shares login's rate limits, including the per-account failure budget. |
 | Admin password reset | `POST /api/v1/admin/users/{id}/password` with `{ password }`. Signs out every session of the account and is audited. Refused with `admin_protected` for administrator accounts, including the caller's own: administrators change their password with the current one. |
 | Account status change | Suspending or disabling an account revokes all of its sessions immediately. |
 | Cleanup | Sessions that expired or were revoked more than a day ago are deleted hourly. |
@@ -80,6 +80,12 @@ password, an admin reset, and any account status change revoke the affected
 sessions. Tokens are not rotated on a timer: a fixed seven-day lifetime with
 explicit revocation is simpler and gives the same protection for an opaque
 bearer token.
+
+**Rate limits.** Login and password change return `429 rate_limited` after
+10 attempts per minute from one client (an IPv4 address or IPv6 /64), or after
+20 failed checks against one account in 15 minutes from any client. Clients
+should show the message and let the user retry later; never retry
+automatically. Values and reverse-proxy setup: [DEPLOYMENT.md](DEPLOYMENT.md).
 
 **Passwords.** One rule for every route that sets a password: at least 15
 characters, at most 1024 bytes, no composition rules (NIST SP 800-63B).

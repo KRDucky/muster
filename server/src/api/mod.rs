@@ -4,10 +4,12 @@
 //! See `docs/backend/API.md` for the contract these implement.
 
 mod capabilities;
+mod client_ip;
 mod error;
 mod extract;
 mod page;
 
+pub use client_ip::ClientIp;
 pub use error::{ApiError, ApiResult};
 pub use extract::{Json, Path, Query};
 pub use page::{Page, PageQuery};

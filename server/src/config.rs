@@ -1,4 +1,5 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use ipnet::IpNet;
 use std::{env, net::SocketAddr};
 
 pub struct Config {
@@ -6,6 +7,8 @@ pub struct Config {
     pub database_url: String,
     pub storage_backend: String,
     pub storage_root: String,
+    /// Reverse proxies whose `X-Forwarded-For` header is believed.
+    pub trusted_proxies: Vec<IpNet>,
 }
 
 impl Config {
@@ -18,6 +21,47 @@ impl Config {
             database_url: env::var("DATABASE_URL").context("DATABASE_URL is required")?,
             storage_backend: env::var("MUSTER_STORAGE_BACKEND").unwrap_or_else(|_| "fs".into()),
             storage_root: env::var("MUSTER_STORAGE_ROOT").unwrap_or_else(|_| "./data/media".into()),
+            trusted_proxies: parse_trusted_proxies(
+                &env::var("MUSTER_TRUSTED_PROXIES").unwrap_or_default(),
+            )?,
         })
+    }
+}
+
+/// Parses a comma-separated list of addresses or CIDR ranges.
+/// A range covering every address is refused: it would let any client
+/// choose the address the server sees.
+pub fn parse_trusted_proxies(value: &str) -> Result<Vec<IpNet>> {
+    let mut proxies = Vec::new();
+    for entry in value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let net = entry
+            .parse::<IpNet>()
+            .or_else(|_| entry.parse::<std::net::IpAddr>().map(IpNet::from))
+            .with_context(|| format!("Invalid MUSTER_TRUSTED_PROXIES entry: {entry}"))?;
+        if net.prefix_len() == 0 {
+            bail!("MUSTER_TRUSTED_PROXIES must not trust every address ({entry})");
+        }
+        proxies.push(net.trunc());
+    }
+    Ok(proxies)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trusted_proxy_parsing() {
+        assert!(parse_trusted_proxies("").unwrap().is_empty());
+        let proxies = parse_trusted_proxies(" 127.0.0.1, 10.0.0.0/8 ,::1, fd00::/8").unwrap();
+        assert_eq!(proxies.len(), 4);
+        assert_eq!(proxies[0].to_string(), "127.0.0.1/32");
+        assert!(parse_trusted_proxies("0.0.0.0/0").is_err());
+        assert!(parse_trusted_proxies("::/0").is_err());
+        assert!(parse_trusted_proxies("not-an-ip").is_err());
     }
 }

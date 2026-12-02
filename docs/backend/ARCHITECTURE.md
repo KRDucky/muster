@@ -10,7 +10,8 @@ a server directly by URL.
 The design target is a small VPS: about 1 GB RAM and one vCPU for the core
 server and PostgreSQL. That is a benchmark goal, not a measured result.
 
-API conventions live in [API.md](API.md); dependency licensing in
+API conventions live in [API.md](API.md); TLS and reverse proxies in
+[DEPLOYMENT.md](DEPLOYMENT.md); dependency licensing in
 [LICENSING.md](LICENSING.md).
 
 ## Shape: a modular monolith

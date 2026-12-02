@@ -2,24 +2,25 @@
 
 use axum::{
     Router,
-    extract::{ConnectInfo, State},
+    extract::State,
     http::StatusCode,
     routing::{delete, get, post},
 };
 use serde::Deserialize;
-use std::net::SocketAddr;
 use uuid::Uuid;
 
 use super::{
     Authenticated, Principal, hash_password,
-    limits::{allow_login, try_hash_slot},
+    limits::{
+        account_may_attempt, allow_credential_attempt, record_account_failure, try_hash_slot,
+    },
     password::{password_problem, verify_with_slot},
     revoke_all_sessions,
     sessions::{SessionInfo, list_sessions, revoke_own_session},
 };
 use crate::{
     AppState,
-    api::{ApiError, ApiResult, Json, Page, Path},
+    api::{ApiError, ApiResult, ClientIp, Json, Page, Path},
 };
 
 pub(super) fn router() -> Router<AppState> {
@@ -86,7 +87,7 @@ struct ChangePassword {
 /// signs out every other session. The current session stays valid.
 async fn change_password(
     State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    ClientIp(client): ClientIp,
     session: Authenticated,
     Json(input): Json<ChangePassword>,
 ) -> ApiResult<StatusCode> {
@@ -94,21 +95,28 @@ async fn change_password(
         return Err(ApiError::validation([("newPassword", problem)]));
     }
     // A stolen session must not become an unlimited password-guessing oracle.
-    if !allow_login(peer.ip()) {
+    if !allow_credential_attempt(client) {
         return Err(ApiError::rate_limited());
     }
     let busy = || ApiError::unavailable("Server is busy; try again shortly");
-    let old_hash: String =
-        sqlx::query_scalar("SELECT password_hash FROM user_credentials WHERE user_id = $1")
-            .bind(session.user_id)
-            .fetch_optional(&state.db)
-            .await?
-            .ok_or_else(ApiError::unauthorized)?;
+    let (username, old_hash): (String, String) = sqlx::query_as(
+        "SELECT u.username, c.password_hash
+         FROM users u JOIN user_credentials c ON c.user_id = u.id WHERE u.id = $1",
+    )
+    .bind(session.user_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(ApiError::unauthorized)?;
+    // Shares the login failure budget, so a session cannot extend guessing.
+    if !account_may_attempt(&username) {
+        return Err(ApiError::rate_limited());
+    }
     let permit = try_hash_slot().ok_or_else(busy)?;
     let verified = verify_with_slot(input.current_password, old_hash.clone(), permit)
         .await
         .map_err(ApiError::internal)?;
     if !verified {
+        record_account_failure(&username);
         return Err(ApiError::validation([(
             "currentPassword",
             "Incorrect password",
