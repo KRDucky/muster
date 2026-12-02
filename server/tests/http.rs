@@ -90,16 +90,25 @@ impl Harness {
     }
 
     async fn login(&self, username: &str) -> String {
-        let (status, _, body) = self
-            .call(
-                Method::POST,
-                "/api/v1/auth/login",
-                None,
-                Some(json!({ "username": username, "password": PASSWORD })),
-            )
-            .await;
+        self.login_as(username, PASSWORD, None).await
+    }
+
+    async fn login_as(&self, username: &str, password: &str, agent: Option<&str>) -> String {
+        let mut request =
+            Request::post("/api/v1/auth/login").header(header::CONTENT_TYPE, "application/json");
+        if let Some(agent) = agent {
+            request = request.header(header::USER_AGENT, agent);
+        }
+        let body = json!({ "username": username, "password": password }).to_string();
+        let (status, _, body) = self.send(request.body(Body::from(body)).unwrap()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         body["accessToken"].as_str().unwrap().to_owned()
+    }
+
+    async fn me_status(&self, token: &str) -> StatusCode {
+        self.call(Method::GET, "/api/v1/auth/me", Some(token), None)
+            .await
+            .0
     }
 
     async fn call(
@@ -525,6 +534,250 @@ async fn admin_validation_and_pagination() {
         )
         .await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn own_session_management() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 4]).await;
+    let (_, member) = h.account("http_member", false).await;
+    let (_, other) = h.account("http_other", false).await;
+    let a = h.login(&member).await;
+    let b = h.login_as(&member, PASSWORD, Some("DeviceB/1.0")).await;
+    let other_token = h.login(&other).await;
+
+    let (status, _, body) = h
+        .call(Method::GET, "/api/v1/auth/sessions", None, None)
+        .await;
+    assert_error(status, &body, StatusCode::UNAUTHORIZED, "unauthorized");
+
+    let (status, _, page) = h
+        .call(Method::GET, "/api/v1/auth/sessions", Some(&a), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{page}");
+    assert_eq!(page["nextCursor"], Value::Null);
+    assert_eq!(items.iter().filter(|s| s["current"] == true).count(), 1);
+    let device_b = items.iter().find(|s| s["current"] == false).unwrap();
+    assert_eq!(device_b["userAgent"], "DeviceB/1.0");
+    for field in ["createdAt", "lastUsedAt", "expiresAt"] {
+        OffsetDateTime::parse(device_b[field].as_str().unwrap(), &Rfc3339).unwrap();
+    }
+    let device_b = device_b["id"].as_str().unwrap().to_owned();
+
+    // Another account's session id behaves exactly like a missing one.
+    let (_, _, theirs) = h
+        .call(
+            Method::GET,
+            "/api/v1/auth/sessions",
+            Some(&other_token),
+            None,
+        )
+        .await;
+    let their_id = theirs["items"][0]["id"].as_str().unwrap().to_owned();
+    for id in [their_id, Uuid::now_v7().to_string()] {
+        let (status, _, body) = h
+            .call(
+                Method::DELETE,
+                &format!("/api/v1/auth/sessions/{id}"),
+                Some(&a),
+                None,
+            )
+            .await;
+        assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    }
+    assert_eq!(h.me_status(&other_token).await, StatusCode::OK);
+
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/auth/sessions/{device_b}"),
+            Some(&a),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(h.me_status(&b).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(h.me_status(&a).await, StatusCode::OK);
+
+    let c = h.login(&member).await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/sessions/revoke-others",
+            Some(&a),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(h.me_status(&c).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(h.me_status(&a).await, StatusCode::OK);
+    assert_eq!(h.me_status(&other_token).await, StatusCode::OK);
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn password_change() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 5]).await;
+    let (_, member) = h.account("http_member", false).await;
+    let current = h.login(&member).await;
+    let elsewhere = h.login(&member).await;
+    let new_password = "a different integration passphrase";
+    let change = |current_password: &str, new: &str| json!({ "currentPassword": current_password, "newPassword": new });
+
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/password",
+            None,
+            Some(change(PASSWORD, new_password)),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::UNAUTHORIZED, "unauthorized");
+
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/password",
+            Some(&current),
+            Some(change(PASSWORD, "short")),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["newPassword"].is_string(), "{body}");
+
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/password",
+            Some(&current),
+            Some(change("not the current passphrase", new_password)),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["currentPassword"].is_string(), "{body}");
+    assert_eq!(
+        h.me_status(&current).await,
+        StatusCode::OK,
+        "a wrong guess must not sign out"
+    );
+
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/password",
+            Some(&current),
+            Some(change(PASSWORD, new_password)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(h.me_status(&current).await, StatusCode::OK);
+    assert_eq!(h.me_status(&elsewhere).await, StatusCode::UNAUTHORIZED);
+
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(json!({ "username": member, "password": PASSWORD })),
+        )
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_credentials",
+    );
+    h.login_as(&member, new_password, None).await;
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn admin_password_reset() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 6]).await;
+    let (admin_id, admin) = h.account("http_admin", true).await;
+    let (other_admin_id, _) = h.account("http_admin2", true).await;
+    let (member_id, member) = h.account("http_member", false).await;
+    let token = h.login(&admin).await;
+    let member_token = h.login(&member).await;
+    let reset = |id: Uuid| format!("/api/v1/admin/users/{id}/password");
+    let new_password = json!({ "password": "an administrator-set passphrase" });
+
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &reset(admin_id),
+            Some(&member_token),
+            Some(new_password.clone()),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &reset(member_id),
+            Some(&token),
+            Some(json!({ "password": "short" })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["password"].is_string(), "{body}");
+
+    for id in [other_admin_id, admin_id] {
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                &reset(id),
+                Some(&token),
+                Some(new_password.clone()),
+            )
+            .await;
+        assert_error(status, &body, StatusCode::FORBIDDEN, "admin_protected");
+    }
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &reset(Uuid::now_v7()),
+            Some(&token),
+            Some(new_password.clone()),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &reset(member_id),
+            Some(&token),
+            Some(new_password),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(h.me_status(&member_token).await, StatusCode::UNAUTHORIZED);
+    h.login_as(&member, "an administrator-set passphrase", None)
+        .await;
+
+    let (_, _, audit) = h
+        .call(
+            Method::GET,
+            "/api/v1/admin/audit?limit=1",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(audit["items"][0]["action"], "account.password.reset");
+    assert_eq!(audit["items"][0]["targetId"], member_id.to_string());
 
     h.cleanup().await;
 }

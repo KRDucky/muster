@@ -1,14 +1,25 @@
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, anyhow};
 use argon2::{
     Argon2,
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 
+/// The one password rule, shared by every route that sets a password.
+/// Length is what matters (NIST SP 800-63B); composition rules are not imposed.
+pub fn password_problem(password: &str) -> Option<&'static str> {
+    if password.chars().count() < 15 {
+        Some("Must be at least 15 characters")
+    } else if password.len() > 1024 {
+        Some("Must be at most 1024 bytes")
+    } else {
+        None
+    }
+}
+
 pub async fn hash_password(password: String) -> Result<String> {
-    ensure!(
-        password.chars().count() >= 15 && password.len() <= 1024,
-        "Password must contain at least 15 characters and at most 1024 bytes"
-    );
+    if let Some(problem) = password_problem(&password) {
+        anyhow::bail!("Password rejected: {problem}");
+    }
     let permit = super::limits::try_hash_slot().ok_or_else(|| anyhow!("Password workers busy"))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;

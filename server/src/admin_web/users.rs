@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query},
-    auth::InstanceAdmin,
+    auth::{InstanceAdmin, password_problem, revoke_all_sessions},
 };
 
 #[derive(Deserialize)]
@@ -25,6 +25,11 @@ pub(super) struct UpdateAccount {
     display_name: String,
     email: Option<String>,
     status: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ResetPassword {
+    password: String,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -103,16 +108,6 @@ async fn audit(
     Ok(())
 }
 
-async fn revoke_all(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> ApiResult<()> {
-    sqlx::query(
-        "UPDATE user_sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
-    )
-    .bind(id)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
 /// Accounts ordered by username. The cursor is the last username returned.
 pub(super) async fn list(
     State(state): State<AppState>,
@@ -147,8 +142,8 @@ pub(super) async fn create(
     {
         problems.push(("username", "Must be 3 to 32 letters, digits or underscores"));
     }
-    if input.password.chars().count() < 15 || input.password.len() > 1024 {
-        problems.push(("password", "Must be at least 15 characters"));
+    if let Some(problem) = password_problem(&input.password) {
+        problems.push(("password", problem));
     }
     reject(problems)?;
     let hash = crate::auth::hash_password(input.password)
@@ -193,11 +188,7 @@ pub(super) async fn update(
             .await?
             .ok_or_else(ApiError::not_found)?;
     if admin && input.status != "active" {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "admin_protected",
-            "Administrator accounts cannot be suspended or disabled",
-        ));
+        return Err(admin_protected());
     }
     sqlx::query(
         "UPDATE users SET display_name = $2, email = $3, status = $4, updated_at = now()
@@ -211,7 +202,7 @@ pub(super) async fn update(
     .await
     .map_err(write_error)?;
     if old_status != input.status {
-        revoke_all(&mut tx, id).await?;
+        revoke_all_sessions(&mut tx, id, None).await?;
         audit(
             &mut tx,
             actor,
@@ -237,8 +228,57 @@ pub(super) async fn revoke(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    revoke_all(&mut tx, id).await?;
+    revoke_all_sessions(&mut tx, id, None).await?;
     audit(&mut tx, actor, id, "account.sessions.revoke").await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn admin_protected() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "admin_protected",
+        "Administrator accounts cannot be suspended, disabled or reset by another administrator",
+    )
+}
+
+/// Sets a new password for a member who cannot sign in, and signs out all of
+/// their sessions. Administrators change their own password through
+/// `/api/v1/auth/password`, which requires the current one, so a stolen admin
+/// session cannot take over another administrator.
+pub(super) async fn reset_password(
+    State(state): State<AppState>,
+    InstanceAdmin(actor): InstanceAdmin,
+    Path(id): Path<Uuid>,
+    Json(input): Json<ResetPassword>,
+) -> ApiResult<StatusCode> {
+    if let Some(problem) = password_problem(&input.password) {
+        return Err(ApiError::validation([("password", problem)]));
+    }
+    let hash = crate::auth::hash_password(input.password)
+        .await
+        .map_err(|_| ApiError::unavailable("Server is busy; try again shortly"))?;
+    let mut tx = state.db.begin().await?;
+    let admin: bool =
+        sqlx::query_scalar("SELECT is_instance_admin FROM users WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+    if admin {
+        return Err(admin_protected());
+    }
+    sqlx::query(
+        "INSERT INTO user_credentials (user_id, password_hash) VALUES ($1, $2)
+         ON CONFLICT (user_id)
+         DO UPDATE SET password_hash = EXCLUDED.password_hash, updated_at = now()",
+    )
+    .bind(id)
+    .bind(hash)
+    .execute(&mut *tx)
+    .await?;
+    revoke_all_sessions(&mut tx, id, None).await?;
+    audit(&mut tx, actor, id, "account.password.reset").await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

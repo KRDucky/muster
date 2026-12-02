@@ -34,6 +34,7 @@ function signedOut(message = "") {
   byId("create-panel").open = false;
   byId("create-form").reset();
   byId("edit-form").reset();
+  byId("reset-form").reset();
   editing = null;
   byId("message").textContent = message;
 }
@@ -166,6 +167,8 @@ function openEdit(account) {
   byId("edit-email").value = account.email || "";
   byId("edit-status").value = account.status;
   byId("edit-status").disabled = account.isInstanceAdmin;
+  byId("reset-form").hidden = account.isInstanceAdmin;
+  byId("reset-form").reset();
   byId("edit-panel").hidden = false;
   byId("edit-name").focus();
 }
@@ -228,6 +231,22 @@ byId("edit-form").addEventListener("submit", async (event) => {
       editing = null;
       byId("edit-panel").hidden = true;
     }
+  } finally {
+    submit.disabled = false;
+  }
+});
+
+byId("reset-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!editing) return;
+  const form = event.currentTarget;
+  const submit = form.querySelector("button");
+  const password = byId("reset-password").value;
+  byId("reset-password").value = "";
+  if (!confirm("Set a new password and sign out every session of this account?")) return;
+  submit.disabled = true;
+  try {
+    await mutate("/api/v1/admin/users/" + editing + "/password", "POST", { password });
   } finally {
     submit.disabled = false;
   }

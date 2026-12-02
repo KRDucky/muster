@@ -37,6 +37,7 @@ impl<S: Send + Sync> FromRequestParts<S> for BearerToken {
 #[derive(Clone, Copy, Debug)]
 pub struct Authenticated {
     pub user_id: Uuid,
+    pub session_id: Uuid,
     pub is_instance_admin: bool,
 }
 
@@ -54,6 +55,7 @@ impl FromRequestParts<AppState> for Authenticated {
             .ok_or_else(ApiError::unauthorized)?;
         Ok(Self {
             user_id: principal.user_id,
+            session_id: principal.session_id,
             is_instance_admin: principal.is_instance_admin,
         })
     }
