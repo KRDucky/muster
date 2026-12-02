@@ -60,26 +60,27 @@ async fn audit(
     target: Uuid,
     action: &str,
 ) -> Result<(), StatusCode> {
-    sqlx::query("INSERT INTO admin_audit (id, actor_id, target_id, action) VALUES ($1, $2, $3, $4)")
-        .bind(Uuid::now_v7())
-        .bind(actor)
-        .bind(target)
-        .bind(action)
-        .execute(&mut **tx)
-        .await
-        .map_err(internal)?;
+    sqlx::query(
+        "INSERT INTO admin_audit (id, actor_id, target_id, action) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(actor)
+    .bind(target)
+    .bind(action)
+    .execute(&mut **tx)
+    .await
+    .map_err(internal)?;
     Ok(())
 }
 
-async fn revoke_all(
-    tx: &mut Transaction<'_, Postgres>,
-    id: Uuid,
-) -> Result<(), StatusCode> {
-    sqlx::query("UPDATE user_sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL")
-        .bind(id)
-        .execute(&mut **tx)
-        .await
-        .map_err(internal)?;
+async fn revoke_all(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<(), StatusCode> {
+    sqlx::query(
+        "UPDATE user_sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await
+    .map_err(internal)?;
     Ok(())
 }
 
@@ -92,7 +93,9 @@ pub(super) async fn create(
     let username = input.username.trim().to_ascii_lowercase();
     validate_profile(&input.display_name, input.email.as_deref())?;
     if !(3..=32).contains(&username.len())
-        || !username.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        || !username
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         || input.password.chars().count() < 15
         || input.password.len() > 1024
     {
@@ -134,14 +137,13 @@ pub(super) async fn update(
         return Err(StatusCode::BAD_REQUEST);
     }
     let mut tx = state.pool.begin().await.map_err(internal)?;
-    let (admin, old_status): (bool, String) = sqlx::query_as(
-        "SELECT is_instance_admin, status FROM users WHERE id = $1 FOR UPDATE",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal)?
-    .ok_or(StatusCode::NOT_FOUND)?;
+    let (admin, old_status): (bool, String) =
+        sqlx::query_as("SELECT is_instance_admin, status FROM users WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal)?
+            .ok_or(StatusCode::NOT_FOUND)?;
     if admin && input.status != "active" {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -158,7 +160,13 @@ pub(super) async fn update(
     .map_err(write_error)?;
     if old_status != input.status {
         revoke_all(&mut tx, id).await?;
-        audit(&mut tx, actor, id, &format!("account.status.{}", input.status)).await?;
+        audit(
+            &mut tx,
+            actor,
+            id,
+            &format!("account.status.{}", input.status),
+        )
+        .await?;
     } else {
         audit(&mut tx, actor, id, "account.update").await?;
     }
