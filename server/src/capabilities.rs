@@ -3,13 +3,15 @@
 //! The path is deliberately unversioned: clients read it to choose an API
 //! version. Its shape only ever grows; clients ignore unknown fields and treat
 //! an absent feature as unsupported.
+//!
+//! This sits beside `lib.rs` rather than in `api`, because it reports on
+//! feature modules: `api` itself must not depend on any of them.
 
 use axum::{Json, extract::State};
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::ApiResult;
-use crate::{AppState, registration};
+use crate::{AppState, api::ApiResult, registration};
 
 /// API versions this build serves under `/api/<version>/`.
 const API_VERSIONS: &[&str] = &["v1"];
@@ -38,7 +40,7 @@ pub struct Capabilities {
     registration: registration::Policy,
 }
 
-pub async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Capabilities>> {
+pub(crate) async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Capabilities>> {
     Ok(Json(Capabilities {
         software: "muster",
         version: env!("CARGO_PKG_VERSION"),
