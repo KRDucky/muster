@@ -17,7 +17,8 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.password", "auth.password.change", "auth.sessions", "admin.web"]
+  "features": ["auth.password", "auth.password.change", "auth.register", "auth.sessions", "admin.web"],
+  "registration": "closed"
 }
 ```
 
@@ -87,6 +88,36 @@ bearer token.
 should show the message and let the user retry later; never retry
 automatically. Values and reverse-proxy setup: [DEPLOYMENT.md](DEPLOYMENT.md).
 
+### Registration
+
+`POST /api/v1/auth/register` with `{ username, displayName, email?, password,
+inviteCode?, message? }` returns `201 { id, status }`. A `status` of `active`
+means the user can sign in now; `pending` means an administrator must approve
+the account first. Registering never signs the user in; the client calls
+login next.
+
+The instance's policy is advertised as `registration` in `/api/capabilities`:
+
+| Policy | Without an invite | With a valid invite |
+| --- | --- | --- |
+| `closed` (default) | `403 registration_closed`; administrators create accounts | same |
+| `invite` | `validation_failed` on `inviteCode` | active |
+| `application` | pending, with `message` shown to administrators | active |
+| `open` | active | active |
+
+- Invite codes are 32 hex characters, shown to the administrator once; only a
+  hash is stored. An invite has 1–1000 uses and expires after 1–720 hours
+  (defaults: 1 use, 7 days). Uses are counted in the same transaction as the
+  account, so a registration that fails (taken username, say) does not use up
+  the invite, and concurrent registrations cannot exceed it.
+- An invalid, expired, revoked or used-up code is `validation_failed` on
+  `inviteCode`.
+- Registration is limited to 5 attempts per client per hour.
+- Administrators review applications with `GET /api/v1/admin/users?status=pending`
+  (each account carries `applicationMessage`) and approve or refuse with the
+  existing account update (`status` `active` or `disabled`). An account cannot
+  be moved back to `pending`.
+
 **Passwords.** One rule for every route that sets a password: at least 15
 characters, at most 1024 bytes, no composition rules (NIST SP 800-63B).
 - Handlers obtain the caller through the `Authenticated` or `InstanceAdmin`
@@ -115,6 +146,8 @@ never reveal their cause; it is logged server-side.
 | 401 | `unauthorized` | No session, or the session is invalid, expired or revoked. Sign in again. |
 | 401 | `invalid_credentials` | Login failed. Deliberately does not say which part was wrong. |
 | 403 | `forbidden` | Signed in, but not allowed. |
+| 403 | `registration_closed` | The instance does not accept self-service registration. |
+| 403 | `account_pending` | Correct password, but the account awaits administrator approval. Only returned after the password is verified. |
 | 403 | `admin_protected` | The target is an administrator; suspending, disabling or resetting them through the admin API is refused. |
 | 404 | `not_found` | No such route or resource, or the caller may not know it exists. |
 | 405 | `method_not_allowed` | |
@@ -188,12 +221,16 @@ One authenticated WebSocket per client at `GET /api/v1/realtime`.
 | `DELETE /api/v1/auth/sessions/{id}` | session | Backend 02 |
 | `POST /api/v1/auth/sessions/revoke-others` | session | Backend 02 |
 | `POST /api/v1/auth/password` | session | Backend 02 |
+| `POST /api/v1/auth/register` | none | Backend 02 |
 | `GET /api/v1/admin/overview` | instance admin | foundation |
-| `GET /api/v1/admin/users` (paginated, by username) | instance admin | foundation, paginated in Backend 01 |
+| `GET /api/v1/admin/users` (paginated, by username; optional `status` filter) | instance admin | foundation, paginated in Backend 01 |
 | `POST /api/v1/admin/users` | instance admin | foundation |
 | `PATCH /api/v1/admin/users/{id}` | instance admin | foundation |
 | `POST /api/v1/admin/users/{id}/sessions/revoke` | instance admin | foundation |
 | `POST /api/v1/admin/users/{id}/password` | instance admin | Backend 02 |
+| `GET`, `PUT /api/v1/admin/registration` | instance admin | Backend 02 |
+| `GET`, `POST /api/v1/admin/invites` (paginated, newest first) | instance admin | Backend 02 |
+| `DELETE /api/v1/admin/invites/{id}` | instance admin | Backend 02 |
 | `GET /api/v1/admin/audit` (paginated, newest first) | instance admin | foundation, paginated in Backend 01 |
 
 ## Frontend alignment

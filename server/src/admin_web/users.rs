@@ -1,6 +1,5 @@
 use axum::{extract::State, http::StatusCode};
 use serde::{Deserialize, Serialize};
-use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -8,6 +7,7 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query},
     auth::{InstanceAdmin, password_problem, revoke_all_sessions},
+    users::validate::{profile_problems, username_problem},
 };
 
 #[derive(Deserialize)]
@@ -41,6 +41,13 @@ pub(super) struct Account {
     email: Option<String>,
     status: String,
     is_instance_admin: bool,
+    /// What the applicant wrote, for accounts that registered by application.
+    application_message: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct StatusFilter {
+    status: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -59,21 +66,6 @@ pub(super) struct AuditEntry {
     created_at: OffsetDateTime,
 }
 
-fn profile_problems(name: &str, email: Option<&str>) -> Vec<(&'static str, &'static str)> {
-    let mut problems = Vec::new();
-    if !(1..=80).contains(&name.trim().chars().count()) {
-        problems.push(("displayName", "Must be 1 to 80 characters"));
-    }
-    if email.is_some_and(|value| {
-        !(3..=254).contains(&value.len())
-            || !value.contains('@')
-            || value.chars().any(char::is_whitespace)
-    }) {
-        problems.push(("email", "Must be a valid email address"));
-    }
-    problems
-}
-
 fn reject(problems: Vec<(&'static str, &'static str)>) -> ApiResult<()> {
     if problems.is_empty() {
         Ok(())
@@ -90,37 +82,33 @@ fn write_error(error: sqlx::Error) -> ApiError {
     }
 }
 
-async fn audit(
-    tx: &mut Transaction<'_, Postgres>,
-    actor: Uuid,
-    target: Uuid,
-    action: &str,
-) -> ApiResult<()> {
-    sqlx::query(
-        "INSERT INTO admin_audit (id, actor_id, target_id, action) VALUES ($1, $2, $3, $4)",
-    )
-    .bind(Uuid::now_v7())
-    .bind(actor)
-    .bind(target)
-    .bind(action)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-/// Accounts ordered by username. The cursor is the last username returned.
+/// Accounts ordered by username, optionally only those with one `status`
+/// (`?status=pending` lists applications). The cursor is the last username.
 pub(super) async fn list(
     State(state): State<AppState>,
     _: InstanceAdmin,
     Query(page): Query<PageQuery>,
+    Query(filter): Query<StatusFilter>,
 ) -> ApiResult<Json<Page<Account>>> {
+    if filter
+        .status
+        .as_deref()
+        .is_some_and(|status| !matches!(status, "pending" | "active" | "suspended" | "disabled"))
+    {
+        return Err(ApiError::invalid_request(
+            "status must be pending, active, suspended or disabled",
+        ));
+    }
     let rows = sqlx::query_as::<_, Account>(
-        "SELECT id, username, display_name, email, status, is_instance_admin
-         FROM users WHERE $1::text IS NULL OR username > $1
-         ORDER BY username LIMIT $2",
+        "SELECT u.id, u.username, u.display_name, u.email, u.status, u.is_instance_admin,
+                a.message AS application_message
+         FROM users u LEFT JOIN registration_applications a ON a.user_id = u.id
+         WHERE ($1::text IS NULL OR u.username > $1) AND ($3::text IS NULL OR u.status = $3)
+         ORDER BY u.username LIMIT $2",
     )
     .bind(page.cursor.as_deref())
     .bind(page.fetch_limit())
+    .bind(filter.status)
     .fetch_all(&state.db)
     .await?;
     Ok(Json(Page::from_rows(rows, &page, |account| {
@@ -135,12 +123,8 @@ pub(super) async fn create(
 ) -> ApiResult<(StatusCode, Json<Created>)> {
     let username = input.username.trim().to_ascii_lowercase();
     let mut problems = profile_problems(&input.display_name, input.email.as_deref());
-    if !(3..=32).contains(&username.len())
-        || !username
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    {
-        problems.push(("username", "Must be 3 to 32 letters, digits or underscores"));
+    if let Some(problem) = username_problem(&username) {
+        problems.push(("username", problem));
     }
     if let Some(problem) = password_problem(&input.password) {
         problems.push(("password", problem));
@@ -164,7 +148,7 @@ pub(super) async fn create(
         .bind(hash)
         .execute(&mut *tx)
         .await?;
-    audit(&mut tx, actor, id, "account.create").await?;
+    crate::audit::record(&mut tx, actor, id, "account.create").await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(Created { id })))
 }
@@ -176,8 +160,11 @@ pub(super) async fn update(
     Json(input): Json<UpdateAccount>,
 ) -> ApiResult<StatusCode> {
     let mut problems = profile_problems(&input.display_name, input.email.as_deref());
-    if !matches!(input.status.as_str(), "active" | "suspended" | "disabled") {
-        problems.push(("status", "Must be active, suspended or disabled"));
+    if !matches!(
+        input.status.as_str(),
+        "pending" | "active" | "suspended" | "disabled"
+    ) {
+        problems.push(("status", "Must be pending, active, suspended or disabled"));
     }
     reject(problems)?;
     let mut tx = state.db.begin().await?;
@@ -189,6 +176,13 @@ pub(super) async fn update(
             .ok_or_else(ApiError::not_found)?;
     if admin && input.status != "active" {
         return Err(admin_protected());
+    }
+    // An application is approved or refused; nothing returns to pending.
+    if input.status == "pending" && old_status != "pending" {
+        return Err(ApiError::validation([(
+            "status",
+            "Only accounts awaiting approval can stay pending",
+        )]));
     }
     sqlx::query(
         "UPDATE users SET display_name = $2, email = $3, status = $4, updated_at = now()
@@ -203,7 +197,7 @@ pub(super) async fn update(
     .map_err(write_error)?;
     if old_status != input.status {
         revoke_all_sessions(&mut tx, id, None).await?;
-        audit(
+        crate::audit::record(
             &mut tx,
             actor,
             id,
@@ -211,7 +205,7 @@ pub(super) async fn update(
         )
         .await?;
     } else {
-        audit(&mut tx, actor, id, "account.update").await?;
+        crate::audit::record(&mut tx, actor, id, "account.update").await?;
     }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
@@ -229,7 +223,7 @@ pub(super) async fn revoke(
         .await?
         .ok_or_else(ApiError::not_found)?;
     revoke_all_sessions(&mut tx, id, None).await?;
-    audit(&mut tx, actor, id, "account.sessions.revoke").await?;
+    crate::audit::record(&mut tx, actor, id, "account.sessions.revoke").await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -278,7 +272,7 @@ pub(super) async fn reset_password(
     .execute(&mut *tx)
     .await?;
     revoke_all_sessions(&mut tx, id, None).await?;
-    audit(&mut tx, actor, id, "account.password.reset").await?;
+    crate::audit::record(&mut tx, actor, id, "account.password.reset").await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

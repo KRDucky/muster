@@ -6,11 +6,13 @@
 
 mod admin_web;
 pub mod api;
+pub mod audit;
 pub mod auth;
 pub mod bootstrap;
 pub mod config;
 pub mod db;
 mod health;
+pub mod registration;
 pub mod storage;
 pub mod users;
 
@@ -64,6 +66,7 @@ pub fn app(state: AppState) -> Router {
         .route("/health/ready", get(health::ready))
         .merge(api::router())
         .merge(auth::router())
+        .merge(registration::router())
         .merge(admin_web::router())
         .fallback(api::not_found)
         .method_not_allowed_fallback(api::method_not_allowed)

@@ -45,7 +45,9 @@ is in the library crate, so every route can be tested in-process
 | --- | --- | --- |
 | `api` | HTTP conventions only: error type, `Json`/`Query`/`Path` wrappers, pagination, capability discovery, default headers | — |
 | `auth` | Credentials, password hashing, sessions, the `Authenticated`/`InstanceAdmin` extractors, login rate limiting, auth routes | `api` |
-| `users` | Account records | — |
+| `users` | Account records and account field validation | — |
+| `audit` | The administrative audit log, written in the same transaction as each change | — |
+| `registration` | Registration policy, invites, applications, `POST /auth/register` | `api`, `auth`, `users`, `audit` |
 | `admin_web` | Embedded instance-admin WebUI and its API | `api`, `auth` |
 | `config`, `db`, `storage`, `health`, `bootstrap` | Process setup, migrations, OpenDAL operator, probes, first-admin CLI | — |
 
@@ -56,7 +58,7 @@ exposing a `router()` that `app()` merges:
 | --- | --- | --- |
 | `permissions` | 03 | `users` |
 | `communities` (groups, channels, roles, invites, applications) | 03 | `permissions` |
-| `instance` (settings, modules, limits, manifest) | 04 | `api` |
+| `instance` (settings, modules, limits, manifest; extends the `instance_settings` table added for registration) | 04 | `api` |
 | `realtime` (WebSocket hub, presence, typing) | 05 | `auth`, `permissions` |
 | `messaging` (channels, DMs, forums, reactions, search, unread) | 06 | `communities`, `permissions`, `realtime` |
 | `files` and `content` (uploads, emotes, documents, blogs) | 07 | `storage`, `permissions` |

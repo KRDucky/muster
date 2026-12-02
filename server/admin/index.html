@@ -28,11 +28,13 @@
       <div class="metrics">
         <article><span>Accounts</span><strong id="count"></strong></article>
         <article><span>Active accounts</span><strong id="active"></strong></article>
+        <article><span>Awaiting approval</span><strong id="pending"></strong></article>
         <article><span>Administrators</span><strong id="admins"></strong></article>
       </div>
       <p id="version"></p>
       <div class="section-heading"><h2>Accounts</h2><button id="refresh">Refresh</button></div>
-      <p>First 100 accounts, sorted by username.</p>
+      <label for="status-filter">Show</label>
+      <select id="status-filter"><option value="">All accounts</option><option value="pending">Awaiting approval</option><option value="active">Active</option><option value="suspended">Suspended</option><option value="disabled">Disabled</option></select>
       <details id="create-panel">
         <summary>Create user</summary>
         <form id="create-form">
@@ -49,13 +51,14 @@
       </details>
       <section id="edit-panel" hidden>
         <h3 id="edit-heading">Edit account</h3>
+        <p id="edit-application" hidden></p>
         <form id="edit-form">
           <label for="edit-name">Display name</label>
           <input id="edit-name" required maxlength="80">
           <label for="edit-email">Email (optional)</label>
           <input id="edit-email" type="email" maxlength="254">
           <label for="edit-status">Status</label>
-          <select id="edit-status"><option value="active">Active</option><option value="suspended">Suspended</option><option value="disabled">Disabled</option></select>
+          <select id="edit-status"><option value="pending">Awaiting approval</option><option value="active">Active</option><option value="suspended">Suspended</option><option value="disabled">Disabled</option></select>
           <div class="actions"><button type="submit">Save changes</button><button type="button" id="cancel-edit">Cancel</button></div>
         </form>
         <form id="reset-form">
@@ -69,6 +72,32 @@
         <tbody id="accounts"></tbody>
       </table></div>
       <button id="more-accounts" class="more" hidden>Load more accounts</button>
+      <h2>Registration</h2>
+      <form id="policy-form">
+        <label for="policy">Who can create an account</label>
+        <select id="policy">
+          <option value="closed">Closed: administrators create accounts</option>
+          <option value="invite">Invite only</option>
+          <option value="application">Application: administrators approve each account</option>
+          <option value="open">Open: anyone</option>
+        </select>
+        <button type="submit">Save policy</button>
+      </form>
+      <details id="invite-panel">
+        <summary>Create invite</summary>
+        <form id="invite-form">
+          <label for="invite-note">Note (optional)</label>
+          <input id="invite-note" maxlength="200">
+          <label for="invite-uses">Uses</label>
+          <input id="invite-uses" type="number" min="1" max="1000" value="1" required>
+          <label for="invite-hours">Expires after (hours)</label>
+          <input id="invite-hours" type="number" min="1" max="720" value="168" required>
+          <button type="submit">Create invite</button>
+        </form>
+      </details>
+      <p id="invite-code" role="status" hidden></p>
+      <div class="table-wrap"><table><thead><tr><th scope="col">Created</th><th scope="col">Note</th><th scope="col">Uses</th><th scope="col">Expires</th><th scope="col">State</th><th scope="col">Actions</th></tr></thead><tbody id="invites"></tbody></table></div>
+      <button id="more-invites" class="more" hidden>Load older invites</button>
       <h2>Recent administrative actions</h2>
       <div class="table-wrap"><table><thead><tr><th scope="col">Time</th><th scope="col">Action</th><th scope="col">Actor ID</th><th scope="col">Target ID</th></tr></thead><tbody id="audit"></tbody></table></div>
       <button id="more-audit" class="more" hidden>Load older actions</button>
