@@ -25,6 +25,11 @@ const CLIENT_WINDOW: Duration = Duration::from_secs(60);
 const ACCOUNT_FAILURE_LIMIT: u32 = 20;
 const ACCOUNT_WINDOW: Duration = Duration::from_secs(15 * 60);
 
+/// Self-service registrations per client per hour. Each one costs a password
+/// hash and creates a row, so the budget is small.
+const REGISTRATION_LIMIT: u32 = 5;
+const REGISTRATION_WINDOW: Duration = Duration::from_secs(60 * 60);
+
 /// Keys tracked per window. When full, new keys are refused until the window
 /// resets: memory stays bounded (a few MB) even under a flood of addresses.
 const MAX_KEYS: usize = 100_000;
@@ -109,6 +114,17 @@ pub fn allow_credential_attempt(client: IpAddr) -> bool {
     with(&LIMITER, CLIENT_LIMIT, CLIENT_WINDOW, |limiter| {
         limiter.hit(client_bucket(client))
     })
+}
+
+/// Counts one registration attempt from `client`; `false` means refuse it.
+pub fn allow_registration(client: IpAddr) -> bool {
+    static LIMITER: OnceLock<Mutex<FixedWindow<IpAddr>>> = OnceLock::new();
+    with(
+        &LIMITER,
+        REGISTRATION_LIMIT,
+        REGISTRATION_WINDOW,
+        |limiter| limiter.hit(client_bucket(client)),
+    )
 }
 
 static ACCOUNT_FAILURES: OnceLock<Mutex<FixedWindow<String>>> = OnceLock::new();

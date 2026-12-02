@@ -8,7 +8,8 @@ use axum::{Json, extract::State};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::AppState;
+use super::ApiResult;
+use crate::{AppState, registration};
 
 /// API versions this build serves under `/api/<version>/`.
 const API_VERSIONS: &[&str] = &["v1"];
@@ -19,6 +20,7 @@ const API_VERSIONS: &[&str] = &["v1"];
 const FEATURES: &[&str] = &[
     "auth.password",
     "auth.password.change",
+    "auth.register",
     "auth.sessions",
     "admin.web",
 ];
@@ -31,14 +33,17 @@ pub struct Capabilities {
     instance_id: Uuid,
     api_versions: &'static [&'static str],
     features: &'static [&'static str],
+    /// `open`, `invite`, `application` or `closed`; see `POST /api/v1/auth/register`.
+    registration: registration::Policy,
 }
 
-pub async fn capabilities(State(state): State<AppState>) -> Json<Capabilities> {
-    Json(Capabilities {
+pub async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Capabilities>> {
+    Ok(Json(Capabilities {
         software: "muster",
         version: env!("CARGO_PKG_VERSION"),
         instance_id: state.instance_id,
         api_versions: API_VERSIONS,
         features: FEATURES,
-    })
+        registration: registration::policy(&state.db).await?,
+    }))
 }

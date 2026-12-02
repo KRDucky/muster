@@ -3,7 +3,12 @@
 const byId = (id) => document.getElementById(id);
 let token = null;
 let editing = null;
-const cursors = { accounts: null, audit: null };
+const cursors = { accounts: null, audit: null, invites: null };
+
+function accountsPath() {
+  const status = byId("status-filter").value;
+  return "/api/v1/admin/users" + (status ? "?status=" + encodeURIComponent(status) : "");
+}
 
 async function request(path, options = {}) {
   const headers = new Headers(options.headers);
@@ -28,8 +33,13 @@ function signedOut(message = "") {
   byId("logout").hidden = true;
   byId("accounts").replaceChildren();
   byId("audit").replaceChildren();
-  cursors.accounts = cursors.audit = null;
-  byId("more-accounts").hidden = byId("more-audit").hidden = true;
+  byId("invites").replaceChildren();
+  cursors.accounts = cursors.audit = cursors.invites = null;
+  byId("more-accounts").hidden = byId("more-audit").hidden = byId("more-invites").hidden = true;
+  byId("invite-code").hidden = true;
+  byId("invite-code").textContent = "";
+  byId("invite-form").reset();
+  byId("status-filter").value = "";
   byId("edit-panel").hidden = true;
   byId("create-panel").open = false;
   byId("create-form").reset();
@@ -40,11 +50,16 @@ function signedOut(message = "") {
 }
 
 async function refresh() {
-  const [overview, accounts, audit] = await Promise.all([
+  const [overview, accounts, audit, registration, invites] = await Promise.all([
     request("/api/v1/admin/overview"),
-    request("/api/v1/admin/users"),
+    request(accountsPath()),
     request("/api/v1/admin/audit"),
+    request("/api/v1/admin/registration"),
+    request("/api/v1/admin/invites"),
   ]);
+  byId("pending").textContent = overview.pendingAccounts;
+  byId("policy").value = registration.policy;
+  showInvites(invites, false);
   byId("identity").textContent = "Instance ID: " + overview.instanceId;
   byId("version").textContent = "Server version: " + overview.version;
   byId("count").textContent = overview.accounts;
@@ -100,17 +115,94 @@ function showAudit(page, append) {
   byId("more-audit").hidden = !page.nextCursor;
 }
 
+function showInvites(page, append) {
+  const rows = page.items.map((invite) => {
+    const row = document.createElement("tr");
+    const state = invite.revokedAt ? "Revoked" : invite.usable ? "Usable" : "Expired or used up";
+    cells(row, [invite.createdAt, invite.note, invite.uses + " / " + invite.maxUses, invite.expiresAt, state]);
+    const actions = document.createElement("td");
+    if (!invite.revokedAt) {
+      const revoke = document.createElement("button");
+      revoke.textContent = "Revoke";
+      revoke.addEventListener("click", () => {
+        if (confirm("Revoke this invite? Accounts already created with it are not affected.")) {
+          void mutate("/api/v1/admin/invites/" + invite.id, "DELETE");
+        }
+      });
+      actions.append(revoke);
+    }
+    row.append(actions);
+    return row;
+  });
+  if (append) byId("invites").append(...rows);
+  else byId("invites").replaceChildren(...rows);
+  cursors.invites = page.nextCursor;
+  byId("more-invites").hidden = !page.nextCursor;
+}
+
 async function loadMore(list, path, show) {
   if (!cursors[list]) return;
   try {
-    show(await request(path + "?cursor=" + encodeURIComponent(cursors[list])), true);
+    const separator = path.includes("?") ? "&" : "?";
+    show(await request(path + separator + "cursor=" + encodeURIComponent(cursors[list])), true);
   } catch (error) {
     if (error.status === 401 || error.status === 403) signedOut("Session expired or access removed.");
     else byId("message").textContent = error.message;
   }
 }
 
-byId("more-accounts").addEventListener("click", () => loadMore("accounts", "/api/v1/admin/users", showAccounts));
+byId("more-accounts").addEventListener("click", () => loadMore("accounts", accountsPath(), showAccounts));
+byId("more-invites").addEventListener("click", () => loadMore("invites", "/api/v1/admin/invites", showInvites));
+
+byId("status-filter").addEventListener("change", async () => {
+  try {
+    showAccounts(await request(accountsPath()), false);
+  } catch (error) {
+    if (error.status === 401 || error.status === 403) signedOut("Session expired or access removed.");
+    else byId("message").textContent = error.message;
+  }
+});
+
+byId("policy-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const submit = event.currentTarget.querySelector("button");
+  submit.disabled = true;
+  try {
+    await mutate("/api/v1/admin/registration", "PUT", { policy: byId("policy").value });
+  } finally {
+    submit.disabled = false;
+  }
+});
+
+byId("invite-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const submit = form.querySelector("button");
+  submit.disabled = true;
+  try {
+    const invite = await request("/api/v1/admin/invites", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        note: byId("invite-note").value,
+        maxUses: Number(byId("invite-uses").value),
+        expiresInHours: Number(byId("invite-hours").value),
+      }),
+    });
+    byId("invite-code").textContent = "Invite code (shown only once, copy it now): " + invite.code;
+    byId("invite-code").hidden = false;
+    form.reset();
+    byId("invite-panel").open = false;
+    await refresh();
+  } catch (error) {
+    if (error.status === 401) signedOut("Session expired or revoked.");
+    else byId("message").textContent = error.fields
+      ? Object.entries(error.fields).map(([field, problem]) => field + ": " + problem).join("; ")
+      : error.message;
+  } finally {
+    submit.disabled = false;
+  }
+});
 byId("more-audit").addEventListener("click", () => loadMore("audit", "/api/v1/admin/audit", showAudit));
 
 byId("login-form").addEventListener("submit", async (event) => {
@@ -166,6 +258,9 @@ function openEdit(account) {
   byId("edit-name").value = account.displayName;
   byId("edit-email").value = account.email || "";
   byId("edit-status").value = account.status;
+  byId("edit-application").textContent = account.applicationMessage === null || account.applicationMessage === undefined
+    ? "" : "Application message: " + (account.applicationMessage || "(none)");
+  byId("edit-application").hidden = account.applicationMessage === null || account.applicationMessage === undefined;
   byId("edit-status").disabled = account.isInstanceAdmin;
   byId("reset-form").hidden = account.isInstanceAdmin;
   byId("reset-form").reset();

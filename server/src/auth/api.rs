@@ -83,25 +83,34 @@ async fn login(
     }
     let permit = try_hash_slot()
         .ok_or_else(|| ApiError::unavailable("Server is busy; try again shortly"))?;
-    let account = sqlx::query_as::<_, (Uuid, String)>(
-        "SELECT u.id, c.password_hash FROM users u
+    // Pending accounts are looked up so a correct password can be told it
+    // awaits approval; suspended and disabled ones look like unknown accounts.
+    let account = sqlx::query_as::<_, (Uuid, String, bool)>(
+        "SELECT u.id, c.password_hash, u.status = 'pending' FROM users u
          JOIN user_credentials c ON c.user_id = u.id
-         WHERE u.username = $1 AND u.status = 'active'",
+         WHERE u.username = $1 AND u.status IN ('active', 'pending')",
     )
     .bind(&username)
     .fetch_optional(&state.db)
     .await?;
     let hash = account
         .as_ref()
-        .map(|(_, hash)| hash.clone())
+        .map(|(_, hash, _)| hash.clone())
         .unwrap_or_else(|| state.dummy_hash.to_string());
     let verified = verify_with_slot(input.password, hash, permit)
         .await
         .map_err(ApiError::internal)?;
-    let Some((id, _)) = account.filter(|_| verified) else {
+    let Some((id, _, pending)) = account.filter(|_| verified) else {
         record_account_failure(&username);
         return Err(invalid_credentials());
     };
+    if pending {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "account_pending",
+            "This account is waiting for an administrator to approve it",
+        ));
+    }
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok());

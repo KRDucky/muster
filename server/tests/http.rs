@@ -129,6 +129,33 @@ impl Harness {
         (status, body)
     }
 
+    /// Registers from client address `client` (via X-Forwarded-For; the
+    /// harness must trust 127.0.0.0/8). Records created accounts for cleanup.
+    async fn register(&mut self, client: &str, body: Value) -> (StatusCode, Value) {
+        let request = Request::post("/api/v1/auth/register")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", client)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let (status, _, body) = self.send(request).await;
+        if let Some(id) = body["id"].as_str() {
+            self.users.push(id.parse().unwrap());
+        }
+        (status, body)
+    }
+
+    async fn set_policy(&self, token: &str, policy: &str) {
+        let (status, _, body) = self
+            .call(
+                Method::PUT,
+                "/api/v1/admin/registration",
+                Some(token),
+                Some(json!({ "policy": policy })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
     async fn me_status(&self, token: &str) -> StatusCode {
         self.call(Method::GET, "/api/v1/auth/me", Some(token), None)
             .await
@@ -192,6 +219,29 @@ impl Harness {
     }
 
     async fn cleanup(self) {
+        // Registration policy is instance-wide; leave it at the secure default.
+        sqlx::query("UPDATE instance_settings SET registration_policy = 'closed'")
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "DELETE FROM admin_audit WHERE target_id IN
+             (SELECT id FROM instance_invites WHERE created_by = ANY($1))",
+        )
+        .bind(&self.users)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM users WHERE invite_id IN (SELECT id FROM instance_invites WHERE created_by = ANY($1))")
+            .bind(&self.users)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM instance_invites WHERE created_by = ANY($1)")
+            .bind(&self.users)
+            .execute(&self.pool)
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM admin_audit WHERE actor_id = ANY($1) OR target_id = ANY($1)")
             .bind(&self.users)
             .execute(&self.pool)
@@ -904,6 +954,344 @@ async fn credential_rate_limits() {
         .try_login(&bystander, PASSWORD, Some("198.51.100.201"))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+
+    h.cleanup().await;
+}
+
+fn signup(username: &str, invite: Option<&str>) -> Value {
+    json!({
+        "username": username,
+        "displayName": "New Member",
+        "email": null,
+        "password": PASSWORD,
+        "inviteCode": invite,
+        "message": "I play on Tuesdays",
+    })
+}
+
+fn unique(prefix: &str) -> String {
+    format!("{prefix}_{}", &Uuid::now_v7().simple().to_string()[20..])
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn registration_policies_and_invites() {
+    let _serial = serial().await;
+    let mut h = Harness::behind([127, 0, 1, 10], "127.0.0.0/8").await;
+    let (_, admin) = h.account("http_admin", true).await;
+    let (_, member) = h.account("http_member", false).await;
+    let token = h.login(&admin).await;
+    let member_token = h.login(&member).await;
+    let mut client = 0;
+    let mut next_client = || {
+        client += 1;
+        format!("198.51.100.{client}")
+    };
+
+    // Closed (the default): nobody can register, invite or not.
+    h.set_policy(&token, "closed").await;
+    let (_, _, caps) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert_eq!(caps["registration"], "closed");
+    assert!(
+        caps["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("auth.register"))
+    );
+    let (status, body) = h
+        .register(&next_client(), signup(&unique("reg"), None))
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "registration_closed");
+
+    // Only administrators manage the policy and invites.
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            "/api/v1/admin/registration",
+            Some(&member_token),
+            Some(json!({ "policy": "open" })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/admin/invites",
+            Some(&member_token),
+            Some(json!({})),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            "/api/v1/admin/registration",
+            Some(&token),
+            Some(json!({ "policy": "maybe" })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+
+    // Invite only.
+    h.set_policy(&token, "invite").await;
+    let (status, body) = h
+        .register(&next_client(), signup(&unique("reg"), None))
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["inviteCode"].is_string(), "{body}");
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/admin/invites",
+            Some(&token),
+            Some(json!({ "maxUses": 0, "expiresInHours": 0 })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["maxUses"].is_string() && body["fields"]["expiresInHours"].is_string());
+    let (status, _, invite) = h
+        .call(
+            Method::POST,
+            "/api/v1/admin/invites",
+            Some(&token),
+            Some(json!({ "note": "for Kestrel" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{invite}");
+    assert_eq!(invite["maxUses"], 1);
+    assert_eq!(invite["usable"], true);
+    let code = invite["code"].as_str().unwrap().to_owned();
+    assert_eq!(code.len(), 32);
+
+    let (status, body) = h
+        .register(
+            &next_client(),
+            signup(&unique("reg"), Some(&"0".repeat(32))),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["inviteCode"].is_string(), "{body}");
+    let invited = unique("reg");
+    let (status, body) = h
+        .register(&next_client(), signup(&invited, Some(&code)))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["status"], "active");
+    h.login(&invited).await;
+    let (status, body) = h
+        .register(&next_client(), signup(&unique("reg"), Some(&code)))
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+
+    // A failed registration does not use up an invite.
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            "/api/v1/admin/invites",
+            Some(&token),
+            Some(json!({ "maxUses": 2 })),
+        )
+        .await;
+    let code = invite["code"].as_str().unwrap().to_owned();
+    let (status, body) = h
+        .register(&next_client(), signup(&invited, Some(&code)))
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (_, _, page) = h
+        .call(Method::GET, "/api/v1/admin/invites", Some(&token), None)
+        .await;
+    let listed = page["items"].as_array().unwrap();
+    assert_eq!(listed[0]["id"], invite["id"]);
+    assert_eq!(listed[0]["uses"], 0, "{page}");
+    assert!(listed[0].get("code").is_none(), "codes are never listed");
+    assert_eq!(listed[1]["usable"], false, "first invite is used up");
+
+    // Revoked invites stop working.
+    let invite_id = invite["id"].as_str().unwrap();
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/admin/invites/{invite_id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = h
+        .register(&next_client(), signup(&unique("reg"), Some(&code)))
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, _, body) = h
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/admin/invites/{}", Uuid::now_v7()),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Application: pending until an administrator approves.
+    h.set_policy(&token, "application").await;
+    let applicant = unique("reg");
+    let (status, body) = h.register(&next_client(), signup(&applicant, None)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["status"], "pending");
+    let applicant_id = body["id"].as_str().unwrap().to_owned();
+    let (status, body) = h.try_login(&applicant, PASSWORD, None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "account_pending");
+    let (status, body) = h.try_login(&applicant, "the wrong passphrase", None).await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_credentials",
+    );
+    let (_, _, pending) = h
+        .call(
+            Method::GET,
+            "/api/v1/admin/users?status=pending&limit=100",
+            Some(&token),
+            None,
+        )
+        .await;
+    let entry = pending["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["id"] == applicant_id.as_str())
+        .unwrap_or_else(|| panic!("applicant missing: {pending}"));
+    assert_eq!(entry["applicationMessage"], "I play on Tuesdays");
+    let (status, _, body) = h
+        .call(
+            Method::GET,
+            "/api/v1/admin/users?status=weird",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+    let (status, _, _) = h
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/admin/users/{applicant_id}"),
+            Some(&token),
+            Some(json!({ "displayName": "Approved", "email": null, "status": "active" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    h.login(&applicant).await;
+    let (status, _, body) = h
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/admin/users/{applicant_id}"),
+            Some(&token),
+            Some(json!({ "displayName": "Approved", "email": null, "status": "pending" })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["status"].is_string(), "{body}");
+
+    // Open: anyone may register; the usual validation applies.
+    h.set_policy(&token, "open").await;
+    let (status, body) = h
+        .register(&next_client(), signup(&unique("reg"), None))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["status"], "active");
+    let (status, body) = h
+        .register(
+            &next_client(),
+            json!({ "username": "X", "displayName": "", "email": "bad", "password": "short" }),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    for field in ["username", "displayName", "email", "password"] {
+        assert!(body["fields"][field].is_string(), "missing {field}: {body}");
+    }
+
+    // Five registrations per client per hour.
+    let flood = next_client();
+    for _ in 0..5 {
+        let (status, body) = h.register(&flood, signup(&unique("reg"), None)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let (status, body) = h.register(&flood, signup(&unique("reg"), None)).await;
+    assert_error(status, &body, StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+
+    let (_, _, audit) = h
+        .call(
+            Method::GET,
+            "/api/v1/admin/audit?limit=100",
+            Some(&token),
+            None,
+        )
+        .await;
+    let actions: Vec<_> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["action"].as_str().unwrap())
+        .collect();
+    for action in [
+        "instance.registration.open",
+        "invite.create",
+        "invite.revoke",
+    ] {
+        assert!(
+            actions.contains(&action),
+            "{action} missing from {actions:?}"
+        );
+    }
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn single_use_invite_is_used_once_under_concurrency() {
+    let _serial = serial().await;
+    let mut h = Harness::behind([127, 0, 1, 11], "127.0.0.0/8").await;
+    let (_, admin) = h.account("http_admin", true).await;
+    let token = h.login(&admin).await;
+    h.set_policy(&token, "invite").await;
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            "/api/v1/admin/invites",
+            Some(&token),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let code = invite["code"].as_str().unwrap().to_owned();
+
+    let request = |client: &str| {
+        Request::post("/api/v1/auth/register")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", client)
+            .body(Body::from(signup(&unique("race"), Some(&code)).to_string()))
+            .unwrap()
+    };
+    let (a, b) = tokio::join!(
+        h.app.clone().oneshot(request("192.0.2.31")),
+        h.app.clone().oneshot(request("192.0.2.32")),
+    );
+    let statuses = [a.unwrap().status(), b.unwrap().status()];
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CREATED)
+            .count(),
+        1,
+        "{statuses:?}"
+    );
+    assert!(statuses.contains(&StatusCode::BAD_REQUEST), "{statuses:?}");
+    let uses: i32 = sqlx::query_scalar("SELECT uses FROM instance_invites WHERE id = $1::uuid")
+        .bind(invite["id"].as_str().unwrap())
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(uses, 1);
 
     h.cleanup().await;
 }

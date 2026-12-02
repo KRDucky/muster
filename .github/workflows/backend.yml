@@ -90,7 +90,8 @@ jobs:
           curl --silent --show-error --fail --max-time 10 http://127.0.0.1:8780/health/ready |
             jq -e '.status == "ready" and .database == "ok" and .storage == "ok"'
           curl -fsS http://127.0.0.1:8780/api/capabilities |
-            jq -e '.software == "muster" and (.apiVersions | index("v1")) and (.features | index("auth.password"))'
+            jq -e '.software == "muster" and (.apiVersions | index("v1")) and (.features | index("auth.password")) and .registration == "closed"'
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"ci_stranger","displayName":"Stranger","email":null,"password":"ci-stranger-test-password"}' http://127.0.0.1:8780/api/v1/auth/register)" = 403
           base=http://127.0.0.1:8780/api/v1/auth
           test "$(curl -sS -o /dev/null -w '%{http_code}' "$base/me")" = 401
           curl -sS "$base/me" | jq -e '.code == "unauthorized"'

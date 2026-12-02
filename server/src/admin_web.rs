@@ -26,6 +26,7 @@ struct Overview {
     version: &'static str,
     accounts: i64,
     active_accounts: i64,
+    pending_accounts: i64,
     administrators: i64,
 }
 
@@ -90,17 +91,20 @@ async fn styles() -> impl IntoResponse {
 }
 
 async fn overview(State(state): State<AppState>, _: InstanceAdmin) -> ApiResult<Json<Overview>> {
-    let (accounts, active_accounts, administrators) = sqlx::query_as::<_, (i64, i64, i64)>(
-        "SELECT count(*), count(*) FILTER (WHERE status = 'active'),
-         count(*) FILTER (WHERE is_instance_admin) FROM users",
-    )
-    .fetch_one(&state.db)
-    .await?;
+    let (accounts, active_accounts, pending_accounts, administrators) =
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT count(*), count(*) FILTER (WHERE status = 'active'),
+             count(*) FILTER (WHERE status = 'pending'),
+             count(*) FILTER (WHERE is_instance_admin) FROM users",
+        )
+        .fetch_one(&state.db)
+        .await?;
     Ok(Json(Overview {
         instance_id: state.instance_id,
         version: env!("CARGO_PKG_VERSION"),
         accounts,
         active_accounts,
+        pending_accounts,
         administrators,
     }))
 }

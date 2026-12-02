@@ -14,3 +14,4 @@ pub use sessions::{
 };
 
 pub(crate) use api::{dummy_hash, router};
+pub(crate) use limits::allow_registration;
