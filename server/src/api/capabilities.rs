@@ -22,6 +22,7 @@ const FEATURES: &[&str] = &[
     "auth.password.change",
     "auth.register",
     "auth.sessions",
+    "auth.totp",
     "admin.web",
 ];
 

@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.password", "auth.password.change", "auth.register", "auth.sessions", "admin.web"],
+  "features": ["auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.totp", "admin.web"],
   "registration": "closed"
 }
 ```
@@ -88,6 +88,45 @@ bearer token.
 should show the message and let the user retry later; never retry
 automatically. Values and reverse-proxy setup: [DEPLOYMENT.md](DEPLOYMENT.md).
 
+### Two-factor authentication
+
+TOTP (RFC 6238: SHA-1, 6 digits, 30-second steps, one step of clock skew),
+compatible with common authenticator apps, plus 10 single-use recovery codes.
+
+| Step | Request | Result |
+| --- | --- | --- |
+| Status | `GET /api/v1/auth/2fa` | `{ totpEnabled, recoveryCodesRemaining }` |
+| Start enrolment | `POST /api/v1/auth/2fa/totp/setup` | `{ secret, otpauthUri }`: show the URI as a QR code and the base32 secret for manual entry. Repeating it replaces an unconfirmed secret. Sign-in is unchanged until enrolment is confirmed. |
+| Confirm | `POST /api/v1/auth/2fa/totp/enable` with `{ currentPassword, code }` | `{ recoveryCodes }`, shown once. Every other session is signed out. |
+| New recovery codes | `POST /api/v1/auth/2fa/recovery-codes` with `{ currentPassword, code }` | `{ recoveryCodes }`; all previous codes stop working. |
+| Turn off | `POST /api/v1/auth/2fa/disable` with `{ currentPassword, code }` | `204` |
+| Admin reset | `POST /api/v1/admin/users/{id}/2fa/reset` | `204`; for members who lost their device and codes. Signs out every session and is audited. Refused (`admin_protected`) for administrator accounts. |
+
+**Signing in** stays one request. When 2FA is on, `POST /api/v1/auth/login`
+with only `{ username, password }` returns `401 second_factor_required`; the
+client asks for a code and repeats the request with `twoFactorCode` added.
+There is no intermediate token to steal or expire.
+
+- `code` and `twoFactorCode` accept either a TOTP code or a recovery code
+  (`xxxxx-xxxxx-xxxxx-xxxxx`); spaces, dashes and case are ignored.
+- Each TOTP code works once: a code from a time step already used is refused,
+  so an observed code cannot be replayed.
+- Wrong codes count against the account's failed-attempt budget, like wrong
+  passwords. Enabling, disabling and regenerating also need the current
+  password, so a stolen session cannot enrol an attacker's device.
+- Wrong `currentPassword` or `code` on those routes is `validation_failed` on
+  that field; doing them in the wrong state (enable twice, disable when off)
+  is `409 conflict`.
+- **Limitation:** TOTP secrets are stored unencrypted in PostgreSQL, as is
+  common for self-hosted services; anyone with database access can generate
+  codes. Recovery codes are stored only as SHA-256 hashes of 80-bit values.
+  Protect database backups accordingly.
+- Administrators who lose both their device and recovery codes have no
+  in-app reset, by design. Another administrator cannot remove it; the server
+  operator can delete the account's `user_totp` row directly in PostgreSQL.
+- Passkeys (WebAuthn) are not implemented; they can be added alongside TOTP
+  later without changing this contract.
+
 ### Registration
 
 `POST /api/v1/auth/register` with `{ username, displayName, email?, password,
@@ -145,6 +184,8 @@ never reveal their cause; it is logged server-side.
 | 400 | `validation_failed` | Parsed, but values break rules. See `fields`. |
 | 401 | `unauthorized` | No session, or the session is invalid, expired or revoked. Sign in again. |
 | 401 | `invalid_credentials` | Login failed. Deliberately does not say which part was wrong. |
+| 401 | `second_factor_required` | Correct password; repeat the login with `twoFactorCode`. Only returned after the password is verified. |
+| 401 | `invalid_second_factor` | The two-factor code was wrong or already used. |
 | 403 | `forbidden` | Signed in, but not allowed. |
 | 403 | `registration_closed` | The instance does not accept self-service registration. |
 | 403 | `account_pending` | Correct password, but the account awaits administrator approval. Only returned after the password is verified. |
@@ -222,12 +263,15 @@ One authenticated WebSocket per client at `GET /api/v1/realtime`.
 | `POST /api/v1/auth/sessions/revoke-others` | session | Backend 02 |
 | `POST /api/v1/auth/password` | session | Backend 02 |
 | `POST /api/v1/auth/register` | none | Backend 02 |
+| `GET /api/v1/auth/2fa` | session | Backend 02 |
+| `POST /api/v1/auth/2fa/totp/setup`, `.../totp/enable`, `/api/v1/auth/2fa/disable`, `/api/v1/auth/2fa/recovery-codes` | session | Backend 02 |
 | `GET /api/v1/admin/overview` | instance admin | foundation |
 | `GET /api/v1/admin/users` (paginated, by username; optional `status` filter) | instance admin | foundation, paginated in Backend 01 |
 | `POST /api/v1/admin/users` | instance admin | foundation |
 | `PATCH /api/v1/admin/users/{id}` | instance admin | foundation |
 | `POST /api/v1/admin/users/{id}/sessions/revoke` | instance admin | foundation |
 | `POST /api/v1/admin/users/{id}/password` | instance admin | Backend 02 |
+| `POST /api/v1/admin/users/{id}/2fa/reset` | instance admin | Backend 02 |
 | `GET`, `PUT /api/v1/admin/registration` | instance admin | Backend 02 |
 | `GET`, `POST /api/v1/admin/invites` (paginated, newest first) | instance admin | Backend 02 |
 | `DELETE /api/v1/admin/invites/{id}` | instance admin | Backend 02 |

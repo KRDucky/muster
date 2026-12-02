@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query},
-    auth::{InstanceAdmin, password_problem, revoke_all_sessions},
+    auth::{InstanceAdmin, password_problem, remove_two_factor, revoke_all_sessions},
     users::validate::{profile_problems, username_problem},
 };
 
@@ -41,6 +41,7 @@ pub(super) struct Account {
     email: Option<String>,
     status: String,
     is_instance_admin: bool,
+    two_factor_enabled: bool,
     /// What the applicant wrote, for accounts that registered by application.
     application_message: Option<String>,
 }
@@ -101,8 +102,11 @@ pub(super) async fn list(
     }
     let rows = sqlx::query_as::<_, Account>(
         "SELECT u.id, u.username, u.display_name, u.email, u.status, u.is_instance_admin,
+                t.enabled_at IS NOT NULL AS two_factor_enabled,
                 a.message AS application_message
-         FROM users u LEFT JOIN registration_applications a ON a.user_id = u.id
+         FROM users u
+         LEFT JOIN registration_applications a ON a.user_id = u.id
+         LEFT JOIN user_totp t ON t.user_id = u.id
          WHERE ($1::text IS NULL OR u.username > $1) AND ($3::text IS NULL OR u.status = $3)
          ORDER BY u.username LIMIT $2",
     )
@@ -234,6 +238,31 @@ fn admin_protected() -> ApiError {
         "admin_protected",
         "Administrator accounts cannot be suspended, disabled or reset by another administrator",
     )
+}
+
+/// Removes two-factor authentication from a member who lost their device and
+/// recovery codes, and signs out all of their sessions. Refused for
+/// administrators, who keep their own recovery codes.
+pub(super) async fn reset_two_factor(
+    State(state): State<AppState>,
+    InstanceAdmin(actor): InstanceAdmin,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    let admin: bool =
+        sqlx::query_scalar("SELECT is_instance_admin FROM users WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+    if admin {
+        return Err(admin_protected());
+    }
+    remove_two_factor(&mut tx, id).await?;
+    revoke_all_sessions(&mut tx, id, None).await?;
+    crate::audit::record(&mut tx, actor, id, "account.2fa.reset").await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Sets a new password for a member who cannot sign in, and signs out all of

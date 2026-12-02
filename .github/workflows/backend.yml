@@ -99,6 +99,8 @@ jobs:
           token=$(curl -fsS -H 'Content-Type: application/json' -d '{"username":"ci_admin","password":"ci-only-test-password"}' "$base/login" | jq -er '.accessToken')
           curl -fsS -H "Authorization: Bearer $token" "$base/me" |
             jq -e '.username == "ci_admin" and .isInstanceAdmin == true'
+          curl -fsS -H "Authorization: Bearer $token" "$base/2fa" |
+            jq -e '.totpEnabled == false and .recoveryCodesRemaining == 0'
           admin=http://127.0.0.1:8780/api/v1/admin
           curl -fsS http://127.0.0.1:8780/admin | grep -F 'Administrator sign in'
           curl -fsS http://127.0.0.1:8780/admin/app.js > /dev/null

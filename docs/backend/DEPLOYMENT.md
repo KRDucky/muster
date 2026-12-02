@@ -99,12 +99,17 @@ These limits are in memory and reset when the server restarts.
 | Limit | Applies to | Value |
 | --- | --- | --- |
 | Credential attempts per client | login and password change | 10 per minute per IPv4 address or IPv6 /64 |
-| Failed credential checks per account | login and password change, from any client | 20 per 15 minutes, then the account's sign-in is paused until the window ends |
+| Failed credential checks per account | login, password change and two-factor codes, from any client | 20 per 15 minutes, then the account's sign-in is paused until the window ends |
 | Concurrent password hashing | the whole server | 4; excess requests get `503 unavailable` |
 | Tracked clients and accounts | each limit | 100,000 per window; new keys are refused while full |
 
 There is deliberately no instance-wide login limit, so one attacker cannot
 lock out every user. The per-account limit can be used to delay one person's
 sign-in for at most 15 minutes. That is the accepted trade-off against
-unlimited password guessing, and two-factor authentication (Backend 02,
-increment 4) will reduce it further.
+unlimited password guessing. Accounts with two-factor authentication are
+protected even if their password is guessed.
+
+## Backups
+
+The database holds TOTP secrets in plain form (see `docs/backend/API.md`), so
+treat PostgreSQL dumps as secrets: encrypt them and restrict who can read them.

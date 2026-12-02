@@ -3,6 +3,9 @@
 const byId = (id) => document.getElementById(id);
 let token = null;
 let editing = null;
+// Held only while the server asks for a second factor after a correct password.
+let pendingLogin = null;
+let tfaMode = null;
 const cursors = { accounts: null, audit: null, invites: null };
 
 function accountsPath() {
@@ -40,6 +43,15 @@ function signedOut(message = "") {
   byId("invite-code").textContent = "";
   byId("invite-form").reset();
   byId("status-filter").value = "";
+  pendingLogin = null;
+  byId("login-credentials").hidden = false;
+  byId("username").required = byId("password").required = true;
+  byId("login-code-row").hidden = true;
+  byId("login-code").required = false;
+  byId("login-code").value = "";
+  closeTfaForm();
+  byId("tfa-codes").hidden = true;
+  byId("tfa-codes").textContent = "";
   byId("edit-panel").hidden = true;
   byId("create-panel").open = false;
   byId("create-form").reset();
@@ -50,13 +62,15 @@ function signedOut(message = "") {
 }
 
 async function refresh() {
-  const [overview, accounts, audit, registration, invites] = await Promise.all([
+  const [overview, accounts, audit, registration, invites, twoFactor] = await Promise.all([
     request("/api/v1/admin/overview"),
     request(accountsPath()),
     request("/api/v1/admin/audit"),
     request("/api/v1/admin/registration"),
     request("/api/v1/admin/invites"),
+    request("/api/v1/auth/2fa"),
   ]);
+  showTfa(twoFactor);
   byId("pending").textContent = overview.pendingAccounts;
   byId("policy").value = registration.policy;
   showInvites(invites, false);
@@ -80,7 +94,8 @@ function cells(row, values) {
 function showAccounts(page, append) {
   const rows = page.items.map((account) => {
     const row = document.createElement("tr");
-    cells(row, [account.username, account.displayName, account.status, account.isInstanceAdmin ? "Administrator" : "Member"]);
+    cells(row, [account.username, account.displayName, account.status,
+      (account.isInstanceAdmin ? "Administrator" : "Member") + (account.twoFactorEnabled ? " · 2FA" : "")]);
     const actions = document.createElement("td");
     const edit = document.createElement("button");
     edit.textContent = "Edit";
@@ -210,18 +225,37 @@ byId("login-form").addEventListener("submit", async (event) => {
   const submit = event.currentTarget.querySelector("button");
   submit.disabled = true;
   byId("message").textContent = "";
+  const credentials = pendingLogin || { username: byId("username").value, password: byId("password").value };
+  byId("password").value = "";
   try {
-    const body = JSON.stringify({ username: byId("username").value, password: byId("password").value });
-    byId("password").value = "";
+    const code = byId("login-code").value.trim();
+    const body = JSON.stringify({ ...credentials, twoFactorCode: pendingLogin && code ? code : null });
+    byId("login-code").value = "";
     const result = await request("/api/v1/auth/login", {
       method: "POST", headers: { "Content-Type": "application/json" }, body,
     });
+    pendingLogin = null;
+    byId("login-credentials").hidden = false;
+    byId("username").required = byId("password").required = true;
+    byId("login-code-row").hidden = true;
+    byId("login-code").required = false;
     token = result.accessToken;
     await refresh();
     byId("login").hidden = true;
     byId("dashboard").hidden = false;
     byId("logout").hidden = false;
   } catch (error) {
+    if (!token && (error.code === "second_factor_required" || (pendingLogin && error.code === "invalid_second_factor"))) {
+      // Correct password: ask for the code without asking for the password again.
+      pendingLogin = credentials;
+      byId("login-credentials").hidden = true;
+      byId("username").required = byId("password").required = false;
+      byId("login-code-row").hidden = false;
+      byId("login-code").required = true;
+      byId("login-code").focus();
+      byId("message").textContent = error.message;
+      return;
+    }
     if (token) {
       try { await request("/api/v1/auth/logout", { method: "POST" }); } catch { /* Session may already be invalid. */ }
     }
@@ -258,6 +292,7 @@ function openEdit(account) {
   byId("edit-name").value = account.displayName;
   byId("edit-email").value = account.email || "";
   byId("edit-status").value = account.status;
+  byId("reset-2fa").hidden = account.isInstanceAdmin || !account.twoFactorEnabled;
   byId("edit-application").textContent = account.applicationMessage === null || account.applicationMessage === undefined
     ? "" : "Application message: " + (account.applicationMessage || "(none)");
   byId("edit-application").hidden = account.applicationMessage === null || account.applicationMessage === undefined;
@@ -326,6 +361,85 @@ byId("edit-form").addEventListener("submit", async (event) => {
       editing = null;
       byId("edit-panel").hidden = true;
     }
+  } finally {
+    submit.disabled = false;
+  }
+});
+
+byId("reset-2fa").addEventListener("click", async () => {
+  if (!editing || !confirm("Remove two-factor authentication from this account and sign out all of its sessions?")) return;
+  if (await mutate("/api/v1/admin/users/" + editing + "/2fa/reset", "POST")) {
+    editing = null;
+    byId("edit-panel").hidden = true;
+  }
+});
+
+function showTfa(status) {
+  byId("tfa-status").textContent = status.totpEnabled
+    ? "On. " + status.recoveryCodesRemaining + " unused recovery codes."
+    : "Off. Turn it on to protect this administrator account.";
+  byId("tfa-start").hidden = status.totpEnabled;
+  byId("tfa-regenerate").hidden = byId("tfa-disable").hidden = !status.totpEnabled;
+}
+
+function openTfaForm(mode) {
+  tfaMode = mode;
+  byId("tfa-form").hidden = false;
+  byId("tfa-password").focus();
+}
+
+function closeTfaForm() {
+  tfaMode = null;
+  byId("tfa-form").hidden = true;
+  byId("tfa-form").reset();
+  byId("tfa-setup").hidden = true;
+  byId("tfa-secret").textContent = byId("tfa-uri").textContent = "";
+}
+
+function showRecoveryCodes(codes) {
+  byId("tfa-codes").textContent =
+    "Recovery codes (shown only once; store them somewhere safe, each works once):\n" + codes.join("\n");
+  byId("tfa-codes").hidden = false;
+}
+
+byId("tfa-start").addEventListener("click", async () => {
+  try {
+    const setup = await request("/api/v1/auth/2fa/totp/setup", { method: "POST" });
+    byId("tfa-secret").textContent = setup.secret;
+    byId("tfa-uri").textContent = setup.otpauthUri;
+    byId("tfa-setup").hidden = false;
+    openTfaForm("enable");
+  } catch (error) {
+    byId("message").textContent = error.message;
+  }
+});
+byId("tfa-regenerate").addEventListener("click", () => openTfaForm("regenerate"));
+byId("tfa-disable").addEventListener("click", () => openTfaForm("disable"));
+byId("tfa-cancel").addEventListener("click", closeTfaForm);
+
+byId("tfa-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const path = { enable: "/api/v1/auth/2fa/totp/enable", regenerate: "/api/v1/auth/2fa/recovery-codes",
+    disable: "/api/v1/auth/2fa/disable" }[tfaMode];
+  if (!path) return;
+  const submit = event.currentTarget.querySelector("button[type=submit]");
+  submit.disabled = true;
+  const payload = { currentPassword: byId("tfa-password").value, code: byId("tfa-code").value };
+  byId("tfa-password").value = byId("tfa-code").value = "";
+  try {
+    const result = await request(path, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    });
+    closeTfaForm();
+    if (result && result.recoveryCodes) showRecoveryCodes(result.recoveryCodes);
+    else byId("tfa-codes").hidden = true;
+    await refresh();
+    byId("message").textContent = "Changes saved.";
+  } catch (error) {
+    if (error.status === 401) signedOut("Session expired or revoked.");
+    else byId("message").textContent = error.fields
+      ? Object.entries(error.fields).map(([field, problem]) => field + ": " + problem).join("; ")
+      : error.message;
   } finally {
     submit.disabled = false;
   }
