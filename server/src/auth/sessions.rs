@@ -36,23 +36,38 @@ pub async fn issue_session(pool: &PgPool, user_id: Uuid) -> Result<String> {
     Ok(token)
 }
 
-pub async fn resolve_session(pool: &PgPool, token: &str) -> Result<Option<Uuid>> {
-    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+/// The account behind a valid session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, sqlx::FromRow)]
+pub struct Principal {
+    pub user_id: Uuid,
+    pub is_instance_admin: bool,
+}
+
+/// Session tokens are 32 random bytes, hex encoded.
+pub fn is_well_formed_token(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Resolves a token to its account. Expired and revoked sessions, and every
+/// session of a suspended or disabled account, resolve to `None`.
+pub async fn resolve_session(pool: &PgPool, token: &str) -> Result<Option<Principal>> {
+    if !is_well_formed_token(token) {
         return Ok(None);
     }
-    let user_id = sqlx::query_scalar(
-        "SELECT s.user_id FROM user_sessions s JOIN users u ON u.id = s.user_id
+    let principal = sqlx::query_as(
+        "SELECT u.id AS user_id, u.is_instance_admin
+         FROM user_sessions s JOIN users u ON u.id = s.user_id
          WHERE s.token_hash = $1 AND s.revoked_at IS NULL
          AND s.expires_at > now() AND u.status = 'active'",
     )
     .bind(token_hash(token))
     .fetch_optional(pool)
     .await?;
-    Ok(user_id)
+    Ok(principal)
 }
 
 pub async fn revoke_session(pool: &PgPool, token: &str) -> Result<()> {
-    if token.len() != 64 {
+    if !is_well_formed_token(token) {
         return Ok(());
     }
     sqlx::query(
@@ -99,7 +114,13 @@ mod tests {
             .await?;
 
         let token = issue_session(&pool, user.id).await?;
-        assert_eq!(resolve_session(&pool, &token).await?, Some(user.id));
+        assert_eq!(
+            resolve_session(&pool, &token).await?,
+            Some(Principal {
+                user_id: user.id,
+                is_instance_admin: false
+            })
+        );
         assert_eq!(resolve_session(&pool, "invalid").await?, None);
         revoke_session(&pool, &token).await?;
         assert_eq!(resolve_session(&pool, &token).await?, None);

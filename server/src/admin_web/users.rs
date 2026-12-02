@@ -1,15 +1,17 @@
-use super::{AdminState, internal, require_admin};
-use axum::{
-    Json,
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode},
-};
+use axum::{extract::State, http::StatusCode};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::{
+    AppState,
+    api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query},
+    auth::InstanceAdmin,
+};
+
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct CreateAccount {
     username: String,
     display_name: String,
@@ -18,6 +20,7 @@ pub(super) struct CreateAccount {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct UpdateAccount {
     display_name: String,
     email: Option<String>,
@@ -25,32 +28,60 @@ pub(super) struct UpdateAccount {
 }
 
 #[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Account {
+    id: Uuid,
+    username: String,
+    display_name: String,
+    email: Option<String>,
+    status: String,
+    is_instance_admin: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct Created {
+    id: Uuid,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct AuditEntry {
     id: Uuid,
     actor_id: Uuid,
     target_id: Uuid,
     action: String,
+    #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
 }
 
-fn validate_profile(name: &str, email: Option<&str>) -> Result<(), StatusCode> {
-    if !(1..=80).contains(&name.trim().chars().count())
-        || email.is_some_and(|value| {
-            !(3..=254).contains(&value.len())
-                || !value.contains('@')
-                || value.chars().any(char::is_whitespace)
-        })
-    {
-        return Err(StatusCode::BAD_REQUEST);
+fn profile_problems(name: &str, email: Option<&str>) -> Vec<(&'static str, &'static str)> {
+    let mut problems = Vec::new();
+    if !(1..=80).contains(&name.trim().chars().count()) {
+        problems.push(("displayName", "Must be 1 to 80 characters"));
     }
-    Ok(())
+    if email.is_some_and(|value| {
+        !(3..=254).contains(&value.len())
+            || !value.contains('@')
+            || value.chars().any(char::is_whitespace)
+    }) {
+        problems.push(("email", "Must be a valid email address"));
+    }
+    problems
 }
 
-fn write_error(error: sqlx::Error) -> StatusCode {
-    if matches!(&error, sqlx::Error::Database(db) if db.is_unique_violation()) {
-        StatusCode::CONFLICT
+fn reject(problems: Vec<(&'static str, &'static str)>) -> ApiResult<()> {
+    if problems.is_empty() {
+        Ok(())
     } else {
-        internal(error)
+        Err(ApiError::validation(problems))
+    }
+}
+
+fn write_error(error: sqlx::Error) -> ApiError {
+    if matches!(&error, sqlx::Error::Database(db) if db.is_unique_violation()) {
+        ApiError::conflict("Username or email already exists")
+    } else {
+        ApiError::internal(error)
     }
 }
 
@@ -59,7 +90,7 @@ async fn audit(
     actor: Uuid,
     target: Uuid,
     action: &str,
-) -> Result<(), StatusCode> {
+) -> ApiResult<()> {
     sqlx::query(
         "INSERT INTO admin_audit (id, actor_id, target_id, action) VALUES ($1, $2, $3, $4)",
     )
@@ -68,44 +99,63 @@ async fn audit(
     .bind(target)
     .bind(action)
     .execute(&mut **tx)
-    .await
-    .map_err(internal)?;
+    .await?;
     Ok(())
 }
 
-async fn revoke_all(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<(), StatusCode> {
+async fn revoke_all(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> ApiResult<()> {
     sqlx::query(
         "UPDATE user_sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
     )
     .bind(id)
     .execute(&mut **tx)
-    .await
-    .map_err(internal)?;
+    .await?;
     Ok(())
 }
 
+/// Accounts ordered by username. The cursor is the last username returned.
+pub(super) async fn list(
+    State(state): State<AppState>,
+    _: InstanceAdmin,
+    Query(page): Query<PageQuery>,
+) -> ApiResult<Json<Page<Account>>> {
+    let rows = sqlx::query_as::<_, Account>(
+        "SELECT id, username, display_name, email, status, is_instance_admin
+         FROM users WHERE $1::text IS NULL OR username > $1
+         ORDER BY username LIMIT $2",
+    )
+    .bind(page.cursor.as_deref())
+    .bind(page.fetch_limit())
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(Page::from_rows(rows, &page, |account| {
+        account.username.clone()
+    })))
+}
+
 pub(super) async fn create(
-    State(state): State<AdminState>,
-    headers: HeaderMap,
+    State(state): State<AppState>,
+    InstanceAdmin(actor): InstanceAdmin,
     Json(input): Json<CreateAccount>,
-) -> Result<(StatusCode, Json<Uuid>), StatusCode> {
-    let actor = require_admin(&state.pool, &headers).await?;
+) -> ApiResult<(StatusCode, Json<Created>)> {
     let username = input.username.trim().to_ascii_lowercase();
-    validate_profile(&input.display_name, input.email.as_deref())?;
+    let mut problems = profile_problems(&input.display_name, input.email.as_deref());
     if !(3..=32).contains(&username.len())
         || !username
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        || input.password.chars().count() < 15
-        || input.password.len() > 1024
     {
-        return Err(StatusCode::BAD_REQUEST);
+        problems.push(("username", "Must be 3 to 32 letters, digits or underscores"));
     }
-    let hash = muster_server::auth::hash_password(input.password)
+    if input.password.chars().count() < 15 || input.password.len() > 1024 {
+        problems.push(("password", "Must be at least 15 characters"));
+    }
+    reject(problems)?;
+    let hash = crate::auth::hash_password(input.password)
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        .map_err(|_| ApiError::unavailable("Server is busy; try again shortly"))?;
     let id = Uuid::now_v7();
-    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let mut tx = state.db.begin().await?;
     sqlx::query("INSERT INTO users (id, username, display_name, email) VALUES ($1, $2, $3, $4)")
         .bind(id)
         .bind(username)
@@ -118,34 +168,36 @@ pub(super) async fn create(
         .bind(id)
         .bind(hash)
         .execute(&mut *tx)
-        .await
-        .map_err(internal)?;
+        .await?;
     audit(&mut tx, actor, id, "account.create").await?;
-    tx.commit().await.map_err(internal)?;
-    Ok((StatusCode::CREATED, Json(id)))
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(Created { id })))
 }
 
 pub(super) async fn update(
-    State(state): State<AdminState>,
-    headers: HeaderMap,
+    State(state): State<AppState>,
+    InstanceAdmin(actor): InstanceAdmin,
     Path(id): Path<Uuid>,
     Json(input): Json<UpdateAccount>,
-) -> Result<StatusCode, StatusCode> {
-    let actor = require_admin(&state.pool, &headers).await?;
-    validate_profile(&input.display_name, input.email.as_deref())?;
+) -> ApiResult<StatusCode> {
+    let mut problems = profile_problems(&input.display_name, input.email.as_deref());
     if !matches!(input.status.as_str(), "active" | "suspended" | "disabled") {
-        return Err(StatusCode::BAD_REQUEST);
+        problems.push(("status", "Must be active, suspended or disabled"));
     }
-    let mut tx = state.pool.begin().await.map_err(internal)?;
+    reject(problems)?;
+    let mut tx = state.db.begin().await?;
     let (admin, old_status): (bool, String) =
         sqlx::query_as("SELECT is_instance_admin, status FROM users WHERE id = $1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
-            .await
-            .map_err(internal)?
-            .ok_or(StatusCode::NOT_FOUND)?;
+            .await?
+            .ok_or_else(ApiError::not_found)?;
     if admin && input.status != "active" {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "admin_protected",
+            "Administrator accounts cannot be suspended or disabled",
+        ));
     }
     sqlx::query(
         "UPDATE users SET display_name = $2, email = $3, status = $4, updated_at = now()
@@ -170,40 +222,50 @@ pub(super) async fn update(
     } else {
         audit(&mut tx, actor, id, "account.update").await?;
     }
-    tx.commit().await.map_err(internal)?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn revoke(
-    State(state): State<AdminState>,
-    headers: HeaderMap,
+    State(state): State<AppState>,
+    InstanceAdmin(actor): InstanceAdmin,
     Path(id): Path<Uuid>,
-) -> Result<StatusCode, StatusCode> {
-    let actor = require_admin(&state.pool, &headers).await?;
-    let mut tx = state.pool.begin().await.map_err(internal)?;
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
     sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(internal)?
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .await?
+        .ok_or_else(ApiError::not_found)?;
     revoke_all(&mut tx, id).await?;
     audit(&mut tx, actor, id, "account.sessions.revoke").await?;
-    tx.commit().await.map_err(internal)?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Newest first. The cursor is the id of the last entry returned.
 pub(super) async fn audit_log(
-    State(state): State<AdminState>,
-    headers: HeaderMap,
-) -> Result<Json<Vec<AuditEntry>>, StatusCode> {
-    require_admin(&state.pool, &headers).await?;
+    State(state): State<AppState>,
+    _: InstanceAdmin,
+    Query(page): Query<PageQuery>,
+) -> ApiResult<Json<Page<AuditEntry>>> {
+    let cursor = page
+        .cursor
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|_| ApiError::invalid_request("Invalid cursor"))?;
     let entries = sqlx::query_as::<_, AuditEntry>(
         "SELECT id, actor_id, target_id, action, created_at FROM admin_audit
-         ORDER BY created_at DESC, id DESC LIMIT 100",
+         WHERE $1::uuid IS NULL
+            OR (created_at, id) < (SELECT created_at, id FROM admin_audit WHERE id = $1)
+         ORDER BY created_at DESC, id DESC LIMIT $2",
     )
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal)?;
-    Ok(Json(entries))
+    .bind(cursor)
+    .bind(page.fetch_limit())
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(Page::from_rows(entries, &page, |entry| {
+        entry.id.to_string()
+    })))
 }

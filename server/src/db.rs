@@ -50,7 +50,7 @@ mod tests {
 #[cfg(test)]
 mod user_tests {
     use super::*;
-    use muster_server::users::{self, NewUser};
+    use crate::users::{self, NewUser};
     use sqlx::postgres::PgPoolOptions;
 
     #[tokio::test]

@@ -1,10 +1,11 @@
+use crate::auth::hash_password;
 use anyhow::{Result, ensure};
-use muster_server::auth::hash_password;
 use sqlx::PgPool;
 use std::io::{self, BufRead, IsTerminal};
 use uuid::Uuid;
 
-pub async fn bootstrap(pool: &PgPool) -> Result<()> {
+/// `muster-server create-admin`: creates the first instance administrator.
+pub async fn run(pool: &PgPool) -> Result<()> {
     ensure!(
         !io::stdin().is_terminal(),
         "Use bash scripts/create-admin.sh to enter credentials securely"

@@ -1,0 +1,39 @@
+//! `GET /api/capabilities`: what this server supports, readable without signing in.
+//!
+//! The path is deliberately unversioned: clients read it to choose an API
+//! version. Its shape only ever grows; clients ignore unknown fields and treat
+//! an absent feature as unsupported.
+
+use axum::{Json, extract::State};
+use serde::Serialize;
+use uuid::Uuid;
+
+use crate::AppState;
+
+/// API versions this build serves under `/api/<version>/`.
+const API_VERSIONS: &[&str] = &["v1"];
+
+/// Features with routes mounted in this build. A module adds its entry in the
+/// same change that mounts its routes, and never before. Names are
+/// `area.capability`, lowercase, and are never reused with a new meaning.
+const FEATURES: &[&str] = &["auth.password", "admin.web"];
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Capabilities {
+    software: &'static str,
+    version: &'static str,
+    instance_id: Uuid,
+    api_versions: &'static [&'static str],
+    features: &'static [&'static str],
+}
+
+pub async fn capabilities(State(state): State<AppState>) -> Json<Capabilities> {
+    Json(Capabilities {
+        software: "muster",
+        version: env!("CARGO_PKG_VERSION"),
+        instance_id: state.instance_id,
+        api_versions: API_VERSIONS,
+        features: FEATURES,
+    })
+}

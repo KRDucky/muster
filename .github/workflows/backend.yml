@@ -63,6 +63,10 @@ jobs:
         run: cargo install cargo-audit --locked
       - name: Security audit
         run: cargo audit --deny warnings
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked
+      - name: Dependency licence policy
+        run: cargo deny check licenses
       - name: HTTP integration smoke test
         run: |
           printf '%s\n' ci_admin 'ci-only-test-password' |
@@ -85,12 +89,15 @@ jobs:
           jq -e '.status == "ok" and .service == "muster-server"' live.json
           curl --silent --show-error --fail --max-time 10 http://127.0.0.1:8780/health/ready |
             jq -e '.status == "ready" and .database == "ok" and .storage == "ok"'
+          curl -fsS http://127.0.0.1:8780/api/capabilities |
+            jq -e '.software == "muster" and (.apiVersions | index("v1")) and (.features | index("auth.password"))'
           base=http://127.0.0.1:8780/api/v1/auth
           test "$(curl -sS -o /dev/null -w '%{http_code}' "$base/me")" = 401
+          curl -sS "$base/me" | jq -e '.code == "unauthorized"'
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"ci_admin","password":"incorrect"}' "$base/login")" = 401
-          token=$(curl -fsS -H 'Content-Type: application/json' -d '{"username":"ci_admin","password":"ci-only-test-password"}' "$base/login" | jq -er '.access_token')
+          token=$(curl -fsS -H 'Content-Type: application/json' -d '{"username":"ci_admin","password":"ci-only-test-password"}' "$base/login" | jq -er '.accessToken')
           curl -fsS -H "Authorization: Bearer $token" "$base/me" |
-            jq -e '.username == "ci_admin" and .is_instance_admin == true'
+            jq -e '.username == "ci_admin" and .isInstanceAdmin == true'
           admin=http://127.0.0.1:8780/api/v1/admin
           curl -fsS http://127.0.0.1:8780/admin | grep -F 'Administrator sign in'
           curl -fsS http://127.0.0.1:8780/admin/app.js > /dev/null
@@ -99,18 +106,18 @@ jobs:
           curl -fsS -H "Authorization: Bearer $token" "$admin/overview" |
             jq -e '.accounts == 1 and .administrators == 1'
           curl -fsS -H "Authorization: Bearer $token" "$admin/users" |
-            jq -e 'length == 1 and .[0].username == "ci_admin" and .[0].is_instance_admin'
-          member=$(curl -fsS -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"username":"ci_member","display_name":"CI Member","email":null,"password":"ci-member-test-password"}' "$admin/users" | jq -er '.')
-          member_token=$(curl -fsS -H 'Content-Type: application/json' -d '{"username":"ci_member","password":"ci-member-test-password"}' "$base/login" | jq -er '.access_token')
+            jq -e '(.items | length) == 1 and .items[0].username == "ci_admin" and .items[0].isInstanceAdmin and .nextCursor == null'
+          member=$(curl -fsS -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"username":"ci_member","displayName":"CI Member","email":null,"password":"ci-member-test-password"}' "$admin/users" | jq -er '.id')
+          member_token=$(curl -fsS -H 'Content-Type: application/json' -d '{"username":"ci_member","password":"ci-member-test-password"}' "$base/login" | jq -er '.accessToken')
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $member_token" "$admin/users")" = 403
-          test "$(curl -sS -o /dev/null -w '%{http_code}' -X PATCH -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"display_name":"Suspended Member","email":null,"status":"suspended"}' "$admin/users/$member")" = 204
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -X PATCH -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"displayName":"Suspended Member","email":null,"status":"suspended"}' "$admin/users/$member")" = 204
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $member_token" "$base/me")" = 401
-          test "$(curl -sS -o /dev/null -w '%{http_code}' -X PATCH -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"display_name":"Restored Member","email":null,"status":"active"}' "$admin/users/$member")" = 204
-          member_token=$(curl -fsS -H 'Content-Type: application/json' -d '{"username":"ci_member","password":"ci-member-test-password"}' "$base/login" | jq -er '.access_token')
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -X PATCH -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"displayName":"Restored Member","email":null,"status":"active"}' "$admin/users/$member")" = 204
+          member_token=$(curl -fsS -H 'Content-Type: application/json' -d '{"username":"ci_member","password":"ci-member-test-password"}' "$base/login" | jq -er '.accessToken')
           test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $token" "$admin/users/$member/sessions/revoke")" = 204
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $member_token" "$base/me")" = 401
           curl -fsS -H "Authorization: Bearer $token" "$admin/audit" |
-            jq -e 'length == 4 and any(.[]; .action == "account.sessions.revoke")'
+            jq -e '(.items | length) == 4 and any(.items[]; .action == "account.sessions.revoke")'
           test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $token" "$base/logout")" = 204
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$admin/users")" = 401
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$base/me")" = 401
