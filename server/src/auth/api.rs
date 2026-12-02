@@ -1,7 +1,7 @@
 use axum::{
     Router,
     extract::{ConnectInfo, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use uuid::Uuid;
 
 use super::{
-    Authenticated, BearerToken, hash_password, issue_session,
+    Authenticated, BearerToken, SESSION_SECONDS, account, hash_password, issue_session,
     limits::{allow_login, try_hash_slot},
     password::verify_with_slot,
     revoke_session,
@@ -19,14 +19,12 @@ use crate::{
     api::{ApiError, ApiResult, Json},
 };
 
-/// Session lifetime, kept in step with `issue_session`.
-const SESSION_SECONDS: u32 = 7 * 24 * 60 * 60;
-
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/me", get(me))
+        .merge(account::router())
 }
 
 pub(crate) async fn dummy_hash() -> anyhow::Result<String> {
@@ -69,6 +67,7 @@ fn invalid_credentials() -> ApiError {
 async fn login(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(input): Json<LoginRequest>,
 ) -> ApiResult<Json<LoginResponse>> {
     if !allow_login(peer.ip()) {
@@ -98,7 +97,10 @@ async fn login(
     let Some((id, _)) = account.filter(|_| verified) else {
         return Err(invalid_credentials());
     };
-    let token = issue_session(&state.db, id)
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok());
+    let token = issue_session(&state.db, id, user_agent)
         .await
         .map_err(ApiError::internal)?;
     Ok(Json(LoginResponse {

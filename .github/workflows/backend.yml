@@ -116,8 +116,13 @@ jobs:
           member_token=$(curl -fsS -H 'Content-Type: application/json' -d '{"username":"ci_member","password":"ci-member-test-password"}' "$base/login" | jq -er '.accessToken')
           test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $token" "$admin/users/$member/sessions/revoke")" = 204
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $member_token" "$base/me")" = 401
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"password":"ci-member-reset-password"}' "$admin/users/$member/password")" = 204
+          member_token=$(curl -fsS -H 'Content-Type: application/json' -d '{"username":"ci_member","password":"ci-member-reset-password"}' "$base/login" | jq -er '.accessToken')
+          curl -fsS -H "Authorization: Bearer $member_token" "$base/sessions" |
+            jq -e '(.items | length) == 1 and .items[0].current == true'
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $member_token" -H 'Content-Type: application/json' -d '{"currentPassword":"ci-member-reset-password","newPassword":"ci-member-changed-password"}' "$base/password")" = 204
           curl -fsS -H "Authorization: Bearer $token" "$admin/audit" |
-            jq -e '(.items | length) == 4 and any(.items[]; .action == "account.sessions.revoke")'
+            jq -e '(.items | length) == 5 and any(.items[]; .action == "account.password.reset")'
           test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $token" "$base/logout")" = 204
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$admin/users")" = 401
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$base/me")" = 401

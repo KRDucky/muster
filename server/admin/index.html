@@ -58,6 +58,11 @@
           <select id="edit-status"><option value="active">Active</option><option value="suspended">Suspended</option><option value="disabled">Disabled</option></select>
           <div class="actions"><button type="submit">Save changes</button><button type="button" id="cancel-edit">Cancel</button></div>
         </form>
+        <form id="reset-form">
+          <label for="reset-password">Set a new password (signs out all of this account's sessions)</label>
+          <input id="reset-password" type="password" autocomplete="new-password" required minlength="15" maxlength="1024">
+          <div class="actions"><button type="submit">Reset password</button></div>
+        </form>
       </section>
       <div class="table-wrap"><table>
         <thead><tr><th scope="col">Username</th><th scope="col">Display name</th><th scope="col">Status</th><th scope="col">Role</th><th scope="col">Actions</th></tr></thead>

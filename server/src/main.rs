@@ -40,6 +40,7 @@ async fn main() -> Result<()> {
     }
 
     let storage = storage::initialize(&config).await?;
+    tokio::spawn(muster_server::auth::run_session_cleanup(db.clone()));
     let app = muster_server::app(AppState::new(db, storage, instance_id).await?);
 
     let listener = tokio::net::TcpListener::bind(config.bind)

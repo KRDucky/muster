@@ -16,7 +16,12 @@ const API_VERSIONS: &[&str] = &["v1"];
 /// Features with routes mounted in this build. A module adds its entry in the
 /// same change that mounts its routes, and never before. Names are
 /// `area.capability`, lowercase, and are never reused with a new meaning.
-const FEATURES: &[&str] = &["auth.password", "admin.web"];
+const FEATURES: &[&str] = &[
+    "auth.password",
+    "auth.password.change",
+    "auth.sessions",
+    "admin.web",
+];
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
