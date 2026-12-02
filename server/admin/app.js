@@ -3,14 +3,19 @@
 const byId = (id) => document.getElementById(id);
 let token = null;
 let editing = null;
+const cursors = { accounts: null, audit: null };
 
 async function request(path, options = {}) {
   const headers = new Headers(options.headers);
   if (token) headers.set("Authorization", "Bearer " + token);
   const response = await fetch(path, { ...options, headers, cache: "no-store", credentials: "omit" });
   if (!response.ok) {
-    const error = new Error("Request failed (" + response.status + ")");
+    // Error bodies follow the API contract: { code, message, fields? }.
+    const body = await response.json().catch(() => ({}));
+    const error = new Error(body.message || "Request failed (" + response.status + ")");
     error.status = response.status;
+    error.code = body.code;
+    error.fields = body.fields;
     throw error;
   }
   return response.status === 204 ? null : response.json();
@@ -23,6 +28,8 @@ function signedOut(message = "") {
   byId("logout").hidden = true;
   byId("accounts").replaceChildren();
   byId("audit").replaceChildren();
+  cursors.accounts = cursors.audit = null;
+  byId("more-accounts").hidden = byId("more-audit").hidden = true;
   byId("edit-panel").hidden = true;
   byId("create-panel").open = false;
   byId("create-form").reset();
@@ -37,18 +44,27 @@ async function refresh() {
     request("/api/v1/admin/users"),
     request("/api/v1/admin/audit"),
   ]);
-  byId("identity").textContent = "Instance ID: " + overview.instance_id;
+  byId("identity").textContent = "Instance ID: " + overview.instanceId;
   byId("version").textContent = "Server version: " + overview.version;
   byId("count").textContent = overview.accounts;
-  byId("active").textContent = overview.active_accounts;
+  byId("active").textContent = overview.activeAccounts;
   byId("admins").textContent = overview.administrators;
-  const rows = accounts.map((account) => {
+  showAccounts(accounts, false);
+  showAudit(audit, false);
+}
+
+function cells(row, values) {
+  for (const value of values) {
+    const cell = document.createElement("td");
+    cell.textContent = value;
+    row.append(cell);
+  }
+}
+
+function showAccounts(page, append) {
+  const rows = page.items.map((account) => {
     const row = document.createElement("tr");
-    for (const value of [account.username, account.display_name, account.status, account.is_instance_admin ? "Administrator" : "Member"]) {
-      const cell = document.createElement("td");
-      cell.textContent = value;
-      row.append(cell);
-    }
+    cells(row, [account.username, account.displayName, account.status, account.isInstanceAdmin ? "Administrator" : "Member"]);
     const actions = document.createElement("td");
     const edit = document.createElement("button");
     edit.textContent = "Edit";
@@ -65,17 +81,36 @@ async function refresh() {
     row.append(actions);
     return row;
   });
-  byId("accounts").replaceChildren(...rows);
-  byId("audit").replaceChildren(...audit.map((entry) => {
-    const row = document.createElement("tr");
-    for (const value of [entry.created_at, entry.action, entry.actor_id, entry.target_id]) {
-      const cell = document.createElement("td");
-      cell.textContent = value;
-      row.append(cell);
-    }
-    return row;
-  }));
+  if (append) byId("accounts").append(...rows);
+  else byId("accounts").replaceChildren(...rows);
+  cursors.accounts = page.nextCursor;
+  byId("more-accounts").hidden = !page.nextCursor;
 }
+
+function showAudit(page, append) {
+  const rows = page.items.map((entry) => {
+    const row = document.createElement("tr");
+    cells(row, [entry.createdAt, entry.action, entry.actorId, entry.targetId]);
+    return row;
+  });
+  if (append) byId("audit").append(...rows);
+  else byId("audit").replaceChildren(...rows);
+  cursors.audit = page.nextCursor;
+  byId("more-audit").hidden = !page.nextCursor;
+}
+
+async function loadMore(list, path, show) {
+  if (!cursors[list]) return;
+  try {
+    show(await request(path + "?cursor=" + encodeURIComponent(cursors[list])), true);
+  } catch (error) {
+    if (error.status === 401 || error.status === 403) signedOut("Session expired or access removed.");
+    else byId("message").textContent = error.message;
+  }
+}
+
+byId("more-accounts").addEventListener("click", () => loadMore("accounts", "/api/v1/admin/users", showAccounts));
+byId("more-audit").addEventListener("click", () => loadMore("audit", "/api/v1/admin/audit", showAudit));
 
 byId("login-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -88,7 +123,7 @@ byId("login-form").addEventListener("submit", async (event) => {
     const result = await request("/api/v1/auth/login", {
       method: "POST", headers: { "Content-Type": "application/json" }, body,
     });
-    token = result.access_token;
+    token = result.accessToken;
     await refresh();
     byId("login").hidden = true;
     byId("dashboard").hidden = false;
@@ -127,10 +162,10 @@ byId("logout").addEventListener("click", async () => {
 function openEdit(account) {
   editing = account.id;
   byId("edit-heading").textContent = "Edit " + account.username;
-  byId("edit-name").value = account.display_name;
+  byId("edit-name").value = account.displayName;
   byId("edit-email").value = account.email || "";
   byId("edit-status").value = account.status;
-  byId("edit-status").disabled = account.is_instance_admin;
+  byId("edit-status").disabled = account.isInstanceAdmin;
   byId("edit-panel").hidden = false;
   byId("edit-name").focus();
 }
@@ -149,10 +184,10 @@ async function mutate(path, method, payload) {
     return true;
   } catch (error) {
     if (error.status === 401) signedOut("Session expired or revoked.");
-    else byId("message").textContent =
-      error.status === 403 ? "Action forbidden. Administrator accounts cannot be suspended or disabled." :
-      error.status === 409 ? "Username or email already exists." :
-      error.status === 400 ? "Invalid account details or password." : "Unable to complete action. Refresh to check the current state.";
+    else byId("message").textContent = error.fields
+      ? Object.entries(error.fields).map(([field, problem]) => field + ": " + problem).join("; ")
+      : error.code && error.status < 500 ? error.message
+      : "Unable to complete action. Refresh to check the current state.";
     return false;
   }
 }
@@ -164,7 +199,7 @@ byId("create-form").addEventListener("submit", async (event) => {
   submit.disabled = true;
   const payload = {
     username: byId("new-username").value,
-    display_name: byId("new-name").value,
+    displayName: byId("new-name").value,
     email: byId("new-email").value || null,
     password: byId("new-password").value,
   };
@@ -186,7 +221,7 @@ byId("edit-form").addEventListener("submit", async (event) => {
   submit.disabled = true;
   try {
     if (await mutate("/api/v1/admin/users/" + editing, "PATCH", {
-      display_name: byId("edit-name").value,
+      displayName: byId("edit-name").value,
       email: byId("edit-email").value || null,
       status: byId("edit-status").value,
     })) {

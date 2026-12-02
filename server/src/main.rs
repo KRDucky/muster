@@ -1,23 +1,8 @@
-mod admin;
-mod admin_web;
-mod config;
-mod db;
-mod health;
-mod storage;
-
 use anyhow::{Context, Result};
-use axum::{Router, routing::get};
-use opendal::Operator;
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use muster_server::{AppState, bootstrap, config, db, storage};
+use sqlx::postgres::PgPoolOptions;
 use std::time::Duration;
-use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
-
-#[derive(Clone)]
-pub struct AppState {
-    pub db: PgPool,
-    pub storage: Operator,
-}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -51,22 +36,11 @@ async fn main() -> Result<()> {
     tracing::info!(%instance_id, "Instance identity initialized");
 
     if create_admin {
-        return admin::bootstrap(&db).await;
+        return bootstrap::run(&db).await;
     }
 
     let storage = storage::initialize(&config).await?;
-
-    let auth = muster_server::auth::router(db.clone()).await?;
-    let admin_web = admin_web::router(db.clone(), instance_id);
-    let state = AppState { db, storage };
-
-    let app = Router::new()
-        .route("/health/live", get(health::live))
-        .route("/health/ready", get(health::ready))
-        .with_state(state)
-        .merge(auth)
-        .merge(admin_web)
-        .layer(TraceLayer::new_for_http());
+    let app = muster_server::app(AppState::new(db, storage, instance_id).await?);
 
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await

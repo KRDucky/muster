@@ -1,0 +1,166 @@
+# Muster server architecture
+
+Muster is an independently self-hosted server. Each instance owns its accounts,
+communities and content, and works on its own. There is **no federation**: no
+federated identities, no cross-instance message delivery, no content
+synchronization. The optional discovery indexer (Backend 10) only lists public
+metadata that an instance chooses to publish, and clients can always connect to
+a server directly by URL.
+
+The design target is a small VPS: about 1 GB RAM and one vCPU for the core
+server and PostgreSQL. That is a benchmark goal, not a measured result.
+
+API conventions live in [API.md](API.md); dependency licensing in
+[LICENSING.md](LICENSING.md).
+
+## Shape: a modular monolith
+
+One Rust binary (`server/`) serves the HTTP API, the realtime WebSocket and the
+embedded admin WebUI. PostgreSQL is the only required service. There is no
+message broker, cache server or search engine: PostgreSQL provides storage,
+transactions, full-text search and (if ever needed) `LISTEN/NOTIFY`. Presence and
+realtime fan-out are in memory, because the initial architecture is a single
+server process.
+
+Separately deployable components exist only where independence is the point:
+
+| Component | Required | Why separate |
+| --- | --- | --- |
+| `server/` | yes | The instance. |
+| PostgreSQL | yes | System of record. |
+| Object storage (filesystem or S3-compatible, via OpenDAL) | yes (filesystem by default) | Large binary objects stay out of the database. |
+| `indexer/` (Backend 10) | no | Run by whoever operates a directory; instances work without it. |
+| Media server (Backend 11 decides: LiveKit, Mumble) and coturn | no, only for voice/video | Media transport belongs in established FOSS servers, not in Muster. |
+| MediaMTX | no | Optional OBS ingest. |
+
+## Module boundaries
+
+`main.rs` only parses the command line, loads configuration, connects
+PostgreSQL and storage, and calls `muster_server::app(state)`. Everything else
+is in the library crate, so every route can be tested in-process
+(`server/tests/http.rs`).
+
+| Module | Owns | May depend on |
+| --- | --- | --- |
+| `api` | HTTP conventions only: error type, `Json`/`Query`/`Path` wrappers, pagination, capability discovery, default headers | — |
+| `auth` | Credentials, password hashing, sessions, the `Authenticated`/`InstanceAdmin` extractors, login rate limiting, auth routes | `api` |
+| `users` | Account records | — |
+| `admin_web` | Embedded instance-admin WebUI and its API | `api`, `auth` |
+| `config`, `db`, `storage`, `health`, `bootstrap` | Process setup, migrations, OpenDAL operator, probes, first-admin CLI | — |
+
+Planned modules follow the same pattern, one module per feature area, each
+exposing a `router()` that `app()` merges:
+
+| Planned module | Milestone | Depends on |
+| --- | --- | --- |
+| `permissions` | 03 | `users` |
+| `communities` (groups, channels, roles, invites, applications) | 03 | `permissions` |
+| `instance` (settings, modules, limits, manifest) | 04 | `api` |
+| `realtime` (WebSocket hub, presence, typing) | 05 | `auth`, `permissions` |
+| `messaging` (channels, DMs, forums, reactions, search, unread) | 06 | `communities`, `permissions`, `realtime` |
+| `files` and `content` (uploads, emotes, documents, blogs) | 07 | `storage`, `permissions` |
+| `planning` (calendar, polls, forms, tasks, XP) | 08 | `communities`, `permissions` |
+| `media` (rooms, tokens, routing rules) | 11–12 | `permissions`, `realtime` |
+
+Rules:
+
+1. Dependencies point downward in the tables above. No cycles. A feature module
+   never reaches into another feature module's tables; it calls that module's
+   public functions.
+2. `api` contains no domain logic.
+3. Every route that takes `State<AppState>` and touches private data takes
+   `Authenticated` or `InstanceAdmin`, and calls `permissions` for anything
+   scoped to a community. Authorization is never done in the client and never
+   reimplemented inline in a handler.
+4. Modules expose a `router()` and add their feature name to
+   `api::FEATURES` in the same change, never before.
+5. A module disabled by instance configuration (Backend 04) mounts no routes
+   and starts no background tasks.
+
+## Permission model (implemented in Backend 03)
+
+This is the contract Backend 03 implements. It matches the frontend's
+`Role.permissions: string[]`.
+
+- **Two scopes, kept separate.** *Instance administration* is the
+  `is_instance_admin` flag: accounts, instance settings, the admin WebUI. It
+  does **not** grant community permissions. *Community permissions* come only
+  from community membership and roles. An instance admin who needs to act inside
+  a community does so through explicit, audited instance-level moderation
+  actions, not by bypassing community roles.
+- **Permissions are named strings**, `area.action` (`messages.send`,
+  `messages.manage`, `members.kick`, `roles.manage`, `channels.manage`,
+  `voice.speak`, `voice.whisper`, `voice.broadcast` …). The server owns the
+  list; unknown names are rejected. Storage format is Backend 03's choice.
+- **Resolution** for a member, a permission and a channel:
+  1. The community owner has every permission. Ownership changes only through
+     an explicit, audited transfer.
+  2. Start from the union of the member's community roles, including the
+     implicit everyone role.
+  3. Add the member's roles in the channel's game group, if any.
+  4. Apply group overrides, then channel overrides. At each level, role
+     overrides apply first and member-specific overrides last; within one
+     level, deny beats allow. A more specific level beats a less specific one.
+- **Hierarchy.** Roles are ordered. A member can only assign, edit or remove
+  roles positioned below their own highest role, and can only moderate members
+  whose highest role is below theirs. Nobody can grant a permission they do not
+  hold. The owner cannot be kicked, banned or demoted.
+- **One function decides.** `permissions::check(principal, permission, scope)`
+  is the only authorization path, used by REST handlers, realtime subscriptions
+  and media token issuance alike. Its tests cover escalation, inheritance,
+  conflicting overrides and ownership transfer.
+- **Non-members see nothing private.** Private community resources return
+  `404` to non-members (see API.md).
+
+## Storage contract (implemented in Backend 07)
+
+- Files go through the OpenDAL `Operator` in `AppState`: the filesystem by
+  default, S3-compatible when configured. Code never assumes which.
+- Object keys are generated by the server (`objects/<uuidv7>`). Uploaded file
+  names are display metadata only and never touch a path. This rules out path
+  traversal and name collisions by construction.
+- Metadata lives in PostgreSQL: owner, scope (community, channel, message),
+  size, SHA-256, server-detected content type, the client-supplied name and
+  type (kept for display, never trusted), and timestamps.
+- Private by default. Downloads go through an authorized API route that checks
+  the object's scope with `permissions`; there are no public bucket URLs unless
+  an instance explicitly opts in for public assets such as branding.
+- Uploads and downloads stream with bounded memory, enforce size limits and
+  quotas before accepting bytes, and support HTTP range requests for media.
+
+## Media orchestration boundary (Backends 11–12)
+
+The Muster server never handles audio or video packets. It is the **control
+plane**:
+
+- It decides who may join which room, speak, share a screen, whisper or
+  broadcast, using `permissions`.
+- It issues short-lived, narrowly scoped tokens for the media server, and
+  configures the media server's server-side subscription rules so that
+  restricted tracks (whispers, commander channels) are only forwarded to
+  authorized participants. Client-side selective subscription alone is
+  never treated as authorization.
+- It hands clients a small connection descriptor (`provider`, `url`, `token`,
+  `expiresAt`, TURN credentials) so the frontend `MediaService` stays
+  independent of which media server was chosen.
+- It publishes media health through `/health/ready` and capabilities.
+
+Backend 11 selects the media server from measured results (LiveKit is the
+primary candidate, Mumble the comparison, TeamSpeak 6 the audio benchmark), and
+the result is recorded in Weft. Native capture, audio processing and hotkeys
+belong to the desktop client, not the server.
+
+## Milestone dependencies
+
+```
+01 contracts ──┬─> 02 accounts & auth hardening
+               ├─> 03 communities & permissions ─┬─> 05 realtime ──> 06 messaging & forums
+               │                                 ├─> 07 files & content
+               │                                 ├─> 08 calendar & productivity
+               │                                 └─> 09 community administration
+               ├─> 04 instance config & capabilities ──> 10 discovery indexer
+               └─> 11 media proof of concept ──> 12 media orchestration (also needs 03, 05)
+```
+
+02, 03, 04 and 11 can proceed independently once 01 is merged. 11 needs real
+hardware and network conditions for credible measurements.

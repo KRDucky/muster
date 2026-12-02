@@ -1,56 +1,38 @@
 use axum::{
-    Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, State},
-    http::{HeaderMap, StatusCode, header},
-    response::Response,
+    Router,
+    extract::{ConnectInfo, State},
+    http::StatusCode,
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
-use std::{net::SocketAddr, sync::Arc};
+use std::net::SocketAddr;
 use uuid::Uuid;
 
 use super::{
-    hash_password, issue_session,
+    Authenticated, BearerToken, hash_password, issue_session,
     limits::{allow_login, try_hash_slot},
     password::verify_with_slot,
-    resolve_session, revoke_session,
+    revoke_session,
+};
+use crate::{
+    AppState,
+    api::{ApiError, ApiResult, Json},
 };
 
-#[derive(Clone)]
-struct AuthState {
-    pool: PgPool,
-    dummy_hash: Arc<str>,
-}
+/// Session lifetime, kept in step with `issue_session`.
+const SESSION_SECONDS: u32 = 7 * 24 * 60 * 60;
 
-pub async fn router(pool: PgPool) -> anyhow::Result<Router> {
-    let dummy_hash = hash_password(hex::encode(random_bytes()?)).await?;
-    let state = AuthState {
-        pool,
-        dummy_hash: dummy_hash.into(),
-    };
-    Ok(Router::new()
+pub(crate) fn router() -> Router<AppState> {
+    Router::new()
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/me", get(me))
-        .layer(DefaultBodyLimit::max(8192))
-        .layer(axum::middleware::from_fn(no_store))
-        .with_state(state))
 }
 
-fn random_bytes() -> anyhow::Result<[u8; 32]> {
+pub(crate) async fn dummy_hash() -> anyhow::Result<String> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("{error}"))?;
-    Ok(bytes)
-}
-
-async fn no_store(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let mut response = next.run(request).await;
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("no-store"),
-    );
-    response
+    hash_password(hex::encode(bytes)).await
 }
 
 #[derive(Deserialize)]
@@ -60,6 +42,7 @@ struct LoginRequest {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct LoginResponse {
     access_token: String,
     token_type: &'static str,
@@ -67,6 +50,7 @@ struct LoginResponse {
 }
 
 #[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
 struct CurrentUser {
     id: Uuid,
     username: String,
@@ -74,91 +58,75 @@ struct CurrentUser {
     is_instance_admin: bool,
 }
 
-fn internal(error: impl std::fmt::Display) -> StatusCode {
-    tracing::error!(%error, "Authentication operation failed");
-    StatusCode::INTERNAL_SERVER_ERROR
+fn invalid_credentials() -> ApiError {
+    ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "invalid_credentials",
+        "Invalid username or password",
+    )
 }
 
 async fn login(
-    State(state): State<AuthState>,
+    State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(input): Json<LoginRequest>,
-) -> Result<Json<LoginResponse>, StatusCode> {
+) -> ApiResult<Json<LoginResponse>> {
     if !allow_login(peer.ip()) {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return Err(ApiError::rate_limited());
     }
     let username = input.username.trim().to_ascii_lowercase();
     if username.len() > 32 || input.password.len() > 1024 {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(invalid_credentials());
     }
-    let permit = try_hash_slot().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let permit = try_hash_slot()
+        .ok_or_else(|| ApiError::unavailable("Server is busy; try again shortly"))?;
     let account = sqlx::query_as::<_, (Uuid, String)>(
         "SELECT u.id, c.password_hash FROM users u
          JOIN user_credentials c ON c.user_id = u.id
          WHERE u.username = $1 AND u.status = 'active'",
     )
     .bind(username)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(internal)?;
+    .fetch_optional(&state.db)
+    .await?;
     let hash = account
         .as_ref()
         .map(|(_, hash)| hash.clone())
         .unwrap_or_else(|| state.dummy_hash.to_string());
     let verified = verify_with_slot(input.password, hash, permit)
         .await
-        .map_err(internal)?;
+        .map_err(ApiError::internal)?;
     let Some((id, _)) = account.filter(|_| verified) else {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(invalid_credentials());
     };
-    let token = issue_session(&state.pool, id).await.map_err(internal)?;
+    let token = issue_session(&state.db, id)
+        .await
+        .map_err(ApiError::internal)?;
     Ok(Json(LoginResponse {
         access_token: token,
         token_type: "Bearer",
-        expires_in: 604800,
+        expires_in: SESSION_SECONDS,
     }))
 }
 
-fn bearer(headers: &HeaderMap) -> Result<&str, StatusCode> {
-    let value = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let (scheme, token) = value.split_once(' ').ok_or(StatusCode::UNAUTHORIZED)?;
-    if !scheme.eq_ignore_ascii_case("Bearer")
-        || token.len() != 64
-        || !token.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    Ok(token)
-}
-
+/// Revokes the presented session. Idempotent: an unknown token is not an error.
 async fn logout(
-    State(state): State<AuthState>,
-    headers: HeaderMap,
-) -> Result<StatusCode, StatusCode> {
-    let token = bearer(&headers)?;
-    revoke_session(&state.pool, token).await.map_err(internal)?;
+    State(state): State<AppState>,
+    BearerToken(token): BearerToken,
+) -> ApiResult<StatusCode> {
+    revoke_session(&state.db, &token)
+        .await
+        .map_err(ApiError::internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn me(
-    State(state): State<AuthState>,
-    headers: HeaderMap,
-) -> Result<Json<CurrentUser>, StatusCode> {
-    let id = resolve_session(&state.pool, bearer(&headers)?)
-        .await
-        .map_err(internal)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+async fn me(State(state): State<AppState>, session: Authenticated) -> ApiResult<Json<CurrentUser>> {
     let user = sqlx::query_as::<_, CurrentUser>(
         "SELECT id, username, display_name, is_instance_admin
          FROM users WHERE id = $1 AND status = 'active'",
     )
-    .bind(id)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(internal)?
-    .ok_or(StatusCode::UNAUTHORIZED)?;
+    .bind(session.user_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(ApiError::unauthorized)?;
     Ok(Json(user))
 }

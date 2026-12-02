@@ -2,6 +2,8 @@
 name = "muster-server"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+publish = false
 
 [dependencies]
 anyhow = "1.0.105"
@@ -22,3 +24,6 @@ tower-http = { version = "0.7.1", features = ["trace", "request-id", "limit"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
+
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }
