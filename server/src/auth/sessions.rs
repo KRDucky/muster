@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -22,6 +22,7 @@ pub async fn issue_session(
     pool: &PgPool,
     user_id: Uuid,
     user_agent: Option<&str>,
+    ip_address: Option<IpAddr>,
 ) -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|error| anyhow!("Random source failed: {error}"))?;
@@ -33,8 +34,8 @@ pub async fn issue_session(
         .fetch_optional(&mut *tx)
         .await?;
     let result = sqlx::query(
-        "INSERT INTO user_sessions (id, user_id, token_hash, expires_at, user_agent)
-         SELECT $1, users.id, $2, now() + make_interval(secs => $4), $5
+        "INSERT INTO user_sessions (id, user_id, token_hash, expires_at, user_agent, ip_address)
+         SELECT $1, users.id, $2, now() + make_interval(secs => $4), $5, $6::text::inet
          FROM users JOIN user_credentials ON user_credentials.user_id = users.id
          WHERE users.id = $3 AND users.status = 'active'",
     )
@@ -43,6 +44,7 @@ pub async fn issue_session(
     .bind(user_id)
     .bind(f64::from(SESSION_SECONDS))
     .bind(user_agent)
+    .bind(ip_address.map(|ip| ip.to_string()))
     .execute(&mut *tx)
     .await?;
     ensure!(
@@ -131,6 +133,8 @@ pub struct SessionInfo {
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
     pub user_agent: Option<String>,
+    /// Client address at sign-in, after trusted-proxy resolution.
+    pub ip_address: Option<String>,
     pub current: bool,
 }
 
@@ -141,7 +145,8 @@ pub async fn list_sessions(
     principal: &Principal,
 ) -> Result<Vec<SessionInfo>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, created_at, last_used_at, expires_at, user_agent, id = $2 AS current
+        "SELECT id, created_at, last_used_at, expires_at, user_agent,
+                host(ip_address) AS ip_address, id = $2 AS current
          FROM user_sessions
          WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()
          ORDER BY last_used_at DESC, id DESC",
@@ -263,10 +268,16 @@ mod tests {
         sqlx::migrate!("./migrations").run(&pool).await?;
         let user_id = test_user(&pool, "auth").await?;
 
-        assert!(issue_session(&pool, user_id, None).await.is_err());
+        assert!(issue_session(&pool, user_id, None, None).await.is_err());
         add_credentials(&pool, user_id).await?;
 
-        let token = issue_session(&pool, user_id, Some("Test Agent/1.0")).await?;
+        let token = issue_session(
+            &pool,
+            user_id,
+            Some("Test Agent/1.0"),
+            Some("192.0.2.4".parse()?),
+        )
+        .await?;
         let principal = resolve_session(&pool, &token).await?.unwrap();
         assert_eq!(principal.user_id, user_id);
         assert!(!principal.is_instance_admin);
@@ -274,7 +285,7 @@ mod tests {
         revoke_session(&pool, &token).await?;
         assert_eq!(resolve_session(&pool, &token).await?, None);
 
-        let token = issue_session(&pool, user_id, None).await?;
+        let token = issue_session(&pool, user_id, None, None).await?;
         sqlx::query(
             "UPDATE user_sessions SET created_at = now() - interval '2 days',
              expires_at = now() - interval '1 day' WHERE token_hash = $1",
@@ -284,13 +295,13 @@ mod tests {
         .await?;
         assert_eq!(resolve_session(&pool, &token).await?, None);
 
-        let token = issue_session(&pool, user_id, None).await?;
+        let token = issue_session(&pool, user_id, None, None).await?;
         sqlx::query("UPDATE users SET status = 'suspended' WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await?;
         assert_eq!(resolve_session(&pool, &token).await?, None);
-        assert!(issue_session(&pool, user_id, None).await.is_err());
+        assert!(issue_session(&pool, user_id, None, None).await.is_err());
 
         sqlx::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
@@ -309,7 +320,7 @@ mod tests {
         let user_id = test_user(&pool, "cap").await?;
         add_credentials(&pool, user_id).await?;
 
-        let first = issue_session(&pool, user_id, None).await?;
+        let first = issue_session(&pool, user_id, None, None).await?;
         sqlx::query("UPDATE user_sessions SET last_used_at = now() - interval '1 hour' WHERE token_hash = $1")
             .bind(token_hash(&first))
             .execute(&pool)
@@ -324,7 +335,7 @@ mod tests {
         assert!(age < 60.0, "last_used_at not refreshed: {age}s old");
 
         for _ in 0..MAX_ACTIVE_SESSIONS {
-            issue_session(&pool, user_id, None).await?;
+            issue_session(&pool, user_id, None, None).await?;
         }
         let active: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM user_sessions

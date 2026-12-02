@@ -15,6 +15,7 @@ pub mod storage;
 pub mod users;
 
 use axum::{Router, extract::DefaultBodyLimit, routing::get};
+use ipnet::IpNet;
 use opendal::Operator;
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -31,18 +32,26 @@ pub struct AppState {
     pub db: PgPool,
     pub storage: Operator,
     pub instance_id: Uuid,
+    /// Reverse proxies whose `X-Forwarded-For` is believed; see `api::ClientIp`.
+    pub trusted_proxies: Arc<[IpNet]>,
     /// Hash verified against when a login names an unknown account, so that
     /// unknown and known usernames take the same time to reject.
     dummy_hash: Arc<str>,
 }
 
 impl AppState {
-    pub async fn new(db: PgPool, storage: Operator, instance_id: Uuid) -> anyhow::Result<Self> {
+    pub async fn new(
+        db: PgPool,
+        storage: Operator,
+        instance_id: Uuid,
+        trusted_proxies: Vec<IpNet>,
+    ) -> anyhow::Result<Self> {
         let dummy_hash = auth::dummy_hash().await?;
         Ok(Self {
             db,
             storage,
             instance_id,
+            trusted_proxies: trusted_proxies.into(),
             dummy_hash: dummy_hash.into(),
         })
     }

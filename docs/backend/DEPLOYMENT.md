@@ -1,0 +1,110 @@
+# Deploying the Muster server: TLS and reverse proxies
+
+The Muster server speaks plain HTTP. In production, put it behind a reverse
+proxy that terminates TLS, and tell Muster which proxy to believe about client
+addresses. Without that, every request appears to come from the proxy: rate
+limits treat all users as one client, and session device lists show the
+proxy's address.
+
+## Checklist
+
+1. **Bind Muster to loopback or a private network**, never a public interface:
+   `MUSTER_BIND=127.0.0.1:8780` (the default).
+2. **Terminate TLS at the proxy** with a certificate from a public CA (Caddy
+   does this automatically; with nginx use certbot or similar). Redirect HTTP to
+   HTTPS. Session tokens are bearer tokens: anyone who sees one can use it, so
+   never serve Muster over plain HTTP outside localhost.
+3. **Set `MUSTER_TRUSTED_PROXIES`** to the proxy's address as Muster sees it:
+   `127.0.0.1,::1` when the proxy runs on the same host, or the container
+   network's range (for example `172.18.0.0/16`) when both run in Docker. List
+   addresses or CIDR ranges, comma-separated. Muster refuses `0.0.0.0/0` and
+   `::/0`.
+4. **Have the proxy set `X-Forwarded-For`.** Muster reads it right to left and
+   takes the first address that is not a trusted proxy. Entries a client puts
+   in the header itself are never used, so appending is safe.
+5. **Send HSTS** (`Strict-Transport-Security`) once HTTPS works.
+6. **Allow WebSocket upgrades** on `/api/`. Realtime events (Backend 05) use
+   `GET /api/v1/realtime`.
+
+Check the result after signing in: `GET /api/v1/auth/sessions` should show your
+real public address as `ipAddress`, not the proxy's.
+
+## Caddy
+
+```caddyfile
+muster.example.org {
+    header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    reverse_proxy 127.0.0.1:8780
+}
+```
+
+Caddy obtains and renews the certificate itself, proxies WebSocket upgrades,
+and sets `X-Forwarded-For`. Use `MUSTER_TRUSTED_PROXIES=127.0.0.1,::1`.
+
+## nginx
+
+```nginx
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name muster.example.org;
+
+    ssl_certificate     /etc/letsencrypt/live/muster.example.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/muster.example.org/privkey.pem;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+    location / {
+        proxy_pass http://127.0.0.1:8780;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # WebSocket upgrades for realtime events.
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 1h;
+    }
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name muster.example.org;
+    return 301 https://$host$request_uri;
+}
+```
+
+`$connection_upgrade` needs this once in the `http` block:
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+```
+
+## Chained proxies
+
+With several proxies (for example a CDN in front of nginx), list every one of
+them in `MUSTER_TRUSTED_PROXIES`: Muster walks back through trusted hops until
+it finds the first untrusted address. If the CDN publishes its ranges, trust
+only those ranges, never "everything".
+
+## Rate limits
+
+These limits are in memory and reset when the server restarts.
+
+| Limit | Applies to | Value |
+| --- | --- | --- |
+| Credential attempts per client | login and password change | 10 per minute per IPv4 address or IPv6 /64 |
+| Failed credential checks per account | login and password change, from any client | 20 per 15 minutes, then the account's sign-in is paused until the window ends |
+| Concurrent password hashing | the whole server | 4; excess requests get `503 unavailable` |
+| Tracked clients and accounts | each limit | 100,000 per window; new keys are refused while full |
+
+There is deliberately no instance-wide login limit, so one attacker cannot
+lock out every user. The per-account limit can be used to delay one person's
+sign-in for at most 15 minutes. That is the accepted trade-off against
+unlimited password guessing, and two-factor authentication (Backend 02,
+increment 4) will reduce it further.

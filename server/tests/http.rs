@@ -39,6 +39,11 @@ impl Harness {
     /// Each test passes its own client address so the login rate limiter
     /// treats the tests as separate peers.
     async fn new(peer: [u8; 4]) -> Self {
+        Self::behind(peer, "").await
+    }
+
+    /// As `new`, trusting `proxies` (MUSTER_TRUSTED_PROXIES syntax).
+    async fn behind(peer: [u8; 4], proxies: &str) -> Self {
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
@@ -51,10 +56,12 @@ impl Harness {
             database_url: String::new(),
             storage_backend: "fs".into(),
             storage_root: root.to_string_lossy().into_owned(),
+            trusted_proxies: Vec::new(),
         })
         .await
         .expect("storage");
-        let state = AppState::new(pool.clone(), storage, instance_id)
+        let proxies = muster_server::config::parse_trusted_proxies(proxies).unwrap();
+        let state = AppState::new(pool.clone(), storage, instance_id, proxies)
             .await
             .expect("state");
         let app = muster_server::app(state).layer(MockConnectInfo(SocketAddr::from((peer, 40000))));
@@ -103,6 +110,23 @@ impl Harness {
         let (status, _, body) = self.send(request.body(Body::from(body)).unwrap()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         body["accessToken"].as_str().unwrap().to_owned()
+    }
+
+    /// A login attempt from `forwarded_for` (an X-Forwarded-For value).
+    async fn try_login(
+        &self,
+        username: &str,
+        password: &str,
+        forwarded_for: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut request =
+            Request::post("/api/v1/auth/login").header(header::CONTENT_TYPE, "application/json");
+        if let Some(value) = forwarded_for {
+            request = request.header("x-forwarded-for", value);
+        }
+        let body = json!({ "username": username, "password": password }).to_string();
+        let (status, _, body) = self.send(request.body(Body::from(body)).unwrap()).await;
+        (status, body)
     }
 
     async fn me_status(&self, token: &str) -> StatusCode {
@@ -778,6 +802,108 @@ async fn admin_password_reset() {
         .await;
     assert_eq!(audit["items"][0]["action"], "account.password.reset");
     assert_eq!(audit["items"][0]["targetId"], member_id.to_string());
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn client_address_behind_trusted_proxy() {
+    let _serial = serial().await;
+    // Without trusted proxies a forged header is ignored.
+    let mut direct = Harness::new([127, 0, 1, 7]).await;
+    let (_, member) = direct.account("http_member", false).await;
+    let (status, body) = direct
+        .try_login(&member, PASSWORD, Some("203.0.113.50"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let token = body["accessToken"].as_str().unwrap().to_owned();
+    let (_, _, page) = direct
+        .call(Method::GET, "/api/v1/auth/sessions", Some(&token), None)
+        .await;
+    assert_eq!(page["items"][0]["ipAddress"], "127.0.1.7", "{page}");
+    direct.cleanup().await;
+
+    // Behind a trusted proxy the right-most untrusted hop is the client.
+    let mut proxied = Harness::behind([127, 0, 1, 8], "127.0.0.0/8").await;
+    let (_, member) = proxied.account("http_member", false).await;
+    let (status, body) = proxied
+        .try_login(
+            &member,
+            PASSWORD,
+            Some("198.51.100.1, 203.0.113.50, 127.0.0.5"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let token = body["accessToken"].as_str().unwrap().to_owned();
+    let (_, _, page) = proxied
+        .call(Method::GET, "/api/v1/auth/sessions", Some(&token), None)
+        .await;
+    assert_eq!(page["items"][0]["ipAddress"], "203.0.113.50", "{page}");
+    proxied.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn credential_rate_limits() {
+    let _serial = serial().await;
+    let mut h = Harness::behind([127, 0, 1, 9], "127.0.0.0/8").await;
+
+    // Per client: ten attempts a minute, counted per address behind the proxy.
+    let client_a = Some("203.0.113.10");
+    for attempt in 0..10 {
+        let (status, body) = h
+            .try_login(
+                &format!("nobody_{attempt}"),
+                "wrong passphrase here",
+                client_a,
+            )
+            .await;
+        assert_error(
+            status,
+            &body,
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+        );
+    }
+    let (status, body) = h
+        .try_login("nobody_x", "wrong passphrase here", client_a)
+        .await;
+    assert_error(status, &body, StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    let (status, body) = h
+        .try_login("nobody_x", "wrong passphrase here", Some("203.0.113.11"))
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_credentials",
+    );
+
+    // Per account: twenty failures from anywhere block further attempts,
+    // even with the right password, until the window ends.
+    let (_, member) = h.account("http_target", false).await;
+    for attempt in 0..20 {
+        let client = format!("198.51.100.{}", attempt / 5);
+        let (status, body) = h
+            .try_login(&member, "wrong passphrase here", Some(&client))
+            .await;
+        assert_error(
+            status,
+            &body,
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+        );
+    }
+    let (status, body) = h.try_login(&member, PASSWORD, Some("198.51.100.200")).await;
+    assert_error(status, &body, StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+
+    // Other accounts are unaffected.
+    let (_, bystander) = h.account("http_bystander", false).await;
+    let (status, body) = h
+        .try_login(&bystander, PASSWORD, Some("198.51.100.201"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 
     h.cleanup().await;
 }

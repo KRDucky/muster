@@ -1,22 +1,23 @@
 use axum::{
     Router,
-    extract::{ConnectInfo, State},
+    extract::State,
     http::{HeaderMap, StatusCode, header},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
 use uuid::Uuid;
 
 use super::{
     Authenticated, BearerToken, SESSION_SECONDS, account, hash_password, issue_session,
-    limits::{allow_login, try_hash_slot},
+    limits::{
+        account_may_attempt, allow_credential_attempt, record_account_failure, try_hash_slot,
+    },
     password::verify_with_slot,
     revoke_session,
 };
 use crate::{
     AppState,
-    api::{ApiError, ApiResult, Json},
+    api::{ApiError, ApiResult, ClientIp, Json},
 };
 
 pub(crate) fn router() -> Router<AppState> {
@@ -66,16 +67,19 @@ fn invalid_credentials() -> ApiError {
 
 async fn login(
     State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    ClientIp(client): ClientIp,
     headers: HeaderMap,
     Json(input): Json<LoginRequest>,
 ) -> ApiResult<Json<LoginResponse>> {
-    if !allow_login(peer.ip()) {
+    if !allow_credential_attempt(client) {
         return Err(ApiError::rate_limited());
     }
     let username = input.username.trim().to_ascii_lowercase();
     if username.len() > 32 || input.password.len() > 1024 {
         return Err(invalid_credentials());
+    }
+    if !account_may_attempt(&username) {
+        return Err(ApiError::rate_limited());
     }
     let permit = try_hash_slot()
         .ok_or_else(|| ApiError::unavailable("Server is busy; try again shortly"))?;
@@ -84,7 +88,7 @@ async fn login(
          JOIN user_credentials c ON c.user_id = u.id
          WHERE u.username = $1 AND u.status = 'active'",
     )
-    .bind(username)
+    .bind(&username)
     .fetch_optional(&state.db)
     .await?;
     let hash = account
@@ -95,12 +99,13 @@ async fn login(
         .await
         .map_err(ApiError::internal)?;
     let Some((id, _)) = account.filter(|_| verified) else {
+        record_account_failure(&username);
         return Err(invalid_credentials());
     };
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok());
-    let token = issue_session(&state.db, id, user_agent)
+    let token = issue_session(&state.db, id, user_agent, Some(client))
         .await
         .map_err(ApiError::internal)?;
     Ok(Json(LoginResponse {
