@@ -100,6 +100,17 @@ jobs:
             jq -e '.accounts == 1 and .administrators == 1'
           curl -fsS -H "Authorization: Bearer $token" "$admin/users" |
             jq -e 'length == 1 and .[0].username == "ci_admin" and .[0].is_instance_admin'
+          member=$(curl -fsS -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"username":"ci_member","display_name":"CI Member","email":null,"password":"ci-member-test-password"}' "$admin/users" | jq -er '.')
+          member_token=$(curl -fsS -H 'Content-Type: application/json' -d '{"username":"ci_member","password":"ci-member-test-password"}' "$base/login" | jq -er '.access_token')
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $member_token" "$admin/users")" = 403
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -X PATCH -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"display_name":"Suspended Member","email":null,"status":"suspended"}' "$admin/users/$member")" = 204
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $member_token" "$base/me")" = 401
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -X PATCH -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"display_name":"Restored Member","email":null,"status":"active"}' "$admin/users/$member")" = 204
+          member_token=$(curl -fsS -H 'Content-Type: application/json' -d '{"username":"ci_member","password":"ci-member-test-password"}' "$base/login" | jq -er '.access_token')
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $token" "$admin/users/$member/sessions/revoke")" = 204
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $member_token" "$base/me")" = 401
+          curl -fsS -H "Authorization: Bearer $token" "$admin/audit" |
+            jq -e 'length == 4 and any(.[]; .action == "account.sessions.revoke")'
           test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $token" "$base/logout")" = 204
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$admin/users")" = 401
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$base/me")" = 401

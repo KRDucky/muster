@@ -26,3 +26,9 @@ table { width: 100%; border-collapse: collapse; text-align: left; }
 th, td { padding: 14px; border-bottom: 1px solid #344247; }
 th { color: #b0c0c4; }
 #message { color: #f7cf91; }
+details, #edit-panel { background: #192225; border: 1px solid #344247; padding: 16px; margin: 16px 0; border-radius: 8px; }
+summary { cursor: pointer; font-weight: 650; }
+details form { margin-top: 16px; }
+select { font: inherit; color: inherit; background: #111619; border: 1px solid #56686d; border-radius: 6px; padding: 10px; }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; }
+td button { font-size: .85rem; padding: 6px 8px; }

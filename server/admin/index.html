@@ -32,11 +32,39 @@
       </div>
       <p id="version"></p>
       <div class="section-heading"><h2>Accounts</h2><button id="refresh">Refresh</button></div>
-      <p>First 100 accounts, sorted by username. Read-only preview.</p>
+      <p>First 100 accounts, sorted by username.</p>
+      <details id="create-panel">
+        <summary>Create user</summary>
+        <form id="create-form">
+          <label for="new-username">Username</label>
+          <input id="new-username" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_]+">
+          <label for="new-name">Display name</label>
+          <input id="new-name" required maxlength="80">
+          <label for="new-email">Email (optional)</label>
+          <input id="new-email" type="email" maxlength="254">
+          <label for="new-password">Initial password</label>
+          <input id="new-password" type="password" autocomplete="new-password" required minlength="15" maxlength="1024">
+          <button type="submit">Create account</button>
+        </form>
+      </details>
+      <section id="edit-panel" hidden>
+        <h3 id="edit-heading">Edit account</h3>
+        <form id="edit-form">
+          <label for="edit-name">Display name</label>
+          <input id="edit-name" required maxlength="80">
+          <label for="edit-email">Email (optional)</label>
+          <input id="edit-email" type="email" maxlength="254">
+          <label for="edit-status">Status</label>
+          <select id="edit-status"><option value="active">Active</option><option value="suspended">Suspended</option><option value="disabled">Disabled</option></select>
+          <div class="actions"><button type="submit">Save changes</button><button type="button" id="cancel-edit">Cancel</button></div>
+        </form>
+      </section>
       <div class="table-wrap"><table>
-        <thead><tr><th scope="col">Username</th><th scope="col">Display name</th><th scope="col">Status</th><th scope="col">Role</th></tr></thead>
+        <thead><tr><th scope="col">Username</th><th scope="col">Display name</th><th scope="col">Status</th><th scope="col">Role</th><th scope="col">Actions</th></tr></thead>
         <tbody id="accounts"></tbody>
       </table></div>
+      <h2>Recent administrative actions</h2>
+      <div class="table-wrap"><table><thead><tr><th scope="col">Time</th><th scope="col">Action</th><th scope="col">Actor ID</th><th scope="col">Target ID</th></tr></thead><tbody id="audit"></tbody></table></div>
     </section>
   </main>
 </body>
