@@ -2,12 +2,13 @@ import { Command } from 'cmdk';
 import * as Dialog from '@radix-ui/react-dialog';
 import { useQueries } from '@tanstack/react-query';
 import { services } from '@/services/container';
-import { qk, useCommunities } from '@/hooks/queries';
+import { qk, useCapabilities, useCommunities } from '@/hooks/queries';
+import { PANEL_MODULE, isModuleEnabled } from '@/types/capabilities';
 import { useUi } from '@/stores/uiStore';
 import { useSettings, type Theme } from '@/stores/settingsStore';
 import { useSession } from '@/stores/sessionStore';
 import { useWorkspaces } from '@/stores/workspaceStore';
-import { MODULES } from '@/features/workspaces/registry';
+import { MODULES } from '@/features/workspaces/modules';
 import { openChannel, openModule } from '@/features/workspaces/actions';
 import { CHANNEL_TYPE_META } from '@/features/channels/channelTypes';
 
@@ -19,6 +20,8 @@ export function CommandPalette() {
   const channelLists = useQueries({ queries: communities.map((c) => ({ queryKey: qk.channels(c.id), queryFn: () => services().communities.getChannels(c.id) })) });
   const channels = channelLists.flatMap((q) => q.data ?? []);
   const workspaces = useWorkspaces((s) => s.workspaces);
+  const active = useUi((s) => s.activeCommunityId);
+  const caps = useCapabilities(communities.find((c) => c.id === active)?.instanceId).data;
   const run = (fn: () => void) => () => { close(); fn(); };
   const themes: Theme[] = ['dark', 'light', 'oled', 'contrast', 'system'];
 
@@ -39,7 +42,7 @@ export function CommandPalette() {
                 {workspaces.map((w) => <Command.Item key={w.id} value={`workspace ${w.name}`} onSelect={run(() => useWorkspaces.getState().activate(w.id))} className="mu-row">{w.name}</Command.Item>)}
               </Command.Group>
               <Command.Group heading="Add module">
-                {MODULES.map((m) => <Command.Item key={m.id} value={`add ${m.title}`} onSelect={run(() => openModule(m.id))} className="mu-row"><m.icon size={16} aria-hidden />Add {m.title}</Command.Item>)}
+                {MODULES.filter((m) => isModuleEnabled(caps, PANEL_MODULE[m.id])).map((m) => <Command.Item key={m.id} value={`add ${m.title}`} onSelect={run(() => openModule(m.id))} className="mu-row"><m.icon size={16} aria-hidden />Add {m.title}</Command.Item>)}
               </Command.Group>
               <Command.Group heading="Commands">
                 <Command.Item onSelect={run(() => useWorkspaces.getState().setEditing(!useWorkspaces.getState().editing))} className="mu-row">Customize layout</Command.Item>

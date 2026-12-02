@@ -50,6 +50,8 @@ export function VoiceBar() {
           <Button onClick={() => s.setMode(s.mode === 'push-to-talk' ? 'voice-activation' : 'push-to-talk')}>{s.mode === 'push-to-talk' ? (s.transmitting ? 'PTT · TX' : 'PTT') : 'Voice activation'}</Button>
           {s.whisper && <span className="mu-tag" style={{ color: 'var(--mu-accent)' }}>Whisper: {s.whisper.label}</span>}
           {s.broadcasting && <span className="mu-tag" style={{ color: 'var(--mu-warn)' }}>Broadcasting</span>}
+          {s.activeTarget && <span className="mu-tag" role="status" style={{ color: 'var(--mu-accent)' }}>TX → {s.activeTarget.label}</span>}
+          {s.receiving && <span className="mu-tag" role="status" style={{ color: s.receiving.kind === 'broadcast' ? 'var(--mu-warn)' : 'var(--mu-accent)' }}>{s.receiving.kind === 'broadcast' ? 'Broadcast' : 'Whisper'} from {s.receiving.fromUserId}</span>}
           <IconButton icon={PhoneOff} label="Disconnect from voice" onClick={() => void s.leaveVoice()} />
         </span>
       ) : (

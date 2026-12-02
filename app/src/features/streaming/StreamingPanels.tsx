@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { IDockviewPanelProps } from 'dockview';
+import type { IDockviewPanelProps } from 'dockview-react';
 import { Globe, Lock, PictureInPicture2, Maximize2 } from 'lucide-react';
 import type { LiveStream, StreamProvider } from '@/types/models';
 import type { ModuleParams } from '@/types/workspace';
@@ -14,17 +14,30 @@ import { useChannel } from '@/hooks/queries';
 
 const PROVIDER_LABEL: Record<StreamProvider, string> = { twitch: 'Twitch', youtube: 'YouTube', kick: 'Kick', owncast: 'Owncast', p2p: 'Peer-to-peer', relay: 'Server relay' };
 
+const EMBED_ORIGINS: Partial<Record<StreamProvider, string>> = {
+  twitch: 'https://player.twitch.tv',
+  youtube: 'https://www.youtube-nocookie.com',
+  kick: 'https://player.kick.com',
+};
+
+function streamEmbedUrl(stream: LiveStream): string | null {
+  if (stream.method !== 'external' || !stream.embedUrl || !URL.canParse(stream.embedUrl)) return null;
+  const url = new URL(stream.embedUrl);
+  return url.origin === EMBED_ORIGINS[stream.provider] && !url.username && !url.password ? url.href : null;
+}
+
 /** Unified player: the provider only changes the embed source and the privacy notice. */
 export function StreamPlayer({ stream }: { stream: LiveStream }) {
   const s = useSession();
   const host = useUsers([stream.broadcasterId]).data?.[0];
   const [quality, setQuality] = useState('auto');
+  const embedUrl = streamEmbedUrl(stream);
   return (
     <div className="mu-panel" style={{ background: 'var(--mu-bg-0)' }}>
       <div style={{ flex: 1, minHeight: 0, position: 'relative' }}>
-        {stream.method === 'external' && stream.embedUrl
-          ? <iframe title={`${PROVIDER_LABEL[stream.provider]} player: ${stream.title}`} src={stream.embedUrl} allow="autoplay; fullscreen" style={{ width: '100%', height: '100%', border: 0 }} />
-          : <div className="mu-placeholder" style={{ height: '100%', borderRadius: 0, border: 0 }}>{stream.method === 'p2p' ? 'Peer-to-peer share (media adapter)' : 'Server-relayed video (media adapter)'}</div>}
+        {embedUrl
+          ? <iframe title={`${PROVIDER_LABEL[stream.provider]} player: ${stream.title}`} src={embedUrl} sandbox="allow-scripts allow-same-origin" referrerPolicy="strict-origin-when-cross-origin" allow="autoplay; fullscreen" style={{ width: '100%', height: '100%', border: 0 }} />
+          : <div className="mu-placeholder" style={{ height: '100%', borderRadius: 0, border: 0 }}>{stream.method === 'p2p' ? 'Peer-to-peer share (media adapter)' : stream.method === 'relay' ? 'Server-relayed video (media adapter)' : 'External player unavailable'}</div>}
         <div style={{ position: 'absolute', left: 10, top: 10, display: 'flex', gap: 6 }}>
           <span className="mu-tag" style={{ background: 'var(--mu-live)', color: '#fff', borderColor: 'transparent', fontWeight: 700 }}>LIVE</span>
           <span className="mu-tag" style={{ background: 'rgb(0 0 0 / .65)', color: '#fff', borderColor: 'transparent' }}>{stream.viewerCount} watching · {PROVIDER_LABEL[stream.provider]}</span>

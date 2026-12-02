@@ -5,12 +5,7 @@ import { useSettings } from '@/stores/settingsStore';
 import { useUi } from '@/stores/uiStore';
 import { useWorkspaces } from '@/stores/workspaceStore';
 import { moveActivePanel } from '@/features/workspaces/actions';
-
-const matches = (e: KeyboardEvent, combo: string) => {
-  const parts = combo.toLowerCase().split('+');
-  const key = parts.pop();
-  return e.key.toLowerCase() === key && parts.includes('ctrl') === (e.ctrlKey || e.metaKey) && parts.includes('shift') === e.shiftKey && parts.includes('alt') === e.altKey;
-};
+import { matchesHotkey as matches } from '@/lib/hotkeys';
 
 /** Window-level shortcuts (rebindable in Preferences) + the global push-to-talk key via the desktop bridge. */
 export function useShortcuts() {
@@ -34,7 +29,22 @@ export function useShortcuts() {
 
   useEffect(() => {
     let dispose: (() => void) | undefined;
-    void desktop().registerGlobalShortcut(shortcuts.pushToTalk, () => useSession.getState().setTransmitting(true), () => useSession.getState().setTransmitting(false)).then((d) => { dispose = d; });
-    return () => dispose?.();
+    let cancelled = false;
+    // Registration is async: if StrictMode cleans up before it resolves, release it immediately.
+    void desktop().registerGlobalShortcut(shortcuts.pushToTalk, () => useSession.getState().setTransmitting(true), () => useSession.getState().setTransmitting(false)).then((d) => { if (cancelled) d(); else dispose = d; });
+    return () => { cancelled = true; dispose?.(); };
   }, [shortcuts.pushToTalk]);
+
+  // Tactical voice: one hold-to-talk global hotkey per saved transmission target.
+  const targets = useSettings((s) => s.transmitTargets);
+  useEffect(() => {
+    let cancelled = false;
+    const disposers: (() => void)[] = [];
+    for (const t of targets) {
+      if (!t.hotkey) continue;
+      void desktop().registerGlobalShortcut(t.hotkey, () => useSession.getState().beginTransmit(t), () => useSession.getState().endTransmit(t.id))
+        .then((d) => { if (cancelled) d(); else disposers.push(d); });
+    }
+    return () => { cancelled = true; disposers.forEach((d) => d()); };
+  }, [targets]);
 }

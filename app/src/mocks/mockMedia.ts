@@ -1,8 +1,9 @@
-import type { MediaEvent, MediaService } from '@/services/media';
+import type { MediaEvent, MediaService, ShareResult, WhisperTarget } from '@/services/media';
 
 /**
- * Simulated media adapter. Emits speaking/quality events on a timer so the UI
- * can be built without Jitsi. Replace with JitsiMediaService (see docs/INTEGRATION.md).
+ * Simulated media adapter. Emits speaking/quality events on a timer so the UI can be built
+ * without a media backend. Replace with a LiveKit or Mumble adapter (see docs/INTEGRATION.md).
+ * Nothing here touches the microphone, the camera or the screen.
  */
 export function createMockMediaService(participants: () => string[]): MediaService {
   const listeners = new Set<(e: MediaEvent) => void>();
@@ -10,6 +11,7 @@ export function createMockMediaService(participants: () => string[]): MediaServi
   let timer: ReturnType<typeof setInterval> | null = null;
   let muted = false;
   let transmitting = false;
+  let target: WhisperTarget | null = null;
 
   const startTicker = () => {
     if (timer) return;
@@ -17,8 +19,10 @@ export function createMockMediaService(participants: () => string[]): MediaServi
     timer = setInterval(() => {
       tick++;
       participants().forEach((id, i) => emit({ type: 'speaking', userId: id, speaking: (tick + i * 3) % 5 === 0 }));
-      emit({ type: 'speaking', userId: 'kestrel', speaking: !muted && transmitting });
-      emit({ type: 'quality', quality: { level: 3, rttMs: 22 + (tick % 5), packetLossPct: 0, bitrateKbps: 128 } });
+      emit({ type: 'speaking', userId: 'kestrel', speaking: !muted && (transmitting || target !== null) });
+      emit({ type: 'quality', quality: { level: 3, rttMs: 22 + (tick % 5), packetLossPct: 0, bitrateKbps: 128, jitterMs: 3 } });
+      if (tick % 17 === 0) emit({ type: 'receiving', kind: tick % 34 === 0 ? 'broadcast' : 'whisper', fromUserId: 'rook', active: true });
+      if (tick % 17 === 3) emit({ type: 'receiving', kind: 'whisper', fromUserId: 'rook', active: false });
     }, 900);
   };
   const stopTicker = () => { if (timer) clearInterval(timer); timer = null; };
@@ -40,20 +44,30 @@ export function createMockMediaService(participants: () => string[]): MediaServi
         { id: 'a1', kind: 'application', label: 'Browser: Pyro II map', detail: 'Tab' },
       ];
     },
-    async joinVoiceRoom() { startTicker(); },
-    async leaveVoice() { stopTicker(); },
+    async joinVoiceRoom() { startTicker(); emit({ type: 'path', path: 'server-forwarded' }); },
+    async leaveVoice() { stopTicker(); target = null; },
     setMuted(m) { muted = m; },
     setDeafened() {},
     setTransmitting(on) { transmitting = on; },
+    beginTransmit(t) { target = t; },
+    endTransmit() { target = null; },
     setWhisper() {},
     setBroadcast() {},
     setParticipantVolume() {},
     async applyAudioSettings() {},
     async startCamera() {},
     stopCamera() {},
-    async startShare() {},
+    async startShare(o): Promise<ShareResult> {
+      const height = Number.parseInt(o.resolution, 10);
+      return { height, fps: o.frameRate, reduced: false, encoder: { codec: o.codec ?? 'av1', hardware: o.codec !== 'vp9' } };
+    },
     stopShare() {},
-    async startCall() { startTicker(); return { callId: `call-${Date.now()}` }; },
+    async startCall(_ids, _video, opts) {
+      startTicker();
+      const path = opts?.forceRelay ? 'turn' : 'p2p';
+      emit({ type: 'path', path });
+      return { callId: `call-${Date.now()}`, path };
+    },
     endCall() {},
     subscribe(l) { listeners.add(l); return () => listeners.delete(l); },
   };

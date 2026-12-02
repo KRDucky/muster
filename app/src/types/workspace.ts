@@ -1,5 +1,3 @@
-import type { ComponentType } from 'react';
-import type { IDockviewPanelProps } from 'dockview';
 import type { LucideIcon } from 'lucide-react';
 import type { Id } from './models';
 
@@ -11,7 +9,7 @@ export type ModuleId =
   | 'stream-player' | 'stream-chat' | 'stream-browser' | 'viewers' | 'broadcast'
   | 'calendar' | 'availability' | 'event-details' | 'operation' | 'objectives'
   | 'document-tree' | 'document-editor' | 'document-outline' | 'document-revisions' | 'document-comments' | 'document-related'
-  | 'administration' | 'discover';
+  | 'administration' | 'discover' | 'connections' | 'capabilities' | 'steam-friends' | 'transmit-targets';
 
 export type ModuleCategory = 'Overview' | 'Navigation' | 'Communication' | 'Voice & video' | 'People' | 'Streaming' | 'Planning' | 'Operations' | 'Documents' | 'Management';
 
@@ -23,15 +21,20 @@ export interface ModuleParams {
   documentId?: Id;
   calendarView?: 'month' | 'week' | 'day' | 'agenda';
   communityScope?: Id | 'all';
+  threadId?: Id;
+  serverId?: Id;
 }
 
+/**
+ * Panel metadata only. Components are attached in features/workspaces/registry.tsx so that
+ * layout code, presets, the palette and the library never import panel components (no cycles).
+ */
 export interface ModuleDefinition {
   id: ModuleId;
   title: string;
   description: string;
   icon: LucideIcon;
   category: ModuleCategory;
-  component: ComponentType<IDockviewPanelProps<ModuleParams>>;
   /** Allow several panels of this module in one workspace (e.g. two chat channels). */
   multiInstance: boolean;
   minWidth: number;

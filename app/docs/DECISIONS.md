@@ -15,3 +15,13 @@
 | Markdown + BBCode rendered then sanitised | Both are required; DOMPurify after rendering is the single security boundary. Raw HTML is disabled. |
 | Typed-name confirmation for destructive admin actions | Ban, transfer and delete are irreversible or high impact. |
 | Mock services with latency and failure injection | Keeps loading/error/offline states honest during development. |
+
+## V2 integration (December 2026)
+
+- **No federation.** Each server is independent with its own accounts, permissions and data. The client holds one connection and one account per server. Discovery uses optional, third-party indexers; direct connection by address never needs one.
+- **Capability negotiation.** Servers advertise modules, limits and media backend. Disabled modules disappear from navigation, and open panels explain why instead of failing. Mapping lives in `types/capabilities.ts`.
+- **Media backend independence.** `MediaService` stays backend-free. LiveKit is the primary candidate, Mumble the alternative voice backend, and P2P WebRTC the path for private calls. No premium audio tiers: every Opus profile is available up to the server's limit.
+- **Module metadata split from components** (`features/workspaces/modules.ts` vs `registry.tsx`). This removes the import cycle actions → layout → registry → panels → actions.
+- **Layout persistence is pinned to the loaded workspace** (`features/workspaces/persistence.ts`), so rapid switching can never save one workspace's layout into another.
+- **Document drafts are persisted** (`stores/documentDraftStore.ts`). A stale base revision raises a conflict instead of overwriting.
+- **No compiled output in `src/`.** `tsc` runs with `noEmit`, because Vite resolves `.js` before `.ts` and stale compiled files were shadowing the sources.

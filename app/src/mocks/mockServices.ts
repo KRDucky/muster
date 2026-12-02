@@ -1,6 +1,8 @@
-import type { Services, RealtimeEvent, ConnectionState } from '@/services/types';
-import type { AvailabilitySlot, Message } from '@/types/models';
+import type { Services, RealtimeEvent, ConnectionState, ServerAccount, SteamState } from '@/services/types';
+import type { AvailabilitySlot, CalendarEvent, Message } from '@/types/models';
+import { isCompatible, type ServerConnectionState } from '@/types/capabilities';
 import * as d from './data';
+import * as srv from './serverData';
 
 /**
  * In-memory mock of the backend. Every call is async with jittered latency so
@@ -20,7 +22,13 @@ let seq = 1000;
 const nextId = (p: string) => `${p}${++seq}`;
 
 export function createMockServices(): Services {
-  const db = structuredClone({ ...d });
+  const db = structuredClone({ ...d, ...srv });
+  const serverState: Record<string, ServerConnectionState> = { ...srv.initialConnectionState };
+  const serverSubs = new Set<(id: string, st: ServerConnectionState) => void>();
+  const setServerState = (id: string, st: ServerConnectionState) => { serverState[id] = st; serverSubs.forEach((f) => f(id, st)); return st; };
+  const accounts = new Map<string, ServerAccount>(['opsnet', 'frontier', 'home'].map((id) => [id, { serverId: id, displayName: 'Kestrel', username: 'kestrel', email: id === 'home' ? null : 'kestrel@example.org', twoFactor: id === 'opsnet' }]));
+  let steam: SteamState = 'disconnected';
+  const hostOf = (input: string) => input.trim().replace(/^https?:\/\//, '').split('/')[0]?.toLowerCase() ?? '';
   const availability = new Map<string, AvailabilitySlot>();
   const listeners = new Set<(e: RealtimeEvent) => void>();
   let conn: ConnectionState = 'online';
@@ -82,7 +90,11 @@ export function createMockServices(): Services {
     calendar: {
       listEvents: () => call('calendar', () => db.events),
       setRsvp: (id, rsvp) => call('calendar', () => { const e = db.events.find((x) => x.id === id) ?? notFound('Event'); if (e.myRsvp === 'going') e.goingCount--; if (rsvp === 'going') e.goingCount++; e.myRsvp = rsvp; return e; }),
-      createEvent: (input) => call('calendar', () => { const e = { ...input, id: nextId('e'), goingCount: 1, maybeCount: 0, myRsvp: 'going' as const }; db.events.push(e); return e; }),
+      createEvent: (input) => call('calendar', () => {
+        if (!input.title.trim()) throw new Error('Title is required');
+        if (input.durationMinutes <= 0) throw new Error('Duration must be longer than zero');
+        const e = { ...input, id: nextId('e'), goingCount: 1, maybeCount: 0, myRsvp: 'going' as const }; db.events.push(e); return e;
+      }),
       getAvailability: (groupId, weekStart) => call('calendar', () => {
         const out: AvailabilitySlot[] = [];
         ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].forEach((day, di) => { for (let hour = 17; hour < 24; hour++) {
@@ -98,6 +110,8 @@ export function createMockServices(): Services {
         availability.set(key, next);
         return next;
       }),
+      updateEvent: (id, patch) => call('calendar', () => Object.assign(db.events.find((x) => x.id === id) ?? notFound('Event'), patch) as CalendarEvent),
+      deleteEvent: (id) => call('calendar', () => { db.events = db.events.filter((e) => e.id !== id); }),
       exportIcs: (ids) => call('calendar', () => ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Muster//EN', ...db.events.filter((e) => ids.includes(e.id)).flatMap((e) => ['BEGIN:VEVENT', `UID:${e.id}@muster`, `DTSTART:${e.start.replace(/[-:]/g, '').slice(0, 15)}Z`, `SUMMARY:${e.title}`, e.recurrence !== 'none' ? `RRULE:FREQ=${e.recurrence.toUpperCase()}` : '', 'END:VEVENT'].filter(Boolean)), 'END:VCALENDAR'].join('\r\n')),
     },
     documents: {
@@ -112,6 +126,23 @@ export function createMockServices(): Services {
     },
     collaboration: {
       listThreads: (cid) => call('collaboration', () => db.threads.filter((t) => t.channelId === cid)),
+      getThread: (tid) => call('collaboration', () => ({ thread: db.threads.find((t) => t.id === tid) ?? notFound('Thread'), posts: db.forumPosts.filter((p) => p.threadId === tid) })),
+      reply: (tid, body, opts) => call('collaboration', () => {
+        const t = db.threads.find((x) => x.id === tid) ?? notFound('Thread');
+        if (t.locked) throw new Error('This thread is locked');
+        if (!body.trim()) throw new Error('Reply is empty');
+        const p = { id: nextId('fp'), threadId: tid, authorId: d.ME_ID, body, markup: opts?.markup ?? 'markdown' as const, createdAt: new Date().toISOString(), editedAt: null, replyToId: opts?.replyToId ?? null };
+        db.forumPosts.push(p); t.replyCount++; t.lastActivityAt = p.createdAt;
+        return p;
+      }),
+      createThread: (cid, input) => call('collaboration', () => {
+        if (!input.title.trim()) throw new Error('Title is required');
+        const now = new Date().toISOString();
+        const t = { id: nextId('f'), channelId: cid, title: input.title.trim(), tags: input.tags, authorId: d.ME_ID, replyCount: 0, lastActivityAt: now, pinned: false, locked: false };
+        db.threads.push(t);
+        db.forumPosts.push({ id: nextId('fp'), threadId: t.id, authorId: d.ME_ID, body: input.body, markup: 'markdown', createdAt: now, editedAt: null, replyToId: null });
+        return t;
+      }),
       listTasks: (cid) => call('collaboration', () => db.tasks.filter((t) => cid === null ? t.assigneeId === d.ME_ID : t.channelId === cid)),
       updateTask: (id, patch) => call('collaboration', () => Object.assign(db.tasks.find((t) => t.id === id) ?? notFound('Task'), patch)),
       listPolls: (cid) => call('collaboration', () => db.polls.filter((p) => p.channelId === cid)),
@@ -119,11 +150,100 @@ export function createMockServices(): Services {
       getForm: (cid) => call('collaboration', () => db.forms.find((f) => f.channelId === cid) ?? notFound('Form')),
       submitForm: (id, answers) => call('collaboration', () => { const f = db.forms.find((x) => x.id === id) ?? notFound('Form'); for (const field of f.fields) { const v = answers[field.id]?.trim() ?? ''; if (field.required && !v) throw new Error(`${field.label} is required`); if (field.minLength && v.length < field.minLength) throw new Error(`${field.label} needs at least ${field.minLength} characters`); } f.myResponse = answers; f.responseCount++; return f; }),
     },
-    federation: {
-      searchDirectory: (q) => call('federation', () => db.directory.filter((c) => (!q.text || (c.name + c.description).toLowerCase().includes(q.text.toLowerCase())) && (!q.game || c.games.includes(q.game)) && (!q.language || c.language === q.language) && (!q.region || c.region === q.region) && (!q.recruitingOnly || c.recruitment !== 'closed'))),
-      lookupInstance: (h) => call('federation', () => { const host = h.replace(/^https?:\/\//, '').split('/')[0]?.toLowerCase() ?? ''; return db.instances.find((i) => i.host === host) ?? notFound(`Instance ${host}`); }),
-      join: (id) => call('federation', () => { const c = db.directory.find((x) => x.id === id); if (c) c.myRole = 'Member'; }),
-      apply: () => call('federation', () => undefined),
+    discovery: {
+      listIndexers: () => call('discovery', () => db.indexers),
+      addIndexer: (host) => call('discovery', () => { const h = hostOf(host); if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(h)) throw new Error(`“${host}” is not a valid hostname`); const ix = { id: nextId('ix'), host: h, name: 'Custom indexer', enabled: true }; db.indexers.push(ix); return ix; }),
+      setIndexerEnabled: (id, enabled) => call('discovery', () => { const ix = db.indexers.find((i) => i.id === id); if (ix) ix.enabled = enabled; }),
+      removeIndexer: (id) => call('discovery', () => { db.indexers = db.indexers.filter((i) => i.id !== id); }),
+      search: (q) => call('discovery', () => {
+        const on = new Set(db.indexers.filter((i) => i.enabled).map((i) => i.host));
+        const text = q.text?.toLowerCase() ?? '';
+        return db.listings.filter((l) => on.has(l.indexer)
+          && (!text || [l.name, l.description, l.host, ...l.games, ...l.tags].join(' ').toLowerCase().includes(text))
+          && (!q.game || l.games.includes(q.game)) && (!q.language || l.language === q.language) && (!q.region || l.region === q.region)
+          && (!q.registration || l.registration === q.registration) && (!q.recruitingOnly || l.recruiting));
+      }),
+      probe: (input) => call('discovery', () => {
+        const host = hostOf(input);
+        if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)) return { kind: 'invalid' as const, input };
+        const known = db.instances.find((i) => i.host === host);
+        const l = db.listings.find((x) => x.host === host);
+        const version = known?.version ?? l?.serverVersion;
+        if (!version || l?.status === 'offline') return { kind: 'unreachable' as const, host };
+        if (!isCompatible(version)) return { kind: 'incompatible' as const, host, version };
+        return { kind: 'ok' as const, host, name: known?.name ?? l?.name ?? host, version, registration: db.capabilities[known?.id ?? '']?.registration ?? l?.registration ?? 'open' };
+      }),
+    },
+    servers: {
+      list: () => call('servers', () => db.instances),
+      remember: (host) => call('servers', () => {
+        const h = hostOf(host);
+        const existing = db.instances.find((i) => i.host === h);
+        if (existing) return existing;
+        const l = db.listings.find((x) => x.host === h);
+        const inst = { id: h, host: h, name: l?.name ?? h, region: l?.region ?? '', version: l?.serverVersion ?? '0.9.0', latencyMs: l?.latencyMs ?? null, communityCount: 0, userCount: l?.memberCount ?? 0, trustedByUser: false, favorite: false };
+        db.instances.push(inst); serverState[inst.id] = 'signed-out';
+        return inst;
+      }),
+      forget: (id) => call('servers', () => { db.instances = db.instances.filter((i) => i.id !== id); accounts.delete(id); }),
+      state: (id) => serverState[id] ?? 'disconnected',
+      subscribe: (cb) => { serverSubs.add(cb); return () => { serverSubs.delete(cb); }; },
+      connect: async (id) => {
+        const inst = db.instances.find((i) => i.id === id);
+        if (!inst) return setServerState(id, 'unavailable');
+        if (!isCompatible(inst.version)) return setServerState(id, 'incompatible');
+        setServerState(id, 'connecting');
+        await latency();
+        return setServerState(id, accounts.has(id) ? 'authenticated' : 'signed-out');
+      },
+      disconnect: (id) => call('servers', () => { setServerState(id, 'disconnected'); }),
+      capabilities: (id) => call('servers', () => db.capabilities[id] ?? notFound(`Capabilities for ${id}`)),
+      setTrusted: (id, trusted) => call('servers', () => { const i = db.instances.find((x) => x.id === id); if (i) i.trustedByUser = trusted; }),
+    },
+    accounts: {
+      signIn: (id, user, password) => call('accounts', () => {
+        if (!user.trim() || !password) return { kind: 'error' as const, message: 'Enter your username and password.' };
+        if (password === 'wrong') return { kind: 'error' as const, message: 'Username or password is incorrect.' };
+        if (id === 'milsim') return { kind: 'two-factor' as const, challenge: 'mock-challenge' };
+        const account = { serverId: id, displayName: user, username: user.toLowerCase(), email: null, twoFactor: false };
+        accounts.set(id, account); setServerState(id, 'authenticated');
+        return { kind: 'ok' as const, account };
+      }),
+      verifyTwoFactor: (id, _challenge, code) => call('accounts', () => {
+        if (!/^\d{6}$/.test(code) || code === '000000') return { kind: 'error' as const, message: 'That code is not valid. Codes are 6 digits.' };
+        const account = { serverId: id, displayName: 'Kestrel', username: 'kestrel', email: null, twoFactor: true };
+        accounts.set(id, account); setServerState(id, 'authenticated');
+        return { kind: 'ok' as const, account };
+      }),
+      register: (id, input) => call('accounts', () => {
+        if (input.password.length < 12) return { kind: 'error' as const, message: 'Use at least 12 characters for your password.' };
+        if (db.capabilities[id]?.registration === 'closed') return { kind: 'error' as const, message: 'This server is not accepting new accounts.' };
+        if (db.capabilities[id]?.registration === 'application') { setServerState(id, 'pending-approval'); return { kind: 'pending' as const, applicationId: nextId('app') }; }
+        const account = { serverId: id, displayName: input.displayName, username: input.username, email: input.email ?? null, twoFactor: false };
+        accounts.set(id, account); setServerState(id, 'authenticated');
+        return { kind: 'ok' as const, account };
+      }),
+      requestPasswordReset: () => call('accounts', () => undefined),
+      signOut: (id) => call('accounts', () => { accounts.delete(id); setServerState(id, 'signed-out'); }),
+      account: (id) => call('accounts', () => accounts.get(id) ?? null),
+      listSessions: () => call('accounts', () => [
+        { id: 's1', device: 'Desktop · Windows 11', platform: 'windows' as const, lastActive: new Date().toISOString(), current: true },
+        { id: 's2', device: 'Laptop · Fedora 41', platform: 'linux' as const, lastActive: new Date(Date.now() - 3 * 864e5).toISOString(), current: false },
+      ]),
+      revokeSession: () => call('accounts', () => undefined),
+    },
+    steam: {
+      state: () => call('steam', () => steam),
+      connect: () => call('steam', () => { steam = 'connected'; return steam; }),
+      disconnect: () => call('steam', () => { steam = 'disconnected'; }),
+      friends: () => call('steam', () => (steam === 'connected' ? [
+        { steamId: '1', name: 'ferro_hauls', status: 'in-game' as const, game: 'Star Citizen', joinable: true },
+        { steamId: '2', name: 'tarn.exe', status: 'in-game' as const, game: 'Arma Reforger', joinable: true },
+        { steamId: '3', name: 'pixelwitch', status: 'online' as const, game: null, joinable: false },
+        { steamId: '4', name: 'moth_light', status: 'offline' as const, game: null, joinable: false },
+      ] : [])),
+      joinGame: () => call('steam', () => undefined),
+      invite: () => call('steam', () => undefined),
     },
     administration: {
       listRoles: (cid) => call('admin', () => db.roles.filter((r) => r.communityId === cid).sort((a, b) => a.position - b.position)),

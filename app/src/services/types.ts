@@ -1,13 +1,16 @@
 import type {
-  AppNotification, AvailabilitySlot, FormDefinition, CalendarEvent, Channel, Community, DocumentComment, DocumentContent,
-  DocumentNode, DocumentRevision, ForumThread, GameGroup, Id, Instance, LiveStream, MemberApplication, Message,
+  AppNotification, AvailabilitySlot, FormDefinition, CalendarEvent, CalendarEventInput, Channel, Community, DocumentComment, DocumentContent,
+  DocumentNode, DocumentRevision, ForumPost, ForumThread, GameGroup, Id, Instance, LiveStream, MemberApplication, Message, MessageMarkup,
   ModerationLogEntry, Poll, Role, Rsvp, TaskItem, User, VoiceRoom,
 } from '@/types/models';
+import type { RegistrationPolicy, ServerCapabilities, ServerConnectionState } from '@/types/capabilities';
 
 /**
  * Typed service contracts. The UI only talks to these interfaces.
  * Mock implementations live in src/mocks; REST/WebSocket implementations will replace them.
  * Every method maps 1:1 to a planned backend endpoint (see docs/INTEGRATION.md).
+ * Data services are scoped to one server; the HTTP adapter routes each call to the
+ * server that owns the entity. Identities are scoped to their own server.
  */
 
 export interface Page<T> { items: T[]; nextCursor: string | null }
@@ -51,7 +54,9 @@ export interface StreamingService {
 export interface CalendarService {
   listEvents(range: { from: string; to: string }, calendars?: string[]): Promise<CalendarEvent[]>;
   setRsvp(eventId: Id, rsvp: Rsvp): Promise<CalendarEvent>;
-  createEvent(input: Omit<CalendarEvent, 'id' | 'goingCount' | 'maybeCount' | 'myRsvp'>): Promise<CalendarEvent>;
+  createEvent(input: CalendarEventInput): Promise<CalendarEvent>;
+  updateEvent(id: Id, patch: Partial<CalendarEventInput>): Promise<CalendarEvent>;
+  deleteEvent(id: Id): Promise<void>;
   getAvailability(groupId: Id, weekStart: string): Promise<AvailabilitySlot[]>;
   toggleMyAvailability(groupId: Id, day: string, hour: number): Promise<AvailabilitySlot>;
   exportIcs(eventIds: Id[]): Promise<string>;
@@ -70,6 +75,9 @@ export interface DocumentService {
 
 export interface CollaborationService {
   listThreads(channelId: Id): Promise<ForumThread[]>;
+  getThread(threadId: Id): Promise<{ thread: ForumThread; posts: ForumPost[] }>;
+  reply(threadId: Id, body: string, opts?: { replyToId?: Id; markup?: MessageMarkup }): Promise<ForumPost>;
+  createThread(channelId: Id, input: { title: string; tags: string[]; body: string }): Promise<ForumThread>;
   listTasks(channelId: Id | null): Promise<TaskItem[]>;
   updateTask(id: Id, patch: Partial<TaskItem>): Promise<TaskItem>;
   listPolls(channelId: Id): Promise<Poll[]>;
@@ -78,11 +86,81 @@ export interface CollaborationService {
   submitForm(formId: Id, answers: Record<string, string>): Promise<FormDefinition>;
 }
 
-export interface FederationService {
-  searchDirectory(q: { text?: string; game?: string; language?: string; region?: string; recruitingOnly?: boolean }): Promise<Community[]>;
-  lookupInstance(hostOrInvite: string): Promise<Instance>;
-  join(communityId: Id): Promise<void>;
-  apply(communityId: Id, answers: Record<string, string>): Promise<void>;
+// ---------- discovery (optional, independent indexers; no central infrastructure) ----------
+
+export interface DirectoryListing {
+  id: Id; host: string; name: string; description: string;
+  games: string[]; tags: string[]; language: string; region: string;
+  recruiting: boolean; registration: RegistrationPolicy;
+  /** null = the operator does not publish this number. */
+  memberCount: number | null;
+  status: 'online' | 'offline'; latencyMs: number | null;
+  /** The indexer confirmed domain control. Not a security review. */
+  verifiedListing: boolean;
+  indexer: string; serverVersion: string;
+}
+export interface Indexer { id: Id; host: string; name: string; enabled: boolean }
+export interface DirectoryQuery { text?: string; game?: string; language?: string; region?: string; registration?: RegistrationPolicy; recruitingOnly?: boolean }
+export type ProbeResult =
+  | { kind: 'ok'; host: string; name: string; version: string; registration: RegistrationPolicy }
+  | { kind: 'incompatible'; host: string; version: string }
+  | { kind: 'unreachable'; host: string }
+  | { kind: 'invalid'; input: string };
+
+export interface DiscoveryService {
+  listIndexers(): Promise<Indexer[]>;
+  addIndexer(host: string): Promise<Indexer>;
+  setIndexerEnabled(id: Id, enabled: boolean): Promise<void>;
+  removeIndexer(id: Id): Promise<void>;
+  search(q: DirectoryQuery): Promise<DirectoryListing[]>;
+  /** Direct probe of a hostname or URL. Never goes through an indexer. */
+  probe(hostOrUrl: string): Promise<ProbeResult>;
+}
+
+// ---------- per-server connections and accounts ----------
+
+export interface ServerAccount { serverId: Id; displayName: string; username: string; email: string | null; twoFactor: boolean }
+export interface AccountSession { id: Id; device: string; platform: 'windows' | 'linux' | 'macos' | 'web'; lastActive: string; current: boolean }
+export type SignInResult = { kind: 'ok'; account: ServerAccount } | { kind: 'two-factor'; challenge: string } | { kind: 'error'; message: string };
+export type RegisterResult = { kind: 'ok'; account: ServerAccount } | { kind: 'pending'; applicationId: Id } | { kind: 'error'; message: string };
+
+export interface ServerConnectionService {
+  list(): Promise<Instance[]>;
+  /** Adds a probed server to the local list. Does not create an account. */
+  remember(host: string): Promise<Instance>;
+  forget(serverId: Id): Promise<void>;
+  state(serverId: Id): ServerConnectionState;
+  subscribe(cb: (serverId: Id, state: ServerConnectionState) => void): () => void;
+  connect(serverId: Id): Promise<ServerConnectionState>;
+  disconnect(serverId: Id): Promise<void>;
+  capabilities(serverId: Id): Promise<ServerCapabilities>;
+  setTrusted(serverId: Id, trusted: boolean): Promise<void>; // local only
+}
+
+export interface AccountService {
+  signIn(serverId: Id, user: string, password: string): Promise<SignInResult>;
+  verifyTwoFactor(serverId: Id, challenge: string, code: string): Promise<SignInResult>;
+  register(serverId: Id, input: { displayName: string; username: string; password: string; email?: string; inviteCode?: string; application?: Record<string, string> }): Promise<RegisterResult>;
+  /** Always resolves, so the UI cannot be used to enumerate accounts. */
+  requestPasswordReset(serverId: Id, userOrEmail: string): Promise<void>;
+  signOut(serverId: Id): Promise<void>;
+  account(serverId: Id): Promise<ServerAccount | null>;
+  listSessions(serverId: Id): Promise<AccountSession[]>;
+  revokeSession(serverId: Id, sessionId: Id): Promise<void>;
+}
+
+// ---------- Steam (optional; conversations are never merged with Muster) ----------
+
+export type SteamState = 'not-installed' | 'disconnected' | 'connected' | 'unauthorized' | 'unsupported';
+export interface SteamFriend { steamId: string; name: string; status: 'online' | 'away' | 'in-game' | 'offline'; game: string | null; joinable: boolean }
+export interface SteamService {
+  state(): Promise<SteamState>;
+  /** OpenID sign-in in the system browser. */
+  connect(): Promise<SteamState>;
+  disconnect(): Promise<void>;
+  friends(): Promise<SteamFriend[]>;
+  joinGame(steamId: string): Promise<void>;
+  invite(steamId: string): Promise<void>;
 }
 
 export interface AdministrationService {
@@ -105,7 +183,7 @@ export interface NotificationService {
   snooze(id: Id, until: string): Promise<void>;
 }
 
-/** Push channel for server events (WebSocket in production). */
+/** Push channel for server events (one WebSocket per connected server in production). */
 export type RealtimeEvent =
   | { type: 'message.created'; message: Message }
   | { type: 'message.updated'; message: Message }
@@ -130,7 +208,10 @@ export interface Services {
   calendar: CalendarService;
   documents: DocumentService;
   collaboration: CollaborationService;
-  federation: FederationService;
+  discovery: DiscoveryService;
+  servers: ServerConnectionService;
+  accounts: AccountService;
+  steam: SteamService;
   administration: AdministrationService;
   notifications: NotificationService;
   realtime: RealtimeService;

@@ -8,9 +8,10 @@ import { createMockMediaService } from '@/mocks/mockMedia';
 
 /**
  * Single composition root. Swap implementations here (and only here) when the
- * Rust backend and Jitsi adapter exist:
- *   VITE_API_MODE=http  -> createHttpServices(baseUrl)   (to be written; see docs/INTEGRATION.md)
- *   VITE_MEDIA=jitsi    -> createJitsiMediaService(...)  (to be written)
+ * Rust backend and a media adapter exist:
+ *   VITE_API_MODE=http     -> createHttpServices(servers)       (to be written; one connection per server, see docs/INTEGRATION.md)
+ *   VITE_MEDIA=livekit     -> createLiveKitMediaService(...)    (primary candidate, to be written)
+ *   VITE_MEDIA=mumble      -> createMumbleMediaService(...)     (alternative voice backend, to be written)
  */
 export interface AppContainer { services: Services; media: MediaService; desktop: DesktopBridge }
 

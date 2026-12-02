@@ -2,7 +2,7 @@
 
 ## Backend (Rust)
 
-Implement `Services` (`src/services/types.ts`) as `createHttpServices(baseUrl, auth)` and register it in `services/container.ts` behind `VITE_API_MODE=http`. Each method maps to one endpoint. Suggested shape:
+Implement `Services` (`src/services/types.ts`) as `createHttpServices(servers)` and register it in `services/container.ts` behind `VITE_API_MODE=http`. The adapter keeps **one authenticated connection per server** (token per server in `desktop().secrets`) and routes each call to the server that owns the entity (community → `instanceId`). There is no federation and no cross-server identity. Each method maps to one endpoint. Suggested shape:
 
 | Service | Endpoints |
 | --- | --- |
@@ -11,28 +11,37 @@ Implement `Services` (`src/services/types.ts`) as `createHttpServices(baseUrl, a
 | messaging | `GET /channels/:id/messages?cursor=`, `POST /channels/:id/messages`, `PATCH/DELETE /messages/:id`, `POST /messages/:id/reactions/:emoji`, `PUT /messages/:id/pin`, `GET /channels/:id/messages/search?q=` |
 | voiceDirectory | `GET /channels/:id/rooms`, `POST /channels/:id/rooms` (temporary) |
 | streaming | `GET /streams/live?community=`, `POST /channels/:id/ingest` |
-| calendar | `GET /events?from&to&calendars`, `PUT /events/:id/rsvp`, `POST /events`, `GET/PUT /groups/:id/availability`, `GET /events.ics?ids=` |
+| calendar | `GET /events?from&to&calendars`, `PUT /events/:id/rsvp`, `POST /events`, `PATCH/DELETE /events/:id`, `GET/PUT /groups/:id/availability`, `GET /events.ics?ids=` |
 | documents | tree, content (with `revision` for optimistic concurrency, 409 on conflict), publish, revisions, restore, comments |
-| collaboration | threads, tasks, polls/votes, forms (server-side validation returns field errors) |
-| federation | directory search, `GET /federation/lookup?host=`, join, apply |
+| collaboration | threads + `GET /threads/:id` (posts) + `POST /threads/:id/posts` (409 when locked), tasks, polls/votes, forms (server-side validation returns field errors) |
+| discovery | indexer search (`GET {indexer}/listings?…`, indexers are optional third-party services); direct probe `GET {host}/.well-known/muster` (version, registration) |
+| servers | `GET {host}/api/capabilities` (modules, limits, media backend), connect/disconnect = WebSocket lifecycle |
+| accounts | `POST /auth/sign-in`, `POST /auth/2fa`, `POST /auth/register` (may return pending application), `POST /auth/reset` (always 202), `DELETE /auth/session`, `GET /me/sessions`, `DELETE /me/sessions/:id` |
+| steam | client-side only: OpenID in the system browser via Tauri; Steam data never goes to a Muster server |
 | administration | roles CRUD + reorder, applications, moderation log, kick/ban/unban, archive, Discord template import |
 | notifications | list, read state, snooze |
 
-**Realtime:** one authenticated WebSocket per home instance emitting `RealtimeEvent` (see `services/types.ts`). Federated instances relay through the home instance. Reconnect with backoff; emit `connection.state`. On reconnect the client invalidates all queries.
+**Realtime:** one authenticated WebSocket per connected server emitting `RealtimeEvent` (see `services/types.ts`). Servers never relay for each other. Reconnect with backoff; report per-server state through `ServerConnectionService.subscribe` (`types/capabilities.ts › ServerConnectionState`) and emit `connection.state` for the aggregate banner. On reconnect the client invalidates that server's queries. Clients below `MIN_SERVER_VERSION` get `incompatible`.
+
+**Capabilities:** the client hides channel types and panels whose module is off (`CHANNEL_MODULE`, `PANEL_MODULE`) and never requests more than `limits` allow (`negotiatedAudioKbps`, `clampShare`). Servers must still enforce limits.
+
+**Documents:** `save(docId, markdown, baseRevision)` must return 409 when `baseRevision` is stale. The client already keeps the draft and shows a conflict banner.
 
 **Models:** `src/types/models.ts` is the wire contract. Dates are ISO 8601 UTC strings. Generate Rust types from it (or the reverse with `ts-rs`/`specta`) so the two never drift.
 
 **Errors:** return `{ code, message, fields? }`; the HTTP adapter should throw `Error(message)` so `QueryState` shows it.
 
-## Media (Jitsi)
+## Media
 
-Implement `MediaService` (`src/services/media.ts`) as `JitsiMediaService` using `lib-jitsi-meet` (Apache-2.0). Do not write a WebRTC engine.
+Implement `MediaService` (`src/services/media.ts`) as an adapter. The UI never imports a media SDK.
 
-- Voice room = Jitsi conference; switching rooms keeps the device tracks and joins the next conference before leaving the last (no audible gap).
-- Push-to-talk: mute/unmute the local audio track from `setTransmitting`.
-- Whisper and commander broadcast need server cooperation: either a second, short-lived conference per whisper target or SFU-level forwarding rules. Specify this with the backend team before implementing.
-- Screen share: `createLocalTracks({ devices: ['desktop'] })`; in Tauri, list sources via a Rust command (e.g. `scap`/`xcap`) because webviews do not expose a picker on all platforms.
-- Quality: map `Resolution`/`FrameRate` to Jitsi constraints; report `ConnectionQuality` from Jitsi stats.
+- **LiveKit (primary candidate):** persistent voice and video channels, server-forwarded (SFU). Voice room = LiveKit room; switching rooms keeps device tracks and joins the next room before leaving the last.
+- **Mumble (alternative voice backend):** servers that report `mediaBackend: 'mumble'`; map rooms to Mumble channels, whisper/shout to Mumble voice targets.
+- **Private calls:** P2P WebRTC with TURN fallback (`MediaPath`: `p2p` / `turn`); `forceRelay` hides the peer address. Never surface IP addresses in the UI.
+- **Audio:** Opus at 48 kHz, profiles 24–256 kbps (`VOICE_PROFILES`), all free; clamp to `limits.maxAudioKbps`. Processing chain (`AudioProcessing`) runs in the adapter (WebRTC APM or an AudioWorklet).
+- **Tactical voice:** `beginTransmit(target)` / `endTransmit()` for room, room group, role and commander broadcast targets; emit `receiving` events for incoming whisper/broadcast. Needs server-side forwarding rules (LiveKit track subscriptions per target, or Mumble voice targets).
+- **Screen share:** up to 2160p60 where the server and encoder allow; return the negotiated `ShareResult` (height, fps, reduced, encoder). In Tauri, list sources via a Rust command because webviews do not expose a picker on all platforms.
+- **Quality:** report `ConnectionQuality` (RTT, jitter, loss, bitrate) and `path` events from adapter stats.
 
 ## Tauri
 
@@ -44,7 +53,7 @@ Create `src-tauri/` with `cargo tauri init`, keep `tauri.conf.json` from this fo
 | Detached panels, monitors | `WebviewWindow`, `availableMonitors` | `window.openDetached`, `listMonitors` (done; detached route TODO) |
 | Window position/size memory | `tauri-plugin-window-state` | n/a |
 | Notifications | `tauri-plugin-notification` | `notify` |
-| Global push-to-talk | `tauri-plugin-global-shortcut` | `registerGlobalShortcut` |
+| Global push-to-talk and transmit-target hotkeys (hold: down/up) | `tauri-plugin-global-shortcut` | `registerGlobalShortcut` |
 | Tray + badge + voice state | Tray API | `tray.*` |
 | Local persistence | `tauri-plugin-store` | `storage.*` |
 | Credentials | `tauri-plugin-stronghold` or `keyring` crate | `secrets.*` |

@@ -132,7 +132,7 @@ function Danger({ name }: { name: string }) {
   return (
     <div style={{ padding: 14, display: 'grid', gap: 12, maxWidth: 640 }}>
       <ConfirmDialog trigger={<Button variant="danger">Transfer ownership…</Button>} title="Transfer ownership?" body="The new owner gets full control. Only they can transfer it back." confirmLabel="Transfer ownership" requireText={name} onConfirm={() => toast('Ownership transfer requested (mock).')} />
-      <ConfirmDialog trigger={<Button variant="danger">Delete community…</Button>} title={`Delete ${name}?`} body="Deletes all groups, channels, documents and history after 7 days. Federated instances are asked to delete their copies." confirmLabel="Delete permanently" requireText={name} onConfirm={() => toast('Deletion scheduled in 7 days (mock).')} />
+      <ConfirmDialog trigger={<Button variant="danger">Delete community…</Button>} title={`Delete ${name}?`} body="Deletes all groups, channels, documents and history on this server after 7 days." confirmLabel="Delete permanently" requireText={name} onConfirm={() => toast('Deletion scheduled in 7 days (mock).')} />
     </div>
   );
 }

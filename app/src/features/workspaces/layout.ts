@@ -1,6 +1,6 @@
 import type { DockviewApi, DockviewGroupPanel } from 'dockview';
 import type { ModuleId, ModuleParams, WorkspacePreset } from '@/types/workspace';
-import { getModule } from './registry';
+import { getModule } from './modules';
 
 let counter = 0;
 export const newPanelId = (module: ModuleId) => `${module}-${Date.now().toString(36)}-${(++counter).toString(36)}`;

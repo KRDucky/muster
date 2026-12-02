@@ -28,7 +28,15 @@ export const qk = {
   tasks: (ch: Id | null) => ['tasks', ch ?? 'mine'] as const,
   polls: (ch: Id) => ['polls', ch] as const,
   form: (ch: Id) => ['form', ch] as const,
-  directory: (q: object) => ['directory', q] as const,
+  thread: (id: Id) => ['thread', id] as const,
+  servers: ['servers'] as const,
+  capabilities: (serverId: Id) => ['capabilities', serverId] as const,
+  account: (serverId: Id) => ['account', serverId] as const,
+  sessions: (serverId: Id) => ['sessions', serverId] as const,
+  listings: (q: object) => ['listings', q] as const,
+  indexers: ['indexers'] as const,
+  steam: ['steam'] as const,
+  steamFriends: ['steamFriends'] as const,
   roles: (c: Id) => ['roles', c] as const,
   applications: (c: Id) => ['applications', c] as const,
   modLog: (c: Id) => ['modLog', c] as const,
@@ -38,6 +46,13 @@ export const qk = {
 export const useMe = () => useQuery({ queryKey: qk.me, queryFn: () => services().identity.me(), staleTime: Infinity });
 export const useUsers = (ids: Id[]) => useQuery({ queryKey: qk.users(ids), queryFn: () => services().identity.getUsers(ids), enabled: ids.length > 0 });
 export const useInstances = () => useQuery({ queryKey: qk.instances, queryFn: () => services().communities.listInstances() });
+export const useServers = () => useQuery({ queryKey: qk.servers, queryFn: () => services().servers.list() });
+export const useCapabilities = (serverId: Id | undefined) => useQuery({ queryKey: qk.capabilities(serverId ?? ''), queryFn: () => services().servers.capabilities(serverId ?? ''), enabled: !!serverId, staleTime: 60_000 });
+export const useAccount = (serverId: Id) => useQuery({ queryKey: qk.account(serverId), queryFn: () => services().accounts.account(serverId) });
+export const useAccountSessions = (serverId: Id) => useQuery({ queryKey: qk.sessions(serverId), queryFn: () => services().accounts.listSessions(serverId) });
+export const useIndexers = () => useQuery({ queryKey: qk.indexers, queryFn: () => services().discovery.listIndexers() });
+export const useSteamState = () => useQuery({ queryKey: qk.steam, queryFn: () => services().steam.state() });
+export const useSteamFriends = (enabled: boolean) => useQuery({ queryKey: qk.steamFriends, queryFn: () => services().steam.friends(), enabled });
 export const useCommunities = () => useQuery({ queryKey: qk.communities, queryFn: () => services().communities.listMyCommunities() });
 export const useGroups = (c: Id) => useQuery({ queryKey: qk.groups(c), queryFn: () => services().communities.getGroups(c) });
 export const useChannels = (c: Id) => useQuery({ queryKey: qk.channels(c), queryFn: () => services().communities.getChannels(c) });
@@ -53,6 +68,7 @@ export const useDocContent = (id: Id) => useQuery({ queryKey: qk.doc(id), queryF
 export const useRevisions = (id: Id) => useQuery({ queryKey: qk.revisions(id), queryFn: () => services().documents.listRevisions(id) });
 export const useDocComments = (id: Id) => useQuery({ queryKey: qk.comments(id), queryFn: () => services().documents.listComments(id) });
 export const useThreads = (ch: Id) => useQuery({ queryKey: qk.threads(ch), queryFn: () => services().collaboration.listThreads(ch) });
+export const useThread = (id: Id) => useQuery({ queryKey: qk.thread(id), queryFn: () => services().collaboration.getThread(id) });
 export const useTasks = (ch: Id | null) => useQuery({ queryKey: qk.tasks(ch), queryFn: () => services().collaboration.listTasks(ch) });
 export const usePolls = (ch: Id) => useQuery({ queryKey: qk.polls(ch), queryFn: () => services().collaboration.listPolls(ch) });
 export const useForm = (ch: Id) => useQuery({ queryKey: qk.form(ch), queryFn: () => services().collaboration.getForm(ch) });

@@ -1,17 +1,19 @@
-import { forwardRef, type ButtonHTMLAttributes, type ReactNode } from 'react';
+import type { ButtonHTMLAttributes, ReactNode, Ref } from 'react';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import type { LucideIcon } from 'lucide-react';
 import type { Presence } from '@/types/models';
 
 /** Small shared primitives. Styling lives in styles/global.css (mu-* classes) on top of tokens. */
 
-type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'danger' | 'ghost'; icon?: LucideIcon };
-export const Button = forwardRef<HTMLButtonElement, BtnProps>(({ variant, icon: Icon, children, className = '', ...rest }, ref) => (
-  <button ref={ref} type="button" className={`mu-btn ${className}`} data-variant={variant} {...rest}>
-    {Icon && <Icon size={15} aria-hidden />}{children}
-  </button>
-));
-Button.displayName = 'Button';
+type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'danger' | 'ghost'; icon?: LucideIcon; ref?: Ref<HTMLButtonElement> };
+/** React 19: `ref` is a regular prop, so no forwardRef. Radix `asChild` still receives the ref. */
+export function Button({ variant, icon: Icon, children, className = '', ref, ...rest }: BtnProps) {
+  return (
+    <button ref={ref} type="button" className={`mu-btn ${className}`} data-variant={variant} {...rest}>
+      {Icon && <Icon size={15} aria-hidden />}{children}
+    </button>
+  );
+}
 
 type IconBtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { icon: LucideIcon; label: string; pressed?: boolean; tone?: 'danger'; shortcut?: string };
 /** Icon-only button. `label` is mandatory: it is the accessible name and the tooltip. */

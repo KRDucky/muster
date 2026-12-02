@@ -5,27 +5,28 @@ export type Id = string;
 export type IsoDateTime = string;
 
 export type Presence = 'online' | 'idle' | 'dnd' | 'offline' | 'invisible';
-export type TrustLevel = 'trusted' | 'unverified' | 'limited' | 'self-hosted' | 'blocked';
-export type FederationState = 'federating' | 'limited' | 'private';
-
-/** An independently hosted server. Owns accounts and hosts communities. */
+/**
+ * An independently hosted Muster server. Each one owns its own accounts, permissions and data;
+ * there is no cross-server identity. The client keeps one authenticated connection per server.
+ */
 export interface Instance {
   id: Id;
   host: string; // e.g. "opsnet.eu"
   name: string;
   region: string;
-  trust: TrustLevel;
-  federation: FederationState;
+  version: string;
   latencyMs: number | null;
   communityCount: number;
   userCount: number;
-  isHome: boolean;
+  /** Local, per-device mark set by the user. Never a security claim. */
+  trustedByUser: boolean;
+  favorite: boolean;
 }
 
 export interface User {
   id: Id;
   handle: string; // local part, e.g. "kestrel"
-  instanceHost: string;
+  instanceHost: string; // the server this account lives on
   displayName: string;
   presence: Presence;
   activity: string | null; // e.g. "Playing Star Citizen"
@@ -158,6 +159,8 @@ export interface CalendarEvent {
   myRsvp: Rsvp;
 }
 
+export type CalendarEventInput = Omit<CalendarEvent, 'id' | 'goingCount' | 'maybeCount' | 'myRsvp'>;
+
 export interface AvailabilitySlot { day: string; hour: number; availableCount: number; memberCount: number; mine: boolean }
 
 export type DocumentStatus = 'draft' | 'published';
@@ -173,7 +176,9 @@ export interface DocumentContent { id: Id; markdown: string; revision: number }
 export interface DocumentRevision { revision: number; authorId: Id; createdAt: IsoDateTime; note: string }
 export interface DocumentComment { id: Id; authorId: Id; anchor: string; body: string; createdAt: IsoDateTime }
 
-export interface ForumThread { id: Id; channelId: Id; title: string; tags: string[]; authorId: Id; replyCount: number; lastActivityAt: IsoDateTime; pinned: boolean }
+export interface ForumThread { id: Id; channelId: Id; title: string; tags: string[]; authorId: Id; replyCount: number; lastActivityAt: IsoDateTime; pinned: boolean; locked: boolean }
+/** First post of a thread is the opening post. */
+export interface ForumPost { id: Id; threadId: Id; authorId: Id; body: string; markup: MessageMarkup; createdAt: IsoDateTime; editedAt: IsoDateTime | null; replyToId: Id | null }
 export interface TaskItem { id: Id; channelId: Id | null; title: string; assigneeId: Id | null; due: string | null; priority: 'high' | 'medium' | 'low'; done: boolean }
 export interface Poll { id: Id; channelId: Id; question: string; options: { label: string; votes: number }[]; myVote: number | null; closesAt: IsoDateTime | null; closed: boolean }
 

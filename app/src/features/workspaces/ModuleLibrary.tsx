@@ -2,18 +2,23 @@ import { useMemo, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import type { ModuleCategory } from '@/types/workspace';
 import { useUi } from '@/stores/uiStore';
-import { MODULES } from './registry';
+import { PANEL_MODULE, isModuleEnabled } from '@/types/capabilities';
+import { useCapabilities, useCommunities } from '@/hooks/queries';
+import { MODULES } from './modules';
 import { openModule } from './actions';
 
 /** Searchable catalogue of every registered module. Keyboard: type to filter, Tab/Enter to add. */
 export function ModuleLibrary() {
   const open = useUi((s) => s.libraryOpen);
   const [q, setQ] = useState('');
+  const active = useUi((s) => s.activeCommunityId);
+  const caps = useCapabilities(useCommunities().data?.find((c) => c.id === active)?.instanceId).data;
   const groups = useMemo(() => {
     const out = new Map<ModuleCategory, typeof MODULES>();
-    MODULES.filter((m) => !q || `${m.title} ${m.description}`.toLowerCase().includes(q.toLowerCase())).forEach((m) => out.set(m.category, [...(out.get(m.category) ?? []), m]));
+    // Modules the active server disabled are not offered (panels already open explain themselves).
+    MODULES.filter((m) => isModuleEnabled(caps, PANEL_MODULE[m.id]) && (!q || `${m.title} ${m.description}`.toLowerCase().includes(q.toLowerCase()))).forEach((m) => out.set(m.category, [...(out.get(m.category) ?? []), m]));
     return [...out];
-  }, [q]);
+  }, [q, caps]);
   return (
     <Dialog.Root open={open} onOpenChange={(o) => useUi.getState().set({ libraryOpen: o })}>
       <Dialog.Portal>

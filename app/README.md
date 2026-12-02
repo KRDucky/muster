@@ -1,28 +1,29 @@
 # Muster desktop — frontend foundation
 
-Muster is a modular, federated community workspace for gaming groups. This folder is the production frontend foundation built from the approved design prototype. The approved prototype runs from `../prototype/` (faithful React port) and `../design-source/` (original files).
+Muster is a modular, self-hosted community workspace for gaming groups. Each server is independent; the client connects to several at once, with a separate account on each. This folder is the production frontend foundation built from the approved design prototype. The approved prototype runs from `../prototype/` (faithful React port) and `../design-source/` (original files).
 
-> **Status:** engineering handoff. This source was written in a design environment that cannot run `npm`, so it has **not been compiled or executed yet**. Your first task is to run `npm install && npm run typecheck && npm test` and fix whatever the toolchain reports. Expect small API drift with Dockview and Tiptap; see `docs/FEATURES.md › Known limitations`.
+> **Status:** V2 integration applied (see `../docs/v2/MIGRATION-CHANGELOG.md`). The V2 changes were written without running the toolchain; run the commands in `../docs/v2/VALIDATION-REPORT.md`.
 
 ## Stack
 
 | Concern | Choice |
 | --- | --- |
 | Desktop shell | Tauri 2 (`src-tauri/`, Rust) |
-| UI | React 18 + strict TypeScript, Vite 5 |
-| Docking | Dockview (`dockview`) |
+| UI | React 19 + strict TypeScript 7, Vite 8 (Node 26 dev/CI, Node 24 minimum) |
+| Docking | Dockview 8: `dockview` (core types/API) + `dockview-react` (React component and panel prop types) |
 | Primitives | Radix UI (dialog, dropdown, popover, tabs, switch, tooltip), cmdk for the palette |
 | Client state | Zustand (persisted through the desktop bridge) |
 | Server state | TanStack Query |
 | Icons | lucide-react |
-| Rich text | Tiptap 2 + tiptap-markdown; BBCode via @bbob; sanitising with DOMPurify |
+| Rich text | Tiptap 3 + official `@tiptap/markdown`; BBCode via @bbob; sanitising with DOMPurify |
 | Styling | Plain CSS on design tokens (`src/styles/tokens.css`). Tailwind was not added; see `docs/DECISIONS.md` |
-| Media | `MediaService` interface; mock adapter now, Jitsi adapter later |
+| Media | `MediaService` interface; mock adapter now; LiveKit (primary) or Mumble (voice) adapter later; P2P WebRTC for private calls |
+| Lint / format | Oxlint, Oxfmt |
 
 ## Commands
 
 ```bash
-npm install          # creates package-lock.json (not included: generate it locally)
+npm ci               # uses the committed package-lock.json
 npm run dev          # Vite dev server on :1420, mock services
 npm run build        # typecheck + production bundle in dist/
 npm run typecheck
@@ -55,12 +56,13 @@ src/
     overview/     Dashboard widgets (scoped to all communities or one)
     communities/  Communities + Navigator
     operations/   Operation + objectives (client-side for now)
-    federation/   Discover: directory, instances, connect by hostname
+    discovery/    Server directory (optional indexers), connect by address, indexer management
+    servers/      Connections, per-server sign-in/2FA/registration, capabilities, Steam friends
     administration/ Members, roles & permissions, channels, applications, log, templates, danger zone
     settings/     Preferences dialog
   hooks/          TanStack Query hooks and query keys (the only data access from UI)
   services/       Typed service contracts, media contract, desktop bridge, composition root
-  mocks/          Fixture data + async mock implementations (UI may not import these; lint-enforced)
+  mocks/          Fixture data + async mock implementations (UI never imports these; only services/container.ts does)
   stores/         Zustand: settings, workspaces, session (voice/calls), ui
   styles/         tokens.css, global.css
   types/          Domain models and workspace types
@@ -70,9 +72,9 @@ docs/             Architecture, decisions, features, integration, dependencies, 
 
 ## Where to start
 
-1. `src/features/workspaces/registry.tsx`: every dockable module, its min size and multi-instance rule.
+1. `src/features/workspaces/modules.ts`: every dockable module, its min size and multi-instance rule (components are attached in `registry.tsx`).
 2. `src/features/workspaces/presets.ts`: the ten default workspaces as data.
-3. `src/services/types.ts` and `src/services/media.ts`: contracts the Rust backend and Jitsi adapter must satisfy.
+3. `src/services/types.ts`, `src/services/media.ts` and `src/types/capabilities.ts`: contracts the Rust backend and media adapter must satisfy.
 4. `src/stores/sessionStore.ts`: why closing a panel never ends a call.
 
 Read `docs/ARCHITECTURE.md` next.
