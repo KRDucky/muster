@@ -13,6 +13,7 @@ mod capabilities;
 pub mod config;
 pub mod db;
 mod health;
+pub mod instance;
 pub mod registration;
 pub mod storage;
 pub mod users;
@@ -68,6 +69,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/capabilities", get(capabilities::capabilities))
         .merge(auth::router())
         .merge(registration::router())
+        .merge(instance::router())
         .merge(admin_web::router())
         .fallback(api::not_found)
         .method_not_allowed_fallback(api::method_not_allowed)

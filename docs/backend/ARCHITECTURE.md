@@ -48,6 +48,7 @@ is in the library crate, so every route can be tested in-process
 | `users` | Account records and account field validation | — |
 | `audit` | The administrative audit log, written in the same transaction as each change | — |
 | `registration` | Registration policy, invites, applications, `POST /auth/register` | `api`, `auth`, `users`, `audit` |
+| `instance` | Instance identity settings, their admin API and the opt-in public manifest `/.well-known/muster` | `api`, `auth`, `audit`, `registration` |
 | `capabilities` | `GET /api/capabilities`: reports what feature modules are mounted and how they are configured | `api`, feature modules |
 | `admin_web` | Embedded instance-admin WebUI and its API | `api`, `auth` |
 | `config`, `db`, `storage`, `health`, `bootstrap` | Process setup, migrations, OpenDAL operator, probes, first-admin CLI | — |
@@ -59,7 +60,6 @@ exposing a `router()` that `app()` merges:
 | --- | --- | --- |
 | `permissions` | 03 | `users` |
 | `communities` (groups, channels, roles, invites, applications) | 03 | `permissions` |
-| `instance` (settings, modules, limits, manifest; extends the `instance_settings` table added for registration) | 04 | `api` |
 | `realtime` (WebSocket hub, presence, typing) | 05 | `auth`, `permissions` |
 | `messaging` (channels, DMs, forums, reactions, search, unread) | 06 | `communities`, `permissions`, `realtime` |
 | `files` and `content` (uploads, emotes, documents, blogs) | 07 | `storage`, `permissions` |

@@ -71,6 +71,7 @@ async function refresh() {
     request("/api/v1/auth/2fa"),
   ]);
   showTfa(twoFactor);
+  showInstance(await request("/api/v1/admin/instance"));
   byId("pending").textContent = overview.pendingAccounts;
   byId("policy").value = registration.policy;
   showInvites(invites, false);
@@ -371,6 +372,35 @@ byId("reset-2fa").addEventListener("click", async () => {
   if (await mutate("/api/v1/admin/users/" + editing + "/2fa/reset", "POST")) {
     editing = null;
     byId("edit-panel").hidden = true;
+  }
+});
+
+function showInstance(settings) {
+  byId("instance-name").value = settings.name;
+  byId("instance-description").value = settings.description;
+  byId("instance-accent").value = settings.accentColor || "";
+  byId("instance-language").value = settings.language;
+  byId("instance-tags").value = settings.tags.join(", ");
+  byId("instance-listing").checked = settings.publicListing;
+  byId("instance-members").checked = settings.showMemberCount;
+}
+
+byId("instance-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const submit = event.currentTarget.querySelector("button[type=submit]");
+  submit.disabled = true;
+  try {
+    await mutate("/api/v1/admin/instance", "PUT", {
+      name: byId("instance-name").value,
+      description: byId("instance-description").value,
+      accentColor: byId("instance-accent").value.trim() || null,
+      language: byId("instance-language").value,
+      tags: byId("instance-tags").value.split(",").map((tag) => tag.trim()).filter(Boolean),
+      publicListing: byId("instance-listing").checked,
+      showMemberCount: byId("instance-members").checked,
+    });
+  } finally {
+    submit.disabled = false;
   }
 });
 

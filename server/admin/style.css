@@ -13,7 +13,10 @@ h2 { font-size: 1.25rem; }
 p { color: #b0c0c4; overflow-wrap: anywhere; }
 form { display: grid; gap: 12px; }
 input, button { font: inherit; border-radius: 6px; padding: 10px 12px; }
-input { width: 100%; border: 1px solid #56686d; background: #111619; color: inherit; }
+input, textarea { width: 100%; border: 1px solid #56686d; background: #111619; color: inherit; }
+textarea { font: inherit; border-radius: 6px; padding: 10px 12px; resize: vertical; }
+input[type=checkbox] { width: auto; margin-right: 8px; }
+.check { display: flex; align-items: center; margin-top: 8px; }
 button { border: 1px solid #79d9c7; background: #79d9c7; color: #10211e; font-weight: 650; cursor: pointer; }
 button:disabled { opacity: .6; cursor: wait; }
 :focus-visible { outline: 3px solid #c1fff3; outline-offset: 3px; }

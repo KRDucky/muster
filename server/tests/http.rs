@@ -238,11 +238,15 @@ impl Harness {
     }
 
     async fn cleanup(self) {
-        // Registration policy is instance-wide; leave it at the secure default.
-        sqlx::query("UPDATE instance_settings SET registration_policy = 'closed'")
-            .execute(&self.pool)
-            .await
-            .unwrap();
+        // Instance settings are instance-wide; restore the defaults.
+        sqlx::query(
+            "UPDATE instance_settings SET registration_policy = 'closed', name = 'Muster',
+             description = '', accent_color = NULL, language = 'en', tags = '{}',
+             public_listing = false, show_member_count = false",
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
         sqlx::query(
             "DELETE FROM admin_audit WHERE target_id IN
              (SELECT id FROM instance_invites WHERE created_by = ANY($1))",
@@ -1647,6 +1651,169 @@ async fn admin_two_factor_reset() {
         )
         .await;
     assert_eq!(audit["items"][0]["action"], "account.2fa.reset");
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn instance_settings_and_public_manifest() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 14]).await;
+    let (_, admin) = h.account("http_admin", true).await;
+    let (_, member) = h.account("http_member", false).await;
+    let token = h.login(&admin).await;
+    let member_token = h.login(&member).await;
+
+    let (_, _, caps) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert_eq!(
+        caps["instance"],
+        json!({ "name": "Muster", "description": "", "accentColor": null })
+    );
+    let (status, _, body) = h.call(Method::GET, "/.well-known/muster", None, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    let (status, _, body) = h
+        .call(Method::GET, "/api/v1/admin/instance", None, None)
+        .await;
+    assert_error(status, &body, StatusCode::UNAUTHORIZED, "unauthorized");
+    let (status, _, body) = h
+        .call(
+            Method::GET,
+            "/api/v1/admin/instance",
+            Some(&member_token),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, defaults) = h
+        .call(Method::GET, "/api/v1/admin/instance", Some(&token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(defaults["publicListing"], false);
+    assert_eq!(defaults["language"], "en");
+
+    let settings = |overrides: Value| {
+        let mut base = json!({
+            "name": "  Heresy Gaming  ",
+            "description": "Tactical milsim, EU evenings",
+            "accentColor": "#3A7BD5",
+            "language": "en-GB",
+            "tags": ["MilSim", "arma3"],
+            "publicListing": true,
+            "showMemberCount": false,
+        });
+        for (key, value) in overrides.as_object().unwrap() {
+            base[key] = value.clone();
+        }
+        base
+    };
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            "/api/v1/admin/instance",
+            Some(&member_token),
+            Some(settings(json!({}))),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            "/api/v1/admin/instance",
+            Some(&token),
+            Some(settings(json!({
+                "name": " ",
+                "accentColor": "blue",
+                "language": "English",
+                "tags": ["a", "a"],
+            }))),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    for field in ["name", "accentColor", "language", "tags"] {
+        assert!(body["fields"][field].is_string(), "missing {field}: {body}");
+    }
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            "/api/v1/admin/instance",
+            Some(&token),
+            Some(json!({ "name": "x" })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+
+    let (status, _, saved) = h
+        .call(
+            Method::PUT,
+            "/api/v1/admin/instance",
+            Some(&token),
+            Some(settings(json!({}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["name"], "Heresy Gaming");
+    assert_eq!(saved["accentColor"], "#3a7bd5");
+    assert_eq!(saved["tags"], json!(["milsim", "arma3"]));
+
+    let (_, _, caps) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert_eq!(caps["instance"]["name"], "Heresy Gaming");
+    assert_eq!(caps["instance"]["accentColor"], "#3a7bd5");
+
+    // The manifest publishes only what the administrator chose to make public.
+    let (status, headers, manifest) = h.call(Method::GET, "/.well-known/muster", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{manifest}");
+    assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=300");
+    let mut keys: Vec<_> = manifest.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "capabilities",
+            "description",
+            "instanceId",
+            "language",
+            "name",
+            "registration",
+            "software",
+            "tags",
+            "version"
+        ]
+    );
+    assert_eq!(manifest["registration"], "closed");
+    assert_eq!(manifest["instanceId"], h.instance_id.to_string());
+
+    h.call(
+        Method::PUT,
+        "/api/v1/admin/instance",
+        Some(&token),
+        Some(settings(json!({ "showMemberCount": true }))),
+    )
+    .await;
+    let (_, _, manifest) = h.call(Method::GET, "/.well-known/muster", None, None).await;
+    assert!(manifest["memberCount"].as_i64().unwrap() >= 2, "{manifest}");
+
+    h.call(
+        Method::PUT,
+        "/api/v1/admin/instance",
+        Some(&token),
+        Some(settings(json!({ "publicListing": false }))),
+    )
+    .await;
+    let (status, _, body) = h.call(Method::GET, "/.well-known/muster", None, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    let (_, _, audit) = h
+        .call(
+            Method::GET,
+            "/api/v1/admin/audit?limit=1",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(audit["items"][0]["action"], "instance.settings.update");
+    assert_eq!(audit["items"][0]["targetId"], h.instance_id.to_string());
 
     h.cleanup().await;
 }
