@@ -21,6 +21,7 @@ pub mod keys;
 mod metadata;
 pub mod permissions;
 mod rate_limit;
+pub mod realtime;
 pub mod registration;
 pub mod steam;
 pub mod storage;
@@ -54,6 +55,8 @@ pub struct AppState {
     /// This server's public origin (`MUSTER_PUBLIC_URL`), without the
     /// trailing slash; sign-in features that name the server need it.
     public_origin: Option<Arc<str>>,
+    /// Open realtime connections and their event queues.
+    realtime: Arc<realtime::Hub>,
 }
 
 impl AppState {
@@ -64,6 +67,8 @@ impl AppState {
         trusted_proxies: Vec<IpNet>,
     ) -> anyhow::Result<Self> {
         let dummy_hash = auth::dummy_hash().await?;
+        let realtime = Arc::new(realtime::Hub::default());
+        realtime::spawn_listener(db.clone(), realtime.clone());
         Ok(Self {
             db,
             storage,
@@ -72,6 +77,7 @@ impl AppState {
             dummy_hash: dummy_hash.into(),
             steam: steam::Verifier::new()?,
             public_origin: None,
+            realtime,
         })
     }
 
@@ -107,6 +113,7 @@ pub fn app(state: AppState) -> Router {
         .merge(registration::router())
         .merge(steam::router())
         .merge(keys::router())
+        .merge(realtime::router())
         .merge(instance::router())
         .merge(communities::router())
         .merge(permissions::router())

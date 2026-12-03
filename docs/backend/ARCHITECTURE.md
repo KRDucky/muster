@@ -60,6 +60,7 @@ is in the library crate, so every route can be tested in-process
 | `permissions` | The community permission catalog and `check`, the only community authorization path | `api`, `auth` |
 | `communities` | Communities, roles (including group roles), membership, community invites, bans, recruitment and applications, game groups, channel categories, channels, permission overrides, the community audit log, and the instance-admin community actions | `api`, `auth`, `audit`, `metadata`, `invite_code`, `permissions` |
 | `invite_code` | Random invite codes and their stored hashes, for instance and community invites | `api` |
+| `realtime` | The WebSocket hub (`GET /api/v1/realtime`): first-frame authentication, bounded per-connection queues, closing sockets when sessions end (via a PostgreSQL `LISTEN` on a trigger), and presence | `api`, `auth`, `permissions` |
 | `discovery` | The `muster-indexer` application: directory API (instances and their recruiting communities), manifest fetching with SSRF controls, refresh, blocklist. Not mounted by `app()` | `api`, `config`, `rate_limit`, `metadata` |
 
 Planned modules follow the same pattern, one module per feature area, each
@@ -67,7 +68,6 @@ exposing a `router()` that `app()` merges:
 
 | Planned module | Milestone | Depends on |
 | --- | --- | --- |
-| `realtime` (WebSocket hub, presence, typing) | 05 | `auth`, `permissions` |
 | `messaging` (channels, DMs, forums, reactions, search, unread) | 06 | `communities`, `permissions`, `realtime` |
 | `files` and `content` (uploads, emotes, documents, blogs) | 07 | `storage`, `permissions` |
 | `planning` (calendar, polls, forms, tasks, XP) | 08 | `communities`, `permissions` |

@@ -24,7 +24,8 @@ proxy's address.
    in the header itself are never used, so appending is safe.
 5. **Send HSTS** (`Strict-Transport-Security`) once HTTPS works.
 6. **Allow WebSocket upgrades** on `/api/`. Realtime events (Backend 05) use
-   `GET /api/v1/realtime`.
+   `GET /api/v1/realtime`. The server pings every 30 seconds, so any proxy
+   idle timeout of a minute or more keeps connections open.
 7. **Set `MUSTER_PUBLIC_URL`** to the address clients use, as an origin:
    `https://muster.example.org` (no path). Sign-in requests name it so they
    cannot be relayed to another server. Without it there is no key sign-in

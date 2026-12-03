@@ -32,4 +32,6 @@ ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"
 base64 = "0.22"
 
 [dev-dependencies]
+futures-util = "0.3.34"
+tokio-tungstenite = "0.29"
 tower = { version = "0.5.3", features = ["util"] }

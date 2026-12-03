@@ -616,27 +616,67 @@ Each is recorded in the instance audit log and the community's audit log.
   carry `Idempotency-Key: <client UUID>`. A repeat with the same key and caller
   returns the original result instead of creating a duplicate.
 
-## Realtime events — Planned (Backend 05)
+## Realtime events (Backend 05)
 
-One authenticated WebSocket per client at `GET /api/v1/realtime`.
+One authenticated WebSocket per client window at `GET /api/v1/realtime`.
 
-- Browsers cannot set `Authorization` on a WebSocket, and tokens must not
-  appear in URLs (they end up in logs). The client therefore sends
-  `{ "type": "auth", "token": "…" }` as its first frame; the server closes the
-  socket if that frame is missing, invalid or late (10 seconds).
-- Server → client frames are JSON objects discriminated by `type`, using the
-  names in `RealtimeEvent` (`app/src/services/types.ts`): `message.created`,
-  `message.updated`, `presence.changed`, `voice.room.updated`,
-  `notification.created`. Payload fields follow the JSON rules above. New event
-  types are additive; clients ignore types they do not know.
-- `connection.state` is produced by the client itself, not sent by the server.
-- The server only sends an event to sessions that are authorized to read its
-  subject at send time, using the same permission check as the REST API.
-  Revoking a session or a permission ends delivery immediately.
-- Per-connection send queues are bounded. A client that cannot keep up is
-  disconnected and resynchronizes over REST after reconnecting, matching the
-  frontend's invalidate-everything-on-reconnect behaviour. There is no replay
-  log in the first version.
+**Connecting.** Browsers cannot set `Authorization` on a WebSocket, and tokens
+must not appear in URLs (they end up in logs). The client sends
+`{ "type": "auth", "token": "…" }` as its first frame, within 10 seconds. The
+server answers `{ "type": "ready", "userId", "presence" }` (`presence` is the
+status the user chose) and then sends events. An account may hold 10
+connections at once, and one client address may open 30 a minute (more are
+refused with `429` before the upgrade).
+
+**Events** are JSON text frames discriminated by `type`, using the names in
+`RealtimeEvent` (`app/src/services/types.ts`). New types are additive;
+clients ignore types they do not know. `connection.state` is produced by the
+client itself, not sent by the server. Implemented so far:
+
+- `presence.changed` `{ userId, presence }` (below).
+
+`message.*` arrive with Backend 06, `voice.room.updated` with Backends 11–12,
+and `notification.created` with the features that notify.
+
+**Delivery** goes only to users allowed to see the event's subject, decided
+when it is sent. Each connection has a bounded queue: a client that cannot
+keep up is disconnected and resynchronizes over REST after reconnecting,
+matching the frontend's invalidate-everything-on-reconnect behaviour. There is
+no replay log. Fan-out is in memory, for a single server process.
+
+**Keeping alive.** The server pings every 30 seconds and closes a connection
+it has heard nothing from (not even a pong) for 75 seconds. Clients may send
+pings; they need not send anything else, and unknown frames are ignored. More
+than 60 frames in 30 seconds, or a frame over 16 KiB, closes the connection.
+
+**Ending.** Revoking a session (logout, revocation, password change, an
+administrator) or suspending the account closes its sockets at once: a
+database trigger tells the server, whatever code path made the change. Each
+socket also re-checks its session every 30 seconds, which covers expiry.
+
+| Close code | Meaning | Client should |
+| --- | --- | --- |
+| `4001` | Authentication failed, or the session ended or was closed by the server (including a full queue) | Check its session (`GET /api/v1/auth/me`); sign in again or reconnect |
+| `4008` | Too many or too large frames | Reconnect, and send less |
+| `4009` | Nothing heard for 75 seconds | Reconnect |
+| `4029` | 10 connections already open for this account | Close one |
+
+### Presence
+
+A user's presence is the status they chose (`online`, `idle`, `dnd` or
+`invisible`, kept across restarts) combined with whether they have a
+connection open. Others see `offline` when the user is not connected or is
+invisible; the user always sees their own choice.
+
+- Only people who share a community with the user receive their
+  `presence.changed` events, and only while connected. A user's own sockets
+  receive their own status when they change it.
+- `PUT /api/v1/presence` `{ "presence": "online" | "idle" | "dnd" |
+  "invisible" }` sets it and announces the change. `offline` is refused: it is
+  what others see, not a choice.
+- `GET /api/v1/communities/{id}/presence` (members only, `404` otherwise)
+  returns `{ "items": [{ userId, presence }] }`: the members who do not appear
+  offline, for a client's initial view; events keep it current.
 
 ## Endpoint index
 
@@ -687,6 +727,9 @@ One authenticated WebSocket per client at `GET /api/v1/realtime`.
 | `GET`, `POST …/channels`; `GET`, `PUT`, `DELETE …/channels/{channelId}`; `GET`, `PUT …/channels/{channelId}/overrides` | member who can view (+ `channels.manage`) | Backend 03 |
 | `GET /api/v1/admin/communities`; `DELETE …/{id}`; `POST …/{id}/suspend`, `…/restore`, `…/owner` | instance admin | Backend 03 |
 | `GET /api/v1/admin/audit` (paginated, newest first) | instance admin | foundation, paginated in Backend 01 |
+| `GET /api/v1/realtime` (WebSocket; `auth` frame) | session | Backend 05 |
+| `PUT /api/v1/presence` | session | Backend 05 |
+| `GET /api/v1/communities/{id}/presence` | member | Backend 05 |
 
 ## Frontend alignment
 

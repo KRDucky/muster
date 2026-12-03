@@ -1,0 +1,514 @@
+//! Realtime events and presence (Backend 05).
+//!
+//! One authenticated WebSocket per client at `GET /api/v1/realtime`. The
+//! client sends `{ "type": "auth", "token": "…" }` as its first frame (tokens
+//! never go in URLs); the server answers `{ "type": "ready", … }` and then
+//! sends events as JSON frames discriminated by `type`.
+//!
+//! Fan-out is in memory: this is a single server process (see
+//! ARCHITECTURE.md). Each connection has a bounded queue; a client that
+//! cannot keep up is disconnected and resynchronizes over REST.
+//!
+//! A database trigger notifies the hub when a session is revoked or deleted,
+//! or an account stops being active, whatever code path did it, and the hub
+//! closes the affected sockets at once. Each socket also re-checks its
+//! session every 30 seconds, which covers expiry and a missed notification.
+
+mod presence;
+
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    extract::{
+        State,
+        ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade},
+    },
+    response::Response,
+    routing::get,
+};
+use serde::Deserialize;
+use serde_json::json;
+use sqlx::{PgPool, postgres::PgListener};
+use tokio::sync::{Notify, mpsc};
+use uuid::Uuid;
+
+use crate::{
+    AppState,
+    api::{ApiError, ClientIp},
+    auth::{Principal, resolve_session},
+    rate_limit::{FixedWindow, client_bucket},
+};
+
+/// How long a client has to authenticate after connecting.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the server pings, and re-checks the session.
+const PING_EVERY: Duration = Duration::from_secs(30);
+/// A connection that sends nothing (not even a pong) for this long is closed.
+const IDLE_LIMIT: Duration = Duration::from_secs(75);
+/// Events waiting to be sent to one connection before it counts as too slow.
+const QUEUE: usize = 64;
+/// Open connections per account (devices, windows).
+const MAX_CONNECTIONS_PER_USER: usize = 10;
+/// Frames a client may send per `PING_EVERY` window.
+const MAX_CLIENT_FRAMES: u32 = 60;
+/// Largest frame a client may send.
+const MAX_FRAME_BYTES: usize = 16 * 1024;
+/// New connections per client address per minute. Unauthenticated sockets
+/// live up to `AUTH_TIMEOUT`, so this bounds what one address can hold open.
+const CONNECTS_PER_MINUTE: u32 = 30;
+
+/// Close codes (RFC 6455 private range).
+mod close {
+    /// No, an invalid or a late `auth` frame; or the session ended.
+    pub const UNAUTHORIZED: u16 = 4001;
+    /// Too slow to keep up, too many frames, or a malformed frame.
+    pub const POLICY: u16 = 4008;
+    /// Nothing heard from the client for too long.
+    pub const IDLE: u16 = 4009;
+    /// Too many connections for this account.
+    pub const TOO_MANY: u16 = 4029;
+}
+
+struct Connection {
+    id: u64,
+    session_id: Uuid,
+    events: mpsc::Sender<Utf8Bytes>,
+    /// Closes the socket: session revoked, account suspended, or too slow.
+    kill: Arc<Notify>,
+}
+
+/// Who is connected, and the queues to reach them.
+#[derive(Default)]
+pub struct Hub {
+    connections: Mutex<HashMap<Uuid, Vec<Connection>>>,
+    next_id: AtomicU64,
+    /// The newest presence announcement started for each user; older ones
+    /// that finish later are dropped, so the last event a client sees
+    /// describes the latest state.
+    announcing: Mutex<HashMap<Uuid, u64>>,
+    next_announcement: AtomicU64,
+}
+
+impl Hub {
+    /// Adds a connection. `None` when the account has too many already;
+    /// otherwise whether this is its first (the user just came online).
+    fn register(&self, user: Uuid, connection: Connection) -> Option<bool> {
+        let mut connections = self.connections.lock().expect("hub lock");
+        let entry = connections.entry(user).or_default();
+        if entry.len() >= MAX_CONNECTIONS_PER_USER {
+            return None;
+        }
+        entry.push(connection);
+        Some(entry.len() == 1)
+    }
+
+    /// Removes a connection; whether that was the user's last.
+    fn unregister(&self, user: Uuid, id: u64) -> bool {
+        let mut connections = self.connections.lock().expect("hub lock");
+        let Some(entry) = connections.get_mut(&user) else {
+            return false;
+        };
+        entry.retain(|connection| connection.id != id);
+        if entry.is_empty() {
+            connections.remove(&user);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether the user has any open connection.
+    pub(crate) fn is_connected(&self, user: Uuid) -> bool {
+        self.connections
+            .lock()
+            .expect("hub lock")
+            .contains_key(&user)
+    }
+
+    /// Everyone connected right now.
+    pub(crate) fn connected_users(&self) -> Vec<Uuid> {
+        self.connections
+            .lock()
+            .expect("hub lock")
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    /// Queues `event` for every connection of each of `users`. Callers must
+    /// have decided those users may see it. A connection whose queue is full
+    /// is closed.
+    pub(crate) fn send(&self, users: &[Uuid], event: &serde_json::Value) {
+        let frame = Utf8Bytes::from(event.to_string());
+        let connections = self.connections.lock().expect("hub lock");
+        for user in users {
+            for connection in connections.get(user).into_iter().flatten() {
+                if connection.events.try_send(frame.clone()).is_err() {
+                    connection.kill.notify_one();
+                }
+            }
+        }
+    }
+
+    /// Starts an announcement about `user`, superseding any in flight.
+    pub(crate) fn begin_announcement(&self, user: Uuid) -> u64 {
+        let ticket = self.next_announcement.fetch_add(1, Ordering::Relaxed);
+        self.announcing
+            .lock()
+            .expect("hub lock")
+            .insert(user, ticket);
+        ticket
+    }
+
+    /// Runs `send` with whether `user` is connected right now, unless a newer
+    /// announcement about them has started. Checking, reading the connection
+    /// state and sending happen under one lock, so announcements cannot
+    /// overtake each other.
+    pub(crate) fn finish_announcement(
+        &self,
+        user: Uuid,
+        ticket: u64,
+        send: impl FnOnce(&Self, bool),
+    ) {
+        let mut announcing = self.announcing.lock().expect("hub lock");
+        if announcing.get(&user) != Some(&ticket) {
+            return;
+        }
+        let connected = self.is_connected(user);
+        send(self, connected);
+        if !connected {
+            announcing.remove(&user);
+        }
+    }
+
+    fn close_where(&self, matches: impl Fn(Uuid, &Connection) -> bool) {
+        let connections = self.connections.lock().expect("hub lock");
+        for (user, list) in connections.iter() {
+            for connection in list {
+                if matches(*user, connection) {
+                    connection.kill.notify_one();
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/realtime", get(upgrade))
+        .merge(presence::router())
+}
+
+fn allow_connect(client: IpAddr) -> bool {
+    static LIMITER: OnceLock<Mutex<FixedWindow<IpAddr>>> = OnceLock::new();
+    LIMITER
+        .get_or_init(|| {
+            Mutex::new(FixedWindow::new(
+                CONNECTS_PER_MINUTE,
+                Duration::from_secs(60),
+            ))
+        })
+        .lock()
+        .is_ok_and(|mut limiter| limiter.hit(client_bucket(client)))
+}
+
+/// `GET /api/v1/realtime`.
+async fn upgrade(
+    State(state): State<AppState>,
+    ClientIp(client): ClientIp,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    if !allow_connect(client) {
+        return Err(ApiError::rate_limited());
+    }
+    Ok(ws
+        .max_message_size(MAX_FRAME_BYTES)
+        .max_frame_size(MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| run(state, socket)))
+}
+
+fn closing(code: u16, reason: &'static str) -> Message {
+    Message::Close(Some(CloseFrame {
+        code,
+        reason: Utf8Bytes::from_static(reason),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum ClientFrame {
+    #[serde(rename = "auth")]
+    Auth { token: String },
+}
+
+/// Waits for the `auth` frame and resolves its session.
+async fn authenticate(state: &AppState, socket: &mut WebSocket) -> Option<(Principal, String)> {
+    let frame = tokio::time::timeout(AUTH_TIMEOUT, socket.recv())
+        .await
+        .ok()??
+        .ok()?;
+    let Message::Text(text) = frame else {
+        return None;
+    };
+    let Ok(ClientFrame::Auth { token }) = serde_json::from_str(&text) else {
+        return None;
+    };
+    let principal = resolve_session(&state.db, &token).await.ok()??;
+    Some((principal, token))
+}
+
+async fn run(state: AppState, mut socket: WebSocket) {
+    let Some((principal, token)) = authenticate(&state, &mut socket).await else {
+        let _ = socket
+            .send(closing(close::UNAUTHORIZED, "Authentication failed"))
+            .await;
+        return;
+    };
+    let user = principal.user_id;
+    let hub = state.realtime.clone();
+    let (events, mut queue) = mpsc::channel(QUEUE);
+    let kill = Arc::new(Notify::new());
+    let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
+    let connection = Connection {
+        id,
+        session_id: principal.session_id,
+        events,
+        kill: kill.clone(),
+    };
+    let Some(first) = hub.register(user, connection) else {
+        let _ = socket
+            .send(closing(close::TOO_MANY, "Too many connections"))
+            .await;
+        return;
+    };
+
+    let own = presence::preference(&state.db, user)
+        .await
+        .unwrap_or_default();
+    let ready = json!({ "type": "ready", "userId": user, "presence": own });
+    if socket
+        .send(Message::Text(ready.to_string().into()))
+        .await
+        .is_ok()
+    {
+        if first {
+            presence::announce(&state, user, false).await;
+        }
+        serve(&state, &mut socket, &mut queue, &kill, &token).await;
+    }
+
+    if hub.unregister(user, id) {
+        presence::announce(&state, user, false).await;
+    }
+}
+
+/// Relays events until the client leaves or the connection must close.
+async fn serve(
+    state: &AppState,
+    socket: &mut WebSocket,
+    queue: &mut mpsc::Receiver<Utf8Bytes>,
+    kill: &Notify,
+    token: &str,
+) {
+    let mut ticks = tokio::time::interval(PING_EVERY);
+    ticks.tick().await;
+    let mut heard = tokio::time::Instant::now();
+    let mut frames = 0u32;
+    let closing_with = loop {
+        tokio::select! {
+            event = queue.recv() => {
+                let Some(event) = event else { break None };
+                if socket.send(Message::Text(event)).await.is_err() {
+                    break None;
+                }
+            }
+            () = kill.notified() => {
+                // Revoked, suspended, or the queue overflowed: either way the
+                // client must reconnect (and resynchronize, or sign in again).
+                break Some(closing(close::UNAUTHORIZED, "Connection closed by the server"));
+            }
+            frame = socket.recv() => {
+                let Some(Ok(frame)) = frame else { break None };
+                heard = tokio::time::Instant::now();
+                frames += 1;
+                if frames > MAX_CLIENT_FRAMES {
+                    break Some(closing(close::POLICY, "Too many frames"));
+                }
+                // Pings are answered by the WebSocket layer; the client has
+                // nothing else to say yet. Unknown frames are ignored so
+                // newer clients keep working.
+                if let Message::Close(_) = frame {
+                    break None;
+                }
+            }
+            _ = ticks.tick() => {
+                frames = 0;
+                if heard.elapsed() > IDLE_LIMIT {
+                    break Some(closing(close::IDLE, "No response"));
+                }
+                // Expiry, or a revocation the listener missed.
+                if !matches!(resolve_session(&state.db, token).await, Ok(Some(_))) {
+                    break Some(closing(close::UNAUTHORIZED, "Session ended"));
+                }
+                if socket.send(Message::Ping(Default::default())).await.is_err() {
+                    break None;
+                }
+            }
+        }
+    };
+    if let Some(frame) = closing_with {
+        let _ = socket.send(frame).await;
+    }
+}
+
+/// Listens for the database's session and account notifications and closes
+/// the affected sockets. Reconnects on its own if the connection drops; the
+/// per-socket re-check covers anything missed meanwhile.
+pub(crate) fn spawn_listener(db: PgPool, hub: Arc<Hub>) {
+    tokio::spawn(async move {
+        loop {
+            let mut listener = match PgListener::connect_with(&db).await {
+                Ok(listener) => listener,
+                Err(error) => {
+                    tracing::warn!(%error, "realtime listener could not connect; retrying");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+            };
+            if let Err(error) = listener.listen("muster_realtime").await {
+                tracing::warn!(%error, "realtime listener could not subscribe; retrying");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+            loop {
+                match listener.recv().await {
+                    Ok(notification) => apply(&hub, notification.payload()),
+                    Err(error) => {
+                        tracing::warn!(%error, "realtime listener lost its connection");
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn apply(hub: &Hub, payload: &str) {
+    match payload.split_once(':') {
+        Some(("session", id)) => {
+            if let Ok(id) = id.parse::<Uuid>() {
+                hub.close_where(|_, connection| connection.session_id == id);
+            }
+        }
+        Some(("user", id)) => {
+            if let Ok(id) = id.parse::<Uuid>() {
+                hub.close_where(|user, _| user == id);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connection(
+        hub: &Hub,
+        session_id: Uuid,
+    ) -> (Connection, mpsc::Receiver<Utf8Bytes>, Arc<Notify>) {
+        let (events, queue) = mpsc::channel(2);
+        let kill = Arc::new(Notify::new());
+        let connection = Connection {
+            id: hub.next_id.fetch_add(1, Ordering::Relaxed),
+            session_id,
+            events,
+            kill: kill.clone(),
+        };
+        (connection, queue, kill)
+    }
+
+    #[test]
+    fn tracks_first_and_last_connections() {
+        let hub = Hub::default();
+        let user = Uuid::now_v7();
+        let (a, _qa, _) = connection(&hub, Uuid::now_v7());
+        let (b, _qb, _) = connection(&hub, Uuid::now_v7());
+        let (a_id, b_id) = (a.id, b.id);
+        assert_eq!(hub.register(user, a), Some(true));
+        assert_eq!(hub.register(user, b), Some(false));
+        assert!(hub.is_connected(user));
+        assert!(!hub.unregister(user, a_id));
+        assert!(hub.unregister(user, b_id));
+        assert!(!hub.is_connected(user));
+    }
+
+    #[test]
+    fn older_announcements_never_overtake_newer_ones() {
+        let hub = Hub::default();
+        let user = Uuid::now_v7();
+        let older = hub.begin_announcement(user);
+        let newer = hub.begin_announcement(user);
+        let mut sent = Vec::new();
+        hub.finish_announcement(user, newer, |_, connected| sent.push(("newer", connected)));
+        // The older one finishes last, as after a slow query: dropped.
+        hub.finish_announcement(user, older, |_, connected| sent.push(("older", connected)));
+        assert_eq!(sent, [("newer", false)]);
+        // Finished and offline: nothing is kept for the user.
+        assert!(hub.announcing.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn caps_connections_per_user() {
+        let hub = Hub::default();
+        let user = Uuid::now_v7();
+        let mut keep = Vec::new();
+        for _ in 0..MAX_CONNECTIONS_PER_USER {
+            let (c, q, _) = connection(&hub, Uuid::now_v7());
+            keep.push(q);
+            assert!(hub.register(user, c).is_some());
+        }
+        let (extra, _q, _) = connection(&hub, Uuid::now_v7());
+        assert_eq!(hub.register(user, extra), None);
+    }
+
+    #[tokio::test]
+    async fn closes_slow_connections_and_revoked_sessions() {
+        let hub = Hub::default();
+        let (user, session) = (Uuid::now_v7(), Uuid::now_v7());
+        let (c, mut queue, kill) = connection(&hub, session);
+        hub.register(user, c);
+        // Queue of two: the third event finds it full.
+        for n in 0..3 {
+            hub.send(&[user], &json!({ "n": n }));
+        }
+        tokio::time::timeout(Duration::from_secs(1), kill.notified())
+            .await
+            .expect("slow connection closed");
+        assert!(queue.recv().await.is_some());
+
+        let other = Uuid::now_v7();
+        let (c, _q, kill) = connection(&hub, Uuid::now_v7());
+        hub.register(other, c);
+        apply(&hub, &format!("session:{}", Uuid::now_v7()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), kill.notified())
+                .await
+                .is_err(),
+            "unrelated sessions stay open"
+        );
+        apply(&hub, &format!("user:{other}"));
+        tokio::time::timeout(Duration::from_secs(1), kill.notified())
+            .await
+            .expect("suspended account closed");
+    }
+}
