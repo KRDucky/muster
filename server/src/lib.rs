@@ -18,6 +18,7 @@ mod health;
 pub mod instance;
 mod invite_code;
 pub mod keys;
+pub mod messages;
 mod metadata;
 pub mod permissions;
 mod rate_limit;
@@ -114,6 +115,7 @@ pub fn app(state: AppState) -> Router {
         .merge(steam::router())
         .merge(keys::router())
         .merge(realtime::router())
+        .merge(messages::router())
         .merge(instance::router())
         .merge(communities::router())
         .merge(permissions::router())

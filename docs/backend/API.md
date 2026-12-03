@@ -479,9 +479,11 @@ for every community route, whether or not the community exists.
 **Permissions.** `GET /api/v1/permissions` lists every name with a
 description and `channelScoped`: `community.manage`, `roles.manage`,
 `members.invite`, `members.kick`, `members.ban`, `applications.review`,
-`audit.view`, and the channel-scoped
-`channels.view` and `channels.manage`. Later increments add more. New
-communities give the default role `members.invite` and `channels.view`. The
+`audit.view`, and the channel-scoped `channels.view`, `channels.manage`,
+`messages.send` and `messages.manage`. Later increments add more. New
+communities give the default role `members.invite`, `channels.view` and
+`messages.send` (migration 0017 added `messages.send` to existing default
+roles). The
 owner holds everything everywhere; for everyone else, see "Permission model"
 in ARCHITECTURE.md: community-wide roles, plus group roles inside their group,
 adjusted by group and channel overrides.
@@ -607,14 +609,54 @@ community_suspended`, and nobody can join.
 …/{id}/owner` with `{ "userId" }` (any active account; it joins if needed).
 Each is recorded in the instance audit log and the community's audit log.
 
-## Concurrency and idempotency — Planned
+## Messages — Implemented (Backend 06)
+
+Chat in `text` and `announcement` channels. A message is:
+
+```json
+{ "id": "…", "channelId": "…", "authorId": "…", "body": "Hello **unit**",
+  "markup": "markdown", "createdAt": "…", "editedAt": null, "replyToId": null,
+  "threadReplyCount": 0, "pinned": false,
+  "reactions": [], "attachments": [], "embeds": [] }
+```
+
+`authorId` is `null` once the author's account is deleted. `reactions`,
+`attachments` and `embeds` are always empty for now: reactions come in a
+later Backend 06 increment, attachments with Backend 07, link embeds later.
+
+- `GET /api/v1/channels/{id}/messages?cursor&limit`: newest first; pass the
+  previous page's `nextCursor` for older messages. Needs `channels.view`
+  (`404` otherwise, like a missing channel).
+- `POST /api/v1/channels/{id}/messages` `{ body, markup?, replyToId? }`:
+  `body` is 1–4000 characters, not only whitespace, without control
+  characters other than line breaks and tabs; `markup` is `markdown`
+  (default) or `bbcode`; `replyToId` must be a message in the same channel.
+  Needs `messages.send` in text channels and `messages.manage` in
+  announcement channels; other channel types answer `409`, as do archived
+  channels. `201` with the message. At most 20 messages per 10 seconds per
+  account (`429`).
+- `PATCH /api/v1/messages/{id}` `{ body }`: the author only, while they may
+  still post there.
+- `DELETE /api/v1/messages/{id}`: the author, or anyone with
+  `messages.manage` in the channel. Replies stay, with `replyToId` cleared.
+- `PUT /api/v1/messages/{id}/pin` `{ pinned }`: needs `messages.manage`; at
+  most 50 pinned messages per channel.
+
+**Idempotency.** `POST …/messages` accepts `Idempotency-Key: <client UUID>`.
+A repeat with the same key by the same account returns the original message
+with `200` instead of creating a duplicate, also when two retries race (a
+unique index decides). Reusing a key for another channel is `409`.
+
+**Events.** `message.created` and `message.updated` `{ message }`, and
+`message.deleted` `{ messageId, channelId }`, go to the connected members who
+can view the channel when the event is sent, resolved with the same rules as
+the API.
+
+## Concurrency — Planned
 
 - **Optimistic concurrency** (documents, Backend 07): writes carry the
   `revision` they were based on; a stale revision returns `409 conflict` with the
   current revision, never a silent overwrite.
-- **Idempotency** (messages, Backend 06): create requests that a client may retry
-  carry `Idempotency-Key: <client UUID>`. A repeat with the same key and caller
-  returns the original result instead of creating a duplicate.
 
 ## Realtime events (Backend 05)
 
@@ -634,9 +676,10 @@ clients ignore types they do not know. `connection.state` is produced by the
 client itself, not sent by the server. Implemented so far:
 
 - `presence.changed` `{ userId, presence }` (below).
+- `message.created`, `message.updated`, `message.deleted` (see Messages).
 
-`message.*` arrive with Backend 06, `voice.room.updated` with Backends 11–12,
-and `notification.created` with the features that notify.
+Typing indicators and `notification.created` arrive later in Backend 06, and
+`voice.room.updated` with Backends 11–12.
 
 **Delivery** goes only to users allowed to see the event's subject, decided
 when it is sent. Each connection has a bounded queue: a client that cannot
@@ -728,6 +771,8 @@ invisible; the user always sees their own choice.
 | `GET /api/v1/admin/communities`; `DELETE …/{id}`; `POST …/{id}/suspend`, `…/restore`, `…/owner` | instance admin | Backend 03 |
 | `GET /api/v1/admin/audit` (paginated, newest first) | instance admin | foundation, paginated in Backend 01 |
 | `GET /api/v1/realtime` (WebSocket; `auth` frame) | session | Backend 05 |
+| `GET`, `POST /api/v1/channels/{id}/messages` | member who can view (+ `messages.send` / `messages.manage`) | Backend 06 |
+| `PATCH`, `DELETE /api/v1/messages/{id}`; `PUT /api/v1/messages/{id}/pin` | author, or `messages.manage` | Backend 06 |
 | `PUT /api/v1/presence` | session | Backend 05 |
 | `GET /api/v1/communities/{id}/presence` | member | Backend 05 |
 
