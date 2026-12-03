@@ -56,7 +56,7 @@ is in the library crate, so every route can be tested in-process
 | `rate_limit` | The in-memory fixed-window limiter and client address bucketing | — |
 | `metadata` | Rules for public instance metadata (name, description, language, tags, registration policy), shared by `instance` and `discovery` | — |
 | `permissions` | The community permission catalog and `check`, the only community authorization path | `api`, `auth` |
-| `communities` | Communities, roles, membership, community invites, the community audit log, and the instance-admin community actions | `api`, `auth`, `audit`, `metadata`, `invite_code`, `permissions` |
+| `communities` | Communities, roles (including group roles), membership, community invites, game groups, channel categories, channels, permission overrides, the community audit log, and the instance-admin community actions | `api`, `auth`, `audit`, `metadata`, `invite_code`, `permissions` |
 | `invite_code` | Random invite codes and their stored hashes, for instance and community invites | `api` |
 | `discovery` | The `muster-indexer` application: directory API, manifest fetching with SSRF controls, refresh, blocklist. Not mounted by `app()` | `api`, `config`, `rate_limit`, `metadata` |
 
@@ -65,7 +65,7 @@ exposing a `router()` that `app()` merges:
 
 | Planned module | Milestone | Depends on |
 | --- | --- | --- |
-| `communities` additions: game groups, channels and overrides, bans, applications | 03 (later increments) | `permissions` |
+| `communities` additions: bans, applications | 03 (increment 3) | `permissions` |
 | `realtime` (WebSocket hub, presence, typing) | 05 | `auth`, `permissions` |
 | `messaging` (channels, DMs, forums, reactions, search, unread) | 06 | `communities`, `permissions`, `realtime` |
 | `files` and `content` (uploads, emotes, documents, blogs) | 07 | `storage`, `permissions` |
@@ -115,10 +115,22 @@ This is the contract Backend 03 implements. It matches the frontend's
      an explicit, audited transfer.
   2. Start from the union of the member's community roles, including the
      implicit everyone role.
-  3. Add the member's roles in the channel's game group, if any.
-  4. Apply group overrides, then channel overrides. At each level, role
-     overrides apply first and member-specific overrides last; within one
-     level, deny beats allow. A more specific level beats a less specific one.
+  3. Add the member's roles in the channel's game group, if any. Group roles
+     apply only inside their group and hold only channel-scoped permissions.
+  4. Apply group overrides, then channel overrides. Each level has three
+     steps, each applying its allows and then its denies: the default role's
+     override; then the overrides of the member's other roles active here
+     (between two of them, deny beats allow); then the member's own override.
+     A later step beats an earlier one and a more specific level beats a less
+     specific one, so "hidden from everyone, shown to Squad" is a default-role
+     deny plus a Squad allow. (Refined from "role overrides first, deny beats
+     allow within a level" during increment 2: with the default role inside the
+     role step, that common setup was impossible.)
+  5. In a channel, without `channels.view` the channel does not exist for the
+     member (`404`), whatever else they hold. Only channel-scoped permissions
+     (`channels.view`, `channels.manage`, and later message and voice
+     permissions) can appear in group roles and overrides; community-wide
+     permissions cannot be changed per group or channel.
 - **Hierarchy.** Roles are ordered. A member can only assign, edit or remove
   roles positioned below their own highest role, and can only moderate members
   whose highest role is below theirs. Nobody can grant a permission they do not

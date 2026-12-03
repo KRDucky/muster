@@ -62,7 +62,7 @@ pub(super) async fn list(
 
 /// Requires `target` to be a member that `me` may act on: themselves, or
 /// someone they outrank. `404` when not a member.
-async fn require_actionable(
+pub(super) async fn require_actionable(
     conn: &mut PgConnection,
     me: &Membership,
     target: Uuid,

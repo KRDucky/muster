@@ -23,7 +23,7 @@ const MAX_ROLES: i64 = 250;
 
 macro_rules! role_columns {
     () => {
-        "r.id, r.name, r.color, r.position, r.permissions, r.is_default,
+        "r.id, r.group_id, r.name, r.color, r.position, r.permissions, r.is_default,
          CASE WHEN r.is_default
               THEN (SELECT count(*) FROM community_members m WHERE m.community_id = r.community_id)
               ELSE (SELECT count(*) FROM community_member_roles mr WHERE mr.role_id = r.id)
@@ -35,6 +35,8 @@ macro_rules! role_columns {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Role {
     id: Uuid,
+    /// The game group the role applies in; `null` for community-wide roles.
+    group_id: Option<Uuid>,
     name: String,
     color: Option<String>,
     position: i32,
@@ -101,7 +103,11 @@ pub(super) async fn list(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct RoleInput {
+    /// Create only: makes a group role, which applies only inside that group
+    /// and may only hold channel-scoped permissions. Fixed afterwards.
+    group_id: Option<Uuid>,
     name: String,
     color: Option<String>,
     #[serde(default)]
@@ -151,6 +157,17 @@ fn validate(input: &RoleInput) -> ApiResult<ValidRole> {
     }
 }
 
+/// Group roles may only hold permissions that make sense inside a group.
+fn require_scoped(group: Option<Uuid>, permissions: &[Permission]) -> ApiResult<()> {
+    if group.is_some() && !permissions.iter().all(|p| p.channel_scoped()) {
+        return Err(ApiError::validation([(
+            "permissions",
+            "Group roles can only hold channel permissions",
+        )]));
+    }
+    Ok(())
+}
+
 /// `POST /api/v1/communities/{id}/roles`: a new role at position 1.
 pub(super) async fn create(
     State(state): State<AppState>,
@@ -159,6 +176,7 @@ pub(super) async fn create(
     Json(input): Json<RoleInput>,
 ) -> ApiResult<(StatusCode, Json<Role>)> {
     let role = validate(&input)?;
+    require_scoped(input.group_id, &role.permissions)?;
     let mut tx = state.db.begin().await?;
     let me = permissions::check(
         &mut tx,
@@ -167,6 +185,18 @@ pub(super) async fn create(
         Need::Permission(Permission::RolesManage),
     )
     .await?;
+    if let Some(group) = input.group_id {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM community_groups WHERE community_id = $1 AND id = $2)",
+        )
+        .bind(id)
+        .bind(group)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exists {
+            return Err(ApiError::validation([("groupId", "No such group")]));
+        }
+    }
     // The new role sits at 1, below every existing role but the default one,
     // so the creator must hold a role above the default.
     if !me.outranks(0) || !me.may_grant(&role.permissions) {
@@ -188,14 +218,15 @@ pub(super) async fn create(
     .await?;
     let role_id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO community_roles (id, community_id, name, color, position, permissions)
-         VALUES ($1, $2, $3, $4, 1, $5)",
+        "INSERT INTO community_roles (id, community_id, name, color, position, permissions, group_id)
+         VALUES ($1, $2, $3, $4, 1, $5, $6)",
     )
     .bind(role_id)
     .bind(id)
     .bind(&role.name)
     .bind(&role.color)
     .bind(permissions::names(&role.permissions))
+    .bind(input.group_id)
     .execute(&mut *tx)
     .await?;
     record(&mut tx, id, user.user_id, "role.create", Some(role_id)).await?;
@@ -225,6 +256,7 @@ pub(super) async fn update(
     if !me.outranks(current.position) {
         return Err(ApiError::forbidden());
     }
+    require_scoped(current.group_id, &role.permissions)?;
     // Every permission switched on or off must be one the editor holds.
     let before: HashSet<Permission> = current
         .permissions

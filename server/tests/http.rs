@@ -1927,7 +1927,9 @@ async fn community_roles_hierarchy_and_membership() {
             "roles.manage",
             "members.invite",
             "members.kick",
-            "audit.view"
+            "audit.view",
+            "channels.view",
+            "channels.manage"
         ])
     );
     let id = created["id"].as_str().unwrap().to_owned();
@@ -1977,7 +1979,10 @@ async fn community_roles_hierarchy_and_membership() {
             .await;
         assert_eq!(status, StatusCode::OK, "{joined}");
         assert_eq!(joined["isOwner"], false);
-        assert_eq!(joined["permissions"], json!(["members.invite"]));
+        assert_eq!(
+            joined["permissions"],
+            json!(["members.invite", "channels.view"])
+        );
     }
     // Two uses are spent; the invite is now invalid for everyone.
     for bad in [
@@ -2450,7 +2455,7 @@ async fn community_roles_hierarchy_and_membership() {
         .call(Method::GET, &base, Some(&moderator_token), None)
         .await;
     assert_eq!(now["isOwner"], true);
-    assert_eq!(now["permissions"].as_array().unwrap().len(), 5);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 7);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
         .await;
@@ -2639,7 +2644,10 @@ async fn instance_admin_community_powers_are_minimal() {
     assert_eq!(shown["memberCount"], 2);
     let (_, _, shown) = h.call(Method::GET, &base, Some(&owner_token), None).await;
     assert_eq!(shown["isOwner"], false);
-    assert_eq!(shown["permissions"], json!(["members.invite"]));
+    assert_eq!(
+        shown["permissions"],
+        json!(["members.invite", "channels.view"])
+    );
 
     // The community sees what the instance did; so does the instance log.
     let (_, _, audit) = h
@@ -2778,5 +2786,478 @@ async fn join_locks_the_community_before_the_invite() {
             .await
             .unwrap();
     assert_eq!(members, 1);
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn groups_channels_and_overrides() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 3, 4]).await;
+    let (_, owner_name) = h.account("gowner", false).await;
+    let (lead, lead_name) = h.account("glead", false).await;
+    let (squaddie, squaddie_name) = h.account("gsquad", false).await;
+    let (member, member_name) = h.account("gmember", false).await;
+    let owner = h.login(&owner_name).await;
+    let lead_token = h.login(&lead_name).await;
+    let squad_token = h.login(&squaddie_name).await;
+    let member_token = h.login(&member_name).await;
+    let id = community(&h, &owner, "Groups").await;
+    let base = format!("/api/v1/communities/{id}");
+
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 3 })),
+        )
+        .await;
+    let code = invite["code"].as_str().unwrap().to_owned();
+    for token in [&lead_token, &squad_token, &member_token] {
+        let (status, _, _) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(token),
+                Some(json!({ "code": code })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let post = |token: &str, path: String, body: Value| {
+        let token = token.to_owned();
+        let h = &h;
+        async move { h.call(Method::POST, &path, Some(&token), Some(body)).await }
+    };
+    let put = |token: &str, path: String, body: Value| {
+        let token = token.to_owned();
+        let h = &h;
+        async move { h.call(Method::PUT, &path, Some(&token), Some(body)).await }
+    };
+    let id_of = |body: &Value| body["id"].as_str().unwrap().to_owned();
+
+    // A community-wide Lead role with channels.manage.
+    let (_, _, lead_role) = post(
+        &owner,
+        format!("{base}/roles"),
+        json!({ "name": "Lead", "permissions": ["channels.manage"] }),
+    )
+    .await;
+    let lead_role = id_of(&lead_role);
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/members/{lead}/roles/{lead_role}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Groups.
+    let (status, _, _) = post(
+        &member_token,
+        format!("{base}/groups"),
+        json!({ "name": "Nope" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, group) = post(
+        &lead_token,
+        format!("{base}/groups"),
+        json!({ "name": "Arma", "game": "Arma 3" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    assert_eq!(group["game"], "Arma 3");
+    let group = id_of(&group);
+    let (_, _, groups) = h
+        .call(
+            Method::GET,
+            &format!("{base}/groups"),
+            Some(&member_token),
+            None,
+        )
+        .await;
+    assert_eq!(groups["items"].as_array().unwrap().len(), 1);
+
+    // Group roles hold only channel permissions and apply only in their group.
+    let (status, _, _) = post(
+        &owner,
+        format!("{base}/roles"),
+        json!({ "name": "Bad", "groupId": group, "permissions": ["members.kick"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = post(
+        &owner,
+        format!("{base}/roles"),
+        json!({ "name": "Lost", "groupId": Uuid::now_v7(), "permissions": [] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, squad_role) = post(
+        &owner,
+        format!("{base}/roles"),
+        json!({ "name": "Squad", "groupId": group, "permissions": ["channels.view"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{squad_role}");
+    assert_eq!(squad_role["groupId"], group.as_str());
+    let squad_role = id_of(&squad_role);
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/members/{squaddie}/roles/{squad_role}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Categories and channels.
+    let (status, _, general) = post(
+        &lead_token,
+        format!("{base}/categories"),
+        json!({ "name": "General" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let general = id_of(&general);
+    let (_, _, ops) = post(
+        &lead_token,
+        format!("{base}/categories"),
+        json!({ "name": "Ops", "groupId": group }),
+    )
+    .await;
+    let ops = id_of(&ops);
+    let (status, _, body) = post(
+        &lead_token,
+        format!("{base}/channels"),
+        json!({ "type": "dm", "name": "secret" }),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, _, body) = post(
+        &lead_token,
+        format!("{base}/channels"),
+        json!({ "type": "text", "name": "lobby", "categoryId": ops }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["fields"]["categoryId"].is_string());
+    let (status, _, _) = post(
+        &member_token,
+        format!("{base}/channels"),
+        json!({ "type": "text", "name": "mine" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, lobby) = post(
+        &lead_token,
+        format!("{base}/channels"),
+        json!({ "type": "text", "name": " lobby ", "topic": "Say hi", "categoryId": general }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{lobby}");
+    assert_eq!(lobby["name"], "lobby");
+    assert_eq!(lobby["type"], "text");
+    let lobby = id_of(&lobby);
+    let (_, _, briefing) = post(
+        &lead_token,
+        format!("{base}/channels"),
+        json!({ "type": "text", "name": "briefing", "groupId": group, "categoryId": ops, "position": 1 }),
+    )
+    .await;
+    let briefing = id_of(&briefing);
+    let (_, _, radio) = post(
+        &lead_token,
+        format!("{base}/channels"),
+        json!({ "type": "voice", "name": "radio", "groupId": group, "position": 2 }),
+    )
+    .await;
+    let radio = id_of(&radio);
+
+    let visible = |token: &str| {
+        let token = token.to_owned();
+        let path = format!("{base}/channels");
+        let h = &h;
+        async move {
+            let (status, _, body) = h.call(Method::GET, &path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|channel| channel["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(visible(&member_token).await, ["lobby", "briefing", "radio"]);
+
+    // Hidden from everyone, shown to the Squad.
+    let overrides = |channel: &str| format!("{base}/channels/{channel}/overrides");
+    let default_role = {
+        let listed = roles(&h, &owner, &id).await;
+        role_id(&listed, "everyone")
+    };
+    let (status, _, body) = put(
+        &owner,
+        overrides(&briefing),
+        json!({ "roleId": default_role, "deny": ["channels.view"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _, _) = put(
+        &owner,
+        overrides(&briefing),
+        json!({ "roleId": squad_role, "allow": ["channels.view"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(visible(&member_token).await, ["lobby", "radio"]);
+    assert_eq!(
+        visible(&lead_token).await,
+        ["lobby", "radio"],
+        "channels.manage does not see hidden channels"
+    );
+    assert_eq!(visible(&squad_token).await, ["lobby", "briefing", "radio"]);
+    assert_eq!(
+        visible(&owner).await,
+        ["lobby", "briefing", "radio"],
+        "the owner sees all"
+    );
+    let (status, _, _) = h
+        .call(
+            Method::GET,
+            &format!("{base}/channels/{briefing}"),
+            Some(&member_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "hidden channels do not exist"
+    );
+    let (status, _, _) = put(
+        &member_token,
+        overrides(&briefing),
+        json!({ "roleId": default_role }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = h
+        .call(Method::GET, &overrides(&briefing), Some(&lead_token), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, _, listed) = h
+        .call(Method::GET, &overrides(&briefing), Some(&owner), None)
+        .await;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 2);
+
+    // Override rules.
+    for (body, field) in [
+        (
+            json!({ "roleId": default_role, "allow": ["members.kick"] }),
+            "allow",
+        ),
+        (
+            json!({ "roleId": default_role, "allow": ["channels.view"], "deny": ["channels.view"] }),
+            "deny",
+        ),
+        (
+            json!({ "roleId": default_role, "userId": member }),
+            "roleId",
+        ),
+        (json!({ "allow": ["channels.view"] }), "roleId"),
+    ] {
+        let (status, _, response) = put(&lead_token, overrides(&lobby), body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert!(response["fields"][field].is_string(), "{response}");
+    }
+    let owner_id = {
+        let (_, _, shown) = h.call(Method::GET, &base, Some(&owner), None).await;
+        shown["ownerId"].as_str().unwrap().to_owned()
+    };
+    for body in [
+        json!({ "userId": owner_id, "deny": ["channels.view"] }),
+        json!({ "roleId": lead_role, "deny": ["channels.view"] }),
+    ] {
+        let (status, _, _) = put(&lead_token, overrides(&lobby), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "only subjects you outrank");
+    }
+    // Delegating channels.manage in one channel, then taking it back.
+    let rename = |token: &str| {
+        put(
+            token,
+            format!("{base}/channels/{lobby}"),
+            json!({ "name": "lobby", "topic": "Renamed", "categoryId": general }),
+        )
+    };
+    assert_eq!(rename(&member_token).await.0, StatusCode::FORBIDDEN);
+    let (status, _, _) = put(
+        &lead_token,
+        overrides(&lobby),
+        json!({ "userId": member, "allow": ["channels.manage"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, renamed) = rename(&member_token).await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["topic"], "Renamed");
+    // The delegate cannot pass on what it only holds in that channel elsewhere,
+    // nor escalate itself further.
+    let (status, _, _) = put(
+        &member_token,
+        overrides(&radio),
+        json!({ "userId": member, "allow": ["channels.manage"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = put(&lead_token, overrides(&lobby), json!({ "userId": member })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(rename(&member_token).await.0, StatusCode::FORBIDDEN);
+
+    // A member's own override comes last.
+    let (status, _, _) = put(
+        &owner,
+        overrides(&briefing),
+        json!({ "userId": member, "allow": ["channels.view"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(visible(&member_token).await, ["lobby", "briefing", "radio"]);
+
+    // Group overrides reach every channel of the group.
+    let group_overrides = format!("{base}/groups/{group}/overrides");
+    let (status, _, _) = put(
+        &owner,
+        group_overrides.clone(),
+        json!({ "roleId": default_role, "deny": ["channels.view"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        visible(&squad_token).await,
+        ["lobby", "briefing"],
+        "briefing re-allows the Squad"
+    );
+    // The Lead manages the group but can no longer view it, so it cannot
+    // grant view there.
+    let (status, _, _) = put(
+        &lead_token,
+        group_overrides.clone(),
+        json!({ "userId": member, "allow": ["channels.view"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only what you hold");
+    let (status, _, _) = put(
+        &owner,
+        group_overrides.clone(),
+        json!({ "roleId": squad_role, "allow": ["channels.view"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(visible(&squad_token).await, ["lobby", "briefing", "radio"]);
+    assert_eq!(visible(&member_token).await, ["lobby", "briefing"]);
+
+    // Editing a channel: the category must be in the channel's group.
+    let (status, _, _) = put(
+        &owner,
+        format!("{base}/channels/{radio}"),
+        json!({ "name": "comms", "categoryId": general }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, comms) = put(
+        &owner,
+        format!("{base}/channels/{radio}"),
+        json!({ "name": "comms", "categoryId": ops, "archived": true, "position": 2 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{comms}");
+    assert_eq!(comms["archived"], true);
+    assert_eq!(comms["type"], "voice", "type is fixed");
+
+    // Deleting: a category leaves its channels; a group needs its roles gone.
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/categories/{general}"),
+            Some(&lead_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, _, shown) = h
+        .call(
+            Method::GET,
+            &format!("{base}/channels/{lobby}"),
+            Some(&member_token),
+            None,
+        )
+        .await;
+    assert_eq!(shown["categoryId"], Value::Null);
+    let (status, _, body) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/groups/{group}"),
+            Some(&lead_token),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/roles/{squad_role}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/groups/{group}"),
+            Some(&lead_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        visible(&owner).await,
+        ["lobby"],
+        "group channels go with it"
+    );
+
+    let (_, _, audit) = h
+        .call(
+            Method::GET,
+            &format!("{base}/audit?limit=100"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    let actions: Vec<_> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["action"].as_str().unwrap())
+        .collect();
+    for action in [
+        "group.create",
+        "group.delete",
+        "category.create",
+        "category.delete",
+        "channel.create",
+        "channel.update",
+        "override.set",
+    ] {
+        assert!(actions.contains(&action), "{action} in {actions:?}");
+    }
+    let _ = (lead, squaddie);
     h.cleanup().await;
 }

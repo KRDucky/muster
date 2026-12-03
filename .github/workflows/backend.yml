@@ -138,6 +138,8 @@ jobs:
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $member_token" "http://127.0.0.1:8780/api/v1/communities/$community")" = 404
           curl -fsS -H "Authorization: Bearer $token" "$admin/communities" |
             jq -e --arg id "$community" 'any(.items[]; .id == $id and .memberCount == 1 and .status == "active")'
+          curl -fsS -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"type":"voice","name":"comms"}' "http://127.0.0.1:8780/api/v1/communities/$community/channels" | jq -e '.type == "voice" and .groupId == null'
+          curl -fsS -H "Authorization: Bearer $token" "http://127.0.0.1:8780/api/v1/communities/$community/channels" | jq -e '[.items[].name] == ["comms"]'
           test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $token" "$base/logout")" = 204
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$admin/users")" = 401
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$base/me")" = 401

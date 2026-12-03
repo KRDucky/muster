@@ -306,7 +306,7 @@ GET /api/v1/admin/audit?limit=50&cursor=<opaque>
   inserts never cause skipped or repeated rows. Each endpoint documents its order.
 - This matches `Page<T>` in `app/src/services/types.ts`.
 
-## Communities — Implemented (Backend 03, increment 1)
+## Communities — Implemented (Backend 03, increments 1–2)
 
 Any active account may create a community (`POST /api/v1/communities` with
 `{ "name", "tag", "description" }`) and becomes its owner; an account owns at
@@ -324,10 +324,13 @@ present on single-community responses, not in lists. A non-member gets `404`
 for every community route, whether or not the community exists.
 
 **Permissions.** `GET /api/v1/permissions` lists every name with a
-description: `community.manage`, `roles.manage`, `members.invite`,
-`members.kick`, `audit.view`. Later increments add more. The owner holds all
-of them; everyone else holds the union of the default role's permissions and
-their assigned roles'.
+description and `channelScoped`: `community.manage`, `roles.manage`,
+`members.invite`, `members.kick`, `audit.view`, and the channel-scoped
+`channels.view` and `channels.manage`. Later increments add more. New
+communities give the default role `members.invite` and `channels.view`. The
+owner holds everything everywhere; for everyone else, see "Permission model"
+in ARCHITECTURE.md: community-wide roles, plus group roles inside their group,
+adjusted by group and channel overrides.
 
 **Roles.** Ordered by `position`; 0 is the default role (`isDefault`), held by
 every member, which can be edited but not moved, assigned or deleted. A new
@@ -338,6 +341,11 @@ roles of members you outrank (or your own). Assigning, removing or deleting a
 role gives or takes its permissions, so it also needs every permission the
 role carries: nobody can raise their own permissions by assigning themselves a
 lower role. Breaking these rules is `403`.
+
+**Group roles.** `POST …/roles` with `groupId` creates a role that applies only
+inside that game group; it may hold only channel-scoped permissions, and its
+group is fixed. Roles carry `groupId` (`null` when community-wide). Rank comes
+from community-wide roles only.
 
 **Members.** `members.kick` removes a member you outrank; nobody outranks the
 owner. Anyone but the owner may leave (`POST …/leave`); the owner must first
@@ -353,10 +361,45 @@ they hold `members.invite`; `community.manage` revokes any.
 
 **Audit log.** `GET …/audit` (needs `audit.view`), newest first: `{ id,
 actorId, action, targetId, createdAt }`. Actions: `community.create`,
-`community.update`, `owner.transfer`, `role.create`, `role.update`,
+`community.update`, `owner.transfer`, `group.create`, `group.update`,
+`group.delete`, `category.create`, `category.update`, `category.delete`,
+`channel.create`, `channel.update`, `channel.delete`, `override.set`,
+`role.create`, `role.update`,
 `role.delete`, `member.role.add`, `member.role.remove`, `member.join`,
 `member.leave`, `member.kick`, `invite.create`, `invite.revoke`, and the
 instance actions `community.suspend` and `community.restore`.
+
+**Groups, categories and channels.** A community is divided into game groups
+(`GET`, `POST …/groups`, `PUT`, `DELETE …/groups/{groupId}`; `{ "name",
+"game", "position" }`). Categories (`…/categories`; `{ "groupId", "name",
+"position" }`) and channels belong to a group or are community-wide
+(`groupId: null`). Channels (`…/channels`) are:
+
+```json
+{ "id": "…", "groupId": null, "categoryId": "…", "type": "text",
+  "name": "lobby", "topic": "", "position": 0, "archived": false }
+```
+
+`type` is one of `text`, `announcement`, `forum`, `voice`, `stream`, `welcome`,
+`rules`, `calendar`, `scheduling`, `application`, `form`, `poll`, `blog`,
+`media`, `list`, `documents` (direct messages are not community channels).
+`type` and `groupId` are fixed at creation; `PUT …/channels/{channelId}`
+replaces `name`, `topic`, `categoryId`, `position` and `archived`. A channel's
+category must be in the channel's group. `GET …/channels` lists only channels
+the caller can view, by position; a channel they cannot view is `404`, like a
+missing one. Creating, editing and deleting needs `channels.manage` where the
+object lives: in the group for group objects, community-wide otherwise, and in
+the channel for a channel. Deleting a category keeps its channels; deleting a
+group deletes its categories and channels and is refused (`409`) while it
+still has roles. Limits: 50 groups, 200 categories, 500 channels.
+
+**Overrides.** `GET`, `PUT …/groups/{groupId}/overrides` and
+`…/channels/{channelId}/overrides` with `{ "roleId" | "userId", "allow": [],
+"deny": [] }` set (or, with both lists empty, remove) one role's or one
+member's override there. Needs `channels.manage` in that group or channel; the
+subject must be a role below you or a member you outrank (or yourself); only
+channel-scoped permissions may appear, never in both lists; and every
+permission the change adds or removes must be one you hold there.
 
 **Suspension.** When an instance administrator suspends a community, its
 members can still read it and leave, but every other action returns `403
@@ -434,6 +477,9 @@ One authenticated WebSocket per client at `GET /api/v1/realtime`.
 | `GET`, `POST …/roles`; `PUT`, `DELETE …/roles/{roleId}` | member (+ `roles.manage`) | Backend 03 |
 | `GET …/members`; `DELETE …/members/{userId}`; `PUT`, `DELETE …/members/{userId}/roles/{roleId}` | member (+ `members.kick` / `roles.manage`) | Backend 03 |
 | `GET`, `POST …/invites`; `DELETE …/invites/{inviteId}` | member (+ `members.invite`) | Backend 03 |
+| `GET`, `POST …/groups`; `PUT`, `DELETE …/groups/{groupId}`; `GET`, `PUT …/groups/{groupId}/overrides` | member (+ `channels.manage`) | Backend 03 |
+| `GET`, `POST …/categories`; `PUT`, `DELETE …/categories/{categoryId}` | member (+ `channels.manage`) | Backend 03 |
+| `GET`, `POST …/channels`; `GET`, `PUT`, `DELETE …/channels/{channelId}`; `GET`, `PUT …/channels/{channelId}/overrides` | member who can view (+ `channels.manage`) | Backend 03 |
 | `GET /api/v1/admin/communities`; `DELETE …/{id}`; `POST …/{id}/suspend`, `…/restore`, `…/owner` | instance admin | Backend 03 |
 | `GET /api/v1/admin/audit` (paginated, newest first) | instance admin | foundation, paginated in Backend 01 |
 

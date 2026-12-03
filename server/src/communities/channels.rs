@@ -1,0 +1,546 @@
+//! Channel categories and channels. A channel belongs to a game group or is
+//! community-wide, optionally inside a category of the same group. Members
+//! only see channels where they hold `channels.view`; any other channel is
+//! `404` for them. Message content arrives with Backend 06.
+
+use axum::{extract::State, http::StatusCode};
+use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use super::{groups::MAX_POSITION, record};
+use crate::{
+    AppState,
+    api::{ApiError, ApiResult, Json, Page, Path},
+    auth::Authenticated,
+    metadata,
+    permissions::{self, Need, Permission, Scope},
+};
+
+const MAX_CATEGORIES: i64 = 200;
+const MAX_CHANNELS: i64 = 500;
+
+/// Channel types a community can create. Direct messages are not community
+/// channels.
+const CHANNEL_TYPES: &[&str] = &[
+    "text",
+    "announcement",
+    "forum",
+    "voice",
+    "stream",
+    "welcome",
+    "rules",
+    "calendar",
+    "scheduling",
+    "application",
+    "form",
+    "poll",
+    "blog",
+    "media",
+    "list",
+    "documents",
+];
+
+fn scope_of(group: Option<Uuid>) -> Scope {
+    group.map_or(Scope::Community, Scope::Group)
+}
+
+fn position_ok(position: i32) -> bool {
+    (0..=MAX_POSITION).contains(&position)
+}
+
+// ---- Categories ----
+
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Category {
+    id: Uuid,
+    group_id: Option<Uuid>,
+    name: String,
+    position: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CategoryInput {
+    /// Create only.
+    group_id: Option<Uuid>,
+    name: String,
+    #[serde(default)]
+    position: i32,
+}
+
+fn validate_category(input: &CategoryInput) -> ApiResult<String> {
+    let name = input.name.trim().to_owned();
+    let mut problems = Vec::new();
+    if !metadata::single_line_ok(&name, 40) {
+        problems.push((
+            "name",
+            "Must be 1 to 40 characters without control characters",
+        ));
+    }
+    if !position_ok(input.position) {
+        problems.push(("position", "Must be between 0 and 10000"));
+    }
+    if problems.is_empty() {
+        Ok(name)
+    } else {
+        Err(ApiError::validation(problems))
+    }
+}
+
+/// `GET /api/v1/communities/{id}/categories`: by group, then position.
+pub(super) async fn list_categories(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Page<Category>>> {
+    let mut conn = state.db.acquire().await?;
+    permissions::check(&mut conn, id, user.user_id, Need::View).await?;
+    let items = sqlx::query_as(
+        "SELECT id, group_id, name, position FROM channel_categories
+         WHERE community_id = $1 ORDER BY group_id NULLS FIRST, position, id",
+    )
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(Json(Page {
+        items,
+        next_cursor: None,
+    }))
+}
+
+/// `POST /api/v1/communities/{id}/categories`: needs `channels.manage` in the
+/// group (or community-wide for a community-wide category).
+pub(super) async fn create_category(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<CategoryInput>,
+) -> ApiResult<(StatusCode, Json<Category>)> {
+    let name = validate_category(&input)?;
+    let mut tx = state.db.begin().await?;
+    permissions::check_in(
+        &mut tx,
+        id,
+        user.user_id,
+        scope_of(input.group_id),
+        Need::Permission(Permission::ChannelsManage),
+    )
+    .await?;
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM channel_categories WHERE community_id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if count >= MAX_CATEGORIES {
+        return Err(ApiError::conflict(
+            "A community can have at most 200 categories",
+        ));
+    }
+    let category: Category = sqlx::query_as(
+        "INSERT INTO channel_categories (id, community_id, group_id, name, position)
+         VALUES ($1, $2, $3, $4, $5) RETURNING id, group_id, name, position",
+    )
+    .bind(Uuid::now_v7())
+    .bind(id)
+    .bind(input.group_id)
+    .bind(&name)
+    .bind(input.position)
+    .fetch_one(&mut *tx)
+    .await?;
+    record(
+        &mut tx,
+        id,
+        user.user_id,
+        "category.create",
+        Some(category.id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(category)))
+}
+
+/// The group of `category` in `community`, or `404`.
+async fn category_group(
+    conn: &mut PgConnection,
+    community: Uuid,
+    category: Uuid,
+) -> ApiResult<Option<Uuid>> {
+    let group: Option<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT group_id FROM channel_categories WHERE community_id = $1 AND id = $2",
+    )
+    .bind(community)
+    .bind(category)
+    .fetch_optional(conn)
+    .await?;
+    group.ok_or_else(ApiError::not_found)
+}
+
+/// `PUT /api/v1/communities/{id}/categories/{category_id}`: renames or moves
+/// within its group. Its group is fixed.
+pub(super) async fn update_category(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path((id, category_id)): Path<(Uuid, Uuid)>,
+    Json(input): Json<CategoryInput>,
+) -> ApiResult<Json<Category>> {
+    let name = validate_category(&input)?;
+    let mut tx = state.db.begin().await?;
+    // Membership first, so non-members learn nothing about the category.
+    permissions::check(&mut tx, id, user.user_id, Need::Active).await?;
+    let group = category_group(&mut tx, id, category_id).await?;
+    permissions::check_in(
+        &mut tx,
+        id,
+        user.user_id,
+        scope_of(group),
+        Need::Permission(Permission::ChannelsManage),
+    )
+    .await?;
+    let category: Category = sqlx::query_as(
+        "UPDATE channel_categories SET name = $3, position = $4
+         WHERE community_id = $1 AND id = $2 RETURNING id, group_id, name, position",
+    )
+    .bind(id)
+    .bind(category_id)
+    .bind(&name)
+    .bind(input.position)
+    .fetch_one(&mut *tx)
+    .await?;
+    record(
+        &mut tx,
+        id,
+        user.user_id,
+        "category.update",
+        Some(category_id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(category))
+}
+
+/// `DELETE /api/v1/communities/{id}/categories/{category_id}`: its channels
+/// stay, without a category.
+pub(super) async fn remove_category(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path((id, category_id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    permissions::check(&mut tx, id, user.user_id, Need::Active).await?;
+    let group = category_group(&mut tx, id, category_id).await?;
+    permissions::check_in(
+        &mut tx,
+        id,
+        user.user_id,
+        scope_of(group),
+        Need::Permission(Permission::ChannelsManage),
+    )
+    .await?;
+    sqlx::query("DELETE FROM channel_categories WHERE community_id = $1 AND id = $2")
+        .bind(id)
+        .bind(category_id)
+        .execute(&mut *tx)
+        .await?;
+    record(
+        &mut tx,
+        id,
+        user.user_id,
+        "category.delete",
+        Some(category_id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- Channels ----
+
+macro_rules! channel_columns {
+    () => {
+        "id, group_id, category_id, type, name, topic, position, archived"
+    };
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Channel {
+    id: Uuid,
+    group_id: Option<Uuid>,
+    category_id: Option<Uuid>,
+    #[serde(rename = "type")]
+    #[sqlx(rename = "type")]
+    kind: String,
+    name: String,
+    topic: String,
+    position: i32,
+    archived: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct NewChannel {
+    #[serde(rename = "type")]
+    kind: String,
+    group_id: Option<Uuid>,
+    #[serde(flatten)]
+    details: ChannelDetails,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ChannelDetails {
+    name: String,
+    #[serde(default)]
+    topic: String,
+    category_id: Option<Uuid>,
+    #[serde(default)]
+    position: i32,
+    #[serde(default)]
+    archived: bool,
+}
+
+/// Trims and validates the editable fields; the category must be in `group`.
+async fn validate_details(
+    conn: &mut PgConnection,
+    community: Uuid,
+    group: Option<Uuid>,
+    details: &mut ChannelDetails,
+) -> ApiResult<()> {
+    details.name = details.name.trim().to_owned();
+    details.topic = details.topic.trim().to_owned();
+    let mut problems = Vec::new();
+    if !metadata::single_line_ok(&details.name, 80) {
+        problems.push((
+            "name",
+            "Must be 1 to 80 characters without control characters",
+        ));
+    }
+    if !metadata::multi_line_ok(&details.topic, 1024) {
+        problems.push(("topic", "Must be at most 1024 characters"));
+    }
+    if !position_ok(details.position) {
+        problems.push(("position", "Must be between 0 and 10000"));
+    }
+    if let Some(category) = details.category_id {
+        let found: Option<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT group_id FROM channel_categories WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community)
+        .bind(category)
+        .fetch_optional(conn)
+        .await?;
+        if found != Some(group) {
+            problems.push(("categoryId", "Must be a category of the channel's group"));
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError::validation(problems))
+    }
+}
+
+/// `GET /api/v1/communities/{id}/channels`: channels the caller can view, by
+/// position; one page.
+pub(super) async fn list(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Page<Channel>>> {
+    let mut conn = state.db.acquire().await?;
+    let me = permissions::check(&mut conn, id, user.user_id, Need::View).await?;
+    let channels: Vec<Channel> = sqlx::query_as(concat!(
+        "SELECT ",
+        channel_columns!(),
+        " FROM channels WHERE community_id = $1 ORDER BY position, id"
+    ))
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let items = channels
+        .into_iter()
+        .filter(|channel| {
+            me.is_owner
+                || me
+                    .in_channel(channel.group_id, channel.id)
+                    .contains(&Permission::ChannelsView)
+        })
+        .collect();
+    Ok(Json(Page {
+        items,
+        next_cursor: None,
+    }))
+}
+
+/// `POST /api/v1/communities/{id}/channels`: needs `channels.manage` in the
+/// group (or community-wide for a community-wide channel).
+pub(super) async fn create(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(mut input): Json<NewChannel>,
+) -> ApiResult<(StatusCode, Json<Channel>)> {
+    if !CHANNEL_TYPES.contains(&input.kind.as_str()) {
+        return Err(ApiError::validation([("type", "Unknown channel type")]));
+    }
+    let mut tx = state.db.begin().await?;
+    permissions::check_in(
+        &mut tx,
+        id,
+        user.user_id,
+        scope_of(input.group_id),
+        Need::Permission(Permission::ChannelsManage),
+    )
+    .await?;
+    validate_details(&mut tx, id, input.group_id, &mut input.details).await?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM channels WHERE community_id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if count >= MAX_CHANNELS {
+        return Err(ApiError::conflict(
+            "A community can have at most 500 channels",
+        ));
+    }
+    let details = &input.details;
+    let channel: Channel = sqlx::query_as(concat!(
+        "INSERT INTO channels (id, community_id, group_id, category_id, type, name, topic,
+                               position, archived)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ",
+        channel_columns!()
+    ))
+    .bind(Uuid::now_v7())
+    .bind(id)
+    .bind(input.group_id)
+    .bind(details.category_id)
+    .bind(&input.kind)
+    .bind(&details.name)
+    .bind(&details.topic)
+    .bind(details.position)
+    .bind(details.archived)
+    .fetch_one(&mut *tx)
+    .await?;
+    record(
+        &mut tx,
+        id,
+        user.user_id,
+        "channel.create",
+        Some(channel.id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(channel)))
+}
+
+/// `GET /api/v1/communities/{id}/channels/{channel_id}`.
+pub(super) async fn show(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path((id, channel_id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<Channel>> {
+    let mut conn = state.db.acquire().await?;
+    permissions::check_in(
+        &mut conn,
+        id,
+        user.user_id,
+        Scope::Channel(channel_id),
+        Need::View,
+    )
+    .await?;
+    let channel = sqlx::query_as(concat!(
+        "SELECT ",
+        channel_columns!(),
+        " FROM channels WHERE community_id = $1 AND id = $2"
+    ))
+    .bind(id)
+    .bind(channel_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(Json(channel))
+}
+
+/// `PUT /api/v1/communities/{id}/channels/{channel_id}`: name, topic,
+/// category, position and archived; needs `channels.manage` in the channel.
+/// Type and group are fixed.
+pub(super) async fn update(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path((id, channel_id)): Path<(Uuid, Uuid)>,
+    Json(mut details): Json<ChannelDetails>,
+) -> ApiResult<Json<Channel>> {
+    let mut tx = state.db.begin().await?;
+    permissions::check_in(
+        &mut tx,
+        id,
+        user.user_id,
+        Scope::Channel(channel_id),
+        Need::Permission(Permission::ChannelsManage),
+    )
+    .await?;
+    let group: Option<Uuid> =
+        sqlx::query_scalar("SELECT group_id FROM channels WHERE community_id = $1 AND id = $2")
+            .bind(id)
+            .bind(channel_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    validate_details(&mut tx, id, group, &mut details).await?;
+    let channel: Channel = sqlx::query_as(concat!(
+        "UPDATE channels SET category_id = $3, name = $4, topic = $5, position = $6, archived = $7
+         WHERE community_id = $1 AND id = $2 RETURNING ",
+        channel_columns!()
+    ))
+    .bind(id)
+    .bind(channel_id)
+    .bind(details.category_id)
+    .bind(&details.name)
+    .bind(&details.topic)
+    .bind(details.position)
+    .bind(details.archived)
+    .fetch_one(&mut *tx)
+    .await?;
+    record(
+        &mut tx,
+        id,
+        user.user_id,
+        "channel.update",
+        Some(channel_id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(channel))
+}
+
+/// `DELETE /api/v1/communities/{id}/channels/{channel_id}`: needs
+/// `channels.manage` in the channel.
+pub(super) async fn remove(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path((id, channel_id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    permissions::check_in(
+        &mut tx,
+        id,
+        user.user_id,
+        Scope::Channel(channel_id),
+        Need::Permission(Permission::ChannelsManage),
+    )
+    .await?;
+    sqlx::query("DELETE FROM channels WHERE community_id = $1 AND id = $2")
+        .bind(id)
+        .bind(channel_id)
+        .execute(&mut *tx)
+        .await?;
+    record(
+        &mut tx,
+        id,
+        user.user_id,
+        "channel.delete",
+        Some(channel_id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
