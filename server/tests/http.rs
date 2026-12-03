@@ -4250,7 +4250,7 @@ async fn steam_sign_in() {
 
     // Off by default.
     let (_, _, caps) = h.call(Method::GET, "/api/capabilities", None, None).await;
-    assert_eq!(caps["signIn"], json!({ "steam": false }));
+    assert_eq!(caps["signIn"], json!({ "steam": false, "keys": true }));
     let (status, body) = h
         .call_from(
             &client(1),
@@ -4287,7 +4287,7 @@ async fn steam_sign_in() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (_, _, caps) = h.call(Method::GET, "/api/capabilities", None, None).await;
-    assert_eq!(caps["signIn"], json!({ "steam": true }));
+    assert_eq!(caps["signIn"], json!({ "steam": true, "keys": true }));
     assert!(
         caps["features"]
             .as_array()
@@ -4756,6 +4756,446 @@ async fn steam_sign_in() {
         StatusCode::FORBIDDEN,
         "steam_sign_in_disabled",
     );
+
+    h.cleanup().await;
+}
+
+// ---- Identity keys ----
+
+fn new_signing_key() -> ed25519_dalek::SigningKey {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).unwrap();
+    ed25519_dalek::SigningKey::from_bytes(&seed)
+}
+
+fn public_key(key: &ed25519_dalek::SigningKey) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes())
+}
+
+/// A client's signature over `challenge` for the server at `origin`.
+fn sign_challenge(key: &ed25519_dalek::SigningKey, origin: &str, challenge: &str) -> Value {
+    use base64::Engine;
+    use ed25519_dalek::Signer;
+    let signature = key.sign(muster_server::keys::signed_message(origin, challenge).as_bytes());
+    json!({
+        "publicKey": public_key(key),
+        "challenge": challenge,
+        "signature": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+    })
+}
+
+impl Harness {
+    async fn key_challenge(&self, client: &str) -> String {
+        let (status, body) = self
+            .call_from(
+                client,
+                Method::POST,
+                "/api/v1/auth/key/challenge",
+                None,
+                json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["expiresIn"], 120);
+        body["challenge"].as_str().unwrap().to_owned()
+    }
+
+    /// A fresh challenge signed by `key` for this server.
+    async fn key_signed(&self, client: &str, key: &ed25519_dalek::SigningKey) -> Value {
+        let challenge = self.key_challenge(client).await;
+        sign_challenge(key, STEAM_TEST_ORIGIN, &challenge)
+    }
+}
+
+/// Merges JSON objects.
+fn with(mut base: Value, extra: Value) -> Value {
+    base.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    base
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn identity_keys() {
+    let _serial = serial().await;
+    let (endpoint, _steam) = fake_steam().await;
+    let mut h = Harness::build([127, 0, 1, 40], "127.0.0.0/8", Some(endpoint.clone())).await;
+    let (_, admin) = h.account("keys_admin", true).await;
+    let admin_token = h.login(&admin).await;
+    // Spread requests over client addresses to stay under the per-client limits.
+    let mut next = 0u8;
+    let mut client = || {
+        next += 1;
+        format!("127.0.40.{next}")
+    };
+
+    // Without MUSTER_PUBLIC_URL there is no key sign-in.
+    let plain = Harness::new([127, 0, 1, 41]).await;
+    let (status, _, body) = plain
+        .call(
+            Method::POST,
+            "/api/v1/auth/key/challenge",
+            None,
+            Some(json!({})),
+        )
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::FORBIDDEN,
+        "key_sign_in_unavailable",
+    );
+    let (_, _, caps) = plain
+        .call(Method::GET, "/api/capabilities", None, None)
+        .await;
+    assert_eq!(caps["signIn"]["keys"], false);
+    plain.cleanup().await;
+    let (_, _, caps) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert_eq!(caps["signIn"]["keys"], true);
+    assert!(
+        caps["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("auth.keys"))
+    );
+
+    // An unknown key: login says so without spending the challenge, so the
+    // same signature can register.
+    let key_a = new_signing_key();
+    let signed_a = h.key_signed(&client(), &key_a).await;
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/auth/key/login",
+            None,
+            signed_a.clone(),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "key_not_registered");
+    let username = format!("key_{}", &Uuid::now_v7().simple().to_string()[20..]);
+    let register = |signed: &Value, name: &str| {
+        with(
+            signed.clone(),
+            json!({ "username": name, "displayName": "Key Player", "label": "Desktop" }),
+        )
+    };
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/auth/key/register",
+            None,
+            register(&signed_a, &username),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "registration_closed");
+    h.set_policy(&admin_token, "open").await;
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/auth/key/register",
+            None,
+            register(&signed_a, &username),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["status"], "active");
+    h.users.push(body["id"].as_str().unwrap().parse().unwrap());
+    let token = body["accessToken"].as_str().unwrap().to_owned();
+    let (status, _, me) = h
+        .call(Method::GET, "/api/v1/auth/me", Some(&token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["username"], username.as_str());
+
+    // A challenge is spent once, and a signature names this server only.
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/auth/key/login",
+            None,
+            signed_a.clone(),
+        )
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_key_challenge",
+    );
+    let challenge = h.key_challenge(&client()).await;
+    let relayed = sign_challenge(&key_a, "https://other.example", &challenge);
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/auth/key/login",
+            None,
+            relayed,
+        )
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_key_signature",
+    );
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/auth/key/login",
+            None,
+            sign_challenge(&new_signing_key(), STEAM_TEST_ORIGIN, &challenge),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "key_not_registered");
+    // Expired challenges are refused.
+    let challenge = h.key_challenge(&client()).await;
+    sqlx::query(
+        "UPDATE key_challenges SET expires_at = now() - interval '1 second' WHERE used_at IS NULL",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/auth/key/login",
+            None,
+            sign_challenge(&key_a, STEAM_TEST_ORIGIN, &challenge),
+        )
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_key_challenge",
+    );
+
+    // Signing in, and the key list.
+    let signed = h.key_signed(&client(), &key_a).await;
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/auth/key/login",
+            None,
+            signed,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let token = body["accessToken"].as_str().unwrap().to_owned();
+    let (_, _, keys) = h
+        .call(Method::GET, "/api/v1/account/keys", Some(&token), None)
+        .await;
+    assert_eq!(keys.as_array().unwrap().len(), 1, "{keys}");
+    assert_eq!(keys[0]["publicKey"], public_key(&key_a).as_str());
+    assert_eq!(keys[0]["label"], "Desktop");
+    assert!(keys[0]["lastUsedAt"].is_string());
+    let key_a_id = keys[0]["id"].as_str().unwrap().to_owned();
+
+    // Adding a key needs the new key's signature and a confirmation by an
+    // existing one; a session alone is not enough.
+    let key_b = new_signing_key();
+    let new_b = h.key_signed(&client(), &key_b).await;
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/account/keys",
+            Some(&token),
+            json!({ "key": new_b, "label": "Laptop" }),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["currentPassword"].is_string());
+    let stranger = h.key_signed(&client(), &new_signing_key()).await;
+    let new_b = h.key_signed(&client(), &key_b).await;
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/account/keys",
+            Some(&token),
+            json!({ "key": new_b, "label": "Laptop", "keyProof": stranger }),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let new_b = h.key_signed(&client(), &key_b).await;
+    let proof = h.key_signed(&client(), &key_a).await;
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/account/keys",
+            Some(&token),
+            json!({ "key": new_b, "label": "Laptop", "keyProof": proof }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let key_b_id = body["id"].as_str().unwrap().to_owned();
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/auth/key/login",
+            None,
+            h.key_signed(&client(), &key_b).await,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Removing keys: confirmed, and never the last way in.
+    let remove = |id: &str| format!("/api/v1/account/keys/{id}/remove");
+    let proof = h.key_signed(&client(), &key_a).await;
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            &remove(&key_b_id),
+            Some(&token),
+            json!({ "keyProof": proof }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let proof = h.key_signed(&client(), &key_a).await;
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            &remove(&key_a_id),
+            Some(&token),
+            json!({ "keyProof": proof }),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    // Steam: link with a key confirmation, then recover with a new key after
+    // "losing" the old one.
+    h.call(
+        Method::PUT,
+        "/api/v1/admin/sign-in",
+        Some(&admin_token),
+        Some(json!({ "steam": true })),
+    )
+    .await;
+    let steam_id = format!("7656119{:010}", Uuid::now_v7().as_u128() % 10_000_000_000);
+    let (ticket, _) = h.steam_ticket(&client(), &endpoint, &steam_id).await;
+    let proof = h.key_signed(&client(), &key_a).await;
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/account/steam",
+            Some(&token),
+            json!({ "ticket": ticket, "keyProof": proof }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let key_d = new_signing_key();
+    let (ticket, linked) = h.steam_ticket(&client(), &endpoint, &steam_id).await;
+    assert!(linked);
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/auth/steam/key",
+            None,
+            json!({ "ticket": ticket, "key": h.key_signed(&client(), &key_d).await, "label": "New PC" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let recovered = body["accessToken"].as_str().unwrap().to_owned();
+    let (_, _, keys) = h
+        .call(Method::GET, "/api/v1/account/keys", Some(&recovered), None)
+        .await;
+    assert_eq!(keys.as_array().unwrap().len(), 2, "{keys}");
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/auth/key/login",
+            None,
+            h.key_signed(&client(), &key_d).await,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // With keys left, Steam can be unlinked; and with Steam linked, a key
+    // could be removed: neither is the last way in.
+    let proof = h.key_signed(&client(), &key_d).await;
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/account/steam/unlink",
+            Some(&recovered),
+            json!({ "keyProof": proof }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // At most ten keys per account.
+    let owner: Uuid = sqlx::query_scalar("SELECT user_id FROM user_keys WHERE id = $1::uuid")
+        .bind(&key_a_id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    for _ in 0..8 {
+        sqlx::query("INSERT INTO user_keys (id, user_id, public_key) VALUES ($1, $2, $3)")
+            .bind(Uuid::now_v7())
+            .bind(owner)
+            .bind(new_signing_key().verifying_key().as_bytes().to_vec())
+            .execute(&h.pool)
+            .await
+            .unwrap();
+    }
+    let proof = h.key_signed(&client(), &key_a).await;
+    let new_e = h.key_signed(&client(), &new_signing_key()).await;
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/account/keys",
+            Some(&recovered),
+            json!({ "key": new_e, "keyProof": proof }),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    // Under an application policy, a key registration waits for approval.
+    h.set_policy(&admin_token, "application").await;
+    let key_p = new_signing_key();
+    let pending_name = format!("key_{}", &Uuid::now_v7().simple().to_string()[20..]);
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/auth/key/register",
+            None,
+            register(&h.key_signed(&client(), &key_p).await, &pending_name),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["status"], "pending");
+    assert!(body.get("accessToken").is_none());
+    h.users.push(body["id"].as_str().unwrap().parse().unwrap());
+    let (status, body) = h
+        .call_from(
+            &client(),
+            Method::POST,
+            "/api/v1/auth/key/login",
+            None,
+            h.key_signed(&client(), &key_p).await,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "account_pending");
 
     h.cleanup().await;
 }

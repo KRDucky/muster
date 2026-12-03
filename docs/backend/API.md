@@ -17,10 +17,10 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
-  "signIn": { "steam": false }
+  "signIn": { "steam": false, "keys": true }
 }
 ```
 
@@ -276,6 +276,64 @@ The instance's policy is advertised as `registration` in `/api/capabilities`:
   existing account update (`status` `active` or `disabled`). An account cannot
   be moved back to `pending`.
 
+### Identity keys
+
+The usual way to have an account. The desktop client keeps an Ed25519 key
+pair per profile on the user's machine and proves it holds the private key by
+signing a one-time challenge. The server stores only public keys, so it holds
+no secret it could lose or leak and has no password to recover: backing up
+the profile is the client's job, and an account with Steam linked can recover
+with a new key (below). Key sign-in is available whenever `MUSTER_PUBLIC_URL`
+is set (`signIn.keys` in `/api/capabilities`); otherwise the routes answer
+`403 key_sign_in_unavailable`.
+
+**Signing.** `POST /api/v1/auth/key/challenge` answers
+`201 { "challenge", "expiresIn": 120 }`. The client signs exactly these bytes
+(UTF-8, `\n` between lines, no trailing newline):
+
+```text
+muster-key-auth-v1
+<origin of the server the client is talking to, e.g. https://muster.example.org>
+<challenge>
+```
+
+**The client must put the origin of the server it is connected to there**,
+never one a server tells it: that is what stops a malicious server from
+relaying another server's challenge. A signature is sent as
+`{ "publicKey", "challenge", "signature" }`: the raw 32-byte public key and the
+64-byte signature, both unpadded base64url. The server verifies with
+`verify_strict` (weak keys and non-canonical signatures are refused). Each
+challenge works once, for two minutes; a request that fails before it is
+spent leaves it usable.
+
+- `POST /api/v1/auth/key/login` `{ publicKey, challenge, signature,
+  twoFactorCode? }`: the same response as password login.
+  `404 key_not_registered` when no account uses the key (the challenge is not
+  spent, so the same signature can register); `401 invalid_key_signature`,
+  `401 invalid_key_challenge`; `403 account_pending`/`account_unavailable`.
+- `POST /api/v1/auth/key/register` `{ publicKey, challenge, signature,
+  username, displayName, email?, inviteCode?, message?, label? }`: an
+  account whose only credential is the key, under the registration policy.
+  `201 { id, status }`, plus `accessToken`, `tokenType` and `expiresIn` when
+  `status` is `active`. `409` if the key is already registered.
+
+**An account's keys** (at most 10, e.g. one per device or profile):
+
+- `GET /api/v1/account/keys`: `[{ id, publicKey, label, createdAt,
+  lastUsedAt }]`.
+- `POST /api/v1/account/keys` `{ key: { publicKey, challenge, signature },
+  label?, currentPassword? | keyProof? }`: adds a key. `key` is signed by the
+  new key; the confirmation (below) proves the caller owns the account.
+  `201` with the key.
+- `POST /api/v1/account/keys/{id}/remove` `{ currentPassword? | keyProof? }`:
+  `204`; `409` when it is the account's only way to sign in.
+
+**Confirmation.** Changes to how an account signs in (keys, Steam links) need
+more than a session: either `currentPassword`, or `keyProof`, a fresh
+signature (own challenge) by one of the account's keys. With neither, the
+answer is `400` naming `currentPassword`; a `keyProof` by another account's
+key is `403`.
+
 ### Steam sign-in
 
 When an instance administrator turns it on (`PUT /api/v1/admin/sign-in`
@@ -315,19 +373,25 @@ loopback listener (RFC 8252):
      twoFactorCode? }`: sets the linked account's password (account recovery,
      or a first password for a Steam-only account) and signs out every
      session. `204`.
-   - `POST /api/v1/account/steam` (signed in) `{ ticket, currentPassword }`:
-     links Steam to the current account. `201 { steamId, linkedAt }`; `409`
-     when either side is already linked.
+   - `POST /api/v1/auth/steam/key` `{ ticket, key: { publicKey, challenge,
+     signature }, label?, twoFactorCode? }`: **key recovery**. Adds a new key
+     to the account linked to the Steam identity and signs in (the same
+     response as login), for someone who lost the key on their old machine.
+   - `POST /api/v1/account/steam` (signed in) `{ ticket, currentPassword? |
+     keyProof? }`: links Steam to the current account, with a confirmation
+     (see Identity keys). `201 { steamId, linkedAt }`; `409` when either side
+     is already linked.
 
 A request that fails leaves the ticket unused. Two-factor authentication
 applies to Steam sign-in exactly as to passwords.
 
 `GET /api/v1/account/steam` returns `{ steamId, linkedAt }` or `404`.
 `steamId` is a decimal string, because SteamIDs exceed what JSON numbers hold
-exactly. `POST /api/v1/account/steam/unlink` `{ currentPassword }` removes the
-link; it is refused with `409` while Steam is the account's only way to sign
-in. Linking and unlinking always need the current password, so a stolen
-session alone cannot add or remove a way into the account.
+exactly. `POST /api/v1/account/steam/unlink` `{ currentPassword? | keyProof? }`
+removes the link; it is refused with `409` while Steam is the account's only
+way to sign in (no password and no keys). Linking and unlinking always need a
+confirmation, so a stolen session alone cannot add or remove a way into the
+account.
 
 **Passwords.** One rule for every route that sets a password: at least 15
 characters, at most 1024 bytes, no composition rules (NIST SP 800-63B).
@@ -602,7 +666,9 @@ One authenticated WebSocket per client at `GET /api/v1/realtime`.
 | `GET`, `PUT /api/v1/admin/registration` | instance admin | Backend 02 |
 | `GET`, `PUT /api/v1/admin/instance` | instance admin | Backend 04 |
 | `GET`, `PUT /api/v1/admin/sign-in` | instance admin | Backend 02 |
-| `POST /api/v1/auth/steam/start`, `…/verify`, `…/login`, `…/register`, `…/password` | none (Steam ticket) | Backend 02 |
+| `POST /api/v1/auth/steam/start`, `…/verify`, `…/login`, `…/register`, `…/password`, `…/key` | none (Steam ticket) | Backend 02 |
+| `POST /api/v1/auth/key/challenge`, `…/login`, `…/register` | none (key signature) | Backend 02 |
+| `GET`, `POST /api/v1/account/keys`; `POST /api/v1/account/keys/{id}/remove` | session + confirmation | Backend 02 |
 | `GET`, `POST /api/v1/account/steam`; `POST /api/v1/account/steam/unlink` | session | Backend 02 |
 | `GET`, `POST /api/v1/admin/invites` (paginated, newest first) | instance admin | Backend 02 |
 | `DELETE /api/v1/admin/invites/{id}` | instance admin | Backend 02 |

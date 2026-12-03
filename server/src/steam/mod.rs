@@ -14,7 +14,7 @@
 
 mod openid;
 
-use std::{net::IpAddr, sync::Arc};
+use std::sync::Arc;
 
 use axum::{
     Router,
@@ -34,11 +34,12 @@ use crate::{
     api::{ApiError, ApiResult, ClientIp, Json},
     audit,
     auth::{
-        Authenticated, InstanceAdmin, LoginResponse, allow_credential_attempt, allow_registration,
-        hash_password, password_problem, reauthenticate, revoke_all_sessions, second_factor,
+        Authenticated, InstanceAdmin, LoginResponse, account_usable, allow_credential_attempt,
+        allow_registration, hash_password, password_problem, revoke_all_sessions, second_factor,
         signed_in_tx,
     },
     invite_code,
+    keys::{self, Confirmation, SignInMethods, Signed},
     registration::{self, NewAccount, Registered},
 };
 use openid::{Assertion, Refused};
@@ -73,6 +74,7 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/auth/steam/login", post(login))
         .route("/api/v1/auth/steam/register", post(register))
         .route("/api/v1/auth/steam/password", post(set_password))
+        .route("/api/v1/auth/steam/key", post(add_key))
         .route("/api/v1/account/steam", get(linked_identity).post(link))
         .route("/api/v1/account/steam/unlink", post(unlink))
         .route("/api/v1/admin/sign-in", get(get_methods).put(set_methods))
@@ -312,20 +314,8 @@ async fn linked_account(
     .fetch_optional(&mut **tx)
     .await?;
     let (id, username, status) = account.ok_or_else(not_linked)?;
-    match status.as_str() {
-        "active" => Ok((id, username)),
-        // The caller proved who they are, so the account's state is theirs to know.
-        "pending" => Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "account_pending",
-            "This account is waiting for an administrator to approve it",
-        )),
-        _ => Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "account_unavailable",
-            "This account has been suspended or disabled",
-        )),
-    }
+    account_usable(&status)?;
+    Ok((id, username))
 }
 
 // ---- What a ticket can do ----
@@ -488,6 +478,40 @@ async fn set_password(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TicketKey {
+    ticket: String,
+    /// The new key's signature over a challenge from
+    /// `POST /api/v1/auth/key/challenge`.
+    key: Signed,
+    label: Option<String>,
+    two_factor_code: Option<String>,
+}
+
+/// `POST /api/v1/auth/steam/key`: recovery for an account that lost its key.
+/// Adds a new key to the account linked to the Steam identity and signs in,
+/// in one transaction.
+async fn add_key(
+    State(state): State<AppState>,
+    ClientIp(client): ClientIp,
+    headers: HeaderMap,
+    Json(input): Json<TicketKey>,
+) -> ApiResult<Json<LoginResponse>> {
+    let origin = require_enabled(&state).await?;
+    let proven = input.key.verify(&origin)?;
+    let label = keys::label_of(input.label.as_deref())?;
+    let mut tx = state.db.begin().await?;
+    let steam_id = redeem(&mut tx, &input.ticket).await?;
+    let (id, username) = linked_account(&mut tx, steam_id).await?;
+    second_factor(&mut tx, id, &username, input.two_factor_code.as_deref()).await?;
+    proven.spend(&mut tx).await?;
+    keys::insert_key(&mut tx, id, &proven, &label).await?;
+    let session = signed_in_tx(&mut tx, id, &headers, client).await?;
+    tx.commit().await?;
+    Ok(Json(session))
+}
+
 // ---- The signed-in account's link ----
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -522,37 +546,16 @@ async fn linked_identity(
         .ok_or_else(not_linked)
 }
 
-async fn has_password(db: &PgPool, user_id: Uuid) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM user_credentials WHERE user_id = $1)")
-        .bind(user_id)
-        .fetch_one(db)
-        .await
-}
-
-/// Re-checks the caller's password, which every link change needs, so a
-/// stolen session alone cannot attach or remove a way to sign in.
-async fn confirm_password(
-    state: &AppState,
-    client: IpAddr,
-    user_id: Uuid,
-    password: Option<String>,
-) -> ApiResult<()> {
-    let password = password.ok_or_else(|| {
-        ApiError::validation([("currentPassword", "Your current password is required")])
-    })?;
-    reauthenticate(state, client, user_id, password).await?;
-    Ok(())
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Link {
     ticket: String,
-    current_password: Option<String>,
+    #[serde(flatten)]
+    confirmation: Confirmation,
 }
 
 /// `POST /api/v1/account/steam`: links a verified Steam identity to the
-/// signed-in account.
+/// signed-in account, confirmed with its password or one of its keys.
 async fn link(
     State(state): State<AppState>,
     ClientIp(client): ClientIp,
@@ -560,13 +563,15 @@ async fn link(
     Json(input): Json<Link>,
 ) -> ApiResult<(StatusCode, Json<Identity>)> {
     require_enabled(&state).await?;
-    if !has_password(&state.db, session.user_id).await? {
-        // Only Steam-only accounts lack a password, and they are linked already.
+    if identity(&state.db, session.user_id).await?.is_some() {
         return Err(ApiError::conflict(
             "This account already has a Steam account linked; unlink it first",
         ));
     }
-    confirm_password(&state, client, session.user_id, input.current_password).await?;
+    input
+        .confirmation
+        .check(&state, client, session.user_id)
+        .await?;
     let mut tx = state.db.begin().await?;
     let steam_id = redeem(&mut tx, &input.ticket).await?;
     let linked: Identity = sqlx::query_as(
@@ -582,49 +587,67 @@ async fn link(
     Ok((StatusCode::CREATED, Json(linked)))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Unlink {
-    current_password: Option<String>,
-}
-
 /// `POST /api/v1/account/steam/unlink`: refused while Steam is the account's
 /// only way to sign in.
 async fn unlink(
     State(state): State<AppState>,
     ClientIp(client): ClientIp,
     session: Authenticated,
-    Json(input): Json<Unlink>,
+    Json(confirmation): Json<Confirmation>,
 ) -> ApiResult<StatusCode> {
     if identity(&state.db, session.user_id).await?.is_none() {
         return Err(not_linked());
     }
-    if !has_password(&state.db, session.user_id).await? {
-        return Err(ApiError::conflict(
-            "Set a password before unlinking Steam, or you could not sign in",
-        ));
+    let last_way_in = || {
+        ApiError::conflict(
+            "Set a password or add a key before unlinking Steam, or you could not sign in",
+        )
+    };
+    // Said before asking for a confirmation a Steam-only account cannot give.
+    let mut tx = state.db.begin().await?;
+    let methods = SignInMethods::of(&mut tx, session.user_id).await?;
+    tx.rollback().await?;
+    if !methods.password && methods.keys == 0 {
+        return Err(last_way_in());
     }
-    confirm_password(&state, client, session.user_id, input.current_password).await?;
+    confirmation.check(&state, client, session.user_id).await?;
+    // Checked again and deleted under the account lock, so a concurrent key
+    // removal cannot leave the account with no way in.
+    let mut tx = state.db.begin().await?;
+    let methods = SignInMethods::of(&mut tx, session.user_id).await?;
+    if !methods.password && methods.keys == 0 {
+        return Err(last_way_in());
+    }
     sqlx::query("DELETE FROM user_steam_identities WHERE user_id = $1")
         .bind(session.user_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 // ---- Administration ----
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// What clients may offer on the sign-in screen, besides passwords.
+#[derive(Serialize)]
 pub(crate) struct Methods {
-    /// Steam sign-in, registration and linking.
+    /// Steam sign-in, registration and linking (administrator's choice).
+    steam: bool,
+    /// Identity keys: on whenever `MUSTER_PUBLIC_URL` is set.
+    keys: bool,
+}
+
+/// What an administrator can change.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MethodsInput {
     steam: bool,
 }
 
-/// What clients may offer on the sign-in screen.
 pub(crate) async fn methods(state: &AppState) -> Result<Methods, sqlx::Error> {
     Ok(Methods {
         steam: enabled(state).await?,
+        keys: keys::available(state),
     })
 }
 
@@ -641,7 +664,7 @@ async fn get_methods(
 async fn set_methods(
     State(state): State<AppState>,
     InstanceAdmin(actor): InstanceAdmin,
-    Json(input): Json<Methods>,
+    Json(input): Json<MethodsInput>,
 ) -> ApiResult<Json<Methods>> {
     if input.steam && state.public_origin.is_none() {
         return Err(ApiError::conflict(
@@ -655,7 +678,7 @@ async fn set_methods(
         .await?;
     audit::record(&mut tx, actor, state.instance_id, "instance.sign_in.update").await?;
     tx.commit().await?;
-    Ok(Json(input))
+    Ok(Json(methods(&state).await?))
 }
 
 /// Deletes attempts an hour after they expire.

@@ -158,6 +158,24 @@ pub(crate) async fn second_factor(
     Ok(())
 }
 
+/// Refuses accounts that cannot sign in, for callers that have proven who
+/// they are (Steam, keys): the account's state is theirs to know.
+pub(crate) fn account_usable(status: &str) -> ApiResult<()> {
+    match status {
+        "active" => Ok(()),
+        "pending" => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "account_pending",
+            "This account is waiting for an administrator to approve it",
+        )),
+        _ => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "account_unavailable",
+            "This account has been suspended or disabled",
+        )),
+    }
+}
+
 /// Issues a session for an account the caller has fully authenticated.
 async fn signed_in(
     state: &AppState,

@@ -42,6 +42,7 @@ async fn main() -> Result<()> {
     let storage = storage::initialize(&config).await?;
     tokio::spawn(muster_server::auth::run_session_cleanup(db.clone()));
     tokio::spawn(muster_server::steam::run_cleanup(db.clone()));
+    tokio::spawn(muster_server::keys::run_cleanup(db.clone()));
     if config.trusted_proxies.is_empty() {
         tracing::info!("No trusted proxies; client addresses are TCP peers");
     } else {

@@ -49,7 +49,8 @@ is in the library crate, so every route can be tested in-process
 | `users` | Account records and account field validation | — |
 | `audit` | The administrative audit log, written in the same transaction as each change | — |
 | `registration` | Registration policy, invites, applications, `POST /auth/register` | `api`, `auth`, `users`, `audit`, `invite_code` |
-| `steam` | Steam sign-in (OpenID 2.0 with a loopback return address): sign in, register, link, password recovery, and the administrator's sign-in methods | `api`, `auth`, `audit`, `registration`, `invite_code` |
+| `keys` | Client-held Ed25519 identity keys: challenges, sign-in, registration, an account's keys, and the owner confirmation (password or key signature) for sign-in changes | `api`, `auth`, `registration`, `invite_code`, `metadata` |
+| `steam` | Steam sign-in (OpenID 2.0 with a loopback return address): sign in, register, link, password and key recovery, and the administrator's sign-in methods | `api`, `auth`, `audit`, `keys`, `registration`, `invite_code` |
 | `instance` | Instance identity settings, their admin API and the opt-in public manifest `/.well-known/muster`, including recruiting communities | `api`, `auth`, `audit`, `registration`, `metadata`, `communities` |
 | `capabilities` | `GET /api/capabilities`: reports what feature modules are mounted and how they are configured | `api`, feature modules |
 | `admin_web` | Embedded instance-admin WebUI and its API | `api`, `auth` |

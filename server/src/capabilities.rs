@@ -20,6 +20,7 @@ const API_VERSIONS: &[&str] = &["v1"];
 /// same change that mounts its routes, and never before. Names are
 /// `area.capability`, lowercase, and are never reused with a new meaning.
 const FEATURES: &[&str] = &[
+    "auth.keys",
     "auth.password",
     "auth.password.change",
     "auth.register",
