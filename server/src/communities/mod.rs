@@ -3,6 +3,7 @@
 //! Every route authorizes through `permissions::check`.
 
 mod admin;
+mod bans;
 mod channels;
 mod groups;
 mod invites;
@@ -60,6 +61,14 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/v1/communities/{id}/members/{user_id}/roles/{role_id}",
             put(members::add_role).delete(members::remove_role),
+        )
+        .route(
+            "/api/v1/communities/{id}/bans",
+            get(bans::list).post(bans::create),
+        )
+        .route(
+            "/api/v1/communities/{id}/bans/{user_id}",
+            delete(bans::remove),
         )
         .route(
             "/api/v1/communities/{id}/invites",

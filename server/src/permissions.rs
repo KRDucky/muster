@@ -81,6 +81,7 @@ permissions! {
     RolesManage => "roles.manage", false, "Create, edit, reorder, delete and assign roles below your own";
     MembersInvite => "members.invite", false, "Create community invites and revoke your own";
     MembersKick => "members.kick", false, "Remove members whose highest role is below yours";
+    MembersBan => "members.ban", false, "Ban and unban accounts whose highest role is below yours";
     AuditView => "audit.view", false, "Read the community audit log";
     ChannelsView => "channels.view", true, "See a channel; without it the channel does not exist for you";
     ChannelsManage => "channels.manage", true, "Create, edit and delete groups, categories and channels, and set their overrides";

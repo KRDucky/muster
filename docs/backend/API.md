@@ -271,6 +271,7 @@ never reveal their cause; it is logged server-side.
 | 401 | `second_factor_required` | Correct password; repeat the login with `twoFactorCode`. Only returned after the password is verified. |
 | 401 | `invalid_second_factor` | The two-factor code was wrong or already used. |
 | 403 | `forbidden` | Signed in, but not allowed. |
+| 403 | `banned` | The account is banned from the community it tried to join. |
 | 403 | `community_suspended` | An instance administrator suspended the community; members may only view it and leave. |
 | 403 | `registration_closed` | The instance does not accept self-service registration. |
 | 403 | `account_pending` | Correct password, but the account awaits administrator approval. Only returned after the password is verified. |
@@ -306,7 +307,7 @@ GET /api/v1/admin/audit?limit=50&cursor=<opaque>
   inserts never cause skipped or repeated rows. Each endpoint documents its order.
 - This matches `Page<T>` in `app/src/services/types.ts`.
 
-## Communities — Implemented (Backend 03, increments 1–2)
+## Communities — Implemented (Backend 03, increments 1–3a)
 
 Any active account may create a community (`POST /api/v1/communities` with
 `{ "name", "tag", "description" }`) and becomes its owner; an account owns at
@@ -325,7 +326,8 @@ for every community route, whether or not the community exists.
 
 **Permissions.** `GET /api/v1/permissions` lists every name with a
 description and `channelScoped`: `community.manage`, `roles.manage`,
-`members.invite`, `members.kick`, `audit.view`, and the channel-scoped
+`members.invite`, `members.kick`, `members.ban`, `audit.view`, and the
+channel-scoped
 `channels.view` and `channels.manage`. Later increments add more. New
 communities give the default role `members.invite` and `channels.view`. The
 owner holds everything everywhere; for everyone else, see "Permission model"
@@ -351,6 +353,15 @@ from community-wide roles only.
 owner. Anyone but the owner may leave (`POST …/leave`); the owner must first
 transfer ownership (`POST …/owner` with `{ "userId" }`) to an active member.
 
+**Bans.** `members.ban` bans an account with `POST …/bans` `{ "userId",
+"reason" }` (reason at most 200 characters; banning again replaces it). A
+member must be outranked, as for kicking; an account that is not a member can
+be banned pre-emptively. Nobody can ban the owner or themselves. Banning
+removes the member, and a banned account trying to join gets `403 banned`. An
+instance administrator cannot transfer ownership to a banned account. `GET
+…/bans` lists bans newest first (`{ userId, username, reason, bannedBy,
+createdAt }`); `DELETE …/bans/{userId}` lifts one.
+
 **Invites.** `members.invite` creates invites (`{ "maxUses": 1–1000,
 "expiresInHours": 1–720 }`, defaults 1 and 168). The `code` is in the creation
 response only. `POST /api/v1/communities/join` with `{ "code" }` joins and
@@ -366,7 +377,8 @@ actorId, action, targetId, createdAt }`. Actions: `community.create`,
 `channel.create`, `channel.update`, `channel.delete`, `override.set`,
 `role.create`, `role.update`,
 `role.delete`, `member.role.add`, `member.role.remove`, `member.join`,
-`member.leave`, `member.kick`, `invite.create`, `invite.revoke`, and the
+`member.leave`, `member.kick`, `member.ban`, `member.unban`, `invite.create`,
+`invite.revoke`, and the
 instance actions `community.suspend` and `community.restore`.
 
 **Groups, categories and channels.** A community is divided into game groups
@@ -477,6 +489,7 @@ One authenticated WebSocket per client at `GET /api/v1/realtime`.
 | `GET`, `POST …/roles`; `PUT`, `DELETE …/roles/{roleId}` | member (+ `roles.manage`) | Backend 03 |
 | `GET …/members`; `DELETE …/members/{userId}`; `PUT`, `DELETE …/members/{userId}/roles/{roleId}` | member (+ `members.kick` / `roles.manage`) | Backend 03 |
 | `GET`, `POST …/invites`; `DELETE …/invites/{inviteId}` | member (+ `members.invite`) | Backend 03 |
+| `GET`, `POST …/bans`; `DELETE …/bans/{userId}` | member (+ `members.ban`) | Backend 03 |
 | `GET`, `POST …/groups`; `PUT`, `DELETE …/groups/{groupId}`; `GET`, `PUT …/groups/{groupId}/overrides` | member (+ `channels.manage`) | Backend 03 |
 | `GET`, `POST …/categories`; `PUT`, `DELETE …/categories/{categoryId}` | member (+ `channels.manage`) | Backend 03 |
 | `GET`, `POST …/channels`; `GET`, `PUT`, `DELETE …/channels/{channelId}`; `GET`, `PUT …/channels/{channelId}/overrides` | member who can view (+ `channels.manage`) | Backend 03 |

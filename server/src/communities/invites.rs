@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{CommunityDetail, detail, record};
+use super::{CommunityDetail, bans, detail, record};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query},
@@ -211,6 +211,9 @@ pub(super) async fn join(
     .fetch_optional(&mut *tx)
     .await?;
     active.ok_or_else(ApiError::not_found)?;
+    if bans::is_banned(&mut tx, community, user.user_id).await? {
+        return Err(bans::banned());
+    }
     let invite_id: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM community_invites
          WHERE code_hash = $1 AND revoked_at IS NULL AND expires_at > now() AND uses < max_uses

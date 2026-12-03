@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::record;
+use super::{bans, record};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query, key_cursor, parse_key_cursor},
@@ -171,6 +171,12 @@ async fn transfer(
         return Err(ApiError::validation([(
             "userId",
             "Must be an active account",
+        )]));
+    }
+    if bans::is_banned(&mut tx, id, input.user_id).await? {
+        return Err(ApiError::validation([(
+            "userId",
+            "Is banned from this community; lift the ban first",
         )]));
     }
     sqlx::query(
