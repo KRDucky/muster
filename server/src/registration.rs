@@ -15,7 +15,6 @@ use axum::{
     routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -25,6 +24,7 @@ use crate::{
     api::{ApiError, ApiResult, ClientIp, Json, Page, PageQuery, Path, Query},
     audit,
     auth::{InstanceAdmin, allow_registration, hash_password, password_problem},
+    invite_code,
     users::validate::{profile_problems, username_problem},
 };
 
@@ -69,26 +69,21 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/admin/invites/{id}", delete(revoke_invite))
 }
 
-fn code_hash(code: &str) -> Vec<u8> {
-    Sha256::digest(code.as_bytes()).to_vec()
-}
-
 /// Uses one invite if it is valid, inside the caller's transaction, so a
 /// registration that fails afterwards does not use it up.
 async fn consume_invite(
     tx: &mut Transaction<'_, Postgres>,
     code: &str,
 ) -> Result<Option<Uuid>, sqlx::Error> {
-    let code = code.trim().to_ascii_lowercase();
-    if code.len() != 32 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let Some(hash) = invite_code::hash(code) else {
         return Ok(None);
-    }
+    };
     sqlx::query_scalar(
         "UPDATE instance_invites SET uses = uses + 1
          WHERE code_hash = $1 AND revoked_at IS NULL AND expires_at > now() AND uses < max_uses
          RETURNING id",
     )
-    .bind(code_hash(&code))
+    .bind(hash)
     .fetch_optional(&mut **tx)
     .await
 }
@@ -342,9 +337,7 @@ async fn create_invite(
     if !problems.is_empty() {
         return Err(ApiError::validation(problems));
     }
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|error| ApiError::internal(error.to_string()))?;
-    let code = hex::encode(bytes);
+    let (code, code_hash) = invite_code::generate()?;
     let id = Uuid::now_v7();
     let mut tx = state.db.begin().await?;
     let invite = sqlx::query_as::<_, Invite>(concat!(
@@ -354,7 +347,7 @@ async fn create_invite(
         invite_columns!()
     ))
     .bind(id)
-    .bind(code_hash(&code))
+    .bind(code_hash)
     .bind(actor)
     .bind(note)
     .bind(max_uses)

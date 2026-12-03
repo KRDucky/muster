@@ -47,7 +47,10 @@ use uuid::Uuid;
 
 use crate::{
     MAX_JSON_BODY_BYTES,
-    api::{self, ApiError, ApiResult, ClientIp, Json, Page, PageQuery, Query},
+    api::{
+        self, ApiError, ApiResult, ClientIp, Json, Page, PageQuery, Query, key_cursor,
+        parse_key_cursor,
+    },
     config::parse_trusted_proxies,
     rate_limit::{FixedWindow, client_bucket},
 };
@@ -411,21 +414,6 @@ fn escape_like(value: &str) -> String {
     escaped
 }
 
-fn encode_cursor(sort_key: &str, id: Uuid) -> String {
-    format!("{id}.{}", hex::encode(sort_key))
-}
-
-fn decode_cursor(cursor: &str) -> ApiResult<(String, Uuid)> {
-    let invalid = || ApiError::invalid_request("Invalid cursor");
-    let (id, key) = cursor.split_once('.').ok_or_else(invalid)?;
-    let id = Uuid::parse_str(id).map_err(|_| invalid())?;
-    let key = hex::decode(key)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .ok_or_else(invalid)?;
-    Ok((key, id))
-}
-
 /// `GET /api/v1/directory/instances`: listed instances by name, filtered.
 async fn search(
     State(state): State<IndexerState>,
@@ -455,7 +443,7 @@ async fn search(
         .map(str::trim)
         .filter(|q| !q.is_empty())
         .map(|q| format!("%{}%", escape_like(q)));
-    let after = page.cursor.as_deref().map(decode_cursor).transpose()?;
+    let after = page.cursor.as_deref().map(parse_key_cursor).transpose()?;
     let (after_key, after_id) = after.unzip();
 
     let rows: Vec<Entry> = sqlx::query_as(concat!(
@@ -481,7 +469,7 @@ async fn search(
     .fetch_all(&state.db)
     .await?;
     Ok(Json(Page::from_rows(rows, &page, |entry| {
-        encode_cursor(&entry.sort_key, entry.id)
+        key_cursor(&entry.sort_key, entry.id)
     })))
 }
 
@@ -649,25 +637,6 @@ pub async fn remove_entry(db: &PgPool, url: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cursor_round_trip_and_rejection() {
-        let id = Uuid::now_v7();
-        let cursor = encode_cursor("heresy gaming. ünïcode", id);
-        assert_eq!(
-            decode_cursor(&cursor).unwrap(),
-            ("heresy gaming. ünïcode".to_owned(), id)
-        );
-        for bad in [
-            "",
-            "nodot",
-            "not-a-uuid.00",
-            &format!("{id}.zz"),
-            &format!("{id}.ff"),
-        ] {
-            assert!(decode_cursor(bad).is_err(), "{bad} is refused");
-        }
-    }
 
     #[test]
     fn like_patterns_are_literal() {

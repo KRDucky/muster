@@ -10,12 +10,15 @@ pub mod audit;
 pub mod auth;
 pub mod bootstrap;
 mod capabilities;
+pub mod communities;
 pub mod config;
 pub mod db;
 pub mod discovery;
 mod health;
 pub mod instance;
+mod invite_code;
 mod metadata;
+pub mod permissions;
 mod rate_limit;
 pub mod registration;
 pub mod storage;
@@ -80,6 +83,8 @@ pub fn app(state: AppState) -> Router {
         .merge(auth::router())
         .merge(registration::router())
         .merge(instance::router())
+        .merge(communities::router())
+        .merge(permissions::router())
         .merge(admin_web::router())
         .fallback(api::not_found)
         .method_not_allowed_fallback(api::method_not_allowed)

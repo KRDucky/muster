@@ -1,0 +1,426 @@
+//! Communities: the community resource, ownership, the community audit log,
+//! and routes for roles, members, invites and instance administration.
+//! Every route authorizes through `permissions::check`.
+
+mod admin;
+mod invites;
+mod members;
+mod roles;
+
+use axum::{
+    Router,
+    extract::State,
+    http::StatusCode,
+    routing::{delete, get, post, put},
+};
+use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::{
+    AppState,
+    api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query, key_cursor, parse_key_cursor},
+    auth::Authenticated,
+    metadata,
+    permissions::{self, DEFAULT_ROLE_PERMISSIONS, Membership, Need, Permission},
+};
+
+/// Communities one account may own, so one account cannot flood the
+/// instance. Instance administrators can delete communities.
+const MAX_OWNED: i64 = 10;
+
+pub(crate) fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/communities", get(list_mine).post(create))
+        .route("/api/v1/communities/join", post(invites::join))
+        .route(
+            "/api/v1/communities/{id}",
+            get(show).put(update).delete(remove),
+        )
+        .route("/api/v1/communities/{id}/owner", post(transfer))
+        .route("/api/v1/communities/{id}/leave", post(members::leave))
+        .route("/api/v1/communities/{id}/audit", get(audit_log))
+        .route(
+            "/api/v1/communities/{id}/roles",
+            get(roles::list).post(roles::create),
+        )
+        .route(
+            "/api/v1/communities/{id}/roles/{role_id}",
+            put(roles::update).delete(roles::remove),
+        )
+        .route("/api/v1/communities/{id}/members", get(members::list))
+        .route(
+            "/api/v1/communities/{id}/members/{user_id}",
+            delete(members::kick),
+        )
+        .route(
+            "/api/v1/communities/{id}/members/{user_id}/roles/{role_id}",
+            put(members::add_role).delete(members::remove_role),
+        )
+        .route(
+            "/api/v1/communities/{id}/invites",
+            get(invites::list).post(invites::create),
+        )
+        .route(
+            "/api/v1/communities/{id}/invites/{invite_id}",
+            delete(invites::revoke),
+        )
+        .merge(admin::router())
+}
+
+/// Records `action` in the community's audit log.
+pub(crate) async fn record(
+    conn: &mut PgConnection,
+    community: Uuid,
+    actor: Uuid,
+    action: &str,
+    target: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO community_audit (id, community_id, actor_id, action, target_id)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(community)
+    .bind(actor)
+    .bind(action)
+    .bind(target)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Columns read into `Community`, from `communities c`.
+macro_rules! community_columns {
+    () => {
+        "c.id, c.name, c.tag, c.description, c.owner_id, c.status, c.created_at,
+         lower(c.name) AS sort_key,
+         (SELECT count(*) FROM community_members cm WHERE cm.community_id = c.id) AS member_count"
+    };
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Community {
+    id: Uuid,
+    name: String,
+    tag: String,
+    description: String,
+    owner_id: Uuid,
+    /// `active` or `suspended`.
+    status: String,
+    member_count: i64,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    #[serde(skip)]
+    sort_key: String,
+}
+
+/// A community as one of its members sees it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CommunityDetail {
+    #[serde(flatten)]
+    community: Community,
+    is_owner: bool,
+    /// The caller's effective permissions.
+    permissions: Vec<&'static str>,
+}
+
+pub(crate) async fn detail(
+    conn: &mut PgConnection,
+    membership: &Membership,
+) -> Result<CommunityDetail, sqlx::Error> {
+    let community = sqlx::query_as(concat!(
+        "SELECT ",
+        community_columns!(),
+        " FROM communities c WHERE c.id = $1"
+    ))
+    .bind(membership.community_id)
+    .fetch_one(conn)
+    .await?;
+    Ok(CommunityDetail {
+        community,
+        is_owner: membership.is_owner,
+        permissions: permissions::names(&membership.effective()),
+    })
+}
+
+#[derive(Deserialize)]
+struct CommunityInput {
+    name: String,
+    tag: String,
+    #[serde(default)]
+    description: String,
+}
+
+/// Trims and validates, returning (name, TAG, description).
+fn validate(input: CommunityInput) -> ApiResult<(String, String, String)> {
+    let name = input.name.trim().to_owned();
+    let tag = input.tag.trim().to_ascii_uppercase();
+    let description = input.description.trim().to_owned();
+    let mut problems = Vec::new();
+    if !metadata::name_ok(&name) {
+        problems.push((
+            "name",
+            "Must be 1 to 80 characters without control characters",
+        ));
+    }
+    if !(1..=4).contains(&tag.len()) || !tag.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        problems.push(("tag", "Must be 1 to 4 letters or digits"));
+    }
+    if !metadata::description_ok(&description) {
+        problems.push(("description", "Must be at most 500 characters"));
+    }
+    if problems.is_empty() {
+        Ok((name, tag, description))
+    } else {
+        Err(ApiError::validation(problems))
+    }
+}
+
+/// `POST /api/v1/communities`: any active account may create a community and
+/// becomes its owner.
+async fn create(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Json(input): Json<CommunityInput>,
+) -> ApiResult<(StatusCode, Json<CommunityDetail>)> {
+    let (name, tag, description) = validate(input)?;
+    let mut tx = state.db.begin().await?;
+    // Serializes this account's creations so the cap cannot be raced.
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user.user_id)
+        .execute(&mut *tx)
+        .await?;
+    let owned: i64 = sqlx::query_scalar("SELECT count(*) FROM communities WHERE owner_id = $1")
+        .bind(user.user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if owned >= MAX_OWNED {
+        return Err(ApiError::conflict(
+            "An account can own at most 10 communities",
+        ));
+    }
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO communities (id, name, tag, description, owner_id) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(&name)
+    .bind(&tag)
+    .bind(&description)
+    .bind(user.user_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)")
+        .bind(id)
+        .bind(user.user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO community_roles (id, community_id, name, position, permissions, is_default)
+         VALUES ($1, $2, 'everyone', 0, $3, true)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(id)
+    .bind(permissions::names(DEFAULT_ROLE_PERMISSIONS))
+    .execute(&mut *tx)
+    .await?;
+    record(&mut tx, id, user.user_id, "community.create", None).await?;
+    let membership = permissions::check(&mut tx, id, user.user_id, Need::View).await?;
+    let detail = detail(&mut tx, &membership).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(detail)))
+}
+
+/// `GET /api/v1/communities`: the caller's communities, by name.
+async fn list_mine(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Query(page): Query<PageQuery>,
+) -> ApiResult<Json<Page<Community>>> {
+    let (after_key, after_id) = page
+        .cursor
+        .as_deref()
+        .map(parse_key_cursor)
+        .transpose()?
+        .unzip();
+    let rows: Vec<Community> = sqlx::query_as(concat!(
+        "SELECT ",
+        community_columns!(),
+        " FROM communities c
+         JOIN community_members m ON m.community_id = c.id AND m.user_id = $1
+         WHERE $2::text IS NULL OR (lower(c.name), c.id) > ($2, $3::uuid)
+         ORDER BY lower(c.name), c.id
+         LIMIT $4"
+    ))
+    .bind(user.user_id)
+    .bind(after_key)
+    .bind(after_id)
+    .bind(page.fetch_limit())
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(Page::from_rows(rows, &page, |community| {
+        key_cursor(&community.sort_key, community.id)
+    })))
+}
+
+async fn show(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<CommunityDetail>> {
+    let mut conn = state.db.acquire().await?;
+    let membership = permissions::check(&mut conn, id, user.user_id, Need::View).await?;
+    Ok(Json(detail(&mut conn, &membership).await?))
+}
+
+/// `PUT /api/v1/communities/{id}`: needs `community.manage`.
+async fn update(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<CommunityInput>,
+) -> ApiResult<Json<CommunityDetail>> {
+    let (name, tag, description) = validate(input)?;
+    let mut tx = state.db.begin().await?;
+    let membership = permissions::check(
+        &mut tx,
+        id,
+        user.user_id,
+        Need::Permission(Permission::CommunityManage),
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE communities SET name = $2, tag = $3, description = $4, updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&name)
+    .bind(&tag)
+    .bind(&description)
+    .execute(&mut *tx)
+    .await?;
+    record(&mut tx, id, user.user_id, "community.update", None).await?;
+    let detail = detail(&mut tx, &membership).await?;
+    tx.commit().await?;
+    Ok(Json(detail))
+}
+
+/// `DELETE /api/v1/communities/{id}`: owner only. Deletes everything in it.
+async fn remove(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    permissions::check(&mut tx, id, user.user_id, Need::Owner).await?;
+    sqlx::query("DELETE FROM communities WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NewOwner {
+    user_id: Uuid,
+}
+
+/// `POST /api/v1/communities/{id}/owner`: the owner hands the community to
+/// another active member. The previous owner stays a member with their roles.
+async fn transfer(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<NewOwner>,
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    permissions::check(&mut tx, id, user.user_id, Need::Owner).await?;
+    if input.user_id == user.user_id {
+        return Err(ApiError::validation([("userId", "Already the owner")]));
+    }
+    let eligible: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM community_members m JOIN users u ON u.id = m.user_id
+                        WHERE m.community_id = $1 AND m.user_id = $2 AND u.status = 'active')",
+    )
+    .bind(id)
+    .bind(input.user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !eligible {
+        return Err(ApiError::validation([(
+            "userId",
+            "Must be an active member of the community",
+        )]));
+    }
+    sqlx::query("UPDATE communities SET owner_id = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(input.user_id)
+        .execute(&mut *tx)
+        .await?;
+    record(
+        &mut tx,
+        id,
+        user.user_id,
+        "owner.transfer",
+        Some(input.user_id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct AuditEntry {
+    id: Uuid,
+    actor_id: Option<Uuid>,
+    action: String,
+    target_id: Option<Uuid>,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+}
+
+/// `GET /api/v1/communities/{id}/audit`: newest first; needs `audit.view`.
+async fn audit_log(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path(id): Path<Uuid>,
+    Query(page): Query<PageQuery>,
+) -> ApiResult<Json<Page<AuditEntry>>> {
+    let cursor = page
+        .cursor
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|_| ApiError::invalid_request("Invalid cursor"))?;
+    let mut conn = state.db.acquire().await?;
+    permissions::check(
+        &mut conn,
+        id,
+        user.user_id,
+        Need::Permission(Permission::AuditView),
+    )
+    .await?;
+    let entries: Vec<AuditEntry> = sqlx::query_as(
+        "SELECT id, actor_id, action, target_id, created_at FROM community_audit
+         WHERE community_id = $1
+           AND ($2::uuid IS NULL OR (created_at, id) <
+                (SELECT created_at, id FROM community_audit WHERE id = $2 AND community_id = $1))
+         ORDER BY created_at DESC, id DESC
+         LIMIT $3",
+    )
+    .bind(id)
+    .bind(cursor)
+    .bind(page.fetch_limit())
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(Json(Page::from_rows(entries, &page, |entry| {
+        entry.id.to_string()
+    })))
+}

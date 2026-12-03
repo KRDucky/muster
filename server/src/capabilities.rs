@@ -26,6 +26,7 @@ const FEATURES: &[&str] = &[
     "auth.sessions",
     "auth.totp",
     "admin.web",
+    "communities",
 ];
 
 #[derive(Serialize)]

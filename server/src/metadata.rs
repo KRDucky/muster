@@ -15,9 +15,24 @@ fn has_control_chars(value: &str, allow_newlines: bool) -> bool {
         .any(|c| c.is_control() && !(allow_newlines && matches!(c, '\n' | '\r' | '\t')))
 }
 
+/// 1 to `max` characters on one line, without control characters. The rule
+/// for every display name: instances, communities, roles.
+pub fn single_line_ok(value: &str, max: usize) -> bool {
+    (1..=max).contains(&value.chars().count()) && !has_control_chars(value, false)
+}
+
 /// 1 to 80 characters, no control characters.
 pub fn name_ok(name: &str) -> bool {
-    (1..=80).contains(&name.chars().count()) && !has_control_chars(name, false)
+    single_line_ok(name, 80)
+}
+
+/// A lowercase colour like `#3a7bd5`.
+pub fn color_ok(color: &str) -> bool {
+    color.len() == 7
+        && color.starts_with('#')
+        && color[1..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// At most 500 characters; line breaks and tabs allowed.
@@ -70,6 +85,8 @@ mod tests {
         assert!(description_ok("two\nlines"));
         assert!(!description_ok("bell\u{7}"));
         assert!(!description_ok(&"x".repeat(501)));
+        assert!(color_ok("#3a7bd5") && !color_ok("#3A7BD5") && !color_ok("3a7bd5f"));
+        assert!(single_line_ok("Officer", 40) && !single_line_ok(&"x".repeat(41), 40));
         assert!(language_ok("en") && language_ok("pt-BR") && language_ok("fil"));
         assert!(!language_ok("EN") && !language_ok("pt-br") && !language_ok("e"));
         assert!(tags_ok(&tags(&["fps", "eu-west", "18plus"])));
