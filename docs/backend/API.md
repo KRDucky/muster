@@ -17,9 +17,10 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.totp", "admin.web", "communities"],
+  "features": ["auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
-  "registration": "closed"
+  "registration": "closed",
+  "signIn": { "steam": false }
 }
 ```
 
@@ -273,6 +274,59 @@ The instance's policy is advertised as `registration` in `/api/capabilities`:
   (each account carries `applicationMessage`) and approve or refuse with the
   existing account update (`status` `active` or `disabled`). An account cannot
   be moved back to `pending`.
+
+### Steam sign-in
+
+When an instance administrator turns it on (`PUT /api/v1/admin/sign-in`
+`{ "steam": true }`, which needs `MUSTER_PUBLIC_URL`), `signIn.steam` in
+`/api/capabilities` is `true` and people can create, sign in to, link and
+recover accounts with Steam. Otherwise every route below answers
+`403 steam_sign_in_disabled`. Steam reveals only the 64-bit SteamID; no Steam
+Web API key is used, so the user picks their own username.
+
+The desktop client signs in through the user's browser and a one-shot
+loopback listener (RFC 8252):
+
+1. Listen on `http://127.0.0.1:<port>/<path>` (or `[::1]`), then
+   `POST /api/v1/auth/steam/start` with `{ "returnTo": "<that address>" }`.
+   The answer is `201 { "url", "expiresIn": 600 }`.
+2. **Before opening `url`, check that its `openid.return_to` parameter carries
+   `muster_server` equal to the origin of the server you sent the request
+   to, and refuse it otherwise.** This stops a malicious server from relaying
+   another server's sign-in and signing in there as the user.
+3. Open `url` in the browser. Steam redirects back to the loopback address
+   with a query string; pass it unchanged as
+   `POST /api/v1/auth/steam/verify` `{ "assertion": "<query>" }`. The server
+   checks it and asks Steam to confirm it, and answers
+   `{ "ticket", "linked", "expiresIn" }`. Each sign-in is checked once,
+   successful or not; start again after any error.
+4. Use the ticket once, within the ten minutes, for one of:
+   - `POST /api/v1/auth/steam/login` `{ ticket, twoFactorCode? }`: the same
+     response as password login. `404 steam_not_linked` when no account is
+     linked (`linked: false`); `403 account_pending` or
+     `403 account_unavailable` for accounts that cannot sign in.
+   - `POST /api/v1/auth/steam/register` `{ ticket, username, displayName,
+     email?, inviteCode?, message? }`: an account with no password, under the
+     registration policy above. `201 { id, status }`, plus
+     `accessToken`, `tokenType` and `expiresIn` when `status` is `active`, so
+     joining takes one call. `409` if the Steam account is already linked.
+   - `POST /api/v1/auth/steam/password` `{ ticket, newPassword,
+     twoFactorCode? }`: sets the linked account's password (account recovery,
+     or a first password for a Steam-only account) and signs out every
+     session. `204`.
+   - `POST /api/v1/account/steam` (signed in) `{ ticket, currentPassword }`:
+     links Steam to the current account. `201 { steamId, linkedAt }`; `409`
+     when either side is already linked.
+
+A request that fails leaves the ticket unused. Two-factor authentication
+applies to Steam sign-in exactly as to passwords.
+
+`GET /api/v1/account/steam` returns `{ steamId, linkedAt }` or `404`.
+`steamId` is a decimal string, because SteamIDs exceed what JSON numbers hold
+exactly. `POST /api/v1/account/steam/unlink` `{ currentPassword }` removes the
+link; it is refused with `409` while Steam is the account's only way to sign
+in. Linking and unlinking always need the current password, so a stolen
+session alone cannot add or remove a way into the account.
 
 **Passwords.** One rule for every route that sets a password: at least 15
 characters, at most 1024 bytes, no composition rules (NIST SP 800-63B).
@@ -546,6 +600,9 @@ One authenticated WebSocket per client at `GET /api/v1/realtime`.
 | `POST /api/v1/admin/users/{id}/2fa/reset` | instance admin | Backend 02 |
 | `GET`, `PUT /api/v1/admin/registration` | instance admin | Backend 02 |
 | `GET`, `PUT /api/v1/admin/instance` | instance admin | Backend 04 |
+| `GET`, `PUT /api/v1/admin/sign-in` | instance admin | Backend 02 |
+| `POST /api/v1/auth/steam/start`, `…/verify`, `…/login`, `…/register`, `…/password` | none (Steam ticket) | Backend 02 |
+| `GET`, `POST /api/v1/account/steam`; `POST /api/v1/account/steam/unlink` | session | Backend 02 |
 | `GET`, `POST /api/v1/admin/invites` (paginated, newest first) | instance admin | Backend 02 |
 | `DELETE /api/v1/admin/invites/{id}` | instance admin | Backend 02 |
 | `GET /api/v1/permissions` | none | Backend 03 |

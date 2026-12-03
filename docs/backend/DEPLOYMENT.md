@@ -25,6 +25,12 @@ proxy's address.
 5. **Send HSTS** (`Strict-Transport-Security`) once HTTPS works.
 6. **Allow WebSocket upgrades** on `/api/`. Realtime events (Backend 05) use
    `GET /api/v1/realtime`.
+7. **Set `MUSTER_PUBLIC_URL`** to the address clients use, as an origin:
+   `https://muster.example.org` (no path). Sign-in requests name it so they
+   cannot be relayed to another server; Steam sign-in cannot be turned on
+   without it. `http://` is accepted only for loopback addresses, for
+   development. The server makes outbound HTTPS requests to
+   `steamcommunity.com` when Steam sign-in is on.
 
 Check the result after signing in: `GET /api/v1/auth/sessions` should show your
 real public address as `ipAddress`, not the proxy's.

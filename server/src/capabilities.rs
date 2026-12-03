@@ -11,7 +11,7 @@ use axum::{Json, extract::State};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{AppState, api::ApiResult, instance, registration};
+use crate::{AppState, api::ApiResult, instance, registration, steam};
 
 /// API versions this build serves under `/api/<version>/`.
 const API_VERSIONS: &[&str] = &["v1"];
@@ -24,6 +24,7 @@ const FEATURES: &[&str] = &[
     "auth.password.change",
     "auth.register",
     "auth.sessions",
+    "auth.steam",
     "auth.totp",
     "admin.web",
     "communities",
@@ -41,6 +42,8 @@ pub struct Capabilities {
     instance: instance::Identity,
     /// `open`, `invite`, `application` or `closed`; see `POST /api/v1/auth/register`.
     registration: registration::Policy,
+    /// Sign-in methods besides passwords that the administrator turned on.
+    sign_in: steam::Methods,
 }
 
 pub(crate) async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Capabilities>> {
@@ -52,5 +55,6 @@ pub(crate) async fn capabilities(State(state): State<AppState>) -> ApiResult<Jso
         features: FEATURES,
         instance: instance::identity(&state.db).await?,
         registration: registration::policy(&state.db).await?,
+        sign_in: steam::methods(&state).await?,
     }))
 }

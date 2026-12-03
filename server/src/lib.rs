@@ -21,6 +21,7 @@ mod metadata;
 pub mod permissions;
 mod rate_limit;
 pub mod registration;
+pub mod steam;
 pub mod storage;
 pub mod users;
 
@@ -47,6 +48,11 @@ pub struct AppState {
     /// Hash verified against when a login names an unknown account, so that
     /// unknown and known usernames take the same time to reject.
     dummy_hash: Arc<str>,
+    /// Steam's OpenID endpoint and the client that confirms assertions.
+    steam: steam::Verifier,
+    /// This server's public origin (`MUSTER_PUBLIC_URL`), without the
+    /// trailing slash; sign-in features that name the server need it.
+    public_origin: Option<Arc<str>>,
 }
 
 impl AppState {
@@ -63,7 +69,23 @@ impl AppState {
             instance_id,
             trusted_proxies: trusted_proxies.into(),
             dummy_hash: dummy_hash.into(),
+            steam: steam::Verifier::new()?,
+            public_origin: None,
         })
+    }
+
+    /// Sets the origin clients reach this server at (`MUSTER_PUBLIC_URL`).
+    pub fn with_public_url(mut self, url: Option<reqwest::Url>) -> Self {
+        self.public_origin = url.map(|url| url.origin().ascii_serialization().into());
+        self
+    }
+
+    /// Points Steam sign-in at a stand-in OpenID provider. For tests only:
+    /// production always uses Steam's endpoint.
+    #[doc(hidden)]
+    pub fn with_steam_endpoint(mut self, endpoint: reqwest::Url) -> Self {
+        self.steam.endpoint = endpoint;
+        self
     }
 }
 
@@ -82,6 +104,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/capabilities", get(capabilities::capabilities))
         .merge(auth::router())
         .merge(registration::router())
+        .merge(steam::router())
         .merge(instance::router())
         .merge(communities::router())
         .merge(permissions::router())

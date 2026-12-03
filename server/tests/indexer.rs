@@ -183,6 +183,7 @@ async fn instance() -> (String, PgPool) {
         storage_backend: "fs".into(),
         storage_root: root.to_string_lossy().into_owned(),
         trusted_proxies: Vec::new(),
+        public_url: None,
     })
     .await
     .unwrap();

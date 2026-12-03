@@ -14,6 +14,7 @@ pub use sessions::{
     run_session_cleanup,
 };
 
-pub(crate) use api::{dummy_hash, router};
-pub(crate) use limits::allow_registration;
+pub(crate) use account::reauthenticate;
+pub(crate) use api::{LoginResponse, dummy_hash, router, second_factor, signed_in};
+pub(crate) use limits::{allow_credential_attempt, allow_registration};
 pub(crate) use two_factor::remove_all as remove_two_factor;

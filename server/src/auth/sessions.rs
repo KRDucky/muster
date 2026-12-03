@@ -36,8 +36,11 @@ pub async fn issue_session(
     let result = sqlx::query(
         "INSERT INTO user_sessions (id, user_id, token_hash, expires_at, user_agent, ip_address)
          SELECT $1, users.id, $2, now() + make_interval(secs => $4), $5, $6::text::inet
-         FROM users JOIN user_credentials ON user_credentials.user_id = users.id
-         WHERE users.id = $3 AND users.status = 'active'",
+         FROM users
+         WHERE users.id = $3 AND users.status = 'active'
+           -- An account needs a way to sign in: a password or a Steam identity.
+           AND (EXISTS (SELECT 1 FROM user_credentials c WHERE c.user_id = users.id)
+                OR EXISTS (SELECT 1 FROM user_steam_identities s WHERE s.user_id = users.id))",
     )
     .bind(Uuid::now_v7())
     .bind(token_hash(&token))
