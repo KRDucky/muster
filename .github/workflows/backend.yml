@@ -165,7 +165,7 @@ jobs:
           done
           jq -e '.status == "ready" and .database == "ok"' ready.json
           curl -fsS http://127.0.0.1:8790/api/capabilities |
-            jq -e '.software == "muster-indexer" and .features == ["directory"] and .contact == null'
+            jq -e '.software == "muster-indexer" and .features == ["directory", "directory.communities"] and .contact == null'
           dir=http://127.0.0.1:8790/api/v1/directory/instances
           submit() { curl -sS -o response.json -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"url\":\"$1\"}" "$dir"; }
           # Without MUSTER_INDEXER_ALLOW_LOCAL, plain HTTP, private addresses and
@@ -178,6 +178,8 @@ jobs:
           test "$(submit https://www.blocked.example)" = 403
           jq -e '.code == "host_blocked"' response.json
           curl -fsS "$dir?q=anything&limit=5" | jq -e '.items == [] and .nextCursor == null'
+          curl -fsS "http://127.0.0.1:8790/api/v1/directory/communities?game=Arma%203&recruitment=open" |
+            jq -e '.items == [] and .nextCursor == null'
           kill -TERM "$pid"
           wait "$pid"
           trap - EXIT

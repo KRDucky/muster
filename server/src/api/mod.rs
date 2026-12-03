@@ -20,6 +20,21 @@ use axum::{
     response::Response,
 };
 
+/// A case-insensitive `LIKE`/`ILIKE` pattern matching `text` anywhere, with
+/// `%`, `_` and `\` in `text` matched literally.
+pub fn contains_pattern(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len() + 2);
+    pattern.push('%');
+    for c in text.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern.push('%');
+    pattern
+}
+
 pub(crate) async fn not_found() -> ApiError {
     ApiError::not_found()
 }
@@ -45,4 +60,12 @@ pub(crate) async fn default_headers(request: Request, next: Next) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn contains_patterns_are_literal() {
+        assert_eq!(super::contains_pattern(r"100%_off\"), r"%100\%\_off\\%");
+    }
 }

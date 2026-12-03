@@ -26,6 +26,17 @@ pub fn name_ok(name: &str) -> bool {
     single_line_ok(name, 80)
 }
 
+/// Recruitment modes a community can publish; `closed` is never published.
+pub const RECRUITING: [&str; 2] = ["application", "open"];
+
+/// A community tag: 1 to 4 uppercase letters or digits.
+pub fn tag_ok(tag: &str) -> bool {
+    (1..=4).contains(&tag.len())
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
 /// A lowercase colour like `#3a7bd5`.
 pub fn color_ok(color: &str) -> bool {
     color.len() == 7
@@ -91,6 +102,9 @@ mod tests {
         assert!(description_ok("two\nlines"));
         assert!(!description_ok("bell\u{7}"));
         assert!(!description_ok(&"x".repeat(501)));
+        assert!(
+            tag_ok("HGN") && tag_ok("A1") && !tag_ok("hgn") && !tag_ok("") && !tag_ok("TOOLONG")
+        );
         assert!(color_ok("#3a7bd5") && !color_ok("#3A7BD5") && !color_ok("3a7bd5f"));
         assert!(single_line_ok("Officer", 40) && !single_line_ok(&"x".repeat(41), 40));
         assert!(language_ok("en") && language_ok("pt-BR") && language_ok("fil"));

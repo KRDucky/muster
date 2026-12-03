@@ -60,9 +60,19 @@ its own endpoint (below).
 `GET /.well-known/muster` is the public manifest that discovery indexers
 (Backend 10) read. It returns `404` unless `publicListing` is on, and then only
 `software`, `version`, `instanceId`, `name`, `description`, `language`, `tags`,
-`registration`, `capabilities` (the path of the capability document) and, when
-opted in, `memberCount`. It never contains accounts or content. It is served
-with `Cache-Control: public, max-age=300`.
+`registration`, `capabilities` (the path of the capability document),
+`communities` and, when opted in, `memberCount`. It never contains accounts or
+content. It is served with `Cache-Control: public, max-age=300`.
+
+`communities` lists the active communities whose recruitment is `application`
+or `open` (at most 50, largest first); a community appears by opening
+recruitment and disappears by closing it or being suspended. Each item is
+`{ "id", "name", "tag", "description", "recruitment", "memberCount", "games",
+"createdAt" }`, where `games` are the distinct games of its groups (at most
+10). The community's member count is always included: it is what
+`GET /api/v1/communities/discover` already shows to signed-in users, and
+recruiting is the community's choice to be found. Owners, members, roles and
+application questions are never published.
 
 ## Discovery indexer — Implemented (Backend 10)
 
@@ -72,7 +82,7 @@ may run one. It does not federate: clients use it to find a server's address,
 then connect to that server directly. It follows every convention in this
 document (errors, pagination, JSON). `GET /api/capabilities` on an indexer
 returns `{ "software": "muster-indexer", "version", "apiVersions": ["v1"],
-"features": ["directory"], "contact" }`; `contact` is where the operator takes
+"features": ["directory", "directory.communities"], "contact" }`; `contact` is where the operator takes
 abuse reports, or `null`.
 
 **`POST /api/v1/directory/instances`** with `{ "url": "https://muster.example.org" }`
@@ -92,7 +102,7 @@ whose administrator turned on public listing can be listed.
 - `422 not_published`: the manifest returned `404`/`410`. An existing entry is
   removed. This is how an instance leaves a directory at once.
 - `422 verification_failed`: anything else (unreachable, a name with no public
-  address, timeout, redirect, non-200, over 64 KiB, invalid manifest). The
+  address, timeout, redirect, non-200, over 256 KiB, invalid manifest). The
   message says which, in the indexer's words; nothing from the remote server
   is echoed.
 - `429 rate_limited`: 10 submissions per client per hour. `503 unavailable`:
@@ -101,14 +111,37 @@ whose administrator turned on public listing can be listed.
 **`GET /api/v1/directory/instances`** lists entries verified in the last three
 days, ordered by name, paginated. Optional filters, each at most 100
 characters: `q` (case-insensitive substring of name or description),
-`language` (`en` matches `en` and `en-GB`), `tag`, `registration`. Each item:
+`language` (`en` matches `en` and `en-GB`), `tag`, `registration`, `game`
+(case-insensitive; a game of one of its recruiting communities). Each item:
 
 ```json
 { "url": "https://muster.example.org", "instanceId": "01a2…",
   "name": "Heresy", "description": "", "language": "en", "tags": ["fps"],
   "registration": "application", "memberCount": null, "version": "0.1.0",
-  "firstSeenAt": "2026-12-03T05:40:00Z", "verifiedAt": "2026-12-03T05:40:00Z" }
+  "firstSeenAt": "2026-12-03T05:40:00Z", "verifiedAt": "2026-12-03T05:40:00Z",
+  "recruitingCommunities": 2, "games": ["Arma 3", "DCS World"] }
 ```
+
+`recruitingCommunities` counts the communities the instance published;
+`games` is the distinct union of their games (at most 20).
+
+**`GET /api/v1/directory/communities`** lists the recruiting communities of
+those same entries, ordered by name, paginated. Optional filters, each at most
+100 characters: `q` (name or description), `recruitment` (`application` or
+`open`), `game`, and the hosting instance's `language` and `tag`. Each item:
+
+```json
+{ "instanceUrl": "https://muster.example.org", "instanceName": "Heresy",
+  "communityId": "01a2…", "name": "Arma Unit", "tag": "AU",
+  "description": "", "recruitment": "application", "memberCount": 12,
+  "games": ["Arma 3"] }
+```
+
+To join or apply, a client connects to `instanceUrl` and uses that instance's
+recruitment endpoints with `communityId`. A manifest with an invalid
+`communities` list (over 50, a duplicate id, a closed or malformed entry) is
+refused whole as `verification_failed`. Communities are replaced at every
+verification and hidden with their entry.
 
 `url` is the entry's identity. `name`, `description`, `tags` and `instanceId`
 are what the instance claims about itself; they are not unique and anyone can
@@ -307,7 +340,7 @@ GET /api/v1/admin/audit?limit=50&cursor=<opaque>
   inserts never cause skipped or repeated rows. Each endpoint documents its order.
 - This matches `Page<T>` in `app/src/services/types.ts`.
 
-## Communities — Implemented (Backend 03, increments 1–3a)
+## Communities — Implemented (Backend 03)
 
 Any active account may create a community (`POST /api/v1/communities` with
 `{ "name", "tag", "description" }`) and becomes its owner; an account owns at
@@ -326,8 +359,8 @@ for every community route, whether or not the community exists.
 
 **Permissions.** `GET /api/v1/permissions` lists every name with a
 description and `channelScoped`: `community.manage`, `roles.manage`,
-`members.invite`, `members.kick`, `members.ban`, `audit.view`, and the
-channel-scoped
+`members.invite`, `members.kick`, `members.ban`, `applications.review`,
+`audit.view`, and the channel-scoped
 `channels.view` and `channels.manage`. Later increments add more. New
 communities give the default role `members.invite` and `channels.view`. The
 owner holds everything everywhere; for everyone else, see "Permission model"
@@ -362,6 +395,36 @@ instance administrator cannot transfer ownership to a banned account. `GET
 …/bans` lists bans newest first (`{ userId, username, reason, bannedBy,
 createdAt }`); `DELETE …/bans/{userId}` lifts one.
 
+**Recruitment and applications.** Communities carry `recruitment` and
+`applicationQuestions`. `recruitment` is `closed` (the default: invite only,
+and invisible to non-members), `application` or `open`;
+`community.manage` sets both with `PUT …/recruitment` `{ "recruitment",
+"applicationQuestions" }` (at most 10 questions of 1–200 characters).
+Recruiting, active communities are visible to every signed-in account:
+`GET /api/v1/communities/discover?q=` (by name; `q` matches name or
+description) and `GET /api/v1/communities/discover/{id}`, each item `{ id,
+name, tag, description, recruitment, applicationQuestions, memberCount }`.
+`POST …/apply` with `{ "answers": [] }` returns `{ "outcome": "joined",
+"community" }` (200) for `open`, or `{ "outcome": "applied", "application" }`
+(201) for `application`; there must be one answer of 1–2000 characters per
+question. Non-recruiting or suspended communities are `404`, banned accounts
+`403 banned`, members `409`. An account has at most one pending application
+per community, and after a denial waits 24 hours to apply again (`409`).
+Applications keep the questions as they were when submitted:
+
+```json
+{ "id": "…", "communityId": "…", "userId": "…", "username": "kestrel",
+  "displayName": "Kestrel", "questions": ["Main game?"], "answers": ["Arma 3"],
+  "status": "pending", "createdAt": "…", "decidedAt": null }
+```
+
+Applicants list their own with `GET /api/v1/applications` and withdraw a
+pending one with `DELETE /api/v1/applications/{id}`. Reviewers with
+`applications.review` list a community's with `GET …/applications?status=`
+and decide with `POST …/applications/{applicationId}/approve` or `/deny`
+(`409` if already decided, or when approving a banned applicant). Approval
+makes the applicant a member.
+
 **Invites.** `members.invite` creates invites (`{ "maxUses": 1–1000,
 "expiresInHours": 1–720 }`, defaults 1 and 168). The `code` is in the creation
 response only. `POST /api/v1/communities/join` with `{ "code" }` joins and
@@ -377,7 +440,9 @@ actorId, action, targetId, createdAt }`. Actions: `community.create`,
 `channel.create`, `channel.update`, `channel.delete`, `override.set`,
 `role.create`, `role.update`,
 `role.delete`, `member.role.add`, `member.role.remove`, `member.join`,
-`member.leave`, `member.kick`, `member.ban`, `member.unban`, `invite.create`,
+`member.leave`, `member.kick`, `member.ban`, `member.unban`,
+`recruitment.update`, `application.approve`, `application.deny`,
+`invite.create`,
 `invite.revoke`, and the
 instance actions `community.suspend` and `community.restore`.
 
@@ -490,6 +555,9 @@ One authenticated WebSocket per client at `GET /api/v1/realtime`.
 | `GET …/members`; `DELETE …/members/{userId}`; `PUT`, `DELETE …/members/{userId}/roles/{roleId}` | member (+ `members.kick` / `roles.manage`) | Backend 03 |
 | `GET`, `POST …/invites`; `DELETE …/invites/{inviteId}` | member (+ `members.invite`) | Backend 03 |
 | `GET`, `POST …/bans`; `DELETE …/bans/{userId}` | member (+ `members.ban`) | Backend 03 |
+| `GET /api/v1/communities/discover`, `…/discover/{id}`; `POST …/{id}/apply`; `GET /api/v1/applications`; `DELETE /api/v1/applications/{id}` | session | Backend 03 |
+| `PUT …/recruitment` | member (+ `community.manage`) | Backend 03 |
+| `GET …/applications`; `POST …/applications/{applicationId}/approve`, `…/deny` | member (+ `applications.review`) | Backend 03 |
 | `GET`, `POST …/groups`; `PUT`, `DELETE …/groups/{groupId}`; `GET`, `PUT …/groups/{groupId}/overrides` | member (+ `channels.manage`) | Backend 03 |
 | `GET`, `POST …/categories`; `PUT`, `DELETE …/categories/{categoryId}` | member (+ `channels.manage`) | Backend 03 |
 | `GET`, `POST …/channels`; `GET`, `PUT`, `DELETE …/channels/{channelId}`; `GET`, `PUT …/channels/{channelId}/overrides` | member who can view (+ `channels.manage`) | Backend 03 |
