@@ -2916,6 +2916,22 @@ async fn groups_channels_and_overrides() {
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
+    // A group role positioned above the Lead does not raise the squaddie's
+    // rank: the Lead still outranks them for member actions.
+    let (status, _, moved) = put(
+        &owner,
+        format!("{base}/roles/{squad_role}"),
+        json!({ "name": "Squad", "permissions": ["channels.view"], "position": 2 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    let listed = roles(&h, &owner, &id).await;
+    let order: Vec<_> = listed
+        .iter()
+        .map(|(name, _, position)| (name.as_str(), *position))
+        .collect();
+    assert_eq!(order, [("Squad", 2), ("Lead", 1), ("everyone", 0)]);
+
     // Categories and channels.
     let (status, _, general) = post(
         &lead_token,
@@ -3120,6 +3136,18 @@ async fn groups_channels_and_overrides() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(rename(&member_token).await.0, StatusCode::FORBIDDEN);
 
+    for body in [
+        json!({ "userId": squaddie, "allow": ["channels.manage"] }),
+        json!({ "userId": squaddie }),
+    ] {
+        let (status, _, response) = put(&lead_token, overrides(&lobby), body).await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "group roles do not outrank: {response}"
+        );
+    }
+
     // A member's own override comes last.
     let (status, _, _) = put(
         &owner,
@@ -3258,6 +3286,6 @@ async fn groups_channels_and_overrides() {
     ] {
         assert!(actions.contains(&action), "{action} in {actions:?}");
     }
-    let _ = (lead, squaddie);
+    let _ = lead;
     h.cleanup().await;
 }
