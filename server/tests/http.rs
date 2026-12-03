@@ -5985,9 +5985,9 @@ async fn channel_messages() {
     h.cleanup().await;
 }
 
-/// `emoji` percent-encoded for a path segment.
-fn path_emoji(emoji: &str) -> String {
-    emoji.bytes().map(|byte| format!("%{byte:02X}")).collect()
+/// Every byte of `text` percent-encoded, for a path segment or query value.
+fn percent_encoded(text: &str) -> String {
+    text.bytes().map(|byte| format!("%{byte:02X}")).collect()
 }
 
 #[tokio::test]
@@ -6049,7 +6049,10 @@ async fn message_reactions() {
     };
     let react = |method: Method, token: &str, message: Uuid, emoji: &str| {
         let (h, token) = (&h, token.to_owned());
-        let path = format!("/api/v1/messages/{message}/reactions/{}", path_emoji(emoji));
+        let path = format!(
+            "/api/v1/messages/{message}/reactions/{}",
+            percent_encoded(emoji)
+        );
         async move {
             let (status, _, body) = h.call(method, &path, Some(&token), None).await;
             (status, body)
@@ -6249,6 +6252,139 @@ async fn message_reactions() {
         }
     }
     assert!(limited, "reacting is rate limited");
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn message_search() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 62]).await;
+    let (_, owner) = h.account("search_owner", false).await;
+    let (_, outsider) = h.account("search_outsider", false).await;
+    let owner = h.login(&owner).await;
+    let outsider = h.login(&outsider).await;
+
+    let unit = community(&h, &owner, "Search Unit").await;
+    let channel = |name: &'static str| {
+        let (h, owner, unit) = (&h, &owner, &unit);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("/api/v1/communities/{unit}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": "text", "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let general = channel("general").await;
+    let other = channel("other").await;
+    let post = |channel: &str, body: &'static str| {
+        let (h, owner, path) = (&h, &owner, format!("/api/v1/channels/{channel}/messages"));
+        async move {
+            let (status, _, message) = h
+                .call(
+                    Method::POST,
+                    &path,
+                    Some(owner),
+                    Some(json!({ "body": body })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{message}");
+            message["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let tonight = post(&general, "Ops tonight at 2000, bring **comms**").await;
+    let raid = post(&general, "Raid on Saturday").await;
+    let briefing = post(&general, "ops briefing in voice").await;
+    let cafe = post(&general, "Café meetup after").await;
+    post(&other, "ops elsewhere").await;
+
+    let search = |token: &str, channel: &str, query: &str, extra: &str| {
+        let (h, token) = (&h, token.to_owned());
+        let path = format!(
+            "/api/v1/channels/{channel}/messages/search?q={}{extra}",
+            percent_encoded(query)
+        );
+        async move {
+            let (status, _, body) = h.call(Method::GET, &path, Some(&token), None).await;
+            (status, body)
+        }
+    };
+    let ids = |page: &Value| -> Vec<String> {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // Whole words, any case, newest first, only in this channel.
+    let (status, page) = search(&owner, &general, "OPS", "").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(ids(&page), [briefing.clone(), tonight.clone()]);
+    assert_eq!(page["nextCursor"], Value::Null);
+    assert_eq!(
+        page["items"][1]["body"],
+        "Ops tonight at 2000, bring **comms**"
+    );
+    // Phrases, exclusions, alternatives, markup and accents.
+    for (query, expected) in [
+        ("\"ops tonight\"", vec![tonight.clone()]),
+        ("ops -briefing", vec![tonight.clone()]),
+        ("briefing or saturday", vec![briefing.clone(), raid.clone()]),
+        ("comms", vec![tonight.clone()]),
+        ("café", vec![cafe.clone()]),
+        ("op", vec![]),
+    ] {
+        let (status, found) = search(&owner, &general, query, "").await;
+        assert_eq!(status, StatusCode::OK, "{query}: {found}");
+        assert_eq!(ids(&found), expected, "{query}");
+    }
+    // Any text is a valid query, even search syntax on its own.
+    for query in ["it's", "&|!():*\\'", "-", "\"", "or"] {
+        let (status, found) = search(&owner, &general, query, "").await;
+        assert_eq!(status, StatusCode::OK, "{query}: {found}");
+    }
+
+    // Paginated like the message list.
+    let (status, first) = search(&owner, &general, "ops", "&limit=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ids(&first), vec![briefing.clone()]);
+    let cursor = first["nextCursor"].as_str().unwrap().to_owned();
+    let (status, second) = search(
+        &owner,
+        &general,
+        "ops",
+        &format!("&limit=1&cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ids(&second), vec![tonight]);
+    assert_eq!(second["nextCursor"], Value::Null);
+
+    // Validation, and channels the caller cannot view.
+    for query in ["", "   ", &"x".repeat(201), "two\nlines"] {
+        let (status, body) = search(&owner, &general, query, "").await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    }
+    let (status, _, body) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/channels/{general}/messages/search"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, body) = search(&outsider, &general, "ops", "").await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
 
     h.cleanup().await;
 }
