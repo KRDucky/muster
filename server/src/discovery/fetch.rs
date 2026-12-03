@@ -9,7 +9,7 @@
 //!   returns, so a name cannot switch to an internal address between the check
 //!   and the connection. IP-literal hosts are checked the same way.
 //! - No proxies, no redirects, a 5 s connect and 10 s total timeout, and at
-//!   most 64 KiB of body.
+//!   most 256 KiB of body.
 //! - Error messages are written here; nothing the remote server sends is
 //!   echoed back to the person who submitted the address.
 //!
@@ -35,7 +35,9 @@ use uuid::Uuid;
 use crate::metadata;
 
 pub const MANIFEST_PATH: &str = "/.well-known/muster";
-const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+/// Recruiting communities accepted per manifest, as instances publish.
+const MAX_COMMUNITIES: usize = 50;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_URL_LENGTH: usize = 255;
@@ -201,6 +203,38 @@ pub struct Manifest {
     pub tags: Vec<String>,
     pub registration: String,
     pub member_count: Option<i64>,
+    pub communities: Vec<Community>,
+}
+
+/// A recruiting community the instance publishes.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Community {
+    pub id: Uuid,
+    pub name: String,
+    pub tag: String,
+    #[serde(default)]
+    pub description: String,
+    pub recruitment: String,
+    pub member_count: Option<i64>,
+    #[serde(default)]
+    pub games: Vec<String>,
+}
+
+impl Community {
+    fn valid(&self) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        metadata::name_ok(&self.name)
+            && metadata::tag_ok(&self.tag)
+            && metadata::description_ok(&self.description)
+            && metadata::RECRUITING.contains(&self.recruitment.as_str())
+            && self.member_count.is_none_or(|count| count >= 0)
+            && self.games.len() <= 10
+            && self
+                .games
+                .iter()
+                .all(|game| metadata::single_line_ok(game, 80) && seen.insert(game.as_str()))
+    }
 }
 
 /// The manifest as received. Unknown fields are ignored: instances may add
@@ -217,6 +251,9 @@ struct RawManifest {
     tags: Vec<String>,
     registration: String,
     member_count: Option<i64>,
+    /// Absent from instances older than Backend 03.
+    #[serde(default)]
+    communities: Vec<Community>,
 }
 
 impl RawManifest {
@@ -252,6 +289,15 @@ impl RawManifest {
         if self.member_count.is_some_and(|count| count < 0) {
             return Err("memberCount");
         }
+        let mut ids = std::collections::HashSet::new();
+        if self.communities.len() > MAX_COMMUNITIES
+            || !self
+                .communities
+                .iter()
+                .all(|community| community.valid() && ids.insert(community.id))
+        {
+            return Err("communities");
+        }
         Ok(Manifest {
             version: self.version,
             instance_id: self.instance_id,
@@ -261,6 +307,7 @@ impl RawManifest {
             tags: self.tags,
             registration: self.registration,
             member_count: self.member_count,
+            communities: self.communities,
         })
     }
 }
@@ -319,7 +366,7 @@ pub async fn fetch(client: &Client, origin: &Origin) -> Result<Manifest, FetchEr
             )));
         }
     }
-    let too_large = || failed("The manifest is larger than 64 KiB");
+    let too_large = || failed("The manifest is larger than 256 KiB");
     if response
         .content_length()
         .is_some_and(|length| length > MAX_MANIFEST_BYTES as u64)
@@ -447,6 +494,15 @@ mod tests {
             tags: vec!["fps".into()],
             registration: "open".into(),
             member_count: Some(3),
+            communities: vec![Community {
+                id: Uuid::now_v7(),
+                name: "Arma Unit".into(),
+                tag: "AU".into(),
+                description: String::new(),
+                recruitment: "application".into(),
+                member_count: Some(12),
+                games: vec!["Arma 3".into()],
+            }],
         }
     }
 
@@ -454,7 +510,7 @@ mod tests {
     fn manifest_rules() {
         assert!(raw().validate().is_ok());
         type BreakIt = fn(&mut RawManifest);
-        let cases: [(&str, BreakIt); 8] = [
+        let cases: [(&str, BreakIt); 12] = [
             ("software", |m| m.software = "mastodon".into()),
             ("version", |m| m.version = "1.0 <script>".into()),
             ("name", |m| m.name = String::new()),
@@ -463,6 +519,25 @@ mod tests {
             ("tags", |m| m.tags = vec!["Bad Tag".into()]),
             ("registration", |m| m.registration = "everyone".into()),
             ("memberCount", |m| m.member_count = Some(-1)),
+            ("communities", |m| {
+                m.communities[0].recruitment = "closed".into()
+            }),
+            ("communities", |m| m.communities[0].tag = "lower".into()),
+            ("communities", |m| {
+                m.communities[0].games = vec!["Arma 3".into(); 2]
+            }),
+            ("communities", |m| {
+                let id = m.communities[0].id;
+                m.communities.push(Community {
+                    id,
+                    name: "Copy".into(),
+                    tag: "C".into(),
+                    description: String::new(),
+                    recruitment: "open".into(),
+                    member_count: None,
+                    games: vec![],
+                });
+            }),
         ];
         for (field, break_it) in cases {
             let mut manifest = raw();

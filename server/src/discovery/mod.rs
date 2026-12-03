@@ -33,7 +33,7 @@ use ipnet::IpNet;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::{
     env,
     net::{IpAddr, SocketAddr},
@@ -158,6 +158,7 @@ pub fn app(state: IndexerState) -> Router {
         .route("/health/ready", get(ready))
         .route("/api/capabilities", get(capabilities))
         .route("/api/v1/directory/instances", get(search).post(register))
+        .route("/api/v1/directory/communities", get(search_communities))
         .fallback(api::not_found)
         .method_not_allowed_fallback(api::method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
@@ -199,7 +200,7 @@ struct Capabilities {
     software: &'static str,
     version: &'static str,
     api_versions: [&'static str; 1],
-    features: [&'static str; 1],
+    features: [&'static str; 2],
     contact: Option<String>,
 }
 
@@ -208,7 +209,7 @@ async fn capabilities(State(state): State<IndexerState>) -> Json<Capabilities> {
         software: "muster-indexer",
         version: env!("CARGO_PKG_VERSION"),
         api_versions: ["v1"],
-        features: ["directory"],
+        features: ["directory", "directory.communities"],
         contact: state.contact.clone(),
     })
 }
@@ -217,7 +218,11 @@ async fn capabilities(State(state): State<IndexerState>) -> Json<Capabilities> {
 macro_rules! entry_columns {
     () => {
         "id, lower(name) AS sort_key, origin, instance_id, name, description, language, \
-         tags, registration, member_count, software_version, first_seen_at, verified_at"
+         tags, registration, member_count, software_version, first_seen_at, verified_at, \
+         (SELECT count(*) FROM directory_communities dc \
+          WHERE dc.entry_id = directory_entries.id) AS recruiting_communities, \
+         array(SELECT DISTINCT g FROM directory_communities dc, unnest(dc.games) g \
+               WHERE dc.entry_id = directory_entries.id ORDER BY g LIMIT 20) AS games"
     };
 }
 
@@ -259,6 +264,10 @@ struct Entry {
     first_seen_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     verified_at: OffsetDateTime,
+    /// How many of its communities are recruiting.
+    recruiting_communities: i64,
+    /// Games its recruiting communities organise (at most 20).
+    games: Vec<String>,
 }
 
 async fn is_blocked(db: &PgPool, host: &str) -> Result<bool, sqlx::Error> {
@@ -322,9 +331,20 @@ async fn register(
         .map_err(|_| ApiError::unavailable("The directory is busy; try again shortly"))?;
     match fetch::fetch(&state.client, &origin).await {
         Ok(manifest) => {
-            let entry = upsert(&state.db, &origin, &manifest)
+            let mut tx = state.db.begin().await?;
+            let id = upsert(&mut tx, &origin, &manifest)
                 .await?
                 .ok_or_else(blocked)?;
+            replace_communities(&mut tx, id, &manifest.communities).await?;
+            let entry: Entry = sqlx::query_as(concat!(
+                "SELECT ",
+                entry_columns!(),
+                " FROM directory_entries WHERE id = $1"
+            ))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
             let status = if known {
                 StatusCode::OK
             } else {
@@ -352,14 +372,14 @@ async fn register(
     }
 }
 
-/// Inserts or refreshes the entry for `origin`. Returns `None` when the host
-/// was blocked while the manifest was being fetched.
+/// Inserts or refreshes the entry for `origin` and returns its id, or `None`
+/// when the host was blocked while the manifest was being fetched.
 async fn upsert(
-    db: &PgPool,
+    conn: &mut PgConnection,
     origin: &Origin,
     manifest: &fetch::Manifest,
-) -> Result<Option<Entry>, sqlx::Error> {
-    sqlx::query_as(concat!(
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(concat!(
         "INSERT INTO directory_entries (id, origin, host, instance_id, name, description, \
              language, tags, registration, member_count, software_version, verified_at, \
              next_check_at) \
@@ -375,8 +395,7 @@ async fn upsert(
              member_count = EXCLUDED.member_count, \
              software_version = EXCLUDED.software_version, verified_at = now(), \
              next_check_at = EXCLUDED.next_check_at, failures = 0, last_error = NULL \
-         RETURNING ",
-        entry_columns!()
+         RETURNING id"
     ))
     .bind(Uuid::now_v7())
     .bind(origin.as_str())
@@ -389,8 +408,41 @@ async fn upsert(
     .bind(&manifest.registration)
     .bind(manifest.member_count)
     .bind(&manifest.version)
-    .fetch_optional(db)
+    .fetch_optional(conn)
     .await
+}
+
+/// Replaces the recruiting communities stored for an entry with those of its
+/// latest manifest.
+async fn replace_communities(
+    conn: &mut PgConnection,
+    entry: Uuid,
+    communities: &[fetch::Community],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM directory_communities WHERE entry_id = $1")
+        .bind(entry)
+        .execute(&mut *conn)
+        .await?;
+    for community in communities {
+        sqlx::query(
+            "INSERT INTO directory_communities
+                 (id, entry_id, community_id, name, tag, description, recruitment,
+                  member_count, games)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(entry)
+        .bind(community.id)
+        .bind(&community.name)
+        .bind(&community.tag)
+        .bind(&community.description)
+        .bind(&community.recruitment)
+        .bind(community.member_count)
+        .bind(&community.games)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -401,6 +453,42 @@ struct Filters {
     language: Option<String>,
     tag: Option<String>,
     registration: Option<String>,
+    /// A game one of the instance's recruiting communities organises,
+    /// case-insensitive.
+    game: Option<String>,
+    /// Communities only: `application` or `open`.
+    recruitment: Option<String>,
+}
+
+impl Filters {
+    /// Rejects over-long values and returns the `q` pattern, if any.
+    fn check(&self) -> ApiResult<Option<String>> {
+        let too_long: Vec<_> = [
+            ("q", &self.q),
+            ("language", &self.language),
+            ("tag", &self.tag),
+            ("registration", &self.registration),
+            ("game", &self.game),
+            ("recruitment", &self.recruitment),
+        ]
+        .into_iter()
+        .filter(|(_, value)| {
+            value
+                .as_ref()
+                .is_some_and(|value| value.chars().count() > MAX_FILTER_CHARS)
+        })
+        .map(|(field, _)| (field, "Must be at most 100 characters"))
+        .collect();
+        if !too_long.is_empty() {
+            return Err(ApiError::validation(too_long));
+        }
+        Ok(self
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(contains_pattern))
+    }
 }
 
 /// `GET /api/v1/directory/instances`: listed instances by name, filtered.
@@ -409,29 +497,7 @@ async fn search(
     Query(filters): Query<Filters>,
     Query(page): Query<PageQuery>,
 ) -> ApiResult<Json<Page<Entry>>> {
-    let too_long: Vec<_> = [
-        ("q", &filters.q),
-        ("language", &filters.language),
-        ("tag", &filters.tag),
-        ("registration", &filters.registration),
-    ]
-    .into_iter()
-    .filter(|(_, value)| {
-        value
-            .as_ref()
-            .is_some_and(|value| value.chars().count() > MAX_FILTER_CHARS)
-    })
-    .map(|(field, _)| (field, "Must be at most 100 characters"))
-    .collect();
-    if !too_long.is_empty() {
-        return Err(ApiError::validation(too_long));
-    }
-    let pattern = filters
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|q| !q.is_empty())
-        .map(contains_pattern);
+    let pattern = filters.check()?;
     let after = page.cursor.as_deref().map(parse_key_cursor).transpose()?;
     let (after_key, after_id) = after.unzip();
 
@@ -445,6 +511,9 @@ async fn search(
            AND ($3::text IS NULL OR $3 = ANY(tags)) \
            AND ($4::text IS NULL OR registration = $4) \
            AND ($5::text IS NULL OR (lower(name), id) > ($5, $6::uuid)) \
+           AND ($8::text IS NULL OR EXISTS ( \
+                SELECT 1 FROM directory_communities dc, unnest(dc.games) g \
+                WHERE dc.entry_id = directory_entries.id AND lower(g) = lower($8))) \
          ORDER BY lower(name), id \
          LIMIT $7"
     ))
@@ -455,10 +524,78 @@ async fn search(
     .bind(after_key)
     .bind(after_id)
     .bind(page.fetch_limit())
+    .bind(filters.game)
     .fetch_all(&state.db)
     .await?;
     Ok(Json(Page::from_rows(rows, &page, |entry| {
         key_cursor(&entry.sort_key, entry.id)
+    })))
+}
+
+/// A recruiting community in the directory, with the instance hosting it.
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct DirectoryCommunity {
+    #[serde(skip)]
+    id: Uuid,
+    #[serde(skip)]
+    sort_key: String,
+    /// Where to connect to join or apply.
+    instance_url: String,
+    instance_name: String,
+    /// The community's id on that instance.
+    community_id: Uuid,
+    name: String,
+    tag: String,
+    description: String,
+    recruitment: String,
+    member_count: Option<i64>,
+    games: Vec<String>,
+}
+
+/// `GET /api/v1/directory/communities`: recruiting communities of listed
+/// instances, by name. Filters: `q`, `recruitment`, `game`, and the hosting
+/// instance's `language` and `tag`.
+async fn search_communities(
+    State(state): State<IndexerState>,
+    Query(filters): Query<Filters>,
+    Query(page): Query<PageQuery>,
+) -> ApiResult<Json<Page<DirectoryCommunity>>> {
+    let pattern = filters.check()?;
+    let (after_key, after_id) = page
+        .cursor
+        .as_deref()
+        .map(parse_key_cursor)
+        .transpose()?
+        .unzip();
+    let rows: Vec<DirectoryCommunity> = sqlx::query_as(
+        "SELECT dc.id, lower(dc.name) AS sort_key, e.origin AS instance_url,
+                e.name AS instance_name, dc.community_id, dc.name, dc.tag, dc.description,
+                dc.recruitment, dc.member_count, dc.games
+         FROM directory_communities dc JOIN directory_entries e ON e.id = dc.entry_id
+         WHERE e.verified_at > now() - interval '3 days'
+           AND ($1::text IS NULL OR dc.name ILIKE $1 OR dc.description ILIKE $1)
+           AND ($2::text IS NULL OR dc.recruitment = $2)
+           AND ($3::text IS NULL OR EXISTS (SELECT 1 FROM unnest(dc.games) g
+                                            WHERE lower(g) = lower($3)))
+           AND ($4::text IS NULL OR e.language = $4 OR split_part(e.language, '-', 1) = $4)
+           AND ($5::text IS NULL OR $5 = ANY(e.tags))
+           AND ($6::text IS NULL OR (lower(dc.name), dc.id) > ($6, $7::uuid))
+         ORDER BY lower(dc.name), dc.id
+         LIMIT $8",
+    )
+    .bind(pattern)
+    .bind(filters.recruitment)
+    .bind(filters.game)
+    .bind(filters.language)
+    .bind(filters.tag.map(|tag| tag.to_ascii_lowercase()))
+    .bind(after_key)
+    .bind(after_id)
+    .bind(page.fetch_limit())
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(Page::from_rows(rows, &page, |community| {
+        key_cursor(&community.sort_key, community.id)
     })))
 }
 
@@ -513,7 +650,8 @@ async fn recheck(state: &IndexerState, id: Uuid, origin: &str) -> Result<(), sql
     };
     match fetch::fetch(&state.client, &origin).await {
         Ok(manifest) => {
-            sqlx::query(
+            let mut tx = state.db.begin().await?;
+            let updated = sqlx::query(
                 "UPDATE directory_entries SET \
                      first_seen_at = CASE WHEN instance_id = $2 THEN first_seen_at ELSE now() END, \
                      instance_id = $2, name = $3, description = $4, language = $5, tags = $6, \
@@ -531,8 +669,13 @@ async fn recheck(state: &IndexerState, id: Uuid, origin: &str) -> Result<(), sql
             .bind(&manifest.registration)
             .bind(manifest.member_count)
             .bind(&manifest.version)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?;
+            // Removed meanwhile (operator or block): nothing to refresh.
+            if updated.rows_affected() > 0 {
+                replace_communities(&mut tx, id, &manifest.communities).await?;
+            }
+            tx.commit().await?;
         }
         Err(FetchError::NotPublished) => {
             delete.execute(&state.db).await?;

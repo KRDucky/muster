@@ -25,7 +25,8 @@ use crate::{
     permissions::{self, Need, Permission},
 };
 
-const POLICIES: &[&str] = &["closed", "application", "open"];
+/// Recruiting communities published in the instance manifest, largest first.
+pub(crate) const MAX_PUBLISHED: i64 = 50;
 const MAX_QUESTIONS: usize = 10;
 /// Hours after a decision before the same account may apply again.
 const REAPPLY_HOURS: i32 = 24;
@@ -67,7 +68,8 @@ pub(super) async fn update(
         .map(|question| question.trim().to_owned())
         .collect();
     let mut problems = Vec::new();
-    if !POLICIES.contains(&input.recruitment.as_str()) {
+    if input.recruitment != "closed" && !metadata::RECRUITING.contains(&input.recruitment.as_str())
+    {
         problems.push(("recruitment", "Must be closed, application or open"));
     }
     if input.application_questions.len() > MAX_QUESTIONS
@@ -104,6 +106,48 @@ pub(super) async fn update(
     record(&mut tx, id, user.user_id, "recruitment.update", None).await?;
     tx.commit().await?;
     Ok(Json(input))
+}
+
+// ---- Publishing ----
+
+/// A recruiting community as the instance manifest publishes it to
+/// discovery indexers: public, aggregate facts only, never members or
+/// content.
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Published {
+    id: Uuid,
+    name: String,
+    tag: String,
+    description: String,
+    recruitment: String,
+    member_count: i64,
+    /// Games of the community's game groups, at most 10.
+    games: Vec<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+}
+
+/// The instance's recruiting, active communities, largest first. Recruiting
+/// is the community's opt-in to being advertised, so its member count is
+/// included.
+pub(crate) async fn published(db: &sqlx::PgPool) -> Result<Vec<Published>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.id, c.name, c.tag, c.description, c.recruitment, c.created_at,
+                m.count AS member_count,
+                array(SELECT DISTINCT g.game FROM community_groups g
+                      WHERE g.community_id = c.id AND g.game IS NOT NULL
+                      ORDER BY g.game LIMIT 10) AS games
+         FROM communities c
+         CROSS JOIN LATERAL (SELECT count(*) FROM community_members cm
+                             WHERE cm.community_id = c.id) m
+         WHERE c.status = 'active' AND c.recruitment <> 'closed'
+         ORDER BY m.count DESC, c.id
+         LIMIT $1",
+    )
+    .bind(MAX_PUBLISHED)
+    .fetch_all(db)
+    .await
 }
 
 // ---- Discovery ----

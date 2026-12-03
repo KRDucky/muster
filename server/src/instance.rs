@@ -20,7 +20,7 @@ use crate::{
     api::{ApiError, ApiResult, Json},
     audit,
     auth::InstanceAdmin,
-    metadata, registration,
+    communities, metadata, registration,
 };
 
 pub(crate) fn router() -> Router<AppState> {
@@ -172,6 +172,9 @@ struct Manifest {
     member_count: Option<i64>,
     /// Where clients read the full capability document.
     capabilities: &'static str,
+    /// Communities that are recruiting (`application` or `open`), so
+    /// directories can list them; at most 50, largest first.
+    communities: Vec<communities::Published>,
 }
 
 /// `GET /.well-known/muster`: `404` unless the instance opted in to listing.
@@ -200,6 +203,7 @@ async fn manifest(State(state): State<AppState>) -> ApiResult<Response> {
         registration: registration::policy(&state.db).await?,
         member_count,
         capabilities: "/api/capabilities",
+        communities: communities::published(&state.db).await?,
     };
     let mut response = Json(manifest).into_response();
     // Public and identical for everyone, so caches and indexers may keep it briefly.

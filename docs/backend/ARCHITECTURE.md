@@ -49,16 +49,16 @@ is in the library crate, so every route can be tested in-process
 | `users` | Account records and account field validation | — |
 | `audit` | The administrative audit log, written in the same transaction as each change | — |
 | `registration` | Registration policy, invites, applications, `POST /auth/register` | `api`, `auth`, `users`, `audit`, `invite_code` |
-| `instance` | Instance identity settings, their admin API and the opt-in public manifest `/.well-known/muster` | `api`, `auth`, `audit`, `registration` |
+| `instance` | Instance identity settings, their admin API and the opt-in public manifest `/.well-known/muster`, including recruiting communities | `api`, `auth`, `audit`, `registration`, `metadata`, `communities` |
 | `capabilities` | `GET /api/capabilities`: reports what feature modules are mounted and how they are configured | `api`, feature modules |
 | `admin_web` | Embedded instance-admin WebUI and its API | `api`, `auth` |
 | `config`, `db`, `storage`, `health`, `bootstrap` | Process setup, migrations, OpenDAL operator, probes, first-admin CLI | — |
 | `rate_limit` | The in-memory fixed-window limiter and client address bucketing | — |
-| `metadata` | Rules for public instance metadata (name, description, language, tags, registration policy), shared by `instance` and `discovery` | — |
+| `metadata` | Rules for public instance and community metadata (name, tag, description, language, tags, registration policy, recruitment), shared by `instance`, `communities` and `discovery` | — |
 | `permissions` | The community permission catalog and `check`, the only community authorization path | `api`, `auth` |
 | `communities` | Communities, roles (including group roles), membership, community invites, bans, recruitment and applications, game groups, channel categories, channels, permission overrides, the community audit log, and the instance-admin community actions | `api`, `auth`, `audit`, `metadata`, `invite_code`, `permissions` |
 | `invite_code` | Random invite codes and their stored hashes, for instance and community invites | `api` |
-| `discovery` | The `muster-indexer` application: directory API, manifest fetching with SSRF controls, refresh, blocklist. Not mounted by `app()` | `api`, `config`, `rate_limit`, `metadata` |
+| `discovery` | The `muster-indexer` application: directory API (instances and their recruiting communities), manifest fetching with SSRF controls, refresh, blocklist. Not mounted by `app()` | `api`, `config`, `rate_limit`, `metadata` |
 
 Planned modules follow the same pattern, one module per feature area, each
 exposing a `router()` that `app()` merges:

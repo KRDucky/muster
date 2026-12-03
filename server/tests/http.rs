@@ -1785,6 +1785,7 @@ async fn instance_settings_and_public_manifest() {
         keys,
         [
             "capabilities",
+            "communities",
             "description",
             "instanceId",
             "language",
@@ -1797,6 +1798,75 @@ async fn instance_settings_and_public_manifest() {
     );
     assert_eq!(manifest["registration"], "closed");
     assert_eq!(manifest["instanceId"], h.instance_id.to_string());
+
+    // Recruiting communities are published with their games and size;
+    // closed ones are not.
+    let unit = community(&h, &member_token, "Manifest Unit").await;
+    let published = |manifest: &Value| {
+        manifest["communities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == unit.as_str())
+            .cloned()
+    };
+    assert_eq!(published(&manifest), None, "closed by default");
+    for game in ["Squad", "Arma 3"] {
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                &format!("/api/v1/communities/{unit}/groups"),
+                Some(&member_token),
+                Some(json!({ "name": game, "game": game })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("/api/v1/communities/{unit}/recruitment"),
+            Some(&member_token),
+            Some(json!({ "recruitment": "open", "applicationQuestions": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, manifest) = h.call(Method::GET, "/.well-known/muster", None, None).await;
+    let entry = published(&manifest).expect("recruiting community published");
+    let mut keys: Vec<_> = entry.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "createdAt",
+            "description",
+            "games",
+            "id",
+            "memberCount",
+            "name",
+            "recruitment",
+            "tag"
+        ],
+        "no owner, roles or questions"
+    );
+    assert_eq!(entry["recruitment"], "open");
+    assert_eq!(entry["memberCount"], 1);
+    assert_eq!(entry["games"], json!(["Arma 3", "Squad"]));
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/admin/communities/{unit}/suspend"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, _, manifest) = h.call(Method::GET, "/.well-known/muster", None, None).await;
+    assert_eq!(
+        published(&manifest),
+        None,
+        "suspended communities are hidden"
+    );
 
     h.call(
         Method::PUT,

@@ -10,6 +10,7 @@ mod invites;
 mod members;
 mod overrides;
 mod recruitment;
+pub(crate) use recruitment::{Published, published};
 mod roles;
 
 use axum::{
@@ -242,7 +243,7 @@ fn validate(input: CommunityInput) -> ApiResult<(String, String, String)> {
             "Must be 1 to 80 characters without control characters",
         ));
     }
-    if !(1..=4).contains(&tag.len()) || !tag.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    if !metadata::tag_ok(&tag) {
         problems.push(("tag", "Must be 1 to 4 letters or digits"));
     }
     if !metadata::description_ok(&description) {

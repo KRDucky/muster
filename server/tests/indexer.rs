@@ -71,7 +71,7 @@ async fn indexer_pool() -> PgPool {
         .await
         .expect("indexer database");
     discovery::migrate(&pool).await.expect("indexer migrations");
-    sqlx::query("TRUNCATE directory_entries, blocked_hosts")
+    sqlx::query("TRUNCATE directory_communities, directory_entries, blocked_hosts")
         .execute(&pool)
         .await
         .unwrap();
@@ -396,6 +396,218 @@ async fn lists_only_instances_that_publish_a_manifest() {
     reset_instance_settings(&instance_db).await;
 }
 
+/// Creates a community owned by a fresh account, with one group per game.
+async fn community(pool: &PgPool, name: &str, recruitment: &str, games: &[&str]) -> Uuid {
+    let (owner, id) = (Uuid::now_v7(), Uuid::now_v7());
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO users (id, username, display_name) VALUES ($1, $2, $2)")
+        .bind(owner)
+        .bind(format!("idx_{}", &owner.simple().to_string()[16..]))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO communities (id, name, tag, description, owner_id, recruitment)
+         VALUES ($1, $2, 'IDX', 'Weekly ops', $3, $4)",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(owner)
+    .bind(recruitment)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)")
+        .bind(id)
+        .bind(owner)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for game in games {
+        sqlx::query(
+            "INSERT INTO community_groups (id, community_id, name, game) VALUES ($1, $2, $3, $3)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(id)
+        .bind(game)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    id
+}
+
+async fn drop_community(pool: &PgPool, id: Uuid) {
+    let owner: Uuid =
+        sqlx::query_scalar("DELETE FROM communities WHERE id = $1 RETURNING owner_id")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(owner)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL via DATABASE_URL"]
+async fn lists_recruiting_communities() {
+    let _guard = serial().await;
+    let indexer = Indexer::new(true).await;
+    let (url, instance_db) = instance().await;
+    reset_instance_settings(&instance_db).await;
+    sqlx::query(
+        "UPDATE instance_settings SET public_listing = true, name = 'Community Host',
+         language = 'de', tags = '{milsim}'",
+    )
+    .execute(&instance_db)
+    .await
+    .unwrap();
+    // Names unique to this run: the instance database is shared with other tests.
+    let run = &Uuid::now_v7().simple().to_string()[20..];
+    let recruiting = community(
+        &instance_db,
+        &format!("Zulu {run}"),
+        "application",
+        &["Arma 3", "DCS World", "Arma 3"],
+    )
+    .await;
+    let closed = community(&instance_db, &format!("Yankee {run}"), "closed", &["Squad"]).await;
+
+    let (status, entry) = indexer.submit(&url).await;
+    assert_eq!(status, StatusCode::CREATED, "{entry}");
+    assert!(entry["recruitingCommunities"].as_i64().unwrap() >= 1);
+    let games: Vec<&str> = entry["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|game| game.as_str().unwrap())
+        .collect();
+    assert!(games.contains(&"Arma 3") && games.contains(&"DCS World"));
+    assert!(
+        !games.contains(&"Squad"),
+        "closed communities are not published"
+    );
+
+    let communities = |query: String| {
+        let indexer = &indexer;
+        async move {
+            let (status, body) = indexer
+                .send(
+                    Request::get(format!("/api/v1/directory/communities{query}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["items"].as_array().unwrap().clone()
+        }
+    };
+    let found = communities(format!("?q={run}")).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        found[0],
+        json!({
+            "instanceUrl": url,
+            "instanceName": "Community Host",
+            "communityId": recruiting,
+            "name": format!("Zulu {run}"),
+            "tag": "IDX",
+            "description": "Weekly ops",
+            "recruitment": "application",
+            "memberCount": 1,
+            "games": ["Arma 3", "DCS World"],
+        })
+    );
+    for filter in [
+        "&recruitment=application",
+        "&game=arma%203",
+        "&language=de",
+        "&tag=MILSIM",
+    ] {
+        assert_eq!(
+            communities(format!("?q={run}{filter}")).await.len(),
+            1,
+            "{filter}"
+        );
+    }
+    for filter in [
+        "&recruitment=open",
+        "&game=Squad",
+        "&language=en",
+        "&tag=fps",
+    ] {
+        assert!(
+            communities(format!("?q={run}{filter}")).await.is_empty(),
+            "{filter}"
+        );
+    }
+    assert_eq!(
+        indexer.listed_urls("?game=DCS%20WORLD").await,
+        std::slice::from_ref(&url)
+    );
+    assert!(indexer.listed_urls("?game=Squad").await.is_empty());
+    let (status, body) = indexer
+        .send(
+            Request::get(format!(
+                "/api/v1/directory/communities?game={}",
+                "x".repeat(101)
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["fields"]["game"].is_string());
+
+    // Closing recruitment drops the community at the next verification.
+    sqlx::query("UPDATE communities SET recruitment = 'closed' WHERE id = $1")
+        .bind(recruiting)
+        .execute(&instance_db)
+        .await
+        .unwrap();
+    indexer
+        .sql(
+            "UPDATE directory_entries SET next_check_at = now() - interval '1 second'
+             WHERE origin = $1",
+            &url,
+        )
+        .await;
+    assert_eq!(discovery::refresh_due(&indexer.state).await.unwrap(), 1);
+    assert!(communities(format!("?q={run}")).await.is_empty());
+
+    // An entry that stops being verified hides its communities with it.
+    sqlx::query("UPDATE communities SET recruitment = 'open' WHERE id = $1")
+        .bind(recruiting)
+        .execute(&instance_db)
+        .await
+        .unwrap();
+    indexer
+        .sql(
+            "UPDATE directory_entries SET verified_at = now() - interval '2 minutes'
+             WHERE origin = $1",
+            &url,
+        )
+        .await;
+    assert_eq!(indexer.submit(&url).await.0, StatusCode::OK);
+    assert_eq!(communities(format!("?q={run}")).await.len(), 1);
+    indexer
+        .sql(
+            "UPDATE directory_entries SET verified_at = now() - interval '4 days'
+             WHERE origin = $1",
+            &url,
+        )
+        .await;
+    assert!(communities(format!("?q={run}")).await.is_empty());
+
+    drop_community(&instance_db, recruiting).await;
+    drop_community(&instance_db, closed).await;
+    reset_instance_settings(&instance_db).await;
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL via DATABASE_URL"]
 async fn refuses_invalid_manifests_and_backs_off_on_failure() {
@@ -424,7 +636,20 @@ async fn refuses_invalid_manifests_and_backs_off_on_failure() {
             }),
             "field tags",
         ),
-        (Script::Body("x".repeat(70 * 1024)), "larger than 64 KiB"),
+        (
+            Script::Manifest({
+                let mut m = manifest("x");
+                m["communities"] = json!([{
+                    "id": Uuid::now_v7(),
+                    "name": "Closed",
+                    "tag": "CL",
+                    "recruitment": "closed",
+                }]);
+                m
+            }),
+            "field communities",
+        ),
+        (Script::Body("x".repeat(260 * 1024)), "larger than 256 KiB"),
         (Script::Body("not json".into()), "not a Muster manifest"),
         (Script::Redirect, "redirects are not followed"),
         (
@@ -665,7 +890,10 @@ async fn capabilities_and_probes() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["software"], "muster-indexer");
-    assert_eq!(body["features"], json!(["directory"]));
+    assert_eq!(
+        body["features"],
+        json!(["directory", "directory.communities"])
+    );
     assert_eq!(body["contact"], "mailto:abuse@directory.example");
     for path in ["/health/live", "/health/ready"] {
         let (status, _) = indexer

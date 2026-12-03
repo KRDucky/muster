@@ -60,9 +60,19 @@ its own endpoint (below).
 `GET /.well-known/muster` is the public manifest that discovery indexers
 (Backend 10) read. It returns `404` unless `publicListing` is on, and then only
 `software`, `version`, `instanceId`, `name`, `description`, `language`, `tags`,
-`registration`, `capabilities` (the path of the capability document) and, when
-opted in, `memberCount`. It never contains accounts or content. It is served
-with `Cache-Control: public, max-age=300`.
+`registration`, `capabilities` (the path of the capability document),
+`communities` and, when opted in, `memberCount`. It never contains accounts or
+content. It is served with `Cache-Control: public, max-age=300`.
+
+`communities` lists the active communities whose recruitment is `application`
+or `open` (at most 50, largest first); a community appears by opening
+recruitment and disappears by closing it or being suspended. Each item is
+`{ "id", "name", "tag", "description", "recruitment", "memberCount", "games",
+"createdAt" }`, where `games` are the distinct games of its groups (at most
+10). The community's member count is always included: it is what
+`GET /api/v1/communities/discover` already shows to signed-in users, and
+recruiting is the community's choice to be found. Owners, members, roles and
+application questions are never published.
 
 ## Discovery indexer — Implemented (Backend 10)
 
@@ -72,7 +82,7 @@ may run one. It does not federate: clients use it to find a server's address,
 then connect to that server directly. It follows every convention in this
 document (errors, pagination, JSON). `GET /api/capabilities` on an indexer
 returns `{ "software": "muster-indexer", "version", "apiVersions": ["v1"],
-"features": ["directory"], "contact" }`; `contact` is where the operator takes
+"features": ["directory", "directory.communities"], "contact" }`; `contact` is where the operator takes
 abuse reports, or `null`.
 
 **`POST /api/v1/directory/instances`** with `{ "url": "https://muster.example.org" }`
@@ -92,7 +102,7 @@ whose administrator turned on public listing can be listed.
 - `422 not_published`: the manifest returned `404`/`410`. An existing entry is
   removed. This is how an instance leaves a directory at once.
 - `422 verification_failed`: anything else (unreachable, a name with no public
-  address, timeout, redirect, non-200, over 64 KiB, invalid manifest). The
+  address, timeout, redirect, non-200, over 256 KiB, invalid manifest). The
   message says which, in the indexer's words; nothing from the remote server
   is echoed.
 - `429 rate_limited`: 10 submissions per client per hour. `503 unavailable`:
@@ -101,14 +111,37 @@ whose administrator turned on public listing can be listed.
 **`GET /api/v1/directory/instances`** lists entries verified in the last three
 days, ordered by name, paginated. Optional filters, each at most 100
 characters: `q` (case-insensitive substring of name or description),
-`language` (`en` matches `en` and `en-GB`), `tag`, `registration`. Each item:
+`language` (`en` matches `en` and `en-GB`), `tag`, `registration`, `game`
+(case-insensitive; a game of one of its recruiting communities). Each item:
 
 ```json
 { "url": "https://muster.example.org", "instanceId": "01a2…",
   "name": "Heresy", "description": "", "language": "en", "tags": ["fps"],
   "registration": "application", "memberCount": null, "version": "0.1.0",
-  "firstSeenAt": "2026-12-03T05:40:00Z", "verifiedAt": "2026-12-03T05:40:00Z" }
+  "firstSeenAt": "2026-12-03T05:40:00Z", "verifiedAt": "2026-12-03T05:40:00Z",
+  "recruitingCommunities": 2, "games": ["Arma 3", "DCS World"] }
 ```
+
+`recruitingCommunities` counts the communities the instance published;
+`games` is the distinct union of their games (at most 20).
+
+**`GET /api/v1/directory/communities`** lists the recruiting communities of
+those same entries, ordered by name, paginated. Optional filters, each at most
+100 characters: `q` (name or description), `recruitment` (`application` or
+`open`), `game`, and the hosting instance's `language` and `tag`. Each item:
+
+```json
+{ "instanceUrl": "https://muster.example.org", "instanceName": "Heresy",
+  "communityId": "01a2…", "name": "Arma Unit", "tag": "AU",
+  "description": "", "recruitment": "application", "memberCount": 12,
+  "games": ["Arma 3"] }
+```
+
+To join or apply, a client connects to `instanceUrl` and uses that instance's
+recruitment endpoints with `communityId`. A manifest with an invalid
+`communities` list (over 50, a duplicate id, a closed or malformed entry) is
+refused whole as `verification_failed`. Communities are replaced at every
+verification and hidden with their entry.
 
 `url` is the entry's identity. `name`, `description`, `tags` and `instanceId`
 are what the instance claims about itself; they are not unique and anyone can

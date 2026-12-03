@@ -131,7 +131,7 @@ and applies its own migrations at start.
 
 The indexer fetches addresses that strangers submit, so it only ever connects
 to public IP addresses over HTTPS, follows no redirects, ignores proxy
-environment variables, times out after 10 seconds and reads at most 64 KiB.
+environment variables, times out after 10 seconds and reads at most 256 KiB.
 Still run it where it cannot reach anything sensitive by other routes (no
 cloud metadata credentials, no internal-only DNS names), and allow it outbound
 HTTPS.
