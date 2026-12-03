@@ -2,6 +2,18 @@
 
 ## Backend (Rust)
 
+Set `VITE_API_MODE=http` to use direct server capability probing through
+`GET /api/capabilities`. The probe accepts an HTTP(S) origin or a bare hostname
+(which defaults to HTTPS). It checks the advertised API versions. Other service
+methods still use fixtures in this increment.
+
+The HTTP client accepts an injected fetch implementation for desktop transport
+and tests. Browser fetch needs a same-origin API or a server origin that allows
+the app's origin through CORS. The backend wire contract lives in
+`docs/backend/API.md` at the repository root.
+
+### Later service integrations
+
 Implement `Services` (`src/services/types.ts`) as `createHttpServices(servers)` and register it in `services/container.ts` behind `VITE_API_MODE=http`. The adapter keeps **one authenticated connection per server** (token per server in `desktop().secrets`) and routes each call to the server that owns the entity (community → `instanceId`). There is no federation and no cross-server identity. Each method maps to one endpoint. Suggested shape:
 
 | Service | Endpoints |
@@ -14,7 +26,7 @@ Implement `Services` (`src/services/types.ts`) as `createHttpServices(servers)` 
 | calendar | `GET /events?from&to&calendars`, `PUT /events/:id/rsvp`, `POST /events`, `PATCH/DELETE /events/:id`, `GET/PUT /groups/:id/availability`, `GET /events.ics?ids=` |
 | documents | tree, content (with `revision` for optimistic concurrency, 409 on conflict), publish, revisions, restore, comments |
 | collaboration | threads + `GET /threads/:id` (posts) + `POST /threads/:id/posts` (409 when locked), tasks, polls/votes, forms (server-side validation returns field errors) |
-| discovery | indexer search (`GET {indexer}/listings?…`, indexers are optional third-party services); direct probe `GET {host}/.well-known/muster` (version, registration) |
+| discovery | indexer search (`GET {indexer}/listings?…`, indexers are optional third-party services); direct probe `GET {origin}/api/capabilities` (version, registration) |
 | servers | `GET {host}/api/capabilities` (modules, limits, media backend), connect/disconnect = WebSocket lifecycle |
 | accounts | `POST /auth/sign-in`, `POST /auth/2fa`, `POST /auth/register` (may return pending application), `POST /auth/reset` (always 202), `DELETE /auth/session`, `GET /me/sessions`, `DELETE /me/sessions/:id` |
 | steam | client-side only: OpenID in the system browser via Tauri; Steam data never goes to a Muster server |

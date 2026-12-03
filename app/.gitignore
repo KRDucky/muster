@@ -5,3 +5,9 @@ dist
 coverage
 src-tauri/target
 src-tauri/gen
+
+# TypeScript output from builds with emit enabled
+/src/**/*.js
+/src/**/*.d.ts
+/vite.config.js
+/vite.config.d.ts
