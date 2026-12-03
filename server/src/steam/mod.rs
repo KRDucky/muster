@@ -285,6 +285,19 @@ async fn redeem(tx: &mut Transaction<'_, Postgres>, ticket: &str) -> ApiResult<i
     .ok_or_else(invalid_ticket)
 }
 
+/// Fails unless `ticket` is unused and unexpired, without spending it.
+async fn ticket_is_live(db: &PgPool, ticket: &str) -> ApiResult<()> {
+    let hash = invite_code::hash(ticket).ok_or_else(invalid_ticket)?;
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM steam_sign_ins
+                        WHERE ticket_hash = $1 AND used_at IS NULL AND expires_at > now())",
+    )
+    .bind(hash)
+    .fetch_one(db)
+    .await?;
+    if live { Ok(()) } else { Err(invalid_ticket()) }
+}
+
 /// The account linked to `steam_id`, locked for the caller's transaction.
 async fn linked_account(
     tx: &mut Transaction<'_, Postgres>,
@@ -441,12 +454,19 @@ struct TicketPassword {
 /// every session.
 async fn set_password(
     State(state): State<AppState>,
+    ClientIp(client): ClientIp,
     Json(input): Json<TicketPassword>,
 ) -> ApiResult<StatusCode> {
     require_enabled(&state).await?;
+    if !allow_credential_attempt(client) {
+        return Err(ApiError::rate_limited());
+    }
     if let Some(problem) = password_problem(&input.new_password) {
         return Err(ApiError::validation([("newPassword", problem)]));
     }
+    // Hashing takes one of a few shared slots: only spend it on a live
+    // ticket. The ticket is spent below, inside the transaction.
+    ticket_is_live(&state.db, &input.ticket).await?;
     let hash = hash_password(input.new_password)
         .await
         .map_err(|_| busy())?;

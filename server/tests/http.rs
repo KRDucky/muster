@@ -4679,6 +4679,53 @@ async fn steam_sign_in() {
         .await;
     assert_error(status, &body, StatusCode::FORBIDDEN, "account_pending");
 
+    // Setting a password with a dead ticket is refused before any password
+    // is hashed: with every hashing slot taken, the answer is still about
+    // the ticket, not "busy".
+    let dead = json!({ "ticket": "0".repeat(32), "newPassword": PASSWORD });
+    let slots: Vec<_> = std::iter::from_fn(muster_server::auth::try_hash_slot).collect();
+    assert_eq!(slots.len(), 4, "all hashing slots held");
+    let (status, body) = h
+        .call_from(
+            &client(15),
+            Method::POST,
+            "/api/v1/auth/steam/password",
+            None,
+            dead.clone(),
+        )
+        .await;
+    drop(slots);
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_steam_ticket",
+    );
+    // It also counts against the per-client credential limit.
+    let mut limited = false;
+    for _ in 0..11 {
+        let (status, body) = h
+            .call_from(
+                &client(15),
+                Method::POST,
+                "/api/v1/auth/steam/password",
+                None,
+                dead.clone(),
+            )
+            .await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+        assert_error(
+            status,
+            &body,
+            StatusCode::UNAUTHORIZED,
+            "invalid_steam_ticket",
+        );
+    }
+    assert!(limited, "password route must be rate limited");
+
     // Turning Steam off stops sign-ins with tickets already issued.
     let (ticket, _) = h.steam_ticket(&client(14), &endpoint, &steam_id).await;
     h.call(
