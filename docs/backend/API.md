@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "messages", "messages.reactions"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "messages", "messages.reactions", "messages.search"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -629,6 +629,13 @@ now: attachments come with Backend 07, link embeds later.
 - `GET /api/v1/channels/{id}/messages?cursor&limit`: newest first; pass the
   previous page's `nextCursor` for older messages. Needs `channels.view`
   (`404` otherwise, like a missing channel).
+- `GET /api/v1/channels/{id}/messages/search?q&cursor&limit`: the messages
+  containing the words of `q`, newest first, paginated and permitted like
+  the list. Words match whole and in any case, but not other spellings
+  (`ops` finds "Ops" but not "op"; `cafe` does not find "café"); `q` uses web-search
+  syntax: `"exact phrase"`, `-excluded`, `a or b`. `q` is 1–200 characters on
+  one line (`400` otherwise); any such text is accepted, and text with no
+  words finds nothing.
 - `POST /api/v1/channels/{id}/messages` `{ body, markup?, replyToId? }`:
   `body` is 1–4000 characters, not only whitespace, without control
   characters other than line breaks and tabs; `markup` is `markdown`
@@ -790,6 +797,7 @@ invisible; the user always sees their own choice.
 | `GET /api/v1/admin/audit` (paginated, newest first) | instance admin | foundation, paginated in Backend 01 |
 | `GET /api/v1/realtime` (WebSocket; `auth` frame) | session | Backend 05 |
 | `GET`, `POST /api/v1/channels/{id}/messages` | member who can view (+ `messages.send` / `messages.manage`) | Backend 06 |
+| `GET /api/v1/channels/{id}/messages/search` | member who can view | Backend 06 |
 | `PATCH`, `DELETE /api/v1/messages/{id}`; `PUT /api/v1/messages/{id}/pin` | author, or `messages.manage` | Backend 06 |
 | `PUT`, `DELETE /api/v1/messages/{id}/reactions/{emoji}` | member who can view (+ `messages.react` to add) | Backend 06 |
 | `PUT /api/v1/presence` | session | Backend 05 |

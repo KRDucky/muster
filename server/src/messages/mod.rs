@@ -47,6 +47,8 @@ const SEND_LIMIT: u32 = 20;
 const SEND_WINDOW: Duration = Duration::from_secs(10);
 /// Different emoji on one message.
 const MAX_REACTIONS: i64 = 20;
+/// Longest search query, in characters.
+const MAX_QUERY: usize = 200;
 /// Reactions one account may add or remove per `REACT_WINDOW`.
 const REACT_LIMIT: u32 = 30;
 const REACT_WINDOW: Duration = Duration::from_secs(10);
@@ -54,6 +56,7 @@ const REACT_WINDOW: Duration = Duration::from_secs(10);
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/channels/{id}/messages", get(list).post(send))
+        .route("/api/v1/channels/{id}/messages/search", get(search))
         .route("/api/v1/messages/{id}", patch(edit).delete(remove))
         .route("/api/v1/messages/{id}/pin", put(pin))
         .route(
@@ -279,6 +282,44 @@ async fn list(
     Path(id): Path<Uuid>,
     Query(page): Query<PageQuery>,
 ) -> ApiResult<Json<Page<Message>>> {
+    read_page(&state, session.user_id, id, &page, None).await
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+/// `GET /api/v1/channels/{id}/messages/search?q=`: messages containing the
+/// words of `q` (web-search syntax: `"phrases"`, `or`, `-word`), newest
+/// first, paginated like `list`.
+async fn search(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Query(page): Query<PageQuery>,
+    Query(query): Query<SearchQuery>,
+) -> ApiResult<Json<Page<Message>>> {
+    let q = query.q.trim();
+    if q.is_empty() || !metadata::single_line_ok(q, MAX_QUERY) {
+        return Err(ApiError::validation([(
+            "q",
+            "1 to 200 characters on one line, without control characters",
+        )]));
+    }
+    read_page(&state, session.user_id, id, &page, Some(q)).await
+}
+
+/// One page of a channel's messages, newest first, optionally only those
+/// matching `search`.
+async fn read_page(
+    state: &AppState,
+    viewer: Uuid,
+    channel_id: Uuid,
+    page: &PageQuery,
+    search: Option<&str>,
+) -> ApiResult<Json<Page<Message>>> {
     let before = page
         .cursor
         .as_deref()
@@ -289,29 +330,43 @@ async fn list(
         })
         .transpose()?;
     let mut tx = state.db.begin().await?;
-    let (community, _, _) = channel(&mut tx, id).await?;
+    let (community, _, _) = channel(&mut tx, channel_id).await?;
     permissions::check_in_shared(
         &mut tx,
         community,
-        session.user_id,
-        Scope::Channel(id),
+        viewer,
+        Scope::Channel(channel_id),
         Need::View,
     )
     .await?;
-    let rows: Vec<Message> = sqlx::query_as(concat!(
-        "SELECT ",
-        message_columns!("$4"),
-        " FROM messages m WHERE m.channel_id = $1 AND ($2::uuid IS NULL OR m.id < $2)
-          ORDER BY m.id DESC LIMIT $3"
-    ))
-    .bind(id)
-    .bind(before)
-    .bind(page.fetch_limit())
-    .bind(session.user_id)
-    .fetch_all(&mut *tx)
-    .await?;
+    // Separate statements, so the search one can always use its index.
+    let sql = if search.is_some() {
+        concat!(
+            "SELECT ",
+            message_columns!("$4"),
+            " FROM messages m WHERE m.channel_id = $1 AND ($2::uuid IS NULL OR m.id < $2)
+                AND m.search @@ websearch_to_tsquery('simple', $5)
+              ORDER BY m.id DESC LIMIT $3"
+        )
+    } else {
+        concat!(
+            "SELECT ",
+            message_columns!("$4"),
+            " FROM messages m WHERE m.channel_id = $1 AND ($2::uuid IS NULL OR m.id < $2)
+              ORDER BY m.id DESC LIMIT $3"
+        )
+    };
+    let mut query = sqlx::query_as(sql)
+        .bind(channel_id)
+        .bind(before)
+        .bind(page.fetch_limit())
+        .bind(viewer);
+    if let Some(search) = search {
+        query = query.bind(search);
+    }
+    let rows: Vec<Message> = query.fetch_all(&mut *tx).await?;
     tx.commit().await?;
-    Ok(Json(Page::from_rows(rows, &page, |message| {
+    Ok(Json(Page::from_rows(rows, page, |message| {
         message.id.to_string()
     })))
 }
