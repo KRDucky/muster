@@ -349,17 +349,32 @@ async fn send(
     Ok((StatusCode::CREATED, Json(message)))
 }
 
-/// A message's channel, community, channel type, archived flag and author.
+/// A message's channel, community, channel type and archived flag, read
+/// without locks: take the community lock (`check_in_shared`) next, then
+/// `lock_message`. Locking in that order, the same as channel deletion
+/// (community, then the channel's messages), cannot deadlock with it.
 async fn message_context(
     conn: &mut PgConnection,
     id: Uuid,
-) -> ApiResult<(Uuid, Uuid, String, bool, Option<Uuid>)> {
+) -> ApiResult<(Uuid, Uuid, String, bool)> {
     sqlx::query_as(
-        "SELECT m.channel_id, c.community_id, c.type, c.archived, m.author_id
-         FROM messages m JOIN channels c ON c.id = m.channel_id WHERE m.id = $1
-         FOR UPDATE OF m",
+        "SELECT m.channel_id, c.community_id, c.type, c.archived
+         FROM messages m JOIN channels c ON c.id = m.channel_id WHERE m.id = $1",
     )
     .bind(id)
+    .fetch_optional(conn)
+    .await?
+    .ok_or_else(ApiError::not_found)
+}
+
+/// Locks the message once the community is locked, and returns its author.
+/// `404` if it was deleted or moved meanwhile.
+async fn lock_message(conn: &mut PgConnection, id: Uuid, channel: Uuid) -> ApiResult<Option<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT author_id FROM messages WHERE id = $1 AND channel_id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(channel)
     .fetch_optional(conn)
     .await?
     .ok_or_else(ApiError::not_found)
@@ -382,7 +397,7 @@ async fn edit(
         return Err(ApiError::validation([("body", problem)]));
     }
     let mut tx = state.db.begin().await?;
-    let (channel_id, community, kind, is_archived, author) = message_context(&mut tx, id).await?;
+    let (channel_id, community, kind, is_archived) = message_context(&mut tx, id).await?;
     let membership = permissions::check_in_shared(
         &mut tx,
         community,
@@ -391,6 +406,7 @@ async fn edit(
         Need::Active,
     )
     .await?;
+    let author = lock_message(&mut tx, id, channel_id).await?;
     if author != Some(session.user_id) || !membership.has(posting_permission(&kind)?) {
         return Err(ApiError::forbidden());
     }
@@ -422,7 +438,7 @@ async fn remove(
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     let mut tx = state.db.begin().await?;
-    let (channel_id, community, _, _, author) = message_context(&mut tx, id).await?;
+    let (channel_id, community, _, _) = message_context(&mut tx, id).await?;
     let membership = permissions::check_in_shared(
         &mut tx,
         community,
@@ -431,6 +447,7 @@ async fn remove(
         Need::Active,
     )
     .await?;
+    let author = lock_message(&mut tx, id, channel_id).await?;
     if author != Some(session.user_id) && !membership.has(Permission::MessagesManage) {
         return Err(ApiError::forbidden());
     }
@@ -463,7 +480,7 @@ async fn pin(
     Json(input): Json<Pin>,
 ) -> ApiResult<Json<Message>> {
     let mut tx = state.db.begin().await?;
-    let (channel_id, community, _, _, _) = message_context(&mut tx, id).await?;
+    let (channel_id, community, _, _) = message_context(&mut tx, id).await?;
     permissions::check_in_shared(
         &mut tx,
         community,
@@ -492,6 +509,7 @@ async fn pin(
             ));
         }
     }
+    lock_message(&mut tx, id, channel_id).await?;
     sqlx::query(
         "UPDATE messages SET pinned_at = CASE WHEN $2 THEN coalesce(pinned_at, now()) END
          WHERE id = $1",

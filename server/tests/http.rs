@@ -5868,6 +5868,47 @@ async fn channel_messages() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
+    // Deleting a channel while one of its messages is edited: the edit
+    // waits for the community lock without holding the message, so the
+    // deletion completes and the edit finds nothing (no deadlock).
+    let (_, _, doomed) = h
+        .call(
+            Method::POST,
+            &format!("{base}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "text", "name": "doomed" })),
+        )
+        .await;
+    let doomed = doomed["id"].as_str().unwrap().to_owned();
+    let (_, last_words) = send(&member, &doomed, json!({ "body": "bye" }), None).await;
+    let last_words = last_words["id"].as_str().unwrap().to_owned();
+    let unit_id: Uuid = unit.parse().unwrap();
+    let doomed_id: Uuid = doomed.parse().unwrap();
+    let mut deletion = h.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM communities WHERE id = $1 FOR UPDATE")
+        .bind(unit_id)
+        .execute(&mut *deletion)
+        .await
+        .unwrap();
+    let last_words_path = message(&last_words);
+    let edit = h.call(
+        Method::PATCH,
+        &last_words_path,
+        Some(&member),
+        Some(json!({ "body": "edited" })),
+    );
+    let delete_channel = async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        sqlx::query("DELETE FROM channels WHERE id = $1")
+            .bind(doomed_id)
+            .execute(&mut *deletion)
+            .await?;
+        deletion.commit().await
+    };
+    let ((status, _, body), deleted) = tokio::join!(edit, delete_channel);
+    deleted.expect("the channel deletion is not aborted");
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
     // Archived channels take no new messages.
     let (status, _, body) = h
         .call(
