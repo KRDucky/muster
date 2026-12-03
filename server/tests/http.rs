@@ -5199,3 +5199,328 @@ async fn identity_keys() {
 
     h.cleanup().await;
 }
+
+// ---- Realtime ----
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Serves the harness's app over TCP, for WebSocket clients.
+async fn serve_app(h: &Harness) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = h.app.clone();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    address
+}
+
+async fn socket(address: SocketAddr) -> Socket {
+    tokio_tungstenite::connect_async(format!("ws://{address}/api/v1/realtime"))
+        .await
+        .unwrap()
+        .0
+}
+
+async fn send_text(socket: &mut Socket, text: String) {
+    use futures_util::SinkExt;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
+        .await
+        .unwrap();
+}
+
+/// The next event, skipping pings; panics after five seconds.
+async fn next_event(socket: &mut Socket) -> Value {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .expect("an event within five seconds")
+            .expect("socket open")
+            .expect("valid frame");
+        match frame {
+            Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+}
+
+/// Asserts nothing arrives for a short while.
+async fn quiet(socket: &mut Socket) {
+    use futures_util::StreamExt;
+    let got = tokio::time::timeout(std::time::Duration::from_millis(300), socket.next()).await;
+    assert!(got.is_err(), "expected no event, got {got:?}");
+}
+
+/// The close code the server ends the connection with.
+async fn close_code(socket: &mut Socket) -> u16 {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .expect("closed within five seconds");
+        match frame {
+            Some(Ok(Message::Close(Some(close)))) => return close.code.into(),
+            Some(Ok(Message::Text(_) | Message::Ping(_) | Message::Pong(_))) => continue,
+            other => panic!("expected a close frame, got {other:?}"),
+        }
+    }
+}
+
+/// A signed-in socket, past its `ready` frame.
+async fn signed_in_socket(address: SocketAddr, token: &str) -> (Socket, Value) {
+    let mut ws = socket(address).await;
+    send_text(
+        &mut ws,
+        json!({ "type": "auth", "token": token }).to_string(),
+    )
+    .await;
+    let ready = next_event(&mut ws).await;
+    assert_eq!(ready["type"], "ready", "{ready}");
+    (ws, ready)
+}
+
+fn presence_event(user: &Uuid, presence: &str) -> Value {
+    json!({ "type": "presence.changed", "userId": user, "presence": presence })
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn realtime_presence() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 50]).await;
+    let (_, admin) = h.account("rt_admin", true).await;
+    let (alice_id, alice) = h.account("rt_alice", false).await;
+    let (bob_id, bob) = h.account("rt_bob", false).await;
+    let (carol_id, carol) = h.account("rt_carol", false).await;
+    let admin_token = h.login(&admin).await;
+    let alice_token = h.login(&alice).await;
+    let bob_token = h.login(&bob).await;
+    let carol_token = h.login(&carol).await;
+    let address = serve_app(&h).await;
+
+    // Alice and Bob share a community; Carol shares none with them.
+    let unit = community(&h, &alice_token, "Realtime Unit").await;
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/communities/{unit}/invites"),
+            Some(&alice_token),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&bob_token),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Authentication: the first frame, with a valid session.
+    let mut ws = socket(address).await;
+    send_text(
+        &mut ws,
+        json!({ "type": "auth", "token": "0".repeat(64) }).to_string(),
+    )
+    .await;
+    assert_eq!(close_code(&mut ws).await, 4001);
+    let mut ws = socket(address).await;
+    send_text(&mut ws, json!({ "type": "hello" }).to_string()).await;
+    assert_eq!(close_code(&mut ws).await, 4001);
+
+    let (mut bob_ws, ready) = signed_in_socket(address, &bob_token).await;
+    assert_eq!(ready["userId"], bob_id.to_string());
+    assert_eq!(ready["presence"], "online");
+    let (mut carol_ws, _) = signed_in_socket(address, &carol_token).await;
+
+    // Alice comes online: Bob is told, Carol is not.
+    let (mut alice_ws, _) = signed_in_socket(address, &alice_token).await;
+    assert_eq!(
+        next_event(&mut bob_ws).await,
+        presence_event(&alice_id, "online")
+    );
+    // Her own `ready` frame already gave her status.
+    quiet(&mut alice_ws).await;
+    quiet(&mut carol_ws).await;
+
+    // The community's presence, for members only.
+    let presence = format!("/api/v1/communities/{unit}/presence");
+    let (status, _, body) = h.call(Method::GET, &presence, Some(&bob_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut items = body["items"].as_array().unwrap().clone();
+    items.sort_by_key(|item| item["userId"].as_str().unwrap().to_owned());
+    let mut expected = vec![
+        json!({ "userId": alice_id, "presence": "online" }),
+        json!({ "userId": bob_id, "presence": "online" }),
+    ];
+    expected.sort_by_key(|item| item["userId"].as_str().unwrap().to_owned());
+    assert_eq!(items, expected);
+    let (status, _, body) = h
+        .call(Method::GET, &presence, Some(&carol_token), None)
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Changing status.
+    let set = |status: &str| json!({ "presence": status });
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            "/api/v1/presence",
+            Some(&alice_token),
+            Some(set("dnd")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        next_event(&mut bob_ws).await,
+        presence_event(&alice_id, "dnd")
+    );
+    assert_eq!(
+        next_event(&mut alice_ws).await,
+        presence_event(&alice_id, "dnd")
+    );
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            "/api/v1/presence",
+            Some(&alice_token),
+            Some(set("offline")),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+
+    // Invisible: offline to others, kept across restarts, true to herself.
+    h.call(
+        Method::PUT,
+        "/api/v1/presence",
+        Some(&alice_token),
+        Some(set("invisible")),
+    )
+    .await;
+    assert_eq!(
+        next_event(&mut bob_ws).await,
+        presence_event(&alice_id, "offline")
+    );
+    assert_eq!(
+        next_event(&mut alice_ws).await,
+        presence_event(&alice_id, "invisible")
+    );
+    let stored: String = sqlx::query_scalar("SELECT presence FROM users WHERE id = $1")
+        .bind(alice_id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, "invisible");
+    let (_, _, body) = h.call(Method::GET, &presence, Some(&bob_token), None).await;
+    assert!(
+        !body["items"].to_string().contains(&alice_id.to_string()),
+        "invisible users are not listed: {body}"
+    );
+    let (_, _, body) = h
+        .call(Method::GET, &presence, Some(&alice_token), None)
+        .await;
+    assert!(body["items"].to_string().contains("invisible"), "{body}");
+    h.call(
+        Method::PUT,
+        "/api/v1/presence",
+        Some(&alice_token),
+        Some(set("online")),
+    )
+    .await;
+    assert_eq!(
+        next_event(&mut bob_ws).await,
+        presence_event(&alice_id, "online")
+    );
+    assert_eq!(
+        next_event(&mut alice_ws).await,
+        presence_event(&alice_id, "online")
+    );
+
+    // Leaving: offline once the last connection closes.
+    drop(alice_ws);
+    assert_eq!(
+        next_event(&mut bob_ws).await,
+        presence_event(&alice_id, "offline")
+    );
+
+    // Revoking the session closes its socket at once.
+    let (mut alice_ws, _) = signed_in_socket(address, &alice_token).await;
+    assert_eq!(
+        next_event(&mut bob_ws).await,
+        presence_event(&alice_id, "online")
+    );
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/logout",
+            Some(&alice_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(close_code(&mut alice_ws).await, 4001);
+    assert_eq!(
+        next_event(&mut bob_ws).await,
+        presence_event(&alice_id, "offline")
+    );
+
+    // So does suspending the account.
+    let (status, _, body) = h
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/admin/users/{carol_id}"),
+            Some(&admin_token),
+            Some(json!({ "displayName": "Carol", "email": null, "status": "suspended" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(close_code(&mut carol_ws).await, 4001);
+
+    // At most ten connections per account.
+    let mut extra = Vec::new();
+    for _ in 1..10 {
+        extra.push(signed_in_socket(address, &bob_token).await.0);
+    }
+    let mut ws = socket(address).await;
+    send_text(
+        &mut ws,
+        json!({ "type": "auth", "token": bob_token }).to_string(),
+    )
+    .await;
+    assert_eq!(close_code(&mut ws).await, 4029);
+
+    // An account that stops being active loses its sockets even when no
+    // session was revoked (here: a status change made directly).
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+        .bind(bob_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(close_code(&mut bob_ws).await, 4001);
+    for mut ws in extra {
+        assert_eq!(close_code(&mut ws).await, 4001);
+    }
+
+    // One address can open 30 connections a minute.
+    let mut refused = None;
+    for attempt in 0..31 {
+        match tokio_tungstenite::connect_async(format!("ws://{address}/api/v1/realtime")).await {
+            Ok(_) => {}
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                refused = Some((attempt, response.status().as_u16()));
+                break;
+            }
+            Err(error) => panic!("unexpected error: {error}"),
+        }
+    }
+    let (_, status) = refused.expect("the limit refuses a connection");
+    assert_eq!(status, 429);
+
+    h.cleanup().await;
+}
