@@ -61,8 +61,9 @@ pub(super) async fn list(
 }
 
 /// Requires `target` to be a member that `me` may act on: themselves, or
-/// someone they outrank. `404` when not a member.
-async fn require_actionable(
+/// someone they outrank. `404` when not a member. Rank comes from
+/// community-wide roles only, for both sides: group roles never raise it.
+pub(super) async fn require_actionable(
     conn: &mut PgConnection,
     me: &Membership,
     target: Uuid,
@@ -71,7 +72,8 @@ async fn require_actionable(
         "SELECT c.owner_id = m.user_id,
                 coalesce((SELECT max(r.position) FROM community_member_roles mr
                           JOIN community_roles r ON r.id = mr.role_id
-                          WHERE mr.community_id = m.community_id AND mr.user_id = m.user_id), 0)
+                          WHERE mr.community_id = m.community_id AND mr.user_id = m.user_id
+                            AND r.group_id IS NULL), 0)
          FROM community_members m JOIN communities c ON c.id = m.community_id
          WHERE m.community_id = $1 AND m.user_id = $2",
     )

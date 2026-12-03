@@ -3,8 +3,11 @@
 //! Every route authorizes through `permissions::check`.
 
 mod admin;
+mod channels;
+mod groups;
 mod invites;
 mod members;
+mod overrides;
 mod roles;
 
 use axum::{
@@ -65,6 +68,40 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/v1/communities/{id}/invites/{invite_id}",
             delete(invites::revoke),
+        )
+        .route(
+            "/api/v1/communities/{id}/groups",
+            get(groups::list).post(groups::create),
+        )
+        .route(
+            "/api/v1/communities/{id}/groups/{group_id}",
+            put(groups::update).delete(groups::remove),
+        )
+        .route(
+            "/api/v1/communities/{id}/groups/{group_id}/overrides",
+            get(overrides::list_group).put(overrides::set_group),
+        )
+        .route(
+            "/api/v1/communities/{id}/categories",
+            get(channels::list_categories).post(channels::create_category),
+        )
+        .route(
+            "/api/v1/communities/{id}/categories/{category_id}",
+            put(channels::update_category).delete(channels::remove_category),
+        )
+        .route(
+            "/api/v1/communities/{id}/channels",
+            get(channels::list).post(channels::create),
+        )
+        .route(
+            "/api/v1/communities/{id}/channels/{channel_id}",
+            get(channels::show)
+                .put(channels::update)
+                .delete(channels::remove),
+        )
+        .route(
+            "/api/v1/communities/{id}/channels/{channel_id}/overrides",
+            get(overrides::list_channel).put(overrides::set_channel),
         )
         .merge(admin::router())
 }

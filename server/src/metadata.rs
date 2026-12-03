@@ -35,9 +35,15 @@ pub fn color_ok(color: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// At most `max` characters; line breaks and tabs allowed, other control
+/// characters not.
+pub fn multi_line_ok(value: &str, max: usize) -> bool {
+    value.chars().count() <= max && !has_control_chars(value, true)
+}
+
 /// At most 500 characters; line breaks and tabs allowed.
 pub fn description_ok(description: &str) -> bool {
-    description.chars().count() <= 500 && !has_control_chars(description, true)
+    multi_line_ok(description, 500)
 }
 
 /// A language tag like `en` or `pt-BR`.

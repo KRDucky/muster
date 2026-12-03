@@ -1,13 +1,29 @@
 //! Community authorization: the permission catalog and the one function that
-//! decides, `check`. See "Permission model" in docs/backend/ARCHITECTURE.md.
+//! decides, `check_in` (`check` is its community-scope form). See
+//! "Permission model" in docs/backend/ARCHITECTURE.md.
 //!
 //! Instance administrators get nothing here. Their few community actions
 //! (suspend, restore, delete, transfer ownership) are separate audited
 //! routes in `communities::admin`.
 //!
-//! Resolution in this increment: the owner holds every permission; anyone
-//! else holds the union of the default role and their assigned roles. Group
-//! roles and channel overrides arrive with groups and channels.
+//! Resolution for a member in a scope (`Grants::resolve`):
+//!
+//! 1. The owner holds every permission, everywhere.
+//! 2. Start from the union of the member's community-wide roles, the default
+//!    role included.
+//! 3. In a group, or a channel in a group, add the member's roles for that
+//!    group.
+//! 4. Apply that group's overrides, then (in a channel) the channel's. Each
+//!    level has three steps, each applying allows and then denies: the default
+//!    role's override; then the overrides of the member's other active roles
+//!    (where two roles conflict, deny beats allow); then the member's own
+//!    override. A later step can re-allow what an earlier one denied, so
+//!    "hidden from everyone, shown to Squad" works.
+//!
+//! Only channel-scoped permissions (`Permission::channel_scoped`) may appear
+//! in group roles and overrides, so community-wide powers cannot be granted
+//! or taken away per group or channel. Rank (the hierarchy) comes from
+//! community-wide roles only.
 
 use axum::{Router, http::StatusCode, routing::get};
 use serde::Serialize;
@@ -21,7 +37,7 @@ use crate::{
 };
 
 macro_rules! permissions {
-    ($($variant:ident => $name:literal, $description:literal;)+) => {
+    ($($variant:ident => $name:literal, $scoped:literal, $description:literal;)+) => {
         /// A community permission. Stored and sent as its `area.action` name.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum Permission {
@@ -43,6 +59,13 @@ macro_rules! permissions {
                 }
             }
 
+            /// Whether group roles and overrides may carry this permission.
+            pub fn channel_scoped(self) -> bool {
+                match self {
+                    $(Permission::$variant => $scoped,)+
+                }
+            }
+
             pub fn parse(name: &str) -> Option<Self> {
                 match name {
                     $($name => Some(Permission::$variant),)+
@@ -54,15 +77,18 @@ macro_rules! permissions {
 }
 
 permissions! {
-    CommunityManage => "community.manage", "Edit the community's name, tag and description";
-    RolesManage => "roles.manage", "Create, edit, reorder, delete and assign roles below your own";
-    MembersInvite => "members.invite", "Create community invites and revoke your own";
-    MembersKick => "members.kick", "Remove members whose highest role is below yours";
-    AuditView => "audit.view", "Read the community audit log";
+    CommunityManage => "community.manage", false, "Edit the community's name, tag and description";
+    RolesManage => "roles.manage", false, "Create, edit, reorder, delete and assign roles below your own";
+    MembersInvite => "members.invite", false, "Create community invites and revoke your own";
+    MembersKick => "members.kick", false, "Remove members whose highest role is below yours";
+    AuditView => "audit.view", false, "Read the community audit log";
+    ChannelsView => "channels.view", true, "See a channel; without it the channel does not exist for you";
+    ChannelsManage => "channels.manage", true, "Create, edit and delete groups, categories and channels, and set their overrides";
 }
 
 /// Permissions the default role starts with in a new community.
-pub const DEFAULT_ROLE_PERMISSIONS: &[Permission] = &[Permission::MembersInvite];
+pub const DEFAULT_ROLE_PERMISSIONS: &[Permission] =
+    &[Permission::MembersInvite, Permission::ChannelsView];
 
 /// Parses permission names; `Err` names the first unknown one. Duplicates
 /// are removed and the result is in catalog order.
@@ -71,11 +97,24 @@ pub fn parse_all(names: &[String]) -> Result<Vec<Permission>, String> {
     for name in names {
         set.insert(Permission::parse(name).ok_or_else(|| name.clone())?);
     }
-    Ok(Permission::ALL
+    Ok(in_order(&set))
+}
+
+fn in_order(set: &HashSet<Permission>) -> Vec<Permission> {
+    Permission::ALL
         .iter()
         .copied()
         .filter(|permission| set.contains(permission))
-        .collect())
+        .collect()
+}
+
+/// Known permissions among stored names. Names no longer in the catalog are
+/// ignored, never an error.
+pub fn parse_stored(names: &[String]) -> HashSet<Permission> {
+    names
+        .iter()
+        .filter_map(|name| Permission::parse(name))
+        .collect()
 }
 
 pub fn names(permissions: &[Permission]) -> Vec<&'static str> {
@@ -85,16 +124,132 @@ pub fn names(permissions: &[Permission]) -> Vec<&'static str> {
         .collect()
 }
 
-/// A member's standing in one community, as `check` found it.
+/// Where a permission is needed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Community,
+    Group(Uuid),
+    Channel(Uuid),
+}
+
+#[derive(Debug)]
+struct RoleGrant {
+    id: Uuid,
+    is_default: bool,
+    position: i32,
+    group: Option<Uuid>,
+    permissions: HashSet<Permission>,
+}
+
+#[derive(Debug)]
+struct Override {
+    group: Option<Uuid>,
+    channel: Option<Uuid>,
+    /// `None`: the member's own override.
+    role: Option<Uuid>,
+    allow: HashSet<Permission>,
+    deny: HashSet<Permission>,
+}
+
+/// One member's roles and the overrides that concern them: enough to
+/// resolve their permissions anywhere in the community without more queries.
+#[derive(Debug)]
+pub struct Grants {
+    is_owner: bool,
+    roles: Vec<RoleGrant>,
+    overrides: Vec<Override>,
+}
+
+impl Grants {
+    /// Effective permissions in `group` (if any) and `channel` (if any; a
+    /// channel's `group` must be its own).
+    pub fn resolve(&self, group: Option<Uuid>, channel: Option<Uuid>) -> HashSet<Permission> {
+        if self.is_owner {
+            return Permission::ALL.iter().copied().collect();
+        }
+        let active: Vec<&RoleGrant> = self
+            .roles
+            .iter()
+            .filter(|role| role.group.is_none() || role.group == group)
+            .collect();
+        let mut granted: HashSet<Permission> = active
+            .iter()
+            .flat_map(|role| role.permissions.iter().copied())
+            .collect();
+        let default_role = self
+            .roles
+            .iter()
+            .find(|role| role.is_default)
+            .map(|role| role.id);
+        let other_roles: HashSet<Uuid> = active
+            .iter()
+            .filter(|role| !role.is_default)
+            .map(|role| role.id)
+            .collect();
+        #[derive(Clone, Copy, PartialEq)]
+        enum Step {
+            DefaultRole,
+            OtherRoles,
+            Member,
+        }
+        let mut apply_level = |at_level: &dyn Fn(&Override) -> bool| {
+            for current in [Step::DefaultRole, Step::OtherRoles, Step::Member] {
+                let step: Vec<&Override> = self
+                    .overrides
+                    .iter()
+                    .filter(|o| at_level(o))
+                    .filter(|o| {
+                        let belongs = match o.role {
+                            None => Step::Member,
+                            Some(role) if Some(role) == default_role => Step::DefaultRole,
+                            Some(role) if other_roles.contains(&role) => Step::OtherRoles,
+                            Some(_) => return false,
+                        };
+                        belongs == current
+                    })
+                    .collect();
+                for o in &step {
+                    granted.extend(o.allow.iter().copied());
+                }
+                for o in &step {
+                    for denied in &o.deny {
+                        granted.remove(denied);
+                    }
+                }
+            }
+        };
+        if let Some(group) = group {
+            apply_level(&|o| o.group == Some(group));
+        }
+        if let Some(channel) = channel {
+            apply_level(&|o| o.channel == Some(channel));
+        }
+        granted
+    }
+
+    /// Position of the member's highest community-wide role (0 = default).
+    fn highest(&self) -> i32 {
+        self.roles
+            .iter()
+            .filter(|role| role.group.is_none())
+            .map(|role| role.position)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// A member's standing in one community and scope, as `check_in` found it.
 #[derive(Debug)]
 pub struct Membership {
     pub community_id: Uuid,
     pub user_id: Uuid,
     pub is_owner: bool,
     pub suspended: bool,
-    /// Position of the member's highest role (0 = only the default role).
+    /// Position of the member's highest community-wide role.
     highest: i32,
+    /// Permissions in the scope that was checked.
     granted: HashSet<Permission>,
+    grants: Grants,
 }
 
 impl Membership {
@@ -108,18 +263,26 @@ impl Membership {
         self.is_owner || position < self.highest
     }
 
-    /// Whether this member may grant or revoke every one of `permissions`.
-    pub fn may_grant(&self, permissions: &[Permission]) -> bool {
-        permissions.iter().all(|permission| self.has(*permission))
+    /// Whether this member may grant or revoke every one of `permissions` in
+    /// the checked scope.
+    pub fn may_grant<'a>(&self, permissions: impl IntoIterator<Item = &'a Permission>) -> bool {
+        permissions
+            .into_iter()
+            .all(|permission| self.has(*permission))
     }
 
-    /// Effective permissions, in catalog order.
+    /// Effective permissions in the checked scope, in catalog order.
     pub fn effective(&self) -> Vec<Permission> {
-        Permission::ALL
-            .iter()
-            .copied()
-            .filter(|permission| self.has(*permission))
-            .collect()
+        if self.is_owner {
+            return Permission::ALL.to_vec();
+        }
+        in_order(&self.granted)
+    }
+
+    /// Permissions in another channel of the same community, resolved from
+    /// data already loaded (for filtering lists).
+    pub fn in_channel(&self, group: Option<Uuid>, channel: Uuid) -> HashSet<Permission> {
+        self.grants.resolve(group, Some(channel))
     }
 }
 
@@ -144,18 +307,31 @@ pub fn community_suspended() -> ApiError {
     )
 }
 
-/// Decides whether `user` may do what `need` describes in `community`.
-///
-/// Locks the community row (`FOR UPDATE`), so when called inside a
-/// transaction, authorization and the change it guards see the same roles:
-/// two moderators cannot demote each other concurrently.
-///
-/// Non-members (and missing communities) get `404`, so a community's
-/// existence does not leak; members lacking the need get `403`.
+/// `check_in` at community scope.
 pub async fn check(
     conn: &mut PgConnection,
     community: Uuid,
     user: Uuid,
+    need: Need,
+) -> ApiResult<Membership> {
+    check_in(conn, community, user, Scope::Community, need).await
+}
+
+/// Decides whether `user` may do what `need` describes in `scope` of
+/// `community`. The only community authorization path.
+///
+/// Locks the community row (`FOR UPDATE`), so when called inside a
+/// transaction, authorization and the change it guards see the same roles
+/// and overrides: two moderators cannot demote each other concurrently.
+///
+/// Non-members, missing communities, groups and channels, and channels the
+/// member cannot view, are all `404`, so their existence does not leak.
+/// Members lacking the need get `403`.
+pub async fn check_in(
+    conn: &mut PgConnection,
+    community: Uuid,
+    user: Uuid,
+    scope: Scope,
     need: Need,
 ) -> ApiResult<Membership> {
     let row: Option<(Uuid, bool)> = sqlx::query_as(
@@ -172,33 +348,45 @@ pub async fn check(
     let Some((owner, suspended)) = row else {
         return Err(ApiError::not_found());
     };
-    let roles: Vec<(i32, Vec<String>)> = sqlx::query_as(
-        "SELECT r.position, r.permissions FROM community_roles r
-         WHERE r.community_id = $1
-           AND (r.is_default OR r.id IN (
-                SELECT role_id FROM community_member_roles
-                WHERE community_id = $1 AND user_id = $2))",
-    )
-    .bind(community)
-    .bind(user)
-    .fetch_all(&mut *conn)
-    .await?;
+    let grants = load_grants(conn, community, user, owner == user).await?;
+    let (group, channel) = match scope {
+        Scope::Community => (None, None),
+        Scope::Group(group) => {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM community_groups WHERE community_id = $1 AND id = $2)",
+            )
+            .bind(community)
+            .bind(group)
+            .fetch_one(&mut *conn)
+            .await?;
+            if !exists {
+                return Err(ApiError::not_found());
+            }
+            (Some(group), None)
+        }
+        Scope::Channel(channel) => {
+            let group: Option<Option<Uuid>> = sqlx::query_scalar(
+                "SELECT group_id FROM channels WHERE community_id = $1 AND id = $2",
+            )
+            .bind(community)
+            .bind(channel)
+            .fetch_optional(&mut *conn)
+            .await?;
+            (group.ok_or_else(ApiError::not_found)?, Some(channel))
+        }
+    };
     let membership = Membership {
         community_id: community,
         user_id: user,
         is_owner: owner == user,
         suspended,
-        highest: roles
-            .iter()
-            .map(|(position, _)| *position)
-            .max()
-            .unwrap_or(0),
-        // Names no longer in the catalog are ignored, never an error.
-        granted: roles
-            .iter()
-            .flat_map(|(_, names)| names.iter().filter_map(|name| Permission::parse(name)))
-            .collect(),
+        highest: grants.highest(),
+        granted: grants.resolve(group, channel),
+        grants,
     };
+    if channel.is_some() && !membership.has(Permission::ChannelsView) {
+        return Err(ApiError::not_found());
+    }
     if suspended && need != Need::View {
         return Err(community_suspended());
     }
@@ -213,14 +401,79 @@ pub async fn check(
     Ok(membership)
 }
 
+type RoleRow = (Uuid, bool, i32, Option<Uuid>, Vec<String>);
+
+type OverrideRow = (
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<Uuid>,
+    Vec<String>,
+    Vec<String>,
+);
+
+async fn load_grants(
+    conn: &mut PgConnection,
+    community: Uuid,
+    user: Uuid,
+    is_owner: bool,
+) -> Result<Grants, sqlx::Error> {
+    let roles: Vec<RoleRow> = sqlx::query_as(
+        "SELECT r.id, r.is_default, r.position, r.group_id, r.permissions FROM community_roles r
+         WHERE r.community_id = $1
+           AND (r.is_default OR r.id IN (
+                SELECT role_id FROM community_member_roles
+                WHERE community_id = $1 AND user_id = $2))",
+    )
+    .bind(community)
+    .bind(user)
+    .fetch_all(&mut *conn)
+    .await?;
+    let role_ids: Vec<Uuid> = roles.iter().map(|role| role.0).collect();
+    let overrides: Vec<OverrideRow> = sqlx::query_as(
+        "SELECT group_id, channel_id, role_id, allow, deny FROM permission_overrides
+         WHERE community_id = $1 AND (user_id = $2 OR role_id = ANY($3))",
+    )
+    .bind(community)
+    .bind(user)
+    .bind(&role_ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(Grants {
+        is_owner,
+        roles: roles
+            .into_iter()
+            .map(|(id, is_default, position, group, names)| RoleGrant {
+                id,
+                is_default,
+                position,
+                group,
+                permissions: parse_stored(&names),
+            })
+            .collect(),
+        overrides: overrides
+            .into_iter()
+            .map(|(group, channel, role, allow, deny)| Override {
+                group,
+                channel,
+                role,
+                allow: parse_stored(&allow),
+                deny: parse_stored(&deny),
+            })
+            .collect(),
+    })
+}
+
 pub(crate) fn router() -> Router<AppState> {
     Router::new().route("/api/v1/permissions", get(catalog))
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct CatalogEntry {
     name: &'static str,
     description: &'static str,
+    /// May appear in group roles and in group and channel overrides.
+    channel_scoped: bool,
 }
 
 /// `GET /api/v1/permissions`: every permission a role can hold.
@@ -231,6 +484,7 @@ async fn catalog() -> Json<Vec<CatalogEntry>> {
             .map(|permission| CatalogEntry {
                 name: permission.name(),
                 description: permission.description(),
+                channel_scoped: permission.channel_scoped(),
             })
             .collect(),
     )
@@ -238,17 +492,56 @@ async fn catalog() -> Json<Vec<CatalogEntry>> {
 
 #[cfg(test)]
 mod tests {
+    use super::Permission::*;
     use super::*;
 
-    fn member(highest: i32, granted: &[Permission], is_owner: bool) -> Membership {
-        Membership {
-            community_id: Uuid::nil(),
-            user_id: Uuid::nil(),
-            is_owner,
-            suspended: false,
-            highest,
-            granted: granted.iter().copied().collect(),
+    fn set(permissions: &[Permission]) -> HashSet<Permission> {
+        permissions.iter().copied().collect()
+    }
+
+    fn role(id: u128, position: i32, group: Option<u128>, permissions: &[Permission]) -> RoleGrant {
+        RoleGrant {
+            id: Uuid::from_u128(id),
+            is_default: id == DEFAULT,
+            position,
+            group: group.map(Uuid::from_u128),
+            permissions: set(permissions),
         }
+    }
+
+    fn at(
+        group: Option<u128>,
+        channel: Option<u128>,
+        role: Option<u128>,
+        allow: &[Permission],
+        deny: &[Permission],
+    ) -> Override {
+        Override {
+            group: group.map(Uuid::from_u128),
+            channel: channel.map(Uuid::from_u128),
+            role: role.map(Uuid::from_u128),
+            allow: set(allow),
+            deny: set(deny),
+        }
+    }
+
+    fn grants(roles: Vec<RoleGrant>, overrides: Vec<Override>) -> Grants {
+        Grants {
+            is_owner: false,
+            roles,
+            overrides,
+        }
+    }
+
+    const G: u128 = 100;
+    const OTHER_G: u128 = 101;
+    const C: u128 = 200;
+    const DEFAULT: u128 = 1;
+    const OFFICER: u128 = 2;
+    const SQUAD: u128 = 3;
+
+    fn resolve(g: &Grants, group: Option<u128>, channel: Option<u128>) -> HashSet<Permission> {
+        g.resolve(group.map(Uuid::from_u128), channel.map(Uuid::from_u128))
     }
 
     #[test]
@@ -266,34 +559,160 @@ mod tests {
         .unwrap();
         assert_eq!(
             parsed,
-            [Permission::CommunityManage, Permission::MembersKick],
+            [CommunityManage, MembersKick],
             "deduplicated, catalog order"
         );
         assert_eq!(
             parse_all(&["roles.manage".into(), "root.everything".into()]),
             Err("root.everything".into())
         );
+        assert_eq!(
+            parse_stored(&["gone.away".into(), "channels.view".into()]),
+            set(&[ChannelsView])
+        );
+    }
+
+    #[test]
+    fn group_roles_apply_only_in_their_group() {
+        let g = grants(
+            vec![
+                role(DEFAULT, 0, None, &[ChannelsView]),
+                role(SQUAD, 5, Some(G), &[ChannelsManage]),
+            ],
+            vec![],
+        );
+        assert_eq!(resolve(&g, None, None), set(&[ChannelsView]));
+        assert_eq!(
+            resolve(&g, Some(G), None),
+            set(&[ChannelsView, ChannelsManage])
+        );
+        assert_eq!(
+            resolve(&g, Some(G), Some(C)),
+            set(&[ChannelsView, ChannelsManage])
+        );
+        assert_eq!(resolve(&g, Some(OTHER_G), None), set(&[ChannelsView]));
+        assert_eq!(g.highest(), 0, "group roles do not raise rank");
+    }
+
+    #[test]
+    fn overrides_apply_in_order_and_deny_wins_within_a_step() {
+        let roles = || {
+            vec![
+                role(DEFAULT, 0, None, &[ChannelsView]),
+                role(OFFICER, 2, None, &[ChannelsView, MembersKick]),
+            ]
+        };
+        // A role override denying view hides only that channel.
+        let g = grants(
+            roles(),
+            vec![at(None, Some(C), Some(DEFAULT), &[], &[ChannelsView])],
+        );
+        assert!(!resolve(&g, None, Some(C)).contains(&ChannelsView));
+        assert!(resolve(&g, None, None).contains(&ChannelsView));
+        // Hidden from everyone, shown to a role: the role step comes later.
+        let g = grants(
+            roles(),
+            vec![
+                at(None, Some(C), Some(DEFAULT), &[], &[ChannelsView]),
+                at(None, Some(C), Some(OFFICER), &[ChannelsView], &[]),
+            ],
+        );
+        assert!(resolve(&g, None, Some(C)).contains(&ChannelsView));
+        // Two of the member's other roles conflicting at one level: deny wins.
+        let mut both = roles();
+        both.push(role(SQUAD, 1, None, &[]));
+        let g = grants(
+            both,
+            vec![
+                at(None, Some(C), Some(SQUAD), &[], &[ChannelsView]),
+                at(None, Some(C), Some(OFFICER), &[ChannelsView], &[]),
+            ],
+        );
+        assert!(!resolve(&g, None, Some(C)).contains(&ChannelsView));
+        // The member's own override comes after role overrides and wins.
+        let g = grants(
+            roles(),
+            vec![
+                at(None, Some(C), Some(DEFAULT), &[], &[ChannelsView]),
+                at(None, Some(C), None, &[ChannelsView], &[]),
+            ],
+        );
+        assert!(resolve(&g, None, Some(C)).contains(&ChannelsView));
+        // A channel override beats its group's.
+        let g = grants(
+            roles(),
+            vec![
+                at(Some(G), None, Some(DEFAULT), &[], &[ChannelsView]),
+                at(None, Some(C), Some(DEFAULT), &[ChannelsView], &[]),
+            ],
+        );
+        assert!(!resolve(&g, Some(G), None).contains(&ChannelsView));
+        assert!(resolve(&g, Some(G), Some(C)).contains(&ChannelsView));
+        // Even a member's own group override loses to a channel role override.
+        let g = grants(
+            roles(),
+            vec![
+                at(Some(G), None, None, &[ChannelsManage], &[]),
+                at(None, Some(C), Some(DEFAULT), &[], &[ChannelsManage]),
+            ],
+        );
+        assert!(resolve(&g, Some(G), None).contains(&ChannelsManage));
+        assert!(!resolve(&g, Some(G), Some(C)).contains(&ChannelsManage));
+        // Overrides of another group do not reach this one.
+        let g = grants(
+            roles(),
+            vec![at(Some(OTHER_G), None, Some(DEFAULT), &[], &[ChannelsView])],
+        );
+        assert!(resolve(&g, Some(G), Some(C)).contains(&ChannelsView));
+    }
+
+    #[test]
+    fn overrides_of_inactive_group_roles_are_ignored() {
+        let g = grants(
+            vec![
+                role(DEFAULT, 0, None, &[ChannelsView]),
+                role(SQUAD, 3, Some(OTHER_G), &[]),
+            ],
+            vec![at(None, Some(C), Some(SQUAD), &[ChannelsManage], &[])],
+        );
+        assert!(!resolve(&g, Some(G), Some(C)).contains(&ChannelsManage));
+        assert!(resolve(&g, Some(OTHER_G), Some(C)).contains(&ChannelsManage));
+    }
+
+    #[test]
+    fn owner_holds_everything_everywhere() {
+        let mut g = grants(
+            vec![role(DEFAULT, 0, None, &[])],
+            vec![at(None, Some(C), None, &[], &[ChannelsView])],
+        );
+        g.is_owner = true;
+        assert_eq!(resolve(&g, Some(G), Some(C)).len(), Permission::ALL.len());
+    }
+
+    fn member(highest: i32, granted: &[Permission], is_owner: bool) -> Membership {
+        Membership {
+            community_id: Uuid::nil(),
+            user_id: Uuid::nil(),
+            is_owner,
+            suspended: false,
+            highest,
+            granted: set(granted),
+            grants: grants(vec![], vec![]),
+        }
     }
 
     #[test]
     fn hierarchy_and_grants() {
-        let moderator = member(
-            3,
-            &[Permission::RolesManage, Permission::MembersKick],
-            false,
-        );
+        let moderator = member(3, &[RolesManage, MembersKick], false);
         assert!(moderator.outranks(2));
         assert!(!moderator.outranks(3), "not its own highest role");
         assert!(!moderator.outranks(4));
-        assert!(moderator.may_grant(&[Permission::MembersKick]));
-        assert!(!moderator.may_grant(&[Permission::MembersKick, Permission::AuditView]));
-        assert!(!moderator.has(Permission::CommunityManage));
+        assert!(moderator.may_grant(&[MembersKick]));
+        assert!(!moderator.may_grant(&[MembersKick, AuditView]));
+        assert!(!moderator.has(CommunityManage));
 
-        let everyone = member(0, &[Permission::RolesManage], false);
-        assert!(
-            !everyone.outranks(0),
-            "default-role members outrank nothing"
-        );
+        let everyone = member(0, &[RolesManage], false);
+        assert!(!everyone.outranks(0), "default-role members outrank nobody");
 
         let owner = member(0, &[], true);
         assert!(owner.outranks(i32::MAX - 1));
