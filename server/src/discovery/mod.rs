@@ -48,8 +48,8 @@ use uuid::Uuid;
 use crate::{
     MAX_JSON_BODY_BYTES,
     api::{
-        self, ApiError, ApiResult, ClientIp, Json, Page, PageQuery, Query, key_cursor,
-        parse_key_cursor,
+        self, ApiError, ApiResult, ClientIp, Json, Page, PageQuery, Query, contains_pattern,
+        key_cursor, parse_key_cursor,
     },
     config::parse_trusted_proxies,
     rate_limit::{FixedWindow, client_bucket},
@@ -403,17 +403,6 @@ struct Filters {
     registration: Option<String>,
 }
 
-fn escape_like(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for c in value.chars() {
-        if matches!(c, '\\' | '%' | '_') {
-            escaped.push('\\');
-        }
-        escaped.push(c);
-    }
-    escaped
-}
-
 /// `GET /api/v1/directory/instances`: listed instances by name, filtered.
 async fn search(
     State(state): State<IndexerState>,
@@ -442,7 +431,7 @@ async fn search(
         .as_deref()
         .map(str::trim)
         .filter(|q| !q.is_empty())
-        .map(|q| format!("%{}%", escape_like(q)));
+        .map(contains_pattern);
     let after = page.cursor.as_deref().map(parse_key_cursor).transpose()?;
     let (after_key, after_id) = after.unzip();
 
@@ -637,11 +626,6 @@ pub async fn remove_entry(db: &PgPool, url: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn like_patterns_are_literal() {
-        assert_eq!(escape_like(r"100%_off\"), r"100\%\_off\\");
-    }
 
     #[test]
     fn blocklist_hosts() {

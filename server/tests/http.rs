@@ -1928,6 +1928,7 @@ async fn community_roles_hierarchy_and_membership() {
             "members.invite",
             "members.kick",
             "members.ban",
+            "applications.review",
             "audit.view",
             "channels.view",
             "channels.manage"
@@ -2456,7 +2457,7 @@ async fn community_roles_hierarchy_and_membership() {
         .call(Method::GET, &base, Some(&moderator_token), None)
         .await;
     assert_eq!(now["isOwner"], true);
-    assert_eq!(now["permissions"].as_array().unwrap().len(), 8);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 9);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
         .await;
@@ -3562,5 +3563,412 @@ async fn community_bans() {
         2
     );
     assert!(actions.contains(&"member.unban"));
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn recruitment_and_applications() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 3, 6]).await;
+    let (_, owner_name) = h.account("rowner", false).await;
+    let (reviewer, reviewer_name) = h.account("rreview", false).await;
+    let (applicant, applicant_name) = h.account("rapply", false).await;
+    let (_, other_name) = h.account("rother", false).await;
+    let (_, admin_name) = h.account("radmin", true).await;
+    let admin = h.login(&admin_name).await;
+    let owner = h.login(&owner_name).await;
+    let reviewer_token = h.login(&reviewer_name).await;
+    let applicant_token = h.login(&applicant_name).await;
+    let other_token = h.login(&other_name).await;
+    let id = community(&h, &owner, "Recruiting Unit").await;
+    let base = format!("/api/v1/communities/{id}");
+    let discover = |token: &str, query: &str| {
+        let token = token.to_owned();
+        let path = format!("/api/v1/communities/discover{query}");
+        let h = &h;
+        async move {
+            let (status, _, body) = h.call(Method::GET, &path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        }
+    };
+    let apply = |token: &str, answers: Value| {
+        let token = token.to_owned();
+        let path = format!("{base}/apply");
+        let h = &h;
+        async move {
+            h.call(
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({ "answers": answers })),
+            )
+            .await
+        }
+    };
+    let set_recruitment = |body: Value| {
+        let path = format!("{base}/recruitment");
+        let token = owner.clone();
+        let h = &h;
+        async move { h.call(Method::PUT, &path, Some(&token), Some(body)).await }
+    };
+
+    // Closed by default: invisible and impossible to apply to.
+    assert!(!discover(&applicant_token, "").await.contains(&id));
+    let (status, _, _) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/communities/discover/{id}"),
+            Some(&applicant_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        apply(&applicant_token, json!([])).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, _, _) = h
+        .call(Method::GET, "/api/v1/communities/discover", None, None)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Only community.manage changes recruitment; validation.
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/recruitment"),
+            Some(&applicant_token),
+            Some(json!({ "recruitment": "open" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for body in [
+        json!({ "recruitment": "everyone" }),
+        json!({ "recruitment": "application", "applicationQuestions": [""] }),
+        json!({ "recruitment": "application", "applicationQuestions": vec!["Why?"; 11] }),
+    ] {
+        let (status, _, response) = set_recruitment(body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    }
+
+    // Open: any account joins directly.
+    let (status, _, _) = set_recruitment(json!({ "recruitment": "open" })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        discover(&other_token, "?q=recruiting%20UNIT")
+            .await
+            .contains(&id)
+    );
+    assert!(
+        !discover(&other_token, "?q=%25%25").await.contains(&id),
+        "% is literal"
+    );
+    let (status, _, joined) = apply(&other_token, json!([])).await;
+    assert_eq!(status, StatusCode::OK, "{joined}");
+    assert_eq!(joined["outcome"], "joined");
+    assert_eq!(joined["community"]["memberCount"], 2);
+    let (status, _, _) = apply(&other_token, json!([])).await;
+    assert_eq!(status, StatusCode::CONFLICT, "already a member");
+
+    // Application: answers are required, one pending at a time.
+    let (status, _, settings) = set_recruitment(json!({
+        "recruitment": "application",
+        "applicationQuestions": [" Main game? ", "Timezone?"]
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        settings["applicationQuestions"],
+        json!(["Main game?", "Timezone?"])
+    );
+    let (_, _, listing) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/communities/discover/{id}"),
+            Some(&applicant_token),
+            None,
+        )
+        .await;
+    assert_eq!(listing["recruitment"], "application");
+    assert_eq!(
+        listing["applicationQuestions"],
+        json!(["Main game?", "Timezone?"])
+    );
+    for answers in [
+        json!(["Arma"]),
+        json!(["Arma", ""]),
+        json!(["Arma", "UTC", "extra"]),
+    ] {
+        let (status, _, body) = apply(&applicant_token, answers).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let (status, _, applied) = apply(&applicant_token, json!(["Arma 3", " UTC-6 "])).await;
+    assert_eq!(status, StatusCode::CREATED, "{applied}");
+    assert_eq!(applied["outcome"], "applied");
+    assert_eq!(applied["application"]["status"], "pending");
+    assert_eq!(
+        applied["application"]["answers"],
+        json!(["Arma 3", "UTC-6"])
+    );
+    let first = applied["application"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        apply(&applicant_token, json!(["Arma 3", "UTC-6"])).await.0,
+        StatusCode::CONFLICT
+    );
+    // Questions changing later does not change a submitted application.
+    let (status, _, _) = set_recruitment(json!({
+        "recruitment": "application",
+        "applicationQuestions": ["Different?"]
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, mine) = h
+        .call(
+            Method::GET,
+            "/api/v1/applications",
+            Some(&applicant_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        mine["items"][0]["questions"],
+        json!(["Main game?", "Timezone?"])
+    );
+    let (status, _, _) = h
+        .call(Method::GET, &base, Some(&applicant_token), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "not a member yet");
+
+    // Review needs applications.review.
+    let (_, _, recruiter) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&owner),
+            Some(json!({ "name": "Recruiter", "permissions": ["applications.review"] })),
+        )
+        .await;
+    let recruiter = recruiter["id"].as_str().unwrap().to_owned();
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({})),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&reviewer_token),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let review = |path: String| format!("{base}/applications{path}");
+    let (status, _, _) = h
+        .call(
+            Method::GET,
+            &review(String::new()),
+            Some(&reviewer_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/members/{reviewer}/roles/{recruiter}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, _, pending) = h
+        .call(
+            Method::GET,
+            &review("?status=pending".into()),
+            Some(&reviewer_token),
+            None,
+        )
+        .await;
+    assert_eq!(pending["items"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["items"][0]["username"], applicant_name.as_str());
+    let (status, _, _) = h
+        .call(
+            Method::GET,
+            &review("?status=bogus".into()),
+            Some(&reviewer_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Deny, then the applicant must wait before applying again.
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &review(format!("/{first}/deny")),
+            Some(&reviewer_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &review(format!("/{first}/approve")),
+            Some(&reviewer_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "already decided");
+    let (status, _, body) = apply(&applicant_token, json!(["Arma 3"])).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    sqlx::query(
+        "UPDATE community_applications SET decided_at = now() - interval '25 hours' WHERE id = $1",
+    )
+    .bind(first.parse::<Uuid>().unwrap())
+    .execute(&h.pool)
+    .await
+    .unwrap();
+
+    // Withdrawing, then applying again and being approved.
+    let (_, _, second) = apply(&applicant_token, json!(["Squad"])).await;
+    let second = second["application"]["id"].as_str().unwrap().to_owned();
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/applications/{second}"),
+            Some(&other_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "only your own");
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/applications/{second}"),
+            Some(&applicant_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, _, third) = apply(&applicant_token, json!(["Squad"])).await;
+    let third = third["application"]["id"].as_str().unwrap().to_owned();
+
+    // A ban after applying blocks approval; lifting it allows it.
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("{base}/bans"),
+            Some(&owner),
+            Some(json!({ "userId": applicant })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &review(format!("/{third}/approve")),
+            Some(&reviewer_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _, body) = apply(&applicant_token, json!(["Squad"])).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "banned");
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/bans/{applicant}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &review(format!("/{third}/approve")),
+            Some(&reviewer_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, shown) = h
+        .call(Method::GET, &base, Some(&applicant_token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+
+    let (_, _, mine) = h
+        .call(
+            Method::GET,
+            "/api/v1/applications?limit=2",
+            Some(&applicant_token),
+            None,
+        )
+        .await;
+    let statuses: Vec<_> = mine["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(statuses, ["approved", "withdrawn"]);
+    let cursor = mine["nextCursor"].as_str().unwrap().to_owned();
+    let (_, _, rest) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/applications?limit=2&cursor={cursor}"),
+            Some(&applicant_token),
+            None,
+        )
+        .await;
+    assert_eq!(rest["items"][0]["status"], "denied");
+    assert_eq!(rest["nextCursor"], Value::Null);
+
+    let (_, _, audit) = h
+        .call(
+            Method::GET,
+            &format!("{base}/audit?limit=100"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    let actions: Vec<_> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["action"].as_str().unwrap())
+        .collect();
+    for action in [
+        "recruitment.update",
+        "application.deny",
+        "application.approve",
+        "member.join",
+    ] {
+        assert!(actions.contains(&action), "{action} in {actions:?}");
+    }
+    // Suspended communities are not discoverable.
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/admin/communities/{id}/suspend"),
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(!discover(&other_token, "").await.contains(&id));
+
     h.cleanup().await;
 }

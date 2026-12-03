@@ -9,6 +9,7 @@ mod groups;
 mod invites;
 mod members;
 mod overrides;
+mod recruitment;
 mod roles;
 
 use axum::{
@@ -38,6 +39,30 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/communities", get(list_mine).post(create))
         .route("/api/v1/communities/join", post(invites::join))
+        .route("/api/v1/communities/discover", get(recruitment::discover))
+        .route(
+            "/api/v1/communities/discover/{id}",
+            get(recruitment::discover_one),
+        )
+        .route("/api/v1/communities/{id}/apply", post(recruitment::apply))
+        .route(
+            "/api/v1/communities/{id}/recruitment",
+            put(recruitment::update),
+        )
+        .route(
+            "/api/v1/communities/{id}/applications",
+            get(recruitment::list),
+        )
+        .route(
+            "/api/v1/communities/{id}/applications/{application_id}/approve",
+            post(recruitment::approve),
+        )
+        .route(
+            "/api/v1/communities/{id}/applications/{application_id}/deny",
+            post(recruitment::deny),
+        )
+        .route("/api/v1/applications", get(recruitment::mine))
+        .route("/api/v1/applications/{id}", delete(recruitment::withdraw))
         .route(
             "/api/v1/communities/{id}",
             get(show).put(update).delete(remove),
@@ -140,7 +165,8 @@ pub(crate) async fn record(
 /// Columns read into `Community`, from `communities c`.
 macro_rules! community_columns {
     () => {
-        "c.id, c.name, c.tag, c.description, c.owner_id, c.status, c.created_at,
+        "c.id, c.name, c.tag, c.description, c.owner_id, c.status, c.recruitment,
+         c.application_questions, c.created_at,
          lower(c.name) AS sort_key,
          (SELECT count(*) FROM community_members cm WHERE cm.community_id = c.id) AS member_count"
     };
@@ -156,6 +182,9 @@ pub(crate) struct Community {
     owner_id: Uuid,
     /// `active` or `suspended`.
     status: String,
+    /// `closed`, `application` or `open`.
+    recruitment: String,
+    application_questions: Vec<String>,
     member_count: i64,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,

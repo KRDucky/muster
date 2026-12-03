@@ -307,7 +307,7 @@ GET /api/v1/admin/audit?limit=50&cursor=<opaque>
   inserts never cause skipped or repeated rows. Each endpoint documents its order.
 - This matches `Page<T>` in `app/src/services/types.ts`.
 
-## Communities — Implemented (Backend 03, increments 1–3a)
+## Communities — Implemented (Backend 03)
 
 Any active account may create a community (`POST /api/v1/communities` with
 `{ "name", "tag", "description" }`) and becomes its owner; an account owns at
@@ -326,8 +326,8 @@ for every community route, whether or not the community exists.
 
 **Permissions.** `GET /api/v1/permissions` lists every name with a
 description and `channelScoped`: `community.manage`, `roles.manage`,
-`members.invite`, `members.kick`, `members.ban`, `audit.view`, and the
-channel-scoped
+`members.invite`, `members.kick`, `members.ban`, `applications.review`,
+`audit.view`, and the channel-scoped
 `channels.view` and `channels.manage`. Later increments add more. New
 communities give the default role `members.invite` and `channels.view`. The
 owner holds everything everywhere; for everyone else, see "Permission model"
@@ -362,6 +362,36 @@ instance administrator cannot transfer ownership to a banned account. `GET
 …/bans` lists bans newest first (`{ userId, username, reason, bannedBy,
 createdAt }`); `DELETE …/bans/{userId}` lifts one.
 
+**Recruitment and applications.** Communities carry `recruitment` and
+`applicationQuestions`. `recruitment` is `closed` (the default: invite only,
+and invisible to non-members), `application` or `open`;
+`community.manage` sets both with `PUT …/recruitment` `{ "recruitment",
+"applicationQuestions" }` (at most 10 questions of 1–200 characters).
+Recruiting, active communities are visible to every signed-in account:
+`GET /api/v1/communities/discover?q=` (by name; `q` matches name or
+description) and `GET /api/v1/communities/discover/{id}`, each item `{ id,
+name, tag, description, recruitment, applicationQuestions, memberCount }`.
+`POST …/apply` with `{ "answers": [] }` returns `{ "outcome": "joined",
+"community" }` (200) for `open`, or `{ "outcome": "applied", "application" }`
+(201) for `application`; there must be one answer of 1–2000 characters per
+question. Non-recruiting or suspended communities are `404`, banned accounts
+`403 banned`, members `409`. An account has at most one pending application
+per community, and after a denial waits 24 hours to apply again (`409`).
+Applications keep the questions as they were when submitted:
+
+```json
+{ "id": "…", "communityId": "…", "userId": "…", "username": "kestrel",
+  "displayName": "Kestrel", "questions": ["Main game?"], "answers": ["Arma 3"],
+  "status": "pending", "createdAt": "…", "decidedAt": null }
+```
+
+Applicants list their own with `GET /api/v1/applications` and withdraw a
+pending one with `DELETE /api/v1/applications/{id}`. Reviewers with
+`applications.review` list a community's with `GET …/applications?status=`
+and decide with `POST …/applications/{applicationId}/approve` or `/deny`
+(`409` if already decided, or when approving a banned applicant). Approval
+makes the applicant a member.
+
 **Invites.** `members.invite` creates invites (`{ "maxUses": 1–1000,
 "expiresInHours": 1–720 }`, defaults 1 and 168). The `code` is in the creation
 response only. `POST /api/v1/communities/join` with `{ "code" }` joins and
@@ -377,7 +407,9 @@ actorId, action, targetId, createdAt }`. Actions: `community.create`,
 `channel.create`, `channel.update`, `channel.delete`, `override.set`,
 `role.create`, `role.update`,
 `role.delete`, `member.role.add`, `member.role.remove`, `member.join`,
-`member.leave`, `member.kick`, `member.ban`, `member.unban`, `invite.create`,
+`member.leave`, `member.kick`, `member.ban`, `member.unban`,
+`recruitment.update`, `application.approve`, `application.deny`,
+`invite.create`,
 `invite.revoke`, and the
 instance actions `community.suspend` and `community.restore`.
 
@@ -490,6 +522,9 @@ One authenticated WebSocket per client at `GET /api/v1/realtime`.
 | `GET …/members`; `DELETE …/members/{userId}`; `PUT`, `DELETE …/members/{userId}/roles/{roleId}` | member (+ `members.kick` / `roles.manage`) | Backend 03 |
 | `GET`, `POST …/invites`; `DELETE …/invites/{inviteId}` | member (+ `members.invite`) | Backend 03 |
 | `GET`, `POST …/bans`; `DELETE …/bans/{userId}` | member (+ `members.ban`) | Backend 03 |
+| `GET /api/v1/communities/discover`, `…/discover/{id}`; `POST …/{id}/apply`; `GET /api/v1/applications`; `DELETE /api/v1/applications/{id}` | session | Backend 03 |
+| `PUT …/recruitment` | member (+ `community.manage`) | Backend 03 |
+| `GET …/applications`; `POST …/applications/{applicationId}/approve`, `…/deny` | member (+ `applications.review`) | Backend 03 |
 | `GET`, `POST …/groups`; `PUT`, `DELETE …/groups/{groupId}`; `GET`, `PUT …/groups/{groupId}/overrides` | member (+ `channels.manage`) | Backend 03 |
 | `GET`, `POST …/categories`; `PUT`, `DELETE …/categories/{categoryId}` | member (+ `channels.manage`) | Backend 03 |
 | `GET`, `POST …/channels`; `GET`, `PUT`, `DELETE …/channels/{channelId}`; `GET`, `PUT …/channels/{channelId}/overrides` | member who can view (+ `channels.manage`) | Backend 03 |
