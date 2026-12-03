@@ -104,6 +104,17 @@ async fn channel(conn: &mut PgConnection, id: Uuid) -> ApiResult<(Uuid, String, 
         .ok_or_else(ApiError::not_found)
 }
 
+/// Whether the channel is archived, read after `check_in_shared`: archiving
+/// takes the exclusive community lock, so the flag cannot change while the
+/// shared lock is held, but a value read before taking it can be stale.
+async fn is_archived(conn: &mut PgConnection, id: Uuid) -> ApiResult<bool> {
+    sqlx::query_scalar("SELECT archived FROM channels WHERE id = $1")
+        .bind(id)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(ApiError::not_found)
+}
+
 /// What posting in a channel of `kind` needs; `409` for channels without chat.
 fn posting_permission(kind: &str) -> ApiResult<Permission> {
     match kind {
@@ -268,7 +279,8 @@ async fn send(
     }
 
     let mut tx = state.db.begin().await?;
-    let (community, kind, is_archived) = channel(&mut tx, id).await?;
+    // The community and type never change; `archived` is read under the lock.
+    let (community, kind, _) = channel(&mut tx, id).await?;
     // Viewing first, so a hidden channel is 404 whatever its type.
     let membership = permissions::check_in_shared(
         &mut tx,
@@ -281,7 +293,7 @@ async fn send(
     if !membership.has(posting_permission(&kind)?) {
         return Err(ApiError::forbidden());
     }
-    if is_archived {
+    if is_archived(&mut tx, id).await? {
         return Err(archived());
     }
     if let Some(key) = key
@@ -397,7 +409,7 @@ async fn edit(
         return Err(ApiError::validation([("body", problem)]));
     }
     let mut tx = state.db.begin().await?;
-    let (channel_id, community, kind, is_archived) = message_context(&mut tx, id).await?;
+    let (channel_id, community, kind, _) = message_context(&mut tx, id).await?;
     let membership = permissions::check_in_shared(
         &mut tx,
         community,
@@ -410,7 +422,7 @@ async fn edit(
     if author != Some(session.user_id) || !membership.has(posting_permission(&kind)?) {
         return Err(ApiError::forbidden());
     }
-    if is_archived {
+    if is_archived(&mut tx, channel_id).await? {
         return Err(archived());
     }
     sqlx::query("UPDATE messages SET body = $2, edited_at = now() WHERE id = $1")

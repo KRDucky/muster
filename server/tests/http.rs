@@ -5909,6 +5909,44 @@ async fn channel_messages() {
     deleted.expect("the channel deletion is not aborted");
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
 
+    // Archiving while a send and an edit wait for the community lock: both
+    // read the flag after the lock, so both are refused.
+    let (_, live) = send(&member, &general, json!({ "body": "before" }), None).await;
+    let live_path = message(live["id"].as_str().unwrap());
+    let general_id: Uuid = general.parse().unwrap();
+    let mut archiving = h.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM communities WHERE id = $1 FOR UPDATE")
+        .bind(unit_id)
+        .execute(&mut *archiving)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE channels SET archived = true WHERE id = $1")
+        .bind(general_id)
+        .execute(&mut *archiving)
+        .await
+        .unwrap();
+    let late_send = send(&member, &general, json!({ "body": "too late" }), None);
+    let late_edit = h.call(
+        Method::PATCH,
+        &live_path,
+        Some(&member),
+        Some(json!({ "body": "too late" })),
+    );
+    let commit = async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        archiving.commit().await
+    };
+    let ((send_status, send_body), (edit_status, _, edit_body), committed) =
+        tokio::join!(late_send, late_edit, commit);
+    committed.unwrap();
+    assert_error(send_status, &send_body, StatusCode::CONFLICT, "conflict");
+    assert_error(edit_status, &edit_body, StatusCode::CONFLICT, "conflict");
+    sqlx::query("UPDATE channels SET archived = false WHERE id = $1")
+        .bind(general_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
     // Archived channels take no new messages.
     let (status, _, body) = h
         .call(
