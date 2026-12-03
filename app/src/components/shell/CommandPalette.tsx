@@ -32,7 +32,7 @@ export function CommandPalette() {
         <Dialog.Content className="mu-dialog" style={{ top: 72, transform: 'translateX(-50%)', width: 'min(640px, 92vw)' }} aria-describedby={undefined}>
           <Dialog.Title className="mu-sr-only">Command palette</Dialog.Title>
           <Command label="Command palette" loop>
-            <Command.Input autoFocus placeholder="Jump to a channel, workspace or module, or type a command" className="mu-input" style={{ width: '100%', height: 46, border: 0, borderBottom: '1px solid var(--mu-line)', borderRadius: 0, fontSize: 14 }} />
+            <Command.Input placeholder="Jump to a channel, workspace or module, or type a command" className="mu-input" style={{ width: '100%', height: 46, border: 0, borderBottom: '1px solid var(--mu-line)', borderRadius: 0, fontSize: 14 }} />
             <Command.List style={{ maxHeight: '60vh', overflow: 'auto', padding: '4px 0' }}>
               <Command.Empty style={{ padding: 24, textAlign: 'center', color: 'var(--mu-text-3)' }}>No matches.</Command.Empty>
               <Command.Group heading="Channels">

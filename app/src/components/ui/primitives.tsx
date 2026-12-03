@@ -72,9 +72,9 @@ export function Row({ title, sub, meta, leading, trailing, selected, onClick, in
 
 export function Segmented<T extends string>({ value, options, onChange, label }: { value: T; options: { value: T; label: string }[]; onChange: (v: T) => void; label: string }) {
   return (
-    <div className="mu-segmented" role="group" aria-label={label}>
+    <fieldset className="mu-segmented" aria-label={label}>
       {options.map((o) => <button key={o.value} type="button" aria-pressed={o.value === value} onClick={() => onChange(o.value)}>{o.label}</button>)}
-    </div>
+    </fieldset>
   );
 }
 

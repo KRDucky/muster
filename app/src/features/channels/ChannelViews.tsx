@@ -224,7 +224,7 @@ export function FormView({ channel }: { channel: Channel }) {
       <QueryState query={query}>{(f) => (
         <form style={{ maxWidth: 620, display: 'grid', gap: 14 }} onSubmit={(e) => { e.preventDefault(); void submit(f); }}>
           <div><h2 style={{ margin: 0, fontSize: 19 }}>{f.title}</h2><p style={{ margin: '4px 0 0', color: 'var(--mu-text-2)' }}>{f.description}</p></div>
-          {f.myResponse && <p role="status" style={{ margin: 0, color: 'var(--mu-ok)' }}>{f.kind === 'application' ? 'Application submitted, pending review.' : 'Response recorded. You can update it until the form closes.'}</p>}
+          {f.myResponse && <output style={{ margin: 0, color: 'var(--mu-ok)' }}>{f.kind === 'application' ? 'Application submitted, pending review.' : 'Response recorded. You can update it until the form closes.'}</output>}
           {f.fields.map((field) => (
             <label key={field.id} style={{ display: 'grid', gap: 5, fontWeight: 600, fontSize: 12.5 }}>
               <span>{field.label}{field.required && <span aria-hidden style={{ color: 'var(--mu-err)' }}> *</span>}</span>

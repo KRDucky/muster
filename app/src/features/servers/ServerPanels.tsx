@@ -152,8 +152,8 @@ function SignInFlow({ serverId, host, onDone }: { serverId: Id; host: string; on
       {step === 'register' && <input className="mu-input" type="email" autoComplete="email" aria-label="Email (optional)" placeholder="Email (optional)" {...field('email')} />}
       {(step === 'sign-in' || step === 'register') && <input className="mu-input" type="password" autoComplete={step === 'register' ? 'new-password' : 'current-password'} aria-label="Password" placeholder="Password" required {...field('password')} />}
       {step === 'two-factor' && <input className="mu-input mu-mono" inputMode="numeric" autoComplete="one-time-code" aria-label="6-digit code" placeholder="123456" maxLength={6} required {...field('code')} />}
-      {step === 'reset-sent' && <p role="status" style={{ margin: 0 }}>Reset request simulated. No email was sent.</p>}
-      {step === 'pending' && <p role="status" style={{ margin: 0 }}>Moderators on {host} review new accounts. You can use your other servers meanwhile; this one shows “Awaiting approval”.</p>}
+      {step === 'reset-sent' && <output style={{ margin: 0 }}>Reset request simulated. No email was sent.</output>}
+      {step === 'pending' && <output style={{ margin: 0 }}>Moderators on {host} review new accounts. You can use your other servers meanwhile; this one shows “Awaiting approval”.</output>}
       {error && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{error}</p>}
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
         {step === 'sign-in' && <Button variant="ghost" onClick={() => setStep('register')}>Create account</Button>}

@@ -26,7 +26,7 @@ export function ModuleLibrary() {
         <Dialog.Content className="mu-dialog" style={{ width: 'min(820px, 94vw)' }}>
           <div style={{ padding: '12px 14px', borderBottom: '1px solid var(--mu-line)', display: 'grid', gap: 8 }}>
             <Dialog.Title style={{ margin: 0, fontSize: 15 }}>Module library</Dialog.Title>
-            <input className="mu-input" autoFocus aria-label="Search modules" placeholder="Search modules" value={q} onChange={(e) => setQ(e.target.value)} />
+            <input className="mu-input" aria-label="Search modules" placeholder="Search modules" value={q} onChange={(e) => setQ(e.target.value)} />
           </div>
           <div style={{ overflow: 'auto', padding: '6px 14px 14px' }}>
             {groups.map(([cat, mods]) => (

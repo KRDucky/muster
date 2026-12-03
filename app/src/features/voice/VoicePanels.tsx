@@ -113,13 +113,13 @@ export function CallPanel(props: IDockviewPanelProps<ModuleParams>) {
         <div className="mu-placeholder" style={{ borderColor: s.speaking.kestrel ? 'var(--mu-ok)' : undefined }}>{s.camera ? 'Your camera' : <Avatar name="Kestrel" size={56} />}</div>
         {people.map((u) => <div key={u.id} className="mu-placeholder" style={{ borderColor: s.speaking[u.id] ? 'var(--mu-ok)' : undefined }}><Avatar name={u.displayName} size={56} /><span>{u.displayName}</span></div>)}
       </div>
-      <footer role="toolbar" aria-label="Call controls" style={{ display: 'flex', justifyContent: 'center', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)', background: 'var(--mu-bg-1)' }}>
+      <div role="toolbar" aria-label="Call controls" style={{ display: 'flex', justifyContent: 'center', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)', background: 'var(--mu-bg-1)' }}>
         <IconButton icon={s.muted ? MicOff : Mic} label={s.muted ? 'Unmute' : 'Mute'} pressed={s.muted} tone="danger" onClick={s.toggleMute} />
         <IconButton icon={s.camera ? Video : VideoOff} label={s.camera ? 'Stop camera' : 'Start camera'} pressed={s.camera} onClick={() => void s.toggleCamera()} />
         <IconButton icon={Monitor} label={s.share ? 'Stop sharing' : 'Share screen, window or application'} pressed={!!s.share} onClick={() => (s.share ? s.stopShare() : setSharing(true))} />
         <IconButton icon={PictureInPicture2} label="Picture-in-picture" pressed={s.pictureInPicture === 'call'} onClick={() => s.setPip(s.pictureInPicture === 'call' ? null : 'call')} />
         <IconButton icon={PhoneOff} label="Leave call" tone="danger" pressed onClick={() => { s.endCall(); props.api.close(); }} />
-      </footer>
+      </div>
       <ShareDialog open={sharing} onOpenChange={setSharing} />
     </div>
   );

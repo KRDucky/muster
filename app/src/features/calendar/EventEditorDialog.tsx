@@ -28,11 +28,10 @@ function EventForm({ event, defaultStart, onDone }: { event?: CalendarEvent; def
   const qc = useQueryClient();
   const toast = useUi((s) => s.toast);
   const me = useMe().data;
-  const initialStart = event?.start ?? new Date(defaultStart ?? Date.now()).toISOString();
-  const [f, setF] = useState({
-    title: event?.title ?? '', description: event?.description ?? '', calendar: event?.calendar ?? 'Community', start: toLocalInput(initialStart),
+  const [f, setF] = useState(() => ({
+    title: event?.title ?? '', description: event?.description ?? '', calendar: event?.calendar ?? 'Community', start: toLocalInput(event?.start ?? (defaultStart ?? new Date()).toISOString()),
     hours: String((event?.durationMinutes ?? 120) / 60), recurrence: (event?.recurrence ?? 'none') as Recurrence, location: event?.location ?? '', limit: event?.participantLimit ? String(event.participantLimit) : '',
-  });
+  }));
   const [submitted, setSubmitted] = useState(false);
   const input: CalendarEventInput = {
     title: f.title, description: f.description, calendar: f.calendar, communityId: f.calendar === 'Personal' ? null : event?.communityId ?? 'vgc',

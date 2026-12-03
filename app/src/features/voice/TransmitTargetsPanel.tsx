@@ -51,7 +51,7 @@ export function TransmitTargetsPanel() {
   return (
     <div className="mu-panel">
       {!session.voice && <p role="note" style={{ margin: 0, padding: '8px 12px', fontSize: 12, color: 'var(--mu-text-2)', borderBottom: '1px solid var(--mu-line)' }}>Join a voice room to transmit. Targets and hotkeys can be edited any time.</p>}
-      {session.receiving && <p role="status" style={{ margin: 0, padding: '6px 12px', fontSize: 12, fontWeight: 600, background: session.receiving.kind === 'broadcast' ? 'oklch(0.8 0.12 80 / 0.18)' : 'var(--mu-accent-soft)' }}>{session.receiving.kind === 'broadcast' ? 'Broadcast' : 'Whisper'} from {session.receiving.fromUserId}</p>}
+      {session.receiving && <output style={{ margin: 0, padding: '6px 12px', fontSize: 12, fontWeight: 600, background: session.receiving.kind === 'broadcast' ? 'oklch(0.8 0.12 80 / 0.18)' : 'var(--mu-accent-soft)' }}>{session.receiving.kind === 'broadcast' ? 'Broadcast' : 'Whisper'} from {session.receiving.fromUserId}</output>}
       <div className="mu-panel-scroll">
         {targets.length === 0 && <StateMessage title="No transmit targets" body="Add a room, role, room group or commander broadcast and bind a key to it." />}
         <Section label="Hold to talk">

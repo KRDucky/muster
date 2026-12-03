@@ -1,12 +1,13 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { hotkeyFromEvent } from '@/lib/hotkeys';
 
 /** Click, then press a key combination. Esc cancels, Backspace clears. Conflicts are shown by the caller. */
 export function HotkeyInput({ value, onChange, label, conflict }: { value: string; onChange: (v: string) => void; label: string; conflict?: string[] }) {
+  const conflictId = useId();
   const [recording, setRecording] = useState(false);
   return (
     <span style={{ display: 'inline-grid', gap: 2 }}>
-      <button type="button" className="mu-input mu-mono" aria-label={`${label}: ${value || 'not set'}. Press to change.`} aria-invalid={!!conflict?.length}
+      <button type="button" className="mu-input mu-mono" aria-label={`${label}: ${value || 'not set'}. Press to change.`} aria-describedby={conflict?.length ? conflictId : undefined}
         style={{ minWidth: 120, textAlign: 'left', borderColor: recording ? 'var(--mu-accent)' : conflict?.length ? 'var(--mu-err)' : undefined }}
         onClick={() => setRecording(true)} onBlur={() => setRecording(false)}
         onKeyDown={(e) => {
@@ -19,7 +20,7 @@ export function HotkeyInput({ value, onChange, label, conflict }: { value: strin
         }}>
         {recording ? 'Press keys…' : value || 'Not set'}
       </button>
-      {!!conflict?.length && <span role="alert" style={{ fontSize: 11, color: 'var(--mu-err)' }}>Also used by {conflict.join(', ')}</span>}
+      {!!conflict?.length && <span id={conflictId} role="alert" style={{ fontSize: 11, color: 'var(--mu-err)' }}>Also used by {conflict.join(', ')}</span>}
     </span>
   );
 }

@@ -36,7 +36,7 @@ input[type='range'], input[type='checkbox'] { accent-color: var(--mu-accent); }
 .mu-input[aria-invalid='true'] { border-color: var(--mu-err); }
 .mu-chip { height: 22px; padding: 0 9px; border-radius: 11px; border: 1px solid var(--mu-line-2); background: transparent; color: var(--mu-text-2); font-size: 11.5px; white-space: nowrap; }
 .mu-chip[aria-pressed='true'] { border-color: var(--mu-accent); background: var(--mu-accent-soft); color: var(--mu-text); }
-.mu-segmented { display: inline-flex; border: 1px solid var(--mu-line-2); border-radius: var(--mu-radius); overflow: hidden; }
+.mu-segmented { margin: 0; padding: 0; min-inline-size: 0; display: inline-flex; border: 1px solid var(--mu-line-2); border-radius: var(--mu-radius); overflow: hidden; }
 .mu-segmented button { height: 26px; padding: 0 10px; border: 0; border-right: 1px solid var(--mu-line-2); background: transparent; color: var(--mu-text-2); font-size: var(--mu-fs-sm); }
 .mu-segmented button:last-child { border-right: 0; }
 .mu-segmented button[aria-pressed='true'] { background: var(--mu-accent-soft); color: var(--mu-text); }
@@ -59,7 +59,7 @@ input[type='range'], input[type='checkbox'] { accent-color: var(--mu-accent); }
 .mu-row-sub { font-size: var(--mu-fs-sm); color: var(--mu-text-2); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .mu-row-meta { font: 11px var(--mu-font-mono); color: var(--mu-text-3); white-space: nowrap; flex: none; }
 .mu-state { height: 100%; display: grid; place-items: center; padding: 20px; text-align: center; color: var(--mu-text-2); }
-.mu-state > div { max-width: 320px; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.mu-state > span { max-width: 320px; display: flex; flex-direction: column; align-items: center; gap: 8px; }
 .mu-skeleton { height: 9px; border-radius: 2px; background: var(--mu-bg-3); }
 
 /* Dialogs / popovers (Radix) */

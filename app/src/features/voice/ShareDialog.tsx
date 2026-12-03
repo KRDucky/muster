@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import type { FrameRate, Resolution, ShareSource, VideoCodec } from '@/services/media';
 import { clampShare } from '@/types/capabilities';
@@ -10,6 +10,7 @@ import { Button, Segmented } from '@/components/ui/primitives';
 
 /** Screen / window / application share picker with quality up to 4K60. */
 export function ShareDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
+  const sourceGroup = useId();
   const startShare = useSession((s) => s.startShare);
   const [sources, setSources] = useState<ShareSource[]>([]);
   const [kind, setKind] = useState<ShareSource['kind']>('screen');
@@ -35,9 +36,10 @@ export function ShareDialog({ open, onOpenChange }: { open: boolean; onOpenChang
           <Segmented label="Source type" value={kind} onChange={(k) => { setKind(k); setSourceId(null); }} options={[{ value: 'screen', label: 'Entire screen' }, { value: 'window', label: 'Window' }, { value: 'application', label: 'Application' }]} />
           <div role="radiogroup" aria-label="Source" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(170px, 1fr))', gap: 8 }}>
             {visible.map((s) => (
-              <button key={s.id} type="button" role="radio" aria-checked={chosen?.id === s.id} onClick={() => setSourceId(s.id)} style={{ padding: 6, border: `2px solid ${chosen?.id === s.id ? 'var(--mu-accent)' : 'transparent'}`, borderRadius: 5, background: 'var(--mu-bg-2)', textAlign: 'left' }}>
-                <span className="mu-placeholder" style={{ aspectRatio: '16/9' }}>{s.detail}</span><span style={{ display: 'block', marginTop: 4, fontSize: 12 }}>{s.label}</span>
-              </button>
+              <label key={s.id} style={{ cursor: 'pointer', padding: 6, border: `2px solid ${chosen?.id === s.id ? 'var(--mu-accent)' : 'transparent'}`, borderRadius: 5, background: 'var(--mu-bg-2)', textAlign: 'left' }}>
+                <input type="radio" name={sourceGroup} checked={chosen?.id === s.id} onChange={() => setSourceId(s.id)} />
+                <span aria-hidden className="mu-placeholder" style={{ aspectRatio: '16/9' }}>{s.detail}</span><span style={{ display: 'block', marginTop: 4, fontSize: 12 }}>{s.label}</span>
+              </label>
             ))}
           </div>
           <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'center', fontSize: 12 }}>

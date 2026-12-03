@@ -17,7 +17,7 @@ export function QueryState<T>({ query, empty, isEmpty, children }: {
 }
 
 export function StateMessage({ icon, title, body, action }: { icon?: ReactNode; title: string; body: string; action?: ReactNode }) {
-  return <div className="mu-state" role="status"><div>{icon}<strong style={{ color: 'var(--mu-text)' }}>{title}</strong><span style={{ fontSize: 12 }}>{body}</span>{action}</div></div>;
+  return <output className="mu-state"><span>{icon}<strong style={{ color: 'var(--mu-text)' }}>{title}</strong><span style={{ fontSize: 12 }}>{body}</span>{action}</span></output>;
 }
 
 export function Skeleton({ rows = 4 }: { rows?: number }) {

@@ -45,7 +45,7 @@ export function CalendarPanel({ params, api }: IDockviewPanelProps<ModuleParams>
         <IconButton icon={Download} label="Export iCalendar (.ics)" onClick={async () => { const ics = await services().calendar.exportIcs((query.data ?? []).map((e) => e.id)); downloadText('muster-events.ics', ics, 'text/calendar'); }} />
       </div>
       <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', padding: '6px 10px', borderBottom: '1px solid var(--mu-line)' }}>
-        {Object.keys(CAL_COLOR).map((c) => <Chip key={c} pressed={!hidden.has(c)} onClick={() => { const n = new Set(hidden); n.has(c) ? n.delete(c) : n.add(c); setHidden(n); }}><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: CAL_COLOR[c], marginRight: 5 }} />{c}</Chip>)}
+        {Object.keys(CAL_COLOR).map((c) => <Chip key={c} pressed={!hidden.has(c)} onClick={() => { const n = new Set(hidden); if (n.has(c)) n.delete(c); else n.add(c); setHidden(n); }}><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: CAL_COLOR[c], marginRight: 5 }} />{c}</Chip>)}
       </div>
       <QueryState query={query}>
         {(events) => {
@@ -63,17 +63,17 @@ export function CalendarPanel({ params, api }: IDockviewPanelProps<ModuleParams>
 function Month({ events, cursor, tz, onSelect }: { events: CalendarEvent[]; cursor: Date; tz: string; onSelect: (id: string) => void }) {
   const days = useMemo(() => monthGrid(cursor), [cursor]);
   return (
-    <div role="grid" aria-label="Month" style={{ flex: 1, minHeight: 0, display: 'grid', gridTemplateColumns: 'repeat(7, minmax(0, 1fr))', gridTemplateRows: `repeat(${days.length / 7}, minmax(0, 1fr))` }}>
+    <section aria-label="Month" style={{ flex: 1, minHeight: 0, display: 'grid', gridTemplateColumns: 'repeat(7, minmax(0, 1fr))', gridTemplateRows: `repeat(${days.length / 7}, minmax(0, 1fr))` }}>
       {days.map(({ date, inMonth }) => {
         const evs = expandOccurrences(events, date);
         return (
-          <div role="gridcell" key={date.toISOString()} style={{ borderRight: '1px solid var(--mu-line)', borderBottom: '1px solid var(--mu-line)', padding: 4, minHeight: 0, overflow: 'hidden', background: inMonth ? undefined : 'var(--mu-bg-0)' }}>
+          <div key={date.toISOString()} style={{ borderRight: '1px solid var(--mu-line)', borderBottom: '1px solid var(--mu-line)', padding: 4, minHeight: 0, overflow: 'hidden', background: inMonth ? undefined : 'var(--mu-bg-0)' }}>
             <span className="mu-mono" style={{ fontSize: 11.5, color: inMonth ? 'var(--mu-text)' : 'var(--mu-text-3)' }}>{date.getDate()}</span>
             {evs.slice(0, 3).map((e) => <button key={e.id} type="button" onClick={() => onSelect(e.id)} style={{ display: 'block', width: '100%', marginTop: 2, padding: '1px 4px', border: 0, borderRadius: 3, background: 'var(--mu-bg-2)', boxShadow: `inset 2px 0 0 ${CAL_COLOR[e.calendar]}`, fontSize: 11, textAlign: 'left', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}><span className="mu-mono" style={{ color: 'var(--mu-text-2)', fontSize: 10 }}>{fmtTime(e.start, tz)}</span> {e.title}</button>)}
           </div>
         );
       })}
-    </div>
+    </section>
   );
 }
 
@@ -81,7 +81,7 @@ const HOUR_PX = 36;
 /** Week and day views: a 24 h time grid per day. Click an empty slot to create an event there. */
 function TimeGrid({ events, days, tz, onSelect, onCreate }: { events: CalendarEvent[]; days: Date[]; tz: string; onSelect: (id: string) => void; onCreate: (d: Date) => void }) {
   return (
-    <div className="mu-panel-scroll" role="region" aria-label={days.length === 1 ? 'Day' : 'Week'}>
+    <section className="mu-panel-scroll" aria-label={days.length === 1 ? 'Day' : 'Week'}>
       <div style={{ display: 'grid', gridTemplateColumns: `44px repeat(${days.length}, minmax(0, 1fr))`, position: 'sticky', top: 0, background: 'var(--mu-bg-1)', zIndex: 1, borderBottom: '1px solid var(--mu-line)' }}>
         <span />{days.map((d) => <span key={d.toISOString()} style={{ padding: '4px 6px', fontSize: 11.5, color: 'var(--mu-text-2)' }}>{d.toLocaleDateString([], { weekday: 'short', day: 'numeric' })}</span>)}
       </div>
@@ -105,7 +105,7 @@ function TimeGrid({ events, days, tz, onSelect, onCreate }: { events: CalendarEv
         ))}
       </div>
       <p style={{ margin: 0, padding: '6px 10px', fontSize: 11.5, color: 'var(--mu-text-3)' }}>Select a time slot to create an event.</p>
-    </div>
+    </section>
   );
 }
 
@@ -160,14 +160,14 @@ export function AvailabilityPanel() {
           const best = [...slots].sort((a, b) => b.availableCount - a.availableCount).slice(0, 3);
           return (
             <>
-              <div role="grid" aria-label="Availability" style={{ display: 'grid', gridTemplateColumns: `52px repeat(${days.length}, minmax(0, 1fr))`, gap: 2, fontSize: 10.5 }}>
+              <section aria-label="Availability" style={{ display: 'grid', gridTemplateColumns: `52px repeat(${days.length}, minmax(0, 1fr))`, gap: 2, fontSize: 10.5 }}>
                 <span />{days.map((d) => <span key={d} style={{ textAlign: 'center', color: 'var(--mu-text-3)' }}>{d}</span>)}
                 {hours.map((h) => [<span key={`h${h}`} className="mu-mono" style={{ color: 'var(--mu-text-3)' }}>{h}:00</span>, ...days.map((d) => {
                   const s = slots.find((x) => x.day === d && x.hour === h)!;
                   const a = 0.08 + (s.availableCount / s.memberCount) * 0.75;
-                  return <button key={`${d}${h}`} type="button" role="gridcell" aria-label={`${d} ${h}:00, ${s.availableCount} of ${s.memberCount} available${s.mine ? ', including you' : ''}`} aria-pressed={s.mine} onClick={async () => { await services().calendar.toggleMyAvailability(groupId, d, h); await qc.invalidateQueries({ queryKey: qk.availability(groupId) }); }} style={{ height: 24, borderRadius: 3, border: `1px solid ${s.mine ? 'var(--mu-text)' : 'transparent'}`, background: `oklch(var(--mu-accent-l) var(--mu-accent-c) var(--mu-h) / ${a.toFixed(2)})`, fontSize: 10 }}>{s.availableCount}</button>;
+                  return <button key={`${d}${h}`} type="button" aria-label={`${d} ${h}:00, ${s.availableCount} of ${s.memberCount} available${s.mine ? ', including you' : ''}`} aria-pressed={s.mine} onClick={async () => { await services().calendar.toggleMyAvailability(groupId, d, h); await qc.invalidateQueries({ queryKey: qk.availability(groupId) }); }} style={{ height: 24, borderRadius: 3, border: `1px solid ${s.mine ? 'var(--mu-text)' : 'transparent'}`, background: `oklch(var(--mu-accent-l) var(--mu-accent-c) var(--mu-h) / ${a.toFixed(2)})`, fontSize: 10 }}>{s.availableCount}</button>;
                 })])}
-              </div>
+              </section>
               <Section label="Suggested times">
                 {best.map((s) => <Row key={`${s.day}${s.hour}`} leading={<Sparkles size={16} color="var(--mu-accent)" aria-hidden />} title={`${s.day} at ${s.hour}:00`} sub={`${s.availableCount} of ${s.memberCount} free`} trailing={<Button variant="primary" onClick={async () => { await services().calendar.createEvent({ title: 'Fleet Week rehearsal', description: 'Scheduled from availability.', communityId: 'vgc', calendar: 'Star Citizen', start: new Date().toISOString(), durationMinutes: 120, recurrence: 'none', location: 'Fleet Comms', hostId: 'kestrel', participantLimit: 24 }); await qc.invalidateQueries({ queryKey: qk.events }); toast('Event created and invitations queued.'); }}>Schedule</Button>} />)}
               </Section>
