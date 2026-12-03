@@ -1927,6 +1927,7 @@ async fn community_roles_hierarchy_and_membership() {
             "roles.manage",
             "members.invite",
             "members.kick",
+            "members.ban",
             "audit.view",
             "channels.view",
             "channels.manage"
@@ -2455,7 +2456,7 @@ async fn community_roles_hierarchy_and_membership() {
         .call(Method::GET, &base, Some(&moderator_token), None)
         .await;
     assert_eq!(now["isOwner"], true);
-    assert_eq!(now["permissions"].as_array().unwrap().len(), 7);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 8);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
         .await;
@@ -3287,5 +3288,279 @@ async fn groups_channels_and_overrides() {
         assert!(actions.contains(&action), "{action} in {actions:?}");
     }
     let _ = lead;
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn community_bans() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 3, 5]).await;
+    let (_, owner_name) = h.account("bowner", false).await;
+    let (moderator, moderator_name) = h.account("bmod", false).await;
+    let (member, member_name) = h.account("bmember", false).await;
+    let (stranger, stranger_name) = h.account("bstranger", false).await;
+    let (_, admin_name) = h.account("badmin", true).await;
+    let owner = h.login(&owner_name).await;
+    let moderator_token = h.login(&moderator_name).await;
+    let member_token = h.login(&member_name).await;
+    let stranger_token = h.login(&stranger_name).await;
+    let admin = h.login(&admin_name).await;
+    let id = community(&h, &owner, "Bans").await;
+    let base = format!("/api/v1/communities/{id}");
+    let owner_id = {
+        let (_, _, shown) = h.call(Method::GET, &base, Some(&owner), None).await;
+        shown["ownerId"].as_str().unwrap().to_owned()
+    };
+
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 10 })),
+        )
+        .await;
+    let code = invite["code"].as_str().unwrap().to_owned();
+    let join = |token: &str| {
+        let token = token.to_owned();
+        let code = code.clone();
+        let h = &h;
+        async move {
+            h.call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": code })),
+            )
+            .await
+        }
+    };
+    for token in [&moderator_token, &member_token] {
+        assert_eq!(join(token).await.0, StatusCode::OK);
+    }
+    let (_, _, warden) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&owner),
+            Some(json!({ "name": "Warden", "permissions": ["members.ban"] })),
+        )
+        .await;
+    let warden = warden["id"].as_str().unwrap().to_owned();
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/members/{moderator}/roles/{warden}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let ban = |token: &str, user: Value, reason: &str| {
+        let token = token.to_owned();
+        let body = json!({ "userId": user, "reason": reason });
+        let path = format!("{base}/bans");
+        let h = &h;
+        async move { h.call(Method::POST, &path, Some(&token), Some(body)).await }
+    };
+
+    // Only with members.ban, only below your rank, never the owner or yourself.
+    assert_eq!(
+        ban(&member_token, json!(moderator), "").await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        ban(&moderator_token, json!(owner_id), "").await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, _, body) = ban(&moderator_token, json!(moderator), "").await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, _, body) = ban(&moderator_token, json!(member), &"x".repeat(201)).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert_eq!(
+        ban(&moderator_token, json!(Uuid::now_v7()), "").await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // members.ban held through the default role does not outrank the Warden.
+    let everyone = role_id(&roles(&h, &owner, &id).await, "everyone");
+    let set_everyone = |permissions: Value| {
+        let path = format!("{base}/roles/{everyone}");
+        let token = owner.clone();
+        let h = &h;
+        async move {
+            h.call(
+                Method::PUT,
+                &path,
+                Some(&token),
+                Some(json!({ "name": "everyone", "permissions": permissions, "position": 0 })),
+            )
+            .await
+            .0
+        }
+    };
+    assert_eq!(
+        set_everyone(json!(["members.invite", "channels.view", "members.ban"])).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        ban(&member_token, json!(moderator), "").await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        set_everyone(json!(["members.invite", "channels.view"])).await,
+        StatusCode::OK
+    );
+
+    // Banning removes the member and blocks rejoining.
+    assert_eq!(
+        ban(&moderator_token, json!(member), " Griefing ").await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, _, _) = h.call(Method::GET, &base, Some(&member_token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, body) = join(&member_token).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "banned");
+    // An unusable code reveals no ban.
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member_token),
+            Some(json!({ "code": "0123456789abcdef0123456789abcdef" })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (_, _, spent) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({})),
+        )
+        .await;
+    let spent_id = spent["id"].as_str().unwrap().to_owned();
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/invites/{spent_id}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member_token),
+            Some(json!({ "code": spent["code"] })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Accounts that are not members can be banned pre-emptively.
+    assert_eq!(
+        ban(&moderator_token, json!(stranger), "").await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, _, _) = join(&stranger_token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Listing, and an instance administrator cannot hand ownership to a banned account.
+    let (status, _, _) = h
+        .call(
+            Method::GET,
+            &format!("{base}/bans"),
+            Some(&member_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, _, bans) = h
+        .call(
+            Method::GET,
+            &format!("{base}/bans?limit=1"),
+            Some(&moderator_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        bans["items"][0]["userId"],
+        stranger.to_string(),
+        "newest first"
+    );
+    let cursor = bans["nextCursor"].as_str().unwrap().to_owned();
+    // Lifting the ban the cursor points at does not end the listing.
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/bans/{stranger}"),
+            Some(&moderator_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, _, rest) = h
+        .call(
+            Method::GET,
+            &format!("{base}/bans?limit=1&cursor={cursor}"),
+            Some(&moderator_token),
+            None,
+        )
+        .await;
+    assert_eq!(rest["items"][0]["userId"], member.to_string());
+    assert_eq!(rest["items"][0]["reason"], "Griefing");
+    assert_eq!(rest["items"][0]["bannedBy"], moderator.to_string());
+    assert_eq!(rest["nextCursor"], Value::Null);
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/admin/communities/{id}/owner"),
+            Some(&admin),
+            Some(json!({ "userId": member })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+
+    // Lifting a ban lets the account rejoin.
+    let unban = |user: Uuid| format!("{base}/bans/{user}");
+    let (status, _, _) = h
+        .call(Method::DELETE, &unban(member), Some(&member_token), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = h
+        .call(Method::DELETE, &unban(member), Some(&moderator_token), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = h
+        .call(Method::DELETE, &unban(member), Some(&moderator_token), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(join(&member_token).await.0, StatusCode::OK);
+
+    let (_, _, audit) = h
+        .call(
+            Method::GET,
+            &format!("{base}/audit?limit=100"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    let actions: Vec<_> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|action| **action == "member.ban")
+            .count(),
+        2
+    );
+    assert!(actions.contains(&"member.unban"));
     h.cleanup().await;
 }

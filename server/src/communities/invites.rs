@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{CommunityDetail, detail, record};
+use super::{CommunityDetail, bans, detail, record};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query},
@@ -220,6 +220,11 @@ pub(super) async fn join(
     .fetch_optional(&mut *tx)
     .await?;
     let invite_id = invite_id.ok_or_else(ApiError::not_found)?;
+    // Only a usable code reveals a ban, so an unusable one says nothing
+    // about which community it belonged to.
+    if bans::is_banned(&mut tx, community, user.user_id).await? {
+        return Err(bans::banned());
+    }
     let joined = sqlx::query(
         "INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)
          ON CONFLICT DO NOTHING",
