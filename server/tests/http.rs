@@ -2172,21 +2172,39 @@ async fn community_roles_hierarchy_and_membership() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    // Giving or taking a role needs its permissions, even for yourself.
+    let (status, _, _) = assign(&moderator_token, moderator, &scribe).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "no self-escalation");
+    assert_eq!(
+        assign(&owner, member, &scribe).await.0,
+        StatusCode::NO_CONTENT
+    );
     let (status, _, _) = h
         .call(
             Method::DELETE,
-            &format!("{base}/roles/{scribe}"),
+            &format!("{base}/members/{member}/roles/{scribe}"),
             Some(&moderator_token),
             None,
         )
         .await;
-    assert_eq!(
-        status,
-        StatusCode::NO_CONTENT,
-        "below the moderator, so deletable"
-    );
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for (token, expected) in [
+        (&moderator_token, StatusCode::FORBIDDEN),
+        (&owner, StatusCode::NO_CONTENT),
+    ] {
+        let (status, _, _) = h
+            .call(
+                Method::DELETE,
+                &format!("{base}/roles/{scribe}"),
+                Some(token),
+                None,
+            )
+            .await;
+        assert_eq!(status, expected, "deleting takes its permissions away");
+    }
 
-    // Invites: creators revoke their own; others need community.manage.
+    // Invites: creators revoke their own while they may invite; anyone with
+    // community.manage revokes any.
     let (_, _, own_invite) = h
         .call(
             Method::POST,
@@ -2196,26 +2214,40 @@ async fn community_roles_hierarchy_and_membership() {
         )
         .await;
     let own_invite = own_invite["id"].as_str().unwrap().to_owned();
-    let (status, _, _) = h
+    let revoke = |token: &str| {
+        let path = format!("{base}/invites/{own_invite}");
+        let token = token.to_owned();
+        let h = &h;
+        async move { h.call(Method::DELETE, &path, Some(&token), None).await.0 }
+    };
+    assert_eq!(revoke(&moderator_token).await, StatusCode::FORBIDDEN);
+    let (status, _, _) = edit(
+        &owner,
+        &everyone,
+        json!({ "name": "everyone", "permissions": [], "position": 0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revoke(&member_token).await, StatusCode::FORBIDDEN);
+    let (status, _, steward) = h
         .call(
-            Method::DELETE,
-            &format!("{base}/invites/{own_invite}"),
-            Some(&moderator_token),
-            None,
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&owner),
+            Some(json!({ "name": "Steward", "permissions": ["community.manage"] })),
         )
         .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    for token in [&member_token, &owner] {
-        let (status, _, _) = h
-            .call(
-                Method::DELETE,
-                &format!("{base}/invites/{own_invite}"),
-                Some(token),
-                None,
-            )
-            .await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
-    }
+    assert_eq!(status, StatusCode::CREATED);
+    let steward = steward["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        assign(&owner, moderator, &steward).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        revoke(&moderator_token).await,
+        StatusCode::NO_CONTENT,
+        "community.manage without members.invite"
+    );
 
     // Members without roles.manage, or with it only on the default role,
     // cannot manage roles.
@@ -2683,5 +2715,68 @@ async fn instance_admin_community_powers_are_minimal() {
         .await;
     assert_error(status, &body, StatusCode::CONFLICT, "conflict");
     let _ = owner;
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn join_locks_the_community_before_the_invite() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 3, 3]).await;
+    let (_, owner_name) = h.account("lowner", false).await;
+    let (_, joiner_name) = h.account("ljoiner", false).await;
+    let owner = h.login(&owner_name).await;
+    let joiner = h.login(&joiner_name).await;
+    let id = community(&h, &owner, "Lock Order").await;
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/communities/{id}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 5 })),
+        )
+        .await;
+    let code = invite["code"].as_str().unwrap().to_owned();
+    let invite_id: Uuid = invite["id"].as_str().unwrap().parse().unwrap();
+    let community_id: Uuid = id.parse().unwrap();
+
+    // An administrator's suspension is in flight, holding the community row.
+    let mut suspension = h.pool.begin().await.unwrap();
+    sqlx::query("UPDATE communities SET status = 'suspended' WHERE id = $1")
+        .bind(community_id)
+        .execute(&mut *suspension)
+        .await
+        .unwrap();
+    let app = h.app.clone();
+    let join = tokio::spawn(async move {
+        let request = Request::post("/api/v1/communities/join")
+            .header(header::AUTHORIZATION, format!("Bearer {joiner}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "code": code }).to_string()))
+            .unwrap();
+        app.oneshot(request).await.unwrap().status()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!join.is_finished(), "the join waits for the community row");
+    // Waiting for the community, the join holds no lock on the invite, so a
+    // revoke (community, then invite) cannot deadlock with it.
+    sqlx::query("SELECT 1 FROM community_invites WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(invite_id)
+        .execute(&mut *suspension)
+        .await
+        .expect("invite not locked by the waiting join");
+    suspension.commit().await.unwrap();
+    assert_eq!(
+        join.await.unwrap(),
+        StatusCode::NOT_FOUND,
+        "the join sees the suspension"
+    );
+    let members: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM community_members WHERE community_id = $1")
+            .bind(community_id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(members, 1);
     h.cleanup().await;
 }

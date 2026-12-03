@@ -146,30 +146,25 @@ pub(super) async fn create(
     Ok((StatusCode::CREATED, Json(CreatedInvite { code, invite })))
 }
 
-/// `DELETE /api/v1/communities/{id}/invites/{invite_id}`: the creator (with
-/// `members.invite`) or anyone with `community.manage`.
+/// `DELETE /api/v1/communities/{id}/invites/{invite_id}`: the creator (while
+/// they hold `members.invite`) or anyone with `community.manage`.
 pub(super) async fn revoke(
     State(state): State<AppState>,
     user: Authenticated,
     Path((id, invite_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
     let mut tx = state.db.begin().await?;
-    let me = permissions::check(
-        &mut tx,
-        id,
-        user.user_id,
-        Need::Permission(Permission::MembersInvite),
-    )
-    .await?;
+    let me = permissions::check(&mut tx, id, user.user_id, Need::Active).await?;
     let created_by: Option<Option<Uuid>> = sqlx::query_scalar(
-        "SELECT created_by FROM community_invites WHERE community_id = $1 AND id = $2",
+        "SELECT created_by FROM community_invites WHERE community_id = $1 AND id = $2 FOR UPDATE",
     )
     .bind(id)
     .bind(invite_id)
     .fetch_optional(&mut *tx)
     .await?;
     let created_by = created_by.ok_or_else(ApiError::not_found)?;
-    if created_by != Some(user.user_id) && !me.has(Permission::CommunityManage) {
+    let own = created_by == Some(user.user_id) && me.has(Permission::MembersInvite);
+    if !own && !me.has(Permission::CommunityManage) {
         return Err(ApiError::forbidden());
     }
     sqlx::query(
@@ -200,17 +195,31 @@ pub(super) async fn join(
 ) -> ApiResult<Json<CommunityDetail>> {
     let hash = invite_code::hash(&input.code).ok_or_else(ApiError::not_found)?;
     let mut tx = state.db.begin().await?;
-    let invite: Option<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT i.id, i.community_id FROM community_invites i
-         JOIN communities c ON c.id = i.community_id
-         WHERE i.code_hash = $1 AND i.revoked_at IS NULL AND i.expires_at > now()
-           AND i.uses < i.max_uses AND c.status = 'active'
-         FOR UPDATE OF i",
+    // Locks are taken community first, then invite: the order every other
+    // route uses, so a concurrent revoke cannot deadlock with a join, and a
+    // concurrent suspension is seen before anyone joins.
+    let community: Option<Uuid> =
+        sqlx::query_scalar("SELECT community_id FROM community_invites WHERE code_hash = $1")
+            .bind(&hash)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let community = community.ok_or_else(ApiError::not_found)?;
+    let active: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM communities WHERE id = $1 AND status = 'active' FOR UPDATE",
     )
-    .bind(hash)
+    .bind(community)
     .fetch_optional(&mut *tx)
     .await?;
-    let (invite_id, community) = invite.ok_or_else(ApiError::not_found)?;
+    active.ok_or_else(ApiError::not_found)?;
+    let invite_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM community_invites
+         WHERE code_hash = $1 AND revoked_at IS NULL AND expires_at > now() AND uses < max_uses
+         FOR UPDATE",
+    )
+    .bind(&hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let invite_id = invite_id.ok_or_else(ApiError::not_found)?;
     let joined = sqlx::query(
         "INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)
          ON CONFLICT DO NOTHING",

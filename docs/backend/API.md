@@ -334,7 +334,10 @@ every member, which can be edited but not moved, assigned or deleted. A new
 role starts at position 1. With `roles.manage` you may create, edit, move
 (`PUT` with `position`), assign, remove and delete only roles below your own
 highest role, switch on or off only permissions you hold, and change only the
-roles of members you outrank (or your own). Breaking these rules is `403`.
+roles of members you outrank (or your own). Assigning, removing or deleting a
+role gives or takes its permissions, so it also needs every permission the
+role carries: nobody can raise their own permissions by assigning themselves a
+lower role. Breaking these rules is `403`.
 
 **Members.** `members.kick` removes a member you outrank; nobody outranks the
 owner. Anyone but the owner may leave (`POST …/leave`); the owner must first
@@ -345,8 +348,8 @@ transfer ownership (`POST …/owner` with `{ "userId" }`) to an active member.
 response only. `POST /api/v1/communities/join` with `{ "code" }` joins and
 returns the community; an unknown, used-up, expired or revoked code, or a
 suspended community, is `404`. Using a code for a community you are already in
-returns it without using the invite. Creators revoke their own invites;
-`community.manage` revokes any.
+returns it without using the invite. Creators revoke their own invites while
+they hold `members.invite`; `community.manage` revokes any.
 
 **Audit log.** `GET …/audit` (needs `audit.view`), newest first: `{ id,
 actorId, action, targetId, createdAt }`. Actions: `community.create`,

@@ -56,20 +56,26 @@ async fn load(conn: &mut PgConnection, community: Uuid, role: Uuid) -> ApiResult
     .ok_or_else(ApiError::not_found)
 }
 
-/// Position and default flag of `role` in `community`, or `404`.
+/// Position, default flag and permissions of `role` in `community`, or `404`.
 pub(super) async fn locate(
     conn: &mut PgConnection,
     community: Uuid,
     role: Uuid,
-) -> ApiResult<(i32, bool)> {
-    sqlx::query_as(
-        "SELECT position, is_default FROM community_roles WHERE community_id = $1 AND id = $2",
+) -> ApiResult<(i32, bool, Vec<Permission>)> {
+    let row: Option<(i32, bool, Vec<String>)> = sqlx::query_as(
+        "SELECT position, is_default, permissions FROM community_roles
+         WHERE community_id = $1 AND id = $2",
     )
     .bind(community)
     .bind(role)
     .fetch_optional(conn)
-    .await?
-    .ok_or_else(ApiError::not_found)
+    .await?;
+    let (position, is_default, names) = row.ok_or_else(ApiError::not_found)?;
+    let permissions = names
+        .iter()
+        .filter_map(|name| Permission::parse(name))
+        .collect();
+    Ok((position, is_default, permissions))
 }
 
 /// `GET /api/v1/communities/{id}/roles`: highest first, always one page.
@@ -324,11 +330,12 @@ pub(super) async fn remove(
         Need::Permission(Permission::RolesManage),
     )
     .await?;
-    let (position, is_default) = locate(&mut tx, id, role_id).await?;
+    let (position, is_default, granted) = locate(&mut tx, id, role_id).await?;
     if is_default {
         return Err(ApiError::conflict("The default role cannot be deleted"));
     }
-    if !me.outranks(position) {
+    // Deleting takes the role's permissions from its members.
+    if !me.outranks(position) || !me.may_grant(&granted) {
         return Err(ApiError::forbidden());
     }
     sqlx::query("DELETE FROM community_roles WHERE community_id = $1 AND id = $2")

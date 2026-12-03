@@ -2,6 +2,8 @@
 //!
 //! Acting on another member (assigning or removing their roles, kicking
 //! them) needs a higher rank than theirs; nobody outranks the owner.
+//! Assigning or removing a role, even on yourself, needs every permission the
+//! role carries.
 
 use axum::{extract::State, http::StatusCode};
 use serde::Serialize;
@@ -101,11 +103,13 @@ async fn change_role(
         Need::Permission(Permission::RolesManage),
     )
     .await?;
-    let (position, is_default) = locate(&mut tx, id, role_id).await?;
+    let (position, is_default, granted) = locate(&mut tx, id, role_id).await?;
     if is_default {
         return Err(ApiError::conflict("Every member has the default role"));
     }
-    if !me.outranks(position) {
+    // Giving or taking a role gives or takes its permissions, so the actor
+    // must hold them all, as when editing the role itself.
+    if !me.outranks(position) || !me.may_grant(&granted) {
         return Err(ApiError::forbidden());
     }
     require_actionable(&mut tx, &me, target).await?;

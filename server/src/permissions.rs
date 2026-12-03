@@ -128,6 +128,8 @@ impl Membership {
 pub enum Need {
     /// Membership. Allowed while the community is suspended.
     View,
+    /// Membership in an active community; the route checks permissions itself.
+    Active,
     /// A permission, in an active community.
     Permission(Permission),
     /// Ownership, in an active community.
@@ -201,7 +203,7 @@ pub async fn check(
         return Err(community_suspended());
     }
     let allowed = match need {
-        Need::View => true,
+        Need::View | Need::Active => true,
         Need::Permission(permission) => membership.has(permission),
         Need::Owner => membership.is_owner,
     };

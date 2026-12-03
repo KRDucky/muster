@@ -122,7 +122,8 @@ This is the contract Backend 03 implements. It matches the frontend's
 - **Hierarchy.** Roles are ordered. A member can only assign, edit or remove
   roles positioned below their own highest role, and can only moderate members
   whose highest role is below theirs. Nobody can grant a permission they do not
-  hold, and nobody can switch off a permission they do not hold. The owner
+  hold, and nobody can switch off a permission they do not hold. Assigning,
+  removing or deleting a role counts as granting or revoking its permissions. The owner
   cannot be kicked, banned or demoted, and must transfer ownership before
   leaving. Role 0 is the default role every member holds; members with only
   that role outrank nobody.
