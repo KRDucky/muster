@@ -3,9 +3,12 @@ import * as Dialog from '@radix-ui/react-dialog';
 import * as Tabs from '@radix-ui/react-tabs';
 import * as Switch from '@radix-ui/react-switch';
 import type { ReactNode } from 'react';
-import type { MediaDevices } from '@/services/media';
+import { VOICE_PROFILES, type AudioProcessing, type AudioSettings, type MediaDevices, type VoiceProfileId } from '@/services/media';
 import { media } from '@/services/container';
-import { useSettings, type Accent, type Density, type Theme } from '@/stores/settingsStore';
+import { useSettings, type Accent, type Density, type ShortcutId, type Theme } from '@/stores/settingsStore';
+import { useCapabilities, useCommunities } from '@/hooks/queries';
+import { findHotkeyConflicts } from '@/lib/hotkeys';
+import { HotkeyInput } from '@/components/ui/HotkeyInput';
 import { useSession } from '@/stores/sessionStore';
 import { useUi } from '@/stores/uiStore';
 import { Segmented } from '@/components/ui/primitives';
@@ -17,12 +20,23 @@ function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (v: 
   return <Switch.Root checked={checked} onCheckedChange={onChange} aria-label={label} style={{ width: 36, height: 20, borderRadius: 10, border: '1px solid var(--mu-line-2)', background: checked ? 'var(--mu-accent)' : 'var(--mu-bg-3)', position: 'relative', padding: 0 }}><Switch.Thumb style={{ display: 'block', width: 14, height: 14, borderRadius: '50%', background: checked ? 'var(--mu-accent-text)' : 'var(--mu-text-2)', transform: `translateX(${checked ? 18 : 2}px)` }} /></Switch.Root>;
 }
 
+const SHORTCUT_LABEL: Record<ShortcutId, string> = { palette: 'Command palette', switcher: 'Quick switcher', mute: 'Mute', deafen: 'Deafen', customize: 'Customize layout', pushToTalk: 'Push-to-talk' };
+const PROCESSING: [Exclude<keyof AudioProcessing, 'noiseGateDb'>, string, string][] = [
+  ['noiseSuppression', 'Noise suppression', 'Removes steady background noise'], ['echoCancellation', 'Echo cancellation', 'Needed with speakers'],
+  ['autoGain', 'Automatic gain', 'Evens out your level'], ['noiseGate', 'Noise gate', 'Silence below the threshold'],
+  ['equalizer', 'Equalizer', 'Voice presence curve'], ['compressor', 'Compressor', 'Reduces level swings'], ['limiter', 'Limiter', 'Prevents clipping'],
+];
+
 export function PreferencesDialog() {
   const open = useUi((s) => s.preferencesOpen);
   const s = useSettings();
   const session = useSession();
   const [devices, setDevices] = useState<MediaDevices | null>(null);
   useEffect(() => { if (open) void media().listDevices().then(setDevices); }, [open]);
+  const active = useUi((x) => x.activeCommunityId);
+  const caps = useCapabilities(useCommunities().data?.find((c) => c.id === active)?.instanceId).data;
+  const setAudio = (patch: Partial<AudioSettings>) => { const audio = { ...s.audio, ...patch }; s.set({ audio }); void media().applyAudioSettings(audio); };
+  const conflicts = findHotkeyConflicts([...Object.entries(s.shortcuts).map(([k, v]) => ({ label: SHORTCUT_LABEL[k as ShortcutId], hotkey: v })), ...s.transmitTargets]);
   return (
     <Dialog.Root open={open} onOpenChange={(o) => useUi.getState().set({ preferencesOpen: o })}>
       <Dialog.Portal>
@@ -46,12 +60,23 @@ export function PreferencesDialog() {
                 <Setting label="Reduce motion"><Toggle label="Reduce motion" checked={s.reducedMotion} onChange={(v) => s.set({ reducedMotion: v })} /></Setting>
               </Tabs.Content>
               <Tabs.Content value="voice">
-                <Setting label="Input device"><select className="mu-input" aria-label="Input device">{devices?.inputs.map((d) => <option key={d.id}>{d.label}</option>)}</select></Setting>
-                <Setting label="Output device"><select className="mu-input" aria-label="Output device">{devices?.outputs.map((d) => <option key={d.id}>{d.label}</option>)}</select></Setting>
+                <Setting label="Input device"><select className="mu-input" aria-label="Input device" value={s.audio.inputDeviceId} onChange={(e) => setAudio({ inputDeviceId: e.target.value })}>{devices?.inputs.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}</select></Setting>
+                <Setting label="Output device"><select className="mu-input" aria-label="Output device" value={s.audio.outputDeviceId} onChange={(e) => setAudio({ outputDeviceId: e.target.value })}>{devices?.outputs.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}</select></Setting>
+                <Setting label="Voice quality" help={`Opus, 48 kHz. ${caps ? `This server allows up to ${caps.limits.maxAudioKbps} kbps.` : ''} Every profile is free.`}>
+                  <select className="mu-input" aria-label="Voice quality" value={s.audio.profile} onChange={(e) => setAudio({ profile: e.target.value as VoiceProfileId })}>
+                    {VOICE_PROFILES.map((v) => <option key={v.id} value={v.id} disabled={!!caps && v.kbps > caps.limits.maxAudioKbps}>{v.label} · {v.kbps} kbps {v.channels === 2 ? 'stereo' : 'mono'}{caps && v.kbps > caps.limits.maxAudioKbps ? ' (above server limit)' : ''}</option>)}
+                  </select>
+                </Setting>
+                {PROCESSING.map(([k, label, help]) => <Setting key={k} label={label} help={help}><Toggle label={label} checked={s.audio.processing[k]} onChange={(v) => setAudio({ processing: { ...s.audio.processing, [k]: v } })} /></Setting>)}
+                {s.audio.processing.noiseGate && <Setting label="Noise gate threshold" help={`${s.audio.processing.noiseGateDb} dB`}><input type="range" min={-80} max={-20} value={s.audio.processing.noiseGateDb} aria-label="Noise gate threshold" onChange={(e) => setAudio({ processing: { ...s.audio.processing, noiseGateDb: Number(e.target.value) } })} /></Setting>}
+                <p style={{ fontSize: 11.5, color: 'var(--mu-text-3)' }}>Processing is simulated in the prototype; the media adapter applies it in production.</p>
                 <Setting label="Input mode"><Segmented label="Input mode" value={session.mode} onChange={session.setMode} options={[{ value: 'push-to-talk', label: 'Push-to-talk' }, { value: 'voice-activation', label: 'Voice activation' }]} /></Setting>
               </Tabs.Content>
               <Tabs.Content value="shortcuts">
-                {Object.entries(s.shortcuts).map(([k, v]) => <Setting key={k} label={k} help={k === 'pushToTalk' ? 'Registered as a global shortcut in the desktop app' : undefined}><input className="mu-input mu-mono" aria-label={`Shortcut for ${k}`} value={v} onChange={(e) => s.set({ shortcuts: { ...s.shortcuts, [k]: e.target.value } })} /></Setting>)}
+                {(Object.entries(s.shortcuts) as [ShortcutId, string][]).map(([k, v]) => <Setting key={k} label={SHORTCUT_LABEL[k]} help={k === 'pushToTalk' ? 'Global: works while a game has focus (desktop app)' : undefined}><HotkeyInput label={SHORTCUT_LABEL[k]} value={v} conflict={(conflicts.get(v) ?? []).filter((l) => l !== SHORTCUT_LABEL[k])} onChange={(hotkey) => s.set({ shortcuts: { ...s.shortcuts, [k]: hotkey } })} /></Setting>)}
+                <div className="mu-section-label" style={{ paddingLeft: 0 }}>Transmit targets</div>
+                {s.transmitTargets.map((t) => <Setting key={t.id} label={t.label} help="Hold to talk to this target (global)"><HotkeyInput label={t.label} value={t.hotkey} conflict={(conflicts.get(t.hotkey) ?? []).filter((l) => l !== t.label)} onChange={(hotkey) => s.set({ transmitTargets: s.transmitTargets.map((x) => (x.id === t.id ? { ...x, hotkey } : x)) })} /></Setting>)}
+                <p style={{ fontSize: 11.5, color: 'var(--mu-text-3)' }}>Native global registration is simulated in the browser prototype. Add or remove targets in the Transmit targets panel.</p>
               </Tabs.Content>
             </div>
           </Tabs.Root>

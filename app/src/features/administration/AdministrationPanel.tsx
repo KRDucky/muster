@@ -122,7 +122,7 @@ function Templates() {
       <h3 style={{ margin: 0 }}>Import a Discord server template</h3>
       <p style={{ margin: 0, color: 'var(--mu-text-2)' }}>Categories, channels and roles are converted. Messages and members are not imported.</p>
       <div style={{ display: 'flex', gap: 6 }}><input className="mu-input mu-mono" style={{ flex: 1 }} aria-label="Template link" placeholder="https://discord.new/…" value={url} onChange={(e) => setUrl(e.target.value)} /><Button variant="primary" onClick={async () => { try { const r = await services().administration.importDiscordTemplate(url); setResult(`Imported ${r.categories} categories, ${r.channels} channels and ${r.roles} roles.`); } catch (e) { setResult((e as Error).message); } }}>Import</Button></div>
-      {result && <p role="status" style={{ margin: 0 }}>{result}</p>}
+      {result && <output style={{ margin: 0 }}>{result}</output>}
     </div>
   );
 }
@@ -132,7 +132,7 @@ function Danger({ name }: { name: string }) {
   return (
     <div style={{ padding: 14, display: 'grid', gap: 12, maxWidth: 640 }}>
       <ConfirmDialog trigger={<Button variant="danger">Transfer ownership…</Button>} title="Transfer ownership?" body="The new owner gets full control. Only they can transfer it back." confirmLabel="Transfer ownership" requireText={name} onConfirm={() => toast('Ownership transfer requested (mock).')} />
-      <ConfirmDialog trigger={<Button variant="danger">Delete community…</Button>} title={`Delete ${name}?`} body="Deletes all groups, channels, documents and history after 7 days. Federated instances are asked to delete their copies." confirmLabel="Delete permanently" requireText={name} onConfirm={() => toast('Deletion scheduled in 7 days (mock).')} />
+      <ConfirmDialog trigger={<Button variant="danger">Delete community…</Button>} title={`Delete ${name}?`} body="Deletes all groups, channels, documents and history on this server after 7 days." confirmLabel="Delete permanently" requireText={name} onConfirm={() => toast('Deletion scheduled in 7 days (mock).')} />
     </div>
   );
 }

@@ -8,6 +8,8 @@ import { CommandPalette } from '@/components/shell/CommandPalette';
 import { WorkspaceHost } from '@/features/workspaces/WorkspaceHost';
 import { ModuleLibrary } from '@/features/workspaces/ModuleLibrary';
 import { PreferencesDialog } from '@/features/settings/PreferencesDialog';
+import { SignInDialog } from '@/features/servers/ServerPanels';
+import { hasUnsavedDocuments } from '@/stores/documentDraftStore';
 import { useShortcuts } from './useShortcuts';
 
 /** Shell layout: title bar, optional edit/scope/connection bars, dock area, voice bar. */
@@ -18,11 +20,14 @@ export function App() {
   useEffect(() => desktop().onOsThemeChange(setOsTheme), []);
   useEffect(() => { const r = () => setWidth(window.innerWidth); window.addEventListener('resize', r); return () => window.removeEventListener('resize', r); }, []);
   useShortcuts();
+  // Drafts are persisted, but the bridge write is async: warn before the window closes with unsaved documents.
+  useEffect(() => { const g = (e: BeforeUnloadEvent) => { if (hasUnsavedDocuments()) e.preventDefault(); }; window.addEventListener('beforeunload', g); return () => window.removeEventListener('beforeunload', g); }, []);
   const theme = s.theme === 'system' ? osTheme : s.theme;
   return (
     <Tooltip.Provider>
       <div className="mu-app" data-theme={theme} data-accent={s.accent} data-density={s.density} data-motion={s.reducedMotion ? 'reduce' : 'full'} data-cb={String(s.colorblindSafe)} style={{ zoom: resolveScale(s.scale, width) }}>
         <TitleBar />
+        <p className="mu-tag" style={{ margin: '4px 8px', alignSelf: 'flex-start' }}>Mock workspace · simulated server and media actions</p>
         <EditBar />
         <ConnectionBanner />
         <OverviewScopeBar />
@@ -31,6 +36,7 @@ export function App() {
         <CommandPalette />
         <ModuleLibrary />
         <PreferencesDialog />
+        <SignInDialog />
         <PictureInPicture />
         <Toasts />
       </div>

@@ -1,5 +1,6 @@
-import type { IDockviewPanelProps } from 'dockview';
+import type { IDockviewPanelProps } from 'dockview-react';
 import { ChevronRight, Star } from 'lucide-react';
+import type { ReactNode } from 'react';
 import type { Channel } from '@/types/models';
 import type { ModuleParams } from '@/types/workspace';
 import { useChannel, useCommunities, useGroups, useInstances } from '@/hooks/queries';
@@ -12,6 +13,8 @@ import { CalendarPanel, AvailabilityPanel } from '@/features/calendar/CalendarPa
 import { DocumentChannelView } from '@/features/documents/DocumentPanels';
 import { AnnouncementView, FormView, ForumView, MediaView, PageView, PollView, TaskListView } from './ChannelViews';
 import { CHANNEL_TYPE_META } from './channelTypes';
+import { CHANNEL_MODULE } from '@/types/capabilities';
+import { ServerGate } from '@/components/ui/ServerGates';
 
 /** Instance › Community › Group › Category breadcrumb; segments open the switcher / navigator. */
 function Breadcrumbs({ channel }: { channel: Channel }) {
@@ -45,6 +48,12 @@ function ChannelBody({ channel, panel }: { channel: Channel; panel: IDockviewPan
   }
 }
 
+/** Per-server sign-in state and module capability decide whether the channel body renders. */
+function ChannelServerGate({ channel, children }: { channel: Channel; children: ReactNode }) {
+  const serverId = useCommunities().data?.find((c) => c.id === channel.communityId)?.instanceId;
+  return <ServerGate serverId={channel.communityId ? serverId : undefined} module={CHANNEL_MODULE[channel.type]}>{children}</ServerGate>;
+}
+
 /** The single "channel" module. Any channel type, any number of instances. */
 export function ChannelPanel(props: IDockviewPanelProps<ModuleParams>) {
   const query = useChannel(props.params.channelId);
@@ -62,7 +71,7 @@ export function ChannelPanel(props: IDockviewPanelProps<ModuleParams>) {
               </div>
               {channel.communityId && <IconButton icon={Star} label="Add to favorites" />}
             </header>
-            <div style={{ flex: 1, minHeight: 0 }}><ChannelBody channel={channel} panel={props} /></div>
+            <div style={{ flex: 1, minHeight: 0 }}><ChannelServerGate channel={channel}><ChannelBody channel={channel} panel={props} /></ChannelServerGate></div>
           </div>
         );
       }}

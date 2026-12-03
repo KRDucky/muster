@@ -1,17 +1,19 @@
-import { forwardRef, type ButtonHTMLAttributes, type ReactNode } from 'react';
+import type { ButtonHTMLAttributes, ReactNode, Ref } from 'react';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import type { LucideIcon } from 'lucide-react';
 import type { Presence } from '@/types/models';
 
 /** Small shared primitives. Styling lives in styles/global.css (mu-* classes) on top of tokens. */
 
-type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'danger' | 'ghost'; icon?: LucideIcon };
-export const Button = forwardRef<HTMLButtonElement, BtnProps>(({ variant, icon: Icon, children, className = '', ...rest }, ref) => (
-  <button ref={ref} type="button" className={`mu-btn ${className}`} data-variant={variant} {...rest}>
-    {Icon && <Icon size={15} aria-hidden />}{children}
-  </button>
-));
-Button.displayName = 'Button';
+type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'danger' | 'ghost'; icon?: LucideIcon; ref?: Ref<HTMLButtonElement> };
+/** React 19: `ref` is a regular prop, so no forwardRef. Radix `asChild` still receives the ref. */
+export function Button({ variant, icon: Icon, children, className = '', ref, ...rest }: BtnProps) {
+  return (
+    <button ref={ref} type="button" className={`mu-btn ${className}`} data-variant={variant} {...rest}>
+      {Icon && <Icon size={15} aria-hidden />}{children}
+    </button>
+  );
+}
 
 type IconBtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { icon: LucideIcon; label: string; pressed?: boolean; tone?: 'danger'; shortcut?: string };
 /** Icon-only button. `label` is mandatory: it is the accessible name and the tooltip. */
@@ -70,9 +72,9 @@ export function Row({ title, sub, meta, leading, trailing, selected, onClick, in
 
 export function Segmented<T extends string>({ value, options, onChange, label }: { value: T; options: { value: T; label: string }[]; onChange: (v: T) => void; label: string }) {
   return (
-    <div className="mu-segmented" role="group" aria-label={label}>
+    <fieldset className="mu-segmented" aria-label={label}>
       {options.map((o) => <button key={o.value} type="button" aria-pressed={o.value === value} onClick={() => onChange(o.value)}>{o.label}</button>)}
-    </div>
+    </fieldset>
   );
 }
 

@@ -1,19 +1,19 @@
 import type {
-  AppNotification, CalendarEvent, FormDefinition, Channel, ChannelType, Community, DocumentNode, ForumThread, GameGroup, Instance,
+  AppNotification, CalendarEvent, FormDefinition, Channel, ChannelType, Community, DocumentNode, ForumPost, ForumThread, GameGroup, Instance,
   LiveStream, MemberApplication, Message, ModerationLogEntry, Poll, Role, TaskItem, User, VoiceRoom,
 } from '@/types/models';
 
 // Fixture data for the mock services. Mirrors the HTML design reference.
-// UI code must not import this file (enforced by eslint no-restricted-imports).
+// UI code must not import this file; only services/container.ts composes the mocks.
 
 const iso = (day: number, hourUtc: number, min = 0) => new Date(Date.UTC(2026, 11, day, hourUtc, min)).toISOString();
 
 export const instances: Instance[] = [
-  { id: 'opsnet', host: 'opsnet.eu', name: 'OpsNet', region: 'EU-West', trust: 'trusted', federation: 'federating', latencyMs: 24, communityCount: 42, userCount: 18400, isHome: true },
-  { id: 'frontier', host: 'frontier.zone', name: 'Frontier', region: 'NA-East', trust: 'trusted', federation: 'federating', latencyMs: 96, communityCount: 118, userCount: 41000, isHome: false },
-  { id: 'home', host: 'nas.home.arpa', name: 'Home server', region: 'LAN', trust: 'self-hosted', federation: 'private', latencyMs: 3, communityCount: 1, userCount: 9, isHome: false },
-  { id: 'milsim', host: 'milsim.network', name: 'Milsim Network', region: 'NA', trust: 'unverified', federation: 'federating', latencyMs: null, communityCount: 23, userCount: 2200, isHome: false },
-  { id: 'vega', host: 'vega.community', name: 'Vega', region: 'LATAM', trust: 'limited', federation: 'limited', latencyMs: null, communityCount: 4, userCount: 310, isHome: false },
+  { id: 'opsnet', host: 'opsnet.eu', name: 'OpsNet', region: 'EU-West', version: '0.9.2', latencyMs: 24, communityCount: 42, userCount: 18400, trustedByUser: true, favorite: true },
+  { id: 'frontier', host: 'frontier.zone', name: 'Frontier', region: 'NA-East', version: '0.9.1', latencyMs: 96, communityCount: 118, userCount: 41000, trustedByUser: true, favorite: false },
+  { id: 'home', host: 'nas.home.arpa', name: 'Home server', region: 'LAN', version: '0.9.2', latencyMs: 3, communityCount: 1, userCount: 9, trustedByUser: true, favorite: false },
+  { id: 'milsim', host: 'milsim.network', name: 'Task Force Halberd', region: 'NA', version: '0.9.0', latencyMs: null, communityCount: 1, userCount: 268, trustedByUser: false, favorite: true },
+  { id: 'vega', host: 'vega.community', name: 'Vega', region: 'LATAM', version: '0.6.3', latencyMs: null, communityCount: 4, userCount: 310, trustedByUser: false, favorite: false },
 ];
 
 const people: [string, User['presence'], string | null][] = [
@@ -29,12 +29,6 @@ export const communities: Community[] = [
   { id: 'vgc', instanceId: 'opsnet', name: 'Vanguard Collective', tag: 'VG', description: 'Scheduled multi-game operations with a structured command net.', memberCount: 1840, onlineCount: 312, myRole: 'Officer', recruitment: 'application', games: ['Star Citizen', 'Arma Reforger', 'Helldivers 2'], language: 'English', region: 'EU', featured: true, affiliatedCommunityIds: ['dcm'] },
   { id: 'blk', instanceId: 'frontier', name: 'Blockhaus', tag: 'BH', description: 'Long-running Minecraft survival world.', memberCount: 620, onlineCount: 88, myRole: 'Member', recruitment: 'open', games: ['Minecraft'], language: 'English', region: 'NA', featured: false, affiliatedCommunityIds: [] },
   { id: 'fnc', instanceId: 'home', name: 'Friday Night Crew', tag: 'FN', description: 'Private group of friends.', memberCount: 9, onlineCount: 5, myRole: 'Owner', recruitment: 'closed', games: ['General'], language: 'English', region: 'EU', featured: false, affiliatedCommunityIds: [] },
-];
-export const directory: Community[] = [
-  ...communities.filter((c) => c.id !== 'fnc'),
-  { id: 'dcm', instanceId: 'frontier', name: 'Deep Core Miners', tag: 'DC', description: 'Industrial org: mining, refining and hauling.', memberCount: 410, onlineCount: 52, myRole: null, recruitment: 'open', games: ['Star Citizen'], language: 'English', region: 'NA', featured: true, affiliatedCommunityIds: ['vgc'] },
-  { id: 'tfh', instanceId: 'milsim', name: 'Task Force Halberd', tag: 'TF', description: 'Milsim unit with a training pipeline.', memberCount: 268, onlineCount: 41, myRole: null, recruitment: 'application', games: ['Arma Reforger'], language: 'English', region: 'NA', featured: false, affiliatedCommunityIds: ['vgc'] },
-  { id: 'ev', instanceId: 'vega', name: 'Escuadrón Vega', tag: 'EV', description: 'Comunidad hispanohablante.', memberCount: 156, onlineCount: 19, myRole: null, recruitment: 'closed', games: ['Star Citizen', 'Helldivers 2'], language: 'Spanish', region: 'LATAM', featured: false, affiliatedCommunityIds: [] },
 ];
 
 type ChSeed = [id: string, type: ChannelType, topic?: string];
@@ -134,8 +128,15 @@ export const forms: FormDefinition[] = [
 ];
 
 export const threads: ForumThread[] = [
-  { id: 'f1', channelId: 'sc-forum', title: 'Recommended loadouts for C2 cargo runs', tags: ['Guide'], authorId: 'juno', replyCount: 14, lastActivityAt: iso(1, 7), pinned: true },
-  { id: 'f3', channelId: 'sc-forum', title: 'Bug: quantum spool desync after patch', tags: ['Bug'], authorId: 'sable', replyCount: 22, lastActivityAt: iso(30, 9), pinned: false },
+  { id: 'f1', channelId: 'sc-forum', title: 'Recommended loadouts for C2 cargo runs', tags: ['Guide'], authorId: 'juno', replyCount: 2, lastActivityAt: iso(1, 7), pinned: true, locked: false },
+  { id: 'f3', channelId: 'sc-forum', title: 'Bug: quantum spool desync after patch', tags: ['Bug'], authorId: 'sable', replyCount: 1, lastActivityAt: iso(30, 9), pinned: false, locked: true },
+];
+export const forumPosts: ForumPost[] = [
+  { id: 'fp1', threadId: 'f1', authorId: 'juno', body: 'C2 runs: **two** shield generators, keep one gunner seat filled. Post your loadout below.', markup: 'markdown', createdAt: iso(29, 18), editedAt: null, replyToId: null },
+  { id: 'fp2', threadId: 'f1', authorId: 'ash', body: 'Running grade A coolers helps with the heat on long hauls.', markup: 'markdown', createdAt: iso(30, 10), editedAt: null, replyToId: 'fp1' },
+  { id: 'fp3', threadId: 'f1', authorId: 'rook', body: 'Pinned. [b]Read before Fleet Week.[/b]', markup: 'bbcode', createdAt: iso(1, 7), editedAt: null, replyToId: null },
+  { id: 'fp4', threadId: 'f3', authorId: 'sable', body: 'Spool desyncs when the party leader jumps first. Repro steps in the issue tracker.', markup: 'markdown', createdAt: iso(29, 9), editedAt: null, replyToId: null },
+  { id: 'fp5', threadId: 'f3', authorId: 'juno', body: 'Fixed in the latest patch. Locking.', markup: 'markdown', createdAt: iso(30, 9), editedAt: null, replyToId: null },
 ];
 export const tasks: TaskItem[] = [
   { id: 'l1', channelId: 'logistics', title: 'Fuel Hull C #1', assigneeId: 'ash', due: 'Thu', priority: 'high', done: true },

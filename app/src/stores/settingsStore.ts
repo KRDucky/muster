@@ -1,10 +1,20 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
+import type { AudioSettings, TransmitTarget } from '@/services/media';
 import { bridgeStorage } from './storage';
 
 export type Theme = 'system' | 'dark' | 'light' | 'oled' | 'contrast';
 export type Accent = 'teal' | 'amber' | 'violet' | 'lime' | 'rose';
 export type Density = 'compact' | 'comfortable' | 'spacious';
+
+export type ShortcutId = 'palette' | 'switcher' | 'mute' | 'deafen' | 'customize' | 'pushToTalk';
+
+export const DEFAULT_TRANSMIT_TARGETS: TransmitTarget[] = [
+  { id: 'tt-cmd', label: 'Command', target: { kind: 'room', roomId: 'cmd' }, hotkey: 'F13' },
+  { id: 'tt-leads', label: 'Squad leads', target: { kind: 'role', roleId: 'officer' }, hotkey: 'F14' },
+  { id: 'tt-air', label: 'Alpha + Bravo', target: { kind: 'group', label: 'Alpha + Bravo', roomIds: ['alpha', 'bravo'] }, hotkey: 'F15' },
+  { id: 'tt-all', label: 'All nets (broadcast)', target: { kind: 'broadcast', channelId: 'fleet-comms' }, hotkey: 'Ctrl+F13' },
+];
 
 export interface SettingsState {
   theme: Theme;
@@ -16,7 +26,10 @@ export interface SettingsState {
   colorblindSafe: boolean;
   compactConversations: boolean;
   gameMode: boolean;
-  shortcuts: Record<'palette' | 'switcher' | 'mute' | 'deafen' | 'customize' | 'pushToTalk', string>;
+  shortcuts: Record<ShortcutId, string>;
+  audio: AudioSettings;
+  /** Tactical voice: saved targets, each bound to a hold-to-talk hotkey. */
+  transmitTargets: TransmitTarget[];
   set: (patch: Partial<Omit<SettingsState, 'set'>>) => void;
 }
 
@@ -30,8 +43,19 @@ export const useSettings = create<SettingsState>()(persist((set) => ({
   compactConversations: false,
   gameMode: false,
   shortcuts: { palette: 'Ctrl+K', switcher: 'Ctrl+Shift+K', mute: 'Ctrl+Shift+M', deafen: 'Ctrl+Shift+D', customize: 'Ctrl+Shift+E', pushToTalk: '`' },
+  audio: {
+    inputDeviceId: 'default', outputDeviceId: 'default', mode: 'push-to-talk', activationThresholdDb: -45, profile: 'high',
+    processing: { noiseSuppression: true, echoCancellation: true, autoGain: false, noiseGate: false, noiseGateDb: -50, equalizer: false, compressor: false, limiter: true },
+  },
+  transmitTargets: DEFAULT_TRANSMIT_TARGETS,
   set: (patch) => set(patch),
-}), { name: 'muster.settings.v1', storage: createJSONStorage(() => bridgeStorage), version: 1 }));
+}), {
+  name: 'muster.settings.v1',
+  storage: createJSONStorage(() => bridgeStorage),
+  version: 2,
+  // v1 had no audio settings or transmit targets. persist shallow-merges onto the defaults, so they fill in.
+  migrate: (persisted) => persisted as SettingsState,
+}));
 
 export function resolveScale(scale: SettingsState['scale'], width: number): number {
   if (scale !== 'auto') return scale;

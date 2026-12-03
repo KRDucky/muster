@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import type { IDockviewPanelProps } from 'dockview';
+import type { IDockviewPanelProps } from 'dockview-react';
 import { Lock, Megaphone, MicOff, Monitor, PhoneOff, Plus, PictureInPicture2, Star, Video, VideoOff, MessageSquareShare, Mic } from 'lucide-react';
 import type { Channel, VoiceRoom } from '@/types/models';
 import type { ModuleParams } from '@/types/workspace';
@@ -10,6 +10,7 @@ import { useSession } from '@/stores/sessionStore';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, IconButton, Segmented } from '@/components/ui/primitives';
 import { QueryState, StateMessage } from '@/components/ui/QueryState';
+import { MEDIA_PATH_LABEL } from '@/services/media';
 import { ShareDialog } from './ShareDialog';
 
 /** One room card. Reused by the voice channel grid and the single-room panel. */
@@ -57,7 +58,7 @@ function VoiceControls({ channelId }: { channelId: string }) {
       <Button icon={Megaphone} aria-pressed={s.broadcasting} variant={s.broadcasting ? 'primary' : undefined} onClick={() => s.setBroadcast(!s.broadcasting)}>Commander broadcast</Button>
       {s.whisper && <Button onClick={() => s.setWhisper(null)}>Whispering to {s.whisper.label} · stop</Button>}
       <span style={{ flex: 1 }} />
-      {s.quality && <span className="mu-mono" style={{ fontSize: 11, color: 'var(--mu-text-3)' }}>Opus {s.quality.bitrateKbps} kbps · {s.quality.rttMs} ms · {s.quality.packetLossPct}% loss</span>}
+      {s.quality && <span className="mu-mono" style={{ fontSize: 11, color: 'var(--mu-text-3)' }}>Opus {s.quality.bitrateKbps} kbps · {s.quality.rttMs} ms · {s.quality.jitterMs} ms jitter · {s.quality.packetLossPct}% loss{s.path ? ` · ${MEDIA_PATH_LABEL[s.path]}` : ''}</span>}
     </div>
   );
 }
@@ -95,7 +96,7 @@ export function VoiceRoomPanel({ params }: IDockviewPanelProps<ModuleParams>) {
   );
 }
 
-/** Jitsi call surface. Reads the session; never owns it. */
+/** Call surface. Reads the session; never owns it. Media backend is behind MediaService. */
 export function CallPanel(props: IDockviewPanelProps<ModuleParams>) {
   const s = useSession();
   const [sharing, setSharing] = useState(false);
@@ -105,20 +106,20 @@ export function CallPanel(props: IDockviewPanelProps<ModuleParams>) {
     <div className="mu-panel" style={{ background: 'var(--mu-bg-0)' }}>
       <header style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '6px 10px', borderBottom: '1px solid var(--mu-line)', fontSize: 12 }}>
         <strong>{s.call.title}</strong><span style={{ color: 'var(--mu-text-3)' }}>{people.length + 1} participants</span><span style={{ flex: 1 }} />
-        <span className="mu-tag" style={{ color: 'var(--mu-text-3)' }}>Jitsi · mock adapter</span>
+        {s.path && <span className="mu-tag" style={{ color: 'var(--mu-text-3)' }} title="Media path. Peer addresses are never shown.">{MEDIA_PATH_LABEL[s.path]}</span>}
       </header>
       <div className="mu-panel-scroll" style={{ padding: 8, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gridAutoRows: 'minmax(140px, 1fr)', gap: 6 }}>
-        {s.share && <div className="mu-placeholder" style={{ gridColumn: 'span 2' }}>Your share · {s.share.label} · {s.share.resolution}/{s.share.frameRate}</div>}
+        {s.share && <div className="mu-placeholder" style={{ gridColumn: 'span 2' }}>Your share · {s.share.label} · {s.share.result.height}p{s.share.result.fps} · {s.share.result.encoder.codec.toUpperCase()} {s.share.result.encoder.hardware ? 'hardware' : 'software'}{s.share.result.reduced ? ' · reduced by server limit' : ''}</div>}
         <div className="mu-placeholder" style={{ borderColor: s.speaking.kestrel ? 'var(--mu-ok)' : undefined }}>{s.camera ? 'Your camera' : <Avatar name="Kestrel" size={56} />}</div>
         {people.map((u) => <div key={u.id} className="mu-placeholder" style={{ borderColor: s.speaking[u.id] ? 'var(--mu-ok)' : undefined }}><Avatar name={u.displayName} size={56} /><span>{u.displayName}</span></div>)}
       </div>
-      <footer role="toolbar" aria-label="Call controls" style={{ display: 'flex', justifyContent: 'center', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)', background: 'var(--mu-bg-1)' }}>
+      <div role="toolbar" aria-label="Call controls" style={{ display: 'flex', justifyContent: 'center', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)', background: 'var(--mu-bg-1)' }}>
         <IconButton icon={s.muted ? MicOff : Mic} label={s.muted ? 'Unmute' : 'Mute'} pressed={s.muted} tone="danger" onClick={s.toggleMute} />
         <IconButton icon={s.camera ? Video : VideoOff} label={s.camera ? 'Stop camera' : 'Start camera'} pressed={s.camera} onClick={() => void s.toggleCamera()} />
         <IconButton icon={Monitor} label={s.share ? 'Stop sharing' : 'Share screen, window or application'} pressed={!!s.share} onClick={() => (s.share ? s.stopShare() : setSharing(true))} />
         <IconButton icon={PictureInPicture2} label="Picture-in-picture" pressed={s.pictureInPicture === 'call'} onClick={() => s.setPip(s.pictureInPicture === 'call' ? null : 'call')} />
         <IconButton icon={PhoneOff} label="Leave call" tone="danger" pressed onClick={() => { s.endCall(); props.api.close(); }} />
-      </footer>
+      </div>
       <ShareDialog open={sharing} onOpenChange={setSharing} />
     </div>
   );

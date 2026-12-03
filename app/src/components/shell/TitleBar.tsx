@@ -39,11 +39,11 @@ function CommunitySwitcher() {
       <Popover.Portal>
         <Popover.Content className="mu-menu" sideOffset={4} align="start" style={{ width: 340 }}>
           {instances.filter((i) => communities.some((c) => c.instanceId === i.id)).map((i) => (
-            <Section key={i.id} label={i.host} note={i.trust}>
+            <Section key={i.id} label={i.host} note={i.trustedByUser ? 'trusted by you' : undefined}>
               {communities.filter((c) => c.instanceId === i.id).map((c) => <Popover.Close asChild key={c.id}><Row selected={c.id === activeId} onClick={() => select(c.id)} leading={<Avatar name={c.name} />} title={c.name} sub={`${c.onlineCount} online`} /></Popover.Close>)}
             </Section>
           ))}
-          <div style={{ display: 'flex', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)' }}><Popover.Close asChild><Button style={{ flex: 1, justifyContent: 'center' }} onClick={() => openModule('discover')}>Discover communities</Button></Popover.Close></div>
+          <div style={{ display: 'flex', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)' }}><Popover.Close asChild><Button style={{ flex: 1, justifyContent: 'center' }} onClick={() => openModule('discover')}>Discover servers</Button></Popover.Close></div>
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
@@ -73,11 +73,11 @@ export function TitleBar() {
         <Popover.Portal><Popover.Content className="mu-menu" sideOffset={4} align="end" style={{ width: 400, maxHeight: '70vh', display: 'flex' }}><NotificationsPanel /></Popover.Content></Popover.Portal>
       </Popover.Root>
       {me && <Avatar name={me.displayName} presence={me.presence} />}
-      <div role="group" aria-label="Window controls" style={{ display: 'flex', height: '100%', marginLeft: 4 }}>
+      <fieldset aria-label="Window controls" style={{ border: 0, padding: 0, margin: 0, display: 'flex', height: '100%', marginLeft: 4 }}>
         <IconButton icon={Minus} label="Minimize" onClick={() => void desktop().window.minimize()} />
         <IconButton icon={Square} label="Maximize" onClick={() => void desktop().window.toggleMaximize()} />
         <IconButton icon={X} label="Close" onClick={() => void desktop().window.close()} />
-      </div>
+      </fieldset>
     </header>
   );
 }
@@ -86,13 +86,13 @@ export function EditBar() {
   const editing = useWorkspaces((s) => s.editing);
   if (!editing) return null;
   return (
-    <div className="mu-editbar" role="region" aria-label="Layout editing">
+    <section className="mu-editbar" aria-label="Layout editing">
       <strong>Customizing layout</strong>
       <span style={{ color: 'var(--mu-text-2)', fontSize: 12, flex: 1 }}>Drag tabs onto dock targets. Drag dividers to resize. Keyboard: Alt+Shift+Arrows moves the active panel.</span>
       <Button onClick={() => useUi.getState().set({ libraryOpen: true })}>Module library</Button>
       <Button onClick={() => { const s = useWorkspaces.getState(); s.setLocked(s.activeId, true); }}>Lock layout</Button>
       <Button variant="primary" onClick={() => useWorkspaces.getState().setEditing(false)}>Done</Button>
-    </div>
+    </section>
   );
 }
 

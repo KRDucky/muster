@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { createWorkspaceDocument, parseWorkspace, serializeWorkspace, WorkspaceFormatError } from './serialization';
 import { PRESETS } from './presets';
-import { MODULES, getModule } from './registry';
+import { MODULES, getModule } from './modules';
+import { dockviewComponents } from './registry';
 
 const id = () => 'new-id';
 
@@ -27,6 +28,9 @@ describe('module registry and presets', () => {
   it('has unique module ids with sane minimum sizes', () => {
     expect(new Set(MODULES.map((m) => m.id)).size).toBe(MODULES.length);
     MODULES.forEach((m) => { expect(m.minWidth).toBeGreaterThanOrEqual(200); expect(m.minHeight).toBeGreaterThanOrEqual(100); });
+  });
+  it('registers a component for every module', () => {
+    expect(Object.keys(dockviewComponents).sort()).toEqual(MODULES.map((m) => m.id).sort());
   });
   it('every preset references registered modules only', () => {
     PRESETS.forEach((p) => p.columns.forEach((c) => c.groups.forEach((g) => g.panels.forEach((panel) => expect(() => getModule(panel.module)).not.toThrow()))));

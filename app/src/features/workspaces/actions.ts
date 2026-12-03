@@ -9,7 +9,9 @@ import { addModulePanel } from './layout';
  * WorkspaceHost registers the live Dockview API here; nothing else holds it.
  */
 let current: DockviewApi | null = null;
-export const bindDockviewApi = (api: DockviewApi | null) => { current = api; };
+export const bindDockviewApi = (api: DockviewApi) => { current = api; };
+/** Only clears when `api` is still the bound one, so a late StrictMode cleanup never unbinds a newer dock. */
+export const unbindDockviewApi = (api: DockviewApi) => { if (current === api) current = null; };
 export const getDockviewApi = () => current;
 
 export function openModule(module: ModuleId, params: ModuleParams = {}) {
@@ -21,7 +23,6 @@ export function openModule(module: ModuleId, params: ModuleParams = {}) {
 /** Reuses an open tab for that channel, else retargets the active channel tab, else opens a new tab. */
 export async function openChannel(channelId: Id, opts: { newTab?: boolean } = {}) {
   const api = current;
-  console.debug('[Muster] openChannel', channelId, api);
   if (!api) {
     console.error('[Muster] Dockview API is not initialized');
     return;

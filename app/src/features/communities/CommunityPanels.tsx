@@ -1,8 +1,10 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
-import type { IDockviewPanelProps } from 'dockview';
+import type { IDockviewPanelProps } from 'dockview-react';
 import type { ModuleParams } from '@/types/workspace';
-import { useChannels, useCommunities, useGroups, useInstances } from '@/hooks/queries';
+import { useCapabilities, useChannels, useCommunities, useGroups, useInstances } from '@/hooks/queries';
+import { isChannelAvailable } from '@/types/capabilities';
+import { ServerGate } from '@/components/ui/ServerGates';
 import { useUi } from '@/stores/uiStore';
 import { useWorkspaces } from '@/stores/workspaceStore';
 import { Avatar, Button, Chip, Row, Section } from '@/components/ui/primitives';
@@ -10,7 +12,7 @@ import { QueryState } from '@/components/ui/QueryState';
 import { CHANNEL_TYPE_META } from '@/features/channels/channelTypes';
 import { openChannel } from '@/features/workspaces/actions';
 
-/** Communities grouped by the instance that hosts them. */
+/** Communities grouped by the server that hosts them. Each server has its own account and state. */
 export function CommunitiesPanel() {
   const communities = useCommunities();
   const instances = useInstances().data ?? [];
@@ -24,7 +26,7 @@ export function CommunitiesPanel() {
     <div className="mu-panel mu-panel-scroll">
       <QueryState query={communities}>
         {(list) => <>{instances.filter((i) => list.some((c) => c.instanceId === i.id)).map((inst) => (
-          <Section key={inst.id} label={inst.host} note={`${inst.trust}${inst.latencyMs !== null ? ` · ${inst.latencyMs} ms` : ''}`}>
+          <Section key={inst.id} label={inst.host} note={inst.latencyMs !== null ? `${inst.latencyMs} ms` : undefined}>
             {list.filter((c) => c.instanceId === inst.id).map((c) => <Row key={c.id} selected={c.id === active} onClick={() => select(c.id)} leading={<Avatar name={c.name} />} title={c.name} sub={`${c.onlineCount} online · ${c.memberCount.toLocaleString()} members · ${c.myRole ?? ''}`} />)}
           </Section>
         ))}</>}
@@ -38,7 +40,10 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
   const communities = useCommunities().data ?? [];
   const active = useUi((s) => s.activeCommunityId);
   const groups = useGroups(active);
-  const channels = useChannels(active).data ?? [];
+  const serverId = communities.find((c) => c.id === active)?.instanceId;
+  const caps = useCapabilities(serverId).data;
+  // Channels of disabled server modules disappear from navigation.
+  const channels = (useChannels(active).data ?? []).filter((c) => isChannelAvailable(caps, c.type));
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [q, setQ] = useState('');
   return (
@@ -48,6 +53,7 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>{communities.map((c) => <Chip key={c.id} pressed={c.id === active} onClick={() => useUi.getState().set({ activeCommunityId: c.id })}>{c.name}</Chip>)}</div>
       </div>
       <div className="mu-panel-scroll">
+        <ServerGate serverId={serverId}>
         <QueryState query={groups}>
           {(gs) => <>{gs.map((g) => {
             const isOpen = q !== '' || (open[g.id] ?? true);
@@ -66,6 +72,7 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
             );
           })}</>}
         </QueryState>
+        </ServerGate>
       </div>
       <div style={{ padding: 8, borderTop: '1px solid var(--mu-line)' }}><Button style={{ width: '100%', justifyContent: 'center' }} onClick={() => openChannel('general', { newTab: true })}>Open #general in a new tab</Button></div>
     </div>

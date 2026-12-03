@@ -1,0 +1,52 @@
+import { describe, expect, it } from 'vitest';
+import { services } from '@/services/container';
+import { connectionAction, isUsable } from './serverStore';
+
+describe('per-server connection and authentication states', () => {
+  it('starts each server in its own state', () => {
+    expect(services().servers.state('opsnet')).toBe('authenticated');
+    expect(services().servers.state('milsim')).toBe('signed-out');
+    expect(services().servers.state('vega')).toBe('incompatible');
+  });
+
+  it('refuses to connect to an incompatible server', async () => {
+    expect(await services().servers.connect('vega')).toBe('incompatible');
+    expect(connectionAction('incompatible')).toBe('update-required');
+  });
+
+  it('signs in with two-factor without touching other servers', async () => {
+    const s = services();
+    const first = await s.accounts.signIn('milsim', 'kestrel', 'correct horse');
+    expect(first.kind).toBe('two-factor');
+    if (first.kind !== 'two-factor') return;
+    expect((await s.accounts.verifyTwoFactor('milsim', first.challenge, '12')).kind).toBe('error');
+    expect((await s.accounts.verifyTwoFactor('milsim', first.challenge, '123456')).kind).toBe('ok');
+    expect(s.servers.state('milsim')).toBe('authenticated');
+    expect(s.servers.state('opsnet')).toBe('authenticated');
+  });
+
+  it('reports wrong credentials as an error, not a state change', async () => {
+    const r = await services().accounts.signIn('frontier', 'kestrel', 'wrong');
+    expect(r).toEqual({ kind: 'error', message: expect.any(String) });
+    expect(services().servers.state('frontier')).toBe('authenticated');
+  });
+
+  it('signing out of one server leaves the others connected', async () => {
+    const events: [string, string][] = [];
+    const off = services().servers.subscribe((id, st) => events.push([id, st]));
+    await services().accounts.signOut('home');
+    off();
+    expect(services().servers.state('home')).toBe('signed-out');
+    expect(services().servers.state('opsnet')).toBe('authenticated');
+    expect(events).toContainEqual(['home', 'signed-out']);
+    expect(connectionAction('signed-out')).toBe('sign-in');
+  });
+
+  it('application servers put new accounts in pending approval', async () => {
+    const r = await services().accounts.register('opsnet', { displayName: 'New', username: 'new', password: 'long enough password' });
+    expect(r.kind).toBe('pending');
+    expect(services().servers.state('opsnet')).toBe('pending-approval');
+    expect(isUsable('pending-approval')).toBe(false);
+    expect(isUsable('reconnecting')).toBe(true);
+  });
+});

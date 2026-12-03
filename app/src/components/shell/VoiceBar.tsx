@@ -19,17 +19,17 @@ export function ConnectionBanner() {
   const state = useConnection();
   if (state === 'online') return null;
   return (
-    <div role="status" style={{ height: 30, flex: 'none', display: 'flex', alignItems: 'center', gap: 8, padding: '0 12px', borderBottom: '1px solid var(--mu-line)', background: state === 'offline' ? 'oklch(0.7 0.16 25 / 0.14)' : 'oklch(0.8 0.12 80 / 0.12)', fontSize: 12 }}>
+    <output style={{ height: 30, flex: 'none', display: 'flex', alignItems: 'center', gap: 8, padding: '0 12px', borderBottom: '1px solid var(--mu-line)', background: state === 'offline' ? 'oklch(0.7 0.16 25 / 0.14)' : 'oklch(0.8 0.12 80 / 0.12)', fontSize: 12 }}>
       <strong>{state === 'offline' ? 'Offline' : 'Reconnecting…'}</strong>
       <span style={{ color: 'var(--mu-text-2)' }}>{state === 'offline' ? 'Messages you write are kept as drafts.' : 'Voice resumes automatically.'}</span>
-    </div>
+    </output>
   );
 }
 
 function Elapsed({ since }: { since: number }) {
-  const [, tick] = useState(0);
-  useEffect(() => { const t = setInterval(() => tick((n) => n + 1), 1000); return () => clearInterval(t); }, []);
-  const s = Math.floor((Date.now() - since) / 1000);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
+  const s = Math.max(0, Math.floor((now - since) / 1000));
   return <span className="mu-mono" style={{ fontSize: 11, color: 'var(--mu-text-3)' }}>{String(Math.floor(s / 60)).padStart(2, '0')}:{String(s % 60).padStart(2, '0')}</span>;
 }
 
@@ -50,6 +50,8 @@ export function VoiceBar() {
           <Button onClick={() => s.setMode(s.mode === 'push-to-talk' ? 'voice-activation' : 'push-to-talk')}>{s.mode === 'push-to-talk' ? (s.transmitting ? 'PTT · TX' : 'PTT') : 'Voice activation'}</Button>
           {s.whisper && <span className="mu-tag" style={{ color: 'var(--mu-accent)' }}>Whisper: {s.whisper.label}</span>}
           {s.broadcasting && <span className="mu-tag" style={{ color: 'var(--mu-warn)' }}>Broadcasting</span>}
+          {s.activeTarget && <output className="mu-tag" style={{ color: 'var(--mu-accent)' }}>TX → {s.activeTarget.label}</output>}
+          {s.receiving && <output className="mu-tag" style={{ color: s.receiving.kind === 'broadcast' ? 'var(--mu-warn)' : 'var(--mu-accent)' }}>{s.receiving.kind === 'broadcast' ? 'Broadcast' : 'Whisper'} from {s.receiving.fromUserId}</output>}
           <IconButton icon={PhoneOff} label="Disconnect from voice" onClick={() => void s.leaveVoice()} />
         </span>
       ) : (
@@ -70,7 +72,7 @@ export function VoiceBar() {
 
 export function Toasts() {
   const toasts = useUi((s) => s.toasts);
-  return <div role="status" aria-live="polite" style={{ position: 'fixed', left: '50%', bottom: 48, transform: 'translateX(-50%)', display: 'grid', gap: 6, zIndex: 120 }}>{toasts.map((t) => <div key={t.id} className="mu-toast">{t.text}</div>)}</div>;
+  return <output aria-live="polite" style={{ position: 'fixed', left: '50%', bottom: 48, transform: 'translateX(-50%)', display: 'grid', gap: 6, zIndex: 120 }}>{toasts.map((t) => <span key={t.id} className="mu-toast">{t.text}</span>)}</output>;
 }
 
 /** Session-level picture-in-picture: survives closing the call or player panel. */

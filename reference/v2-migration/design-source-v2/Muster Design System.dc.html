@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<title>Muster — design system</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..24,300..500,0..1,0&display=block">
+<style>
+html,body{margin:0;background:#0f1214}*{box-sizing:border-box}
+a{color:oklch(0.78 0.11 192);text-decoration:none}a:hover{text-decoration:underline}
+</style>
+</helmet>
+<div style="min-height:100vh;background:#0f1214;color:#e4e9eb;font:13px/1.5 Geist,system-ui,sans-serif">
+  <div style="max-width:1180px;margin:0 auto;padding:36px 28px 60px;display:flex;flex-direction:column;gap:40px">
+    <header style="display:flex;align-items:flex-end;gap:16px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:10px"><span style="width:26px;height:26px;border:3px solid oklch(0.78 0.11 192);border-radius:3px;position:relative;display:block"><span style="position:absolute;left:4px;top:4px;width:8px;height:8px;background:oklch(0.78 0.11 192)"></span></span><span style="font-weight:650;font-size:30px;letter-spacing:-.03em">muster</span></div>
+      <div style="flex:1;min-width:260px;color:#a4adb4">Design system for the modular community workspace. Temporary product name; the wordmark is a type setting plus a nested-square mark, so it can be swapped without touching the rest of the system.</div>
+      <a href="Muster.dc.html" style="height:32px;display:flex;align-items:center;padding:0 14px;border-radius:4px;background:oklch(0.78 0.11 192);color:#061719;font-weight:600">Open prototype</a>
+    </header>
+
+    <section>
+      <h2 style="font-size:18px;font-weight:650;margin:0 0 4px">Color tokens</h2>
+      <div style="color:#a4adb4;margin-bottom:14px">Surfaces step up by small luminance increments; borders carry structure instead of shadows. One accent hue, user-selectable. Status colors swap to blue/orange in colorblind-safe mode.</div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px">
+        <sc-for list="{{ colors }}" as="c"><div style="border:1px solid #262c31;border-radius:5px;overflow:hidden"><div style="height:56px;background:{{ c.v }}"></div><div style="padding:7px 9px"><div style="font-family:'Geist Mono',monospace;font-size:12px;font-weight:600">{{ c.n }}</div><div style="font-family:'Geist Mono',monospace;font-size:10.5px;color:#848e96">{{ c.v }}</div><div style="font-size:11.5px;color:#a4adb4">{{ c.u }}</div></div></div></sc-for>
+      </div>
+    </section>
+
+    <section>
+      <h2 style="font-size:18px;font-weight:650;margin:0 0 14px">Themes</h2>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px">
+        <sc-for list="{{ themes }}" as="t">
+          <div style="border:1px solid #363e45;border-radius:6px;overflow:hidden;background:{{ t.bg0 }};color:{{ t.tx }}">
+            <div style="display:flex;align-items:center;gap:8px;height:30px;padding:0 10px;border-bottom:1px solid {{ t.line }};font-size:12px;font-weight:600">{{ t.n }}<span style="flex:1"></span><span style="width:8px;height:8px;border-radius:50%;background:{{ t.ok }}"></span></div>
+            <div style="padding:8px;display:flex;gap:6px">
+              <div style="flex:1;border:1px solid {{ t.line }};border-radius:4px;background:{{ t.bg1 }}">
+                <div style="height:24px;display:flex;border-bottom:1px solid {{ t.line }};background:{{ t.bg0 }}"><span style="padding:0 9px;font-size:11px;display:flex;align-items:center;background:{{ t.bg1 }};box-shadow:inset 0 2px 0 {{ t.ac }}">sc-chat</span><span style="padding:0 9px;font-size:11px;display:flex;align-items:center;color:{{ t.tx2 }}">forum</span></div>
+                <div style="padding:8px;display:flex;flex-direction:column;gap:6px;font-size:11.5px"><div><b>Rook</b> <span style="color:{{ t.tx2 }}">Briefing at 19:30.</span></div><div style="padding:3px 5px;border-radius:3px;background:{{ t.bg2 }}"><span style="color:{{ t.ac }}">@Kestrel</span> take Bravo lead?</div><span style="align-self:flex-start;padding:3px 10px;border-radius:3px;background:{{ t.ac }};color:{{ t.acTx }};font-weight:600">Join</span></div>
+              </div>
+            </div>
+          </div>
+        </sc-for>
+      </div>
+    </section>
+
+    <section style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:24px">
+      <div>
+        <h2 style="font-size:18px;font-weight:650;margin:0 0 4px">Typography</h2>
+        <div style="color:#a4adb4;margin-bottom:12px">Geist for interface and reading, Geist Mono for hostnames, times, counts and code. Base 13px; scaling 85–150% via preferences.</div>
+        <sc-for list="{{ type }}" as="t"><div style="display:flex;align-items:baseline;gap:14px;padding:8px 0;border-bottom:1px solid #262c31"><span style="width:92px;flex:none;font-family:'Geist Mono',monospace;font-size:11px;color:#848e96">{{ t.n }}</span><span style="font-size:{{ t.s }};font-weight:{{ t.w }};font-family:{{ t.f }};letter-spacing:{{ t.ls }};text-transform:{{ t.tt }};color:{{ t.c }}">{{ t.ex }}</span></div></sc-for>
+      </div>
+      <div>
+        <h2 style="font-size:18px;font-weight:650;margin:0 0 4px">Iconography</h2>
+        <div style="color:#a4adb4;margin-bottom:12px">Material Symbols Outlined, weight 300–400, 15/18/20px on a 4px grid. One glyph per channel type; never decorative.</div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:6px"><sc-for list="{{ icons }}" as="ic"><div style="border:1px solid #262c31;border-radius:4px;padding:10px 6px;display:flex;flex-direction:column;align-items:center;gap:5px"><i style="font:22px/1 'Material Symbols Outlined';color:#e4e9eb">{{ ic.i }}</i><span style="font-size:11px;color:#a4adb4;text-align:center">{{ ic.t }}</span></div></sc-for></div>
+      </div>
+    </section>
+
+    <section>
+      <h2 style="font-size:18px;font-weight:650;margin:0 0 4px">Components and states</h2>
+      <div style="color:#a4adb4;margin-bottom:14px">Corner radius 3–5px. Selection uses a 2px accent edge (tabs on top, lists on the left). Focus is always a 2px accent outline.</div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px">
+        <div style="border:1px solid #262c31;border-radius:5px;padding:14px;display:flex;flex-direction:column;gap:10px"><b style="font-size:12px;color:#848e96;font-weight:600">BUTTONS</b>
+          <div style="display:flex;gap:6px;flex-wrap:wrap"><span style="height:28px;padding:0 12px;border-radius:4px;background:oklch(0.78 0.11 192);color:#061719;font-weight:600;display:flex;align-items:center;font-size:12px">Primary</span><span style="height:28px;padding:0 12px;border-radius:4px;border:1px solid #363e45;display:flex;align-items:center;font-size:12px">Secondary</span><span style="height:28px;padding:0 12px;border-radius:4px;border:1px solid oklch(0.7 0.16 25);color:oklch(0.7 0.16 25);display:flex;align-items:center;font-size:12px">Destructive</span><span style="height:28px;padding:0 12px;border-radius:4px;background:oklch(0.78 0.11 192);color:#061719;opacity:.45;display:flex;align-items:center;font-size:12px">Disabled</span><span style="height:28px;padding:0 12px;border-radius:4px;border:1px solid #363e45;outline:2px solid oklch(0.78 0.11 192);display:flex;align-items:center;font-size:12px">Focused</span></div></div>
+        <div style="border:1px solid #262c31;border-radius:5px;padding:14px;display:flex;flex-direction:column;gap:6px"><b style="font-size:12px;color:#848e96;font-weight:600">LIST ROWS</b>
+          <div style="display:flex;align-items:center;gap:8px;padding:5px 8px;font-size:12.5px;color:#a4adb4"><i style="font:17px/1 'Material Symbols Outlined'">tag</i>default</div>
+          <div style="display:flex;align-items:center;gap:8px;padding:5px 8px;font-size:12.5px;background:#1d2226">hover</div>
+          <div style="display:flex;align-items:center;gap:8px;padding:5px 8px;font-size:12.5px;background:#1d2226;box-shadow:inset 2px 0 0 oklch(0.78 0.11 192)"><i style="font:17px/1 'Material Symbols Outlined'">tag</i>selected<span style="flex:1"></span><span style="min-width:18px;height:18px;border-radius:9px;background:oklch(0.78 0.11 192);color:#061719;font-size:10.5px;font-weight:700;display:grid;place-items:center">@</span></div>
+          <div style="display:flex;align-items:center;gap:8px;padding:5px 8px;font-size:12.5px;font-weight:600"><i style="font:17px/1 'Material Symbols Outlined'">tag</i>unread<span style="flex:1"></span><span style="min-width:18px;height:18px;border-radius:9px;background:#272d32;font-size:10.5px;font-weight:700;display:grid;place-items:center">3</span></div></div>
+        <div style="border:1px solid #262c31;border-radius:5px;padding:14px;display:flex;flex-direction:column;gap:10px"><b style="font-size:12px;color:#848e96;font-weight:600">DOCK TARGETS</b>
+          <div style="position:relative;height:130px;border:1px dashed #363e45;border-radius:4px;background:radial-gradient(#363e45 1px,transparent 1.2px) 0 0/14px 14px">
+            <div style="position:absolute;left:50%;top:0;bottom:0;right:0;background:oklch(0.78 0.11 192 / .15);border:2px solid oklch(0.78 0.11 192);border-radius:4px;display:grid;place-items:center"><span style="padding:2px 7px;border-radius:3px;background:oklch(0.78 0.11 192);color:#061719;font-size:10.5px;font-weight:600">Split right</span></div>
+            <div style="position:absolute;left:calc(50% - 46px);top:19px;width:92px;height:92px"><span style="position:absolute;left:32px;top:0;width:28px;height:28px;border:1px solid oklch(0.78 0.11 192);background:#1d2226;border-radius:3px"></span><span style="position:absolute;left:0;top:32px;width:28px;height:28px;border:1px solid oklch(0.78 0.11 192);background:#1d2226;border-radius:3px"></span><span style="position:absolute;left:32px;top:32px;width:28px;height:28px;border:1px solid oklch(0.78 0.11 192);background:#1d2226;border-radius:3px"></span><span style="position:absolute;left:64px;top:32px;width:28px;height:28px;border:1px solid oklch(0.78 0.11 192);background:oklch(0.78 0.11 192);border-radius:3px"></span><span style="position:absolute;left:32px;top:64px;width:28px;height:28px;border:1px solid oklch(0.78 0.11 192);background:#1d2226;border-radius:3px"></span></div>
+          </div></div>
+        <div style="border:1px solid #262c31;border-radius:5px;padding:14px;display:flex;flex-direction:column;gap:8px"><b style="font-size:12px;color:#848e96;font-weight:600">SYSTEM STATES</b>
+          <sc-for list="{{ states }}" as="st"><div style="display:flex;gap:8px;align-items:center;padding:7px 10px;border:1px solid {{ st.c }};border-radius:4px;font-size:12px"><i style="font:16px/1 'Material Symbols Outlined';color:{{ st.c }}">{{ st.i }}</i><b style="font-weight:600">{{ st.t }}</b><span style="color:#a4adb4">{{ st.d }}</span></div></sc-for></div>
+      </div>
+    </section>
+
+    <section>
+      <h2 style="font-size:18px;font-weight:650;margin:0 0 4px">Layout principles</h2>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-top:12px">
+        <sc-for list="{{ rules }}" as="r"><div style="border:1px solid #262c31;border-radius:5px;padding:12px"><b style="font-weight:600">{{ r.t }}</b><div style="color:#a4adb4;font-size:12.5px;margin-top:3px;text-wrap:pretty">{{ r.d }}</div></div></sc-for>
+      </div>
+    </section>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script>
+class Component extends DCLogic {
+  renderVals(){
+    return {
+      colors:[{n:'bg0',v:'#0f1214',u:'Window, gaps between panels'},{n:'bg1',v:'#161a1d',u:'Panel surface'},{n:'bg2',v:'#1d2226',u:'Hover, raised rows'},{n:'bg3',v:'#272d32',u:'Inputs, badges'},{n:'line',v:'#262c31',u:'Dividers'},{n:'line2',v:'#363e45',u:'Control borders'},{n:'tx',v:'#e4e9eb',u:'Primary text'},{n:'tx2',v:'#a4adb4',u:'Secondary text'},{n:'tx3',v:'#848e96',u:'Meta, captions'},{n:'accent',v:'oklch(0.78 0.11 192)',u:'Selection, primary action'},{n:'ok',v:'oklch(0.76 0.13 155)',u:'Online, speaking'},{n:'warn',v:'oklch(0.8 0.12 80)',u:'Idle, reconnecting'},{n:'err',v:'oklch(0.7 0.16 25)',u:'Muted, destructive'},{n:'live',v:'oklch(0.66 0.19 22)',u:'Live badge'}],
+      themes:[{n:'Dark',bg0:'#0f1214',bg1:'#161a1d',bg2:'#1d2226',line:'#262c31',tx:'#e4e9eb',tx2:'#a4adb4',ac:'oklch(0.78 0.11 192)',acTx:'#061719',ok:'oklch(0.76 0.13 155)'},{n:'Light',bg0:'#e4e8ea',bg1:'#fafbfb',bg2:'#eff2f3',line:'#d6dce0',tx:'#13181b',tx2:'#475259',ac:'oklch(0.52 0.1 192)',acTx:'#ffffff',ok:'oklch(0.55 0.13 155)'},{n:'OLED',bg0:'#000000',bg1:'#050606',bg2:'#0e1011',line:'#1a1e21',tx:'#e4e9eb',tx2:'#a4adb4',ac:'oklch(0.78 0.11 192)',acTx:'#061719',ok:'oklch(0.76 0.13 155)'},{n:'High contrast',bg0:'#000000',bg1:'#000000',bg2:'#161616',line:'#8f9aa1',tx:'#ffffff',tx2:'#ececec',ac:'oklch(0.87 0.14 192)',acTx:'#061719',ok:'oklch(0.76 0.13 155)'}],
+      type:[{n:'Title 26/650',s:'26px',w:650,f:'Geist',ls:'-.015em',tt:'none',c:'#e4e9eb',ex:'Comms Discipline'},{n:'Heading 18/650',s:'18px',w:650,f:'Geist',ls:'-.01em',tt:'none',c:'#e4e9eb',ex:'Op Silent Anvil'},{n:'Body 13/400',s:'13px',w:400,f:'Geist',ls:'0',tt:'none',c:'#e4e9eb',ex:'Briefing at 19:30, wheels up 20:00.'},{n:'Label 12/500',s:'12px',w:500,f:'Geist',ls:'0',tt:'none',c:'#a4adb4',ex:'Assigned to Kestrel'},{n:'Section 10.5/600',s:'10.5px',w:600,f:'Geist',ls:'.06em',tt:'uppercase',c:'#848e96',ex:'Upcoming events'},{n:'Mono 11/500',s:'11px',w:500,f:"'Geist Mono'",ls:'0',tt:'none',c:'#a4adb4',ex:'opsnet.eu · 24 ms · 20:00 CET'}],
+      icons:[['tag','Text'],['campaign','Announce'],['forum','Forum'],['graphic_eq','Voice'],['live_tv','Stream'],['waving_hand','Welcome'],['gavel','Rules'],['calendar_month','Calendar'],['event_available','Scheduling'],['assignment_ind','Application'],['list_alt','Form'],['ballot','Poll'],['article','Blog'],['photo_library','Media'],['checklist','Tasks'],['menu_book','Docs'],['dns','Instance'],['hub','Community'],['workspaces','Game group'],['dashboard_customize','Customize']].map(([i,t])=>({i,t})),
+      states:[{i:'sync',t:'Reconnecting',d:'Banner under the title bar; voice resumes',c:'oklch(0.8 0.12 80)'},{i:'cloud_off',t:'Offline',d:'Drafts kept, cached channels readable',c:'oklch(0.7 0.16 25)'},{i:'error',t:'Module error',d:'Contained to one panel, with reload',c:'oklch(0.7 0.16 25)'},{i:'hourglass_top',t:'Loading',d:'Skeleton rows inside the panel only',c:'#848e96'},{i:'inbox',t:'Empty',d:'States what is missing and the next step',c:'#848e96'}],
+      rules:[{t:'Shell stays fixed',d:'Title bar and voice bar never change between workspaces. Everything else is a module.'},{t:'Edit mode is explicit',d:'Drag handles, close buttons and dock targets only appear while customizing. Outside it, panels just work.'},{t:'Navigation is a module',d:'No permanent server rail. The community switcher, breadcrumbs, palette and Navigator module cover the hierarchy.'},{t:'Sessions outlive panels',d:'Voice, calls and streams belong to the app, not to a panel. Closing a panel never disconnects.'},{t:'Instances are visible',d:'Hostnames appear in mono wherever ownership matters, so nothing looks centrally operated.'},{t:'Scale, do not stretch',d:'Panels share space by weight. Ultrawide and 4K get more columns; Interface scale handles text size.'}]
+    };
+  }
+}
+</script>
+</body>
+</html>

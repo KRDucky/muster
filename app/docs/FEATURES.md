@@ -13,7 +13,14 @@
 - Calendar month/agenda/week/day (agenda-style for week/day), recurrence expansion, time-zone display, RSVP, `.ics` export; availability grid with toggling and suggestions that create events.
 - Documents: Tiptap rich text, Markdown source, split preview, tables, code blocks, images, video embeds, internal `doc:` links, BBCode import, save/publish, revisions with restore, comments, outline, links.
 - Administration: member search, kick/ban with confirmation, roles (rename, clone, reorder, permission toggles), channel archive/restore, application approve/deny, moderation log, Discord template import (validation only), typed-name confirmation for transfer/delete.
-- Federation: directory search and filters, instance list with trust/federation status, hostname lookup with validation and error states, join/apply.
+- Discovery: server directory from optional indexers (search, language/region/registration/recruiting filters), verified-listing vs trusted-by-you badges, connect by hostname/URL/invite with validation and unreachable/incompatible states, indexer management.
+- Servers: per-server connection and account state (connected, connecting, reconnecting, signed out, disconnected, unavailable, incompatible, awaiting approval), sign-in with 2FA, registration (incl. pending application), password reset without account enumeration, capability panel, optional Steam friends.
+- Capabilities: channels of disabled modules are hidden in the Navigator; open panels/channels explain the disabled module or the server state in place; module library and palette omit disabled modules.
+- Forum: thread list, thread detail with replies (Markdown/BBCode, sanitised), reply-to, locked threads, new thread.
+- Calendar: month, week and day time grids, agenda; create/edit/delete events with validation (double-click a slot to create).
+- Documents: unsaved edits persist per document across switching/closing/restart; stale-revision conflict banner; discard; unload warning.
+- Tactical voice: saved transmit targets (room, room group, role, commander broadcast) with hold-to-talk buttons and global hotkeys; TX and incoming whisper/broadcast indicators.
+- Preferences: hotkey capture with conflict detection (shortcuts + transmit targets); Opus profile capped by the server limit; audio processing toggles (simulated).
 - Loading, empty, error (per panel with retry; `?mockFail=`), offline and reconnecting states; panel error boundaries.
 
 ## Simulated (needs integration)
@@ -21,7 +28,9 @@
 | Area | Current | Needed |
 | --- | --- | --- |
 | All server data | `mocks/mockServices.ts`, in memory, reset on reload | HTTP + WebSocket implementation of `Services` against the Rust backend |
-| Voice, calls, shares | `mocks/mockMedia.ts` emits fake speaking/quality events | `JitsiMediaService` (lib-jitsi-meet). Whisper/broadcast need server-side routing (Jitsi breakout rooms or a dedicated SFU feature) |
+| Voice, calls, shares | `mocks/mockMedia.ts` emits fake speaking/quality/receiving/path events | LiveKit adapter (primary) or Mumble adapter (voice); P2P WebRTC + TURN for private calls. Transmit targets need server-side forwarding rules |
+| Global hotkeys | Browser bridge; no native registration | `tauri-plugin-global-shortcut` with key-down/up |
+| Steam | `mocks/mockServices.ts › steam` | Client-side OpenID + Steam Web API through Tauri |
 | External stream embeds | Twitch iframe URL in fixtures | Per-provider embed URL builders, `parent=` domain for Twitch, provider status webhooks |
 | OBS ingest | Fixed URLs and fake key | Backend-issued keys, relay ingest (e.g. Owncast/MediaMTX) |
 | Notifications | List only | Desktop notifications via bridge, game-mode suppression rules |

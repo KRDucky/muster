@@ -1,11 +1,12 @@
 import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { Check, CheckSquare, Pin, Square, Upload } from 'lucide-react';
+import { ArrowLeft, Check, CheckSquare, Lock, Pin, Plus, Reply, Square, Upload } from 'lucide-react';
 import MarkdownIt from 'markdown-it';
 import DOMPurify from 'dompurify';
 import type { Channel, FormDefinition, TaskItem } from '@/types/models';
 import { services } from '@/services/container';
-import { qk, useDocContent, useForm, useMessages, usePolls, useTasks, useThreads, useUsers } from '@/hooks/queries';
+import { qk, useDocContent, useForm, useMe, useMessages, usePolls, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
+import { renderMessage } from '@/features/messaging/markup';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, Chip, Row, Section, Segmented } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
@@ -72,15 +73,103 @@ export function MediaView({ channel }: { channel: Channel }) {
 export function ForumView({ channel }: { channel: Channel }) {
   const query = useThreads(channel.id);
   const [tag, setTag] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
+  const [composing, setComposing] = useState(false);
+  if (open) return <ThreadView threadId={open} channelId={channel.id} onBack={() => setOpen(null)} />;
+  if (composing) return <NewThread channelId={channel.id} onDone={(id) => { setComposing(false); if (id) setOpen(id); }} />;
   return (
     <div className="mu-panel">
-      <QueryState query={query} isEmpty={(t) => !t.length} empty={{ title: 'No threads yet', body: 'Start a thread for long-form questions, guides and bug reports.' }}>
+      <QueryState query={query} isEmpty={(t) => !t.length} empty={{ title: 'No threads yet', body: 'Start a thread for long-form questions, guides and bug reports.', action: <Button icon={Plus} variant="primary" onClick={() => setComposing(true)}>New thread</Button> }}>
         {(threads) => <>
-          <div style={{ display: 'flex', gap: 4, padding: 8 }}><Chip pressed={!tag} onClick={() => setTag(null)}>All</Chip>{[...new Set(threads.flatMap((t) => t.tags))].map((t) => <Chip key={t} pressed={tag === t} onClick={() => setTag(t)}>{t}</Chip>)}</div>
-          <div className="mu-panel-scroll">{threads.filter((t) => !tag || t.tags.includes(tag)).sort((a, b) => Number(b.pinned) - Number(a.pinned)).map((t) => <Row key={t.id} leading={t.pinned ? <Pin size={16} color="var(--mu-accent)" aria-label="Pinned" /> : null} title={t.title} sub={`${t.tags.join(', ')} · by ${t.authorId}`} meta={`${t.replyCount} replies`} onClick={() => undefined} />)}</div>
+          <div style={{ display: 'flex', gap: 4, padding: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <Chip pressed={!tag} onClick={() => setTag(null)}>All</Chip>{[...new Set(threads.flatMap((t) => t.tags))].map((t) => <Chip key={t} pressed={tag === t} onClick={() => setTag(t)}>{t}</Chip>)}
+            <span style={{ flex: 1 }} /><Button icon={Plus} onClick={() => setComposing(true)}>New thread</Button>
+          </div>
+          <div className="mu-panel-scroll">{threads.filter((t) => !tag || t.tags.includes(tag)).sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.lastActivityAt.localeCompare(a.lastActivityAt)).map((t) => <Row key={t.id} leading={t.pinned ? <Pin size={16} color="var(--mu-accent)" aria-label="Pinned" /> : t.locked ? <Lock size={16} aria-label="Locked" /> : null} title={t.title} sub={`${t.tags.join(', ')} · by ${t.authorId}`} meta={`${t.replyCount} replies`} onClick={() => setOpen(t.id)} />)}</div>
         </>}
       </QueryState>
     </div>
+  );
+}
+
+/** Thread detail: opening post, replies (Markdown or BBCode, sanitised) and a reply composer. */
+function ThreadView({ threadId, channelId, onBack }: { threadId: string; channelId: string; onBack: () => void }) {
+  const query = useThread(threadId);
+  const qc = useQueryClient();
+  const me = useMe().data;
+  const authors = useUsers(query.data?.posts.map((p) => p.authorId) ?? []).data ?? [];
+  const [text, setText] = useState('');
+  const [replyTo, setReplyTo] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const opts = { meHandle: me?.handle ?? '', emotes: new Set<string>(['o7']) };
+  const send = async () => {
+    try {
+      await services().collaboration.reply(threadId, text, replyTo ? { replyToId: replyTo } : undefined);
+      setText(''); setReplyTo(null); setError(null);
+      await Promise.all([qc.invalidateQueries({ queryKey: qk.thread(threadId) }), qc.invalidateQueries({ queryKey: qk.threads(channelId) })]);
+    } catch (e) { setError((e as Error).message); }
+  };
+  return (
+    <div className="mu-panel">
+      <QueryState query={query}>
+        {({ thread, posts }) => <>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '6px 10px', borderBottom: '1px solid var(--mu-line)' }}>
+            <Button icon={ArrowLeft} variant="ghost" onClick={onBack}>Threads</Button>
+            <strong style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{thread.title}</strong>
+            {thread.tags.map((t) => <span key={t} className="mu-tag">{t}</span>)}
+            {thread.locked && <span className="mu-tag" style={{ color: 'var(--mu-text-3)', display: 'inline-flex', gap: 3, alignItems: 'center' }}><Lock size={11} aria-hidden />Locked</span>}
+          </div>
+          <div className="mu-panel-scroll" style={{ padding: 12, gap: 10 }}>
+            {posts.map((p, i) => {
+              const author = authors.find((u) => u.id === p.authorId)?.displayName ?? p.authorId;
+              const parent = p.replyToId ? posts.find((x) => x.id === p.replyToId) : undefined;
+              return (
+                <article key={p.id} aria-label={`${i === 0 ? 'Opening post' : 'Reply'} by ${author}`} style={{ display: 'flex', gap: 10, maxWidth: 760, padding: '8px 0', borderBottom: '1px solid var(--mu-line)' }}>
+                  <Avatar name={author} size={30} />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', fontSize: 12 }}><strong>{author}</strong><span style={{ color: 'var(--mu-text-3)' }}>{new Date(p.createdAt).toLocaleString()}</span>{i === 0 && <span className="mu-tag">Original post</span>}</div>
+                    {parent && <div style={{ fontSize: 11.5, color: 'var(--mu-text-3)', margin: '2px 0' }}>Replying to {authors.find((u) => u.id === parent.authorId)?.displayName ?? parent.authorId}</div>}
+                    <div className="mu-prose" dangerouslySetInnerHTML={{ __html: renderMessage(p.body, p.markup, opts) }} />
+                    {!thread.locked && <Button icon={Reply} variant="ghost" onClick={() => setReplyTo(p.id)}>Reply</Button>}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+          {thread.locked ? <p role="note" style={{ margin: 0, padding: 10, borderTop: '1px solid var(--mu-line)', fontSize: 12, color: 'var(--mu-text-3)' }}>Moderators locked this thread. Replies are closed.</p> : (
+            <form style={{ display: 'grid', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)' }} onSubmit={(e) => { e.preventDefault(); void send(); }}>
+              {replyTo && <span style={{ fontSize: 12, color: 'var(--mu-text-2)' }}>Replying to a post · <button type="button" className="mu-chip" onClick={() => setReplyTo(null)}>cancel</button></span>}
+              <textarea className="mu-input" style={{ height: 'auto', padding: 8 }} rows={3} aria-label="Write a reply" placeholder="Write a reply. Markdown supported." value={text} onChange={(e) => setText(e.target.value)} />
+              {error && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)', fontSize: 12 }}>{error}</p>}
+              <div><Button variant="primary" type="submit" disabled={!text.trim()}>Post reply</Button></div>
+            </form>
+          )}
+        </>}
+      </QueryState>
+    </div>
+  );
+}
+
+function NewThread({ channelId, onDone }: { channelId: string; onDone: (threadId: string | null) => void }) {
+  const qc = useQueryClient();
+  const [form, setForm] = useState({ title: '', tags: '', body: '' });
+  const [error, setError] = useState<string | null>(null);
+  const submit = async () => {
+    try {
+      const t = await services().collaboration.createThread(channelId, { title: form.title, tags: form.tags.split(',').map((s) => s.trim()).filter(Boolean), body: form.body });
+      await qc.invalidateQueries({ queryKey: qk.threads(channelId) });
+      onDone(t.id);
+    } catch (e) { setError((e as Error).message); }
+  };
+  return (
+    <form className="mu-panel mu-panel-scroll" style={{ padding: 16, gap: 10, maxWidth: 680 }} onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+      <h2 style={{ margin: 0, fontSize: 16 }}>New thread</h2>
+      <input className="mu-input" aria-label="Title" placeholder="Title" required value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} />
+      <input className="mu-input" aria-label="Tags, comma separated" placeholder="Tags, comma separated" value={form.tags} onChange={(e) => setForm({ ...form, tags: e.target.value })} />
+      <textarea className="mu-input" style={{ height: 'auto', padding: 8 }} rows={8} aria-label="Opening post" placeholder="Opening post. Markdown supported." value={form.body} onChange={(e) => setForm({ ...form, body: e.target.value })} />
+      {error && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{error}</p>}
+      <div style={{ display: 'flex', gap: 8 }}><Button variant="primary" type="submit">Post thread</Button><Button variant="ghost" onClick={() => onDone(null)}>Cancel</Button></div>
+    </form>
   );
 }
 
@@ -135,7 +224,7 @@ export function FormView({ channel }: { channel: Channel }) {
       <QueryState query={query}>{(f) => (
         <form style={{ maxWidth: 620, display: 'grid', gap: 14 }} onSubmit={(e) => { e.preventDefault(); void submit(f); }}>
           <div><h2 style={{ margin: 0, fontSize: 19 }}>{f.title}</h2><p style={{ margin: '4px 0 0', color: 'var(--mu-text-2)' }}>{f.description}</p></div>
-          {f.myResponse && <p role="status" style={{ margin: 0, color: 'var(--mu-ok)' }}>{f.kind === 'application' ? 'Application submitted, pending review.' : 'Response recorded. You can update it until the form closes.'}</p>}
+          {f.myResponse && <output style={{ margin: 0, color: 'var(--mu-ok)' }}>{f.kind === 'application' ? 'Application submitted, pending review.' : 'Response recorded. You can update it until the form closes.'}</output>}
           {f.fields.map((field) => (
             <label key={field.id} style={{ display: 'grid', gap: 5, fontWeight: 600, fontSize: 12.5 }}>
               <span>{field.label}{field.required && <span aria-hidden style={{ color: 'var(--mu-err)' }}> *</span>}</span>

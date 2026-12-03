@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { IDockviewPanelProps } from 'dockview';
+import type { IDockviewPanelProps } from 'dockview-react';
 import type { ModuleParams } from '@/types/workspace';
 import { useDirectChannels } from '@/hooks/queries';
 import { Avatar, Row } from '@/components/ui/primitives';

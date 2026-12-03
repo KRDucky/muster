@@ -12,6 +12,7 @@ import { mentionsMe, renderMessage } from './markup';
 import { useDraft } from './useDraft';
 
 const EMOTES = new Set(['o7', 'gg', 'pog', 'hullc', 'salute']);
+const focusSearch = (input: HTMLInputElement | null) => { input?.focus(); };
 const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
 /** Text channels, DMs and group DMs. One implementation, any number of panel instances. */
@@ -49,7 +50,7 @@ export function ChatView({ channel }: { channel: Channel }) {
     <div className="mu-panel">
       {q !== null && (
         <div style={{ display: 'flex', gap: 6, alignItems: 'center', padding: '6px 10px', borderBottom: '1px solid var(--mu-line)' }}>
-          <Search size={15} aria-hidden /><input autoFocus aria-label="Search messages" className="mu-input" style={{ flex: 1, border: 0 }} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search this conversation" />
+          <Search size={15} aria-hidden /><input ref={focusSearch} aria-label="Search messages" className="mu-input" style={{ flex: 1, border: 0 }} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search this conversation" />
           <IconButton icon={X} label="Close search" onClick={() => setQ(null)} />
         </div>
       )}
