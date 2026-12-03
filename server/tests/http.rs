@@ -3422,6 +3422,43 @@ async fn community_bans() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _, body) = join(&member_token).await;
     assert_error(status, &body, StatusCode::FORBIDDEN, "banned");
+    // An unusable code reveals no ban.
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member_token),
+            Some(json!({ "code": "0123456789abcdef0123456789abcdef" })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (_, _, spent) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({})),
+        )
+        .await;
+    let spent_id = spent["id"].as_str().unwrap().to_owned();
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/invites/{spent_id}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member_token),
+            Some(json!({ "code": spent["code"] })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
 
     // Accounts that are not members can be banned pre-emptively.
     assert_eq!(
@@ -3455,6 +3492,16 @@ async fn community_bans() {
         "newest first"
     );
     let cursor = bans["nextCursor"].as_str().unwrap().to_owned();
+    // Lifting the ban the cursor points at does not end the listing.
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/bans/{stranger}"),
+            Some(&moderator_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, _, rest) = h
         .call(
             Method::GET,

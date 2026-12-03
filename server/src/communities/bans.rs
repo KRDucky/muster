@@ -5,13 +5,13 @@
 
 use axum::{extract::State, http::StatusCode};
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use super::{members::require_actionable, record};
 use crate::{
     AppState,
-    api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query},
+    api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query, key_cursor, parse_key_cursor},
     auth::Authenticated,
     metadata,
     permissions::{self, Need, Permission},
@@ -29,19 +29,26 @@ pub(super) struct Ban {
 }
 
 /// `GET /api/v1/communities/{id}/bans`: newest first; needs `members.ban`.
-/// The cursor is the user id of the last ban returned.
+/// The cursor carries the last ban's time and account, so lifting that ban
+/// meanwhile does not end the listing.
 pub(super) async fn list(
     State(state): State<AppState>,
     user: Authenticated,
     Path(id): Path<Uuid>,
     Query(page): Query<PageQuery>,
 ) -> ApiResult<Json<Page<Ban>>> {
-    let cursor = page
+    let after = page
         .cursor
         .as_deref()
-        .map(Uuid::parse_str)
-        .transpose()
-        .map_err(|_| ApiError::invalid_request("Invalid cursor"))?;
+        .map(parse_key_cursor)
+        .transpose()?
+        .map(|(at, user)| {
+            OffsetDateTime::parse(&at, &Rfc3339)
+                .map(|at| (at, user))
+                .map_err(|_| ApiError::invalid_request("Invalid cursor"))
+        })
+        .transpose()?;
+    let (after_at, after_user) = after.unzip();
     let mut conn = state.db.acquire().await?;
     permissions::check(
         &mut conn,
@@ -54,19 +61,21 @@ pub(super) async fn list(
         "SELECT b.user_id, u.username, b.reason, b.banned_by, b.created_at
          FROM community_bans b JOIN users u ON u.id = b.user_id
          WHERE b.community_id = $1
-           AND ($2::uuid IS NULL OR (b.created_at, b.user_id) <
-                (SELECT created_at, user_id FROM community_bans
-                 WHERE community_id = $1 AND user_id = $2))
+           AND ($2::timestamptz IS NULL OR (b.created_at, b.user_id) < ($2, $3::uuid))
          ORDER BY b.created_at DESC, b.user_id DESC
-         LIMIT $3",
+         LIMIT $4",
     )
     .bind(id)
-    .bind(cursor)
+    .bind(after_at)
+    .bind(after_user)
     .bind(page.fetch_limit())
     .fetch_all(&mut *conn)
     .await?;
     Ok(Json(Page::from_rows(bans, &page, |ban| {
-        ban.user_id.to_string()
+        key_cursor(
+            &ban.created_at.format(&Rfc3339).unwrap_or_default(),
+            ban.user_id,
+        )
     })))
 }
 
