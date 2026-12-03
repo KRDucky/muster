@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "messages", "messages.reactions"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -480,10 +480,10 @@ for every community route, whether or not the community exists.
 description and `channelScoped`: `community.manage`, `roles.manage`,
 `members.invite`, `members.kick`, `members.ban`, `applications.review`,
 `audit.view`, and the channel-scoped `channels.view`, `channels.manage`,
-`messages.send` and `messages.manage`. Later increments add more. New
-communities give the default role `members.invite`, `channels.view` and
-`messages.send` (migration 0017 added `messages.send` to existing default
-roles). The
+`messages.send`, `messages.react` and `messages.manage`. Later increments
+add more. New communities give the default role `members.invite`,
+`channels.view`, `messages.send` and `messages.react` (migrations 0017 and
+0018 added the last two to existing default roles). The
 owner holds everything everywhere; for everyone else, see "Permission model"
 in ARCHITECTURE.md: community-wide roles, plus group roles inside their group,
 adjusted by group and channel overrides.
@@ -617,12 +617,14 @@ Chat in `text` and `announcement` channels. A message is:
 { "id": "…", "channelId": "…", "authorId": "…", "body": "Hello **unit**",
   "markup": "markdown", "createdAt": "…", "editedAt": null, "replyToId": null,
   "threadReplyCount": 0, "pinned": false,
-  "reactions": [], "attachments": [], "embeds": [] }
+  "reactions": [{ "emoji": "🔥", "count": 2, "byMe": true }],
+  "attachments": [], "embeds": [] }
 ```
 
-`authorId` is `null` once the author's account is deleted. `reactions`,
-`attachments` and `embeds` are always empty for now: reactions come in a
-later Backend 06 increment, attachments with Backend 07, link embeds later.
+`authorId` is `null` once the author's account is deleted. `reactions` lists
+each emoji in the order it was first added; `byMe` is whether the account
+reading it reacted with it. `attachments` and `embeds` are always empty for
+now: attachments come with Backend 07, link embeds later.
 
 - `GET /api/v1/channels/{id}/messages?cursor&limit`: newest first; pass the
   previous page's `nextCursor` for older messages. Needs `channels.view`
@@ -641,6 +643,19 @@ later Backend 06 increment, attachments with Backend 07, link embeds later.
   `messages.manage` in the channel. Replies stay, with `replyToId` cleared.
 - `PUT /api/v1/messages/{id}/pin` `{ pinned }`: needs `messages.manage`; at
   most 50 pinned messages per channel.
+- `PUT /api/v1/messages/{id}/reactions/{emoji}`: adds the caller's reaction
+  and returns the message; adding it again changes nothing. Needs
+  `messages.react`. `{emoji}` is one percent-encoded emoji: a pictograph
+  with optional presentation selector or skin tone, joined sequences
+  (`👨‍👩‍👧`), keycaps (`1️⃣`) and flags, at most 16 code points; text such as
+  `o7` and several emoji side by side are `400`. Custom community emotes
+  come with Backend 07. At most 20 different emoji per message (`409` for a
+  new one beyond that).
+- `DELETE /api/v1/messages/{id}/reactions/{emoji}`: removes the caller's
+  reaction, if any, and returns the message; needs only `channels.view`.
+  Adding and removing are refused in archived channels (`409`), and limited
+  to 30 per 10 seconds per account (`429`). Clients toggle with `PUT` or
+  `DELETE` according to `byMe`, so a retried request cannot undo itself.
 
 **Idempotency.** `POST …/messages` accepts `Idempotency-Key: <client UUID>`.
 A repeat with the same key by the same account returns the original message
@@ -650,7 +665,10 @@ unique index decides). Reusing a key for another channel is `409`.
 **Events.** `message.created` and `message.updated` `{ message }`, and
 `message.deleted` `{ messageId, channelId }`, go to the connected members who
 can view the channel when the event is sent, resolved with the same rules as
-the API.
+the API. A reaction that changes something sends `message.updated`; in every
+`message` event, `byMe` is set for the member receiving it. Events from
+concurrent requests can arrive out of order; the latest read of the message
+wins.
 
 ## Concurrency — Planned
 
@@ -773,6 +791,7 @@ invisible; the user always sees their own choice.
 | `GET /api/v1/realtime` (WebSocket; `auth` frame) | session | Backend 05 |
 | `GET`, `POST /api/v1/channels/{id}/messages` | member who can view (+ `messages.send` / `messages.manage`) | Backend 06 |
 | `PATCH`, `DELETE /api/v1/messages/{id}`; `PUT /api/v1/messages/{id}/pin` | author, or `messages.manage` | Backend 06 |
+| `PUT`, `DELETE /api/v1/messages/{id}/reactions/{emoji}` | member who can view (+ `messages.react` to add) | Backend 06 |
 | `PUT /api/v1/presence` | session | Backend 05 |
 | `GET /api/v1/communities/{id}/presence` | member | Backend 05 |
 
