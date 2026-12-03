@@ -20,7 +20,7 @@ use crate::{
     api::{ApiError, ApiResult, Json},
     audit,
     auth::InstanceAdmin,
-    registration,
+    metadata, registration,
 };
 
 pub(crate) fn router() -> Router<AppState> {
@@ -61,12 +61,6 @@ pub struct Settings {
     show_member_count: bool,
 }
 
-fn has_control_chars(value: &str, allow_newlines: bool) -> bool {
-    value
-        .chars()
-        .any(|c| c.is_control() && !(allow_newlines && (c == '\n' || c == '\r' || c == '\t')))
-}
-
 /// Normalizes the settings in place and returns any problems, keyed by
 /// request field name.
 fn validate(settings: &mut Settings) -> Vec<(&'static str, &'static str)> {
@@ -85,16 +79,13 @@ fn validate(settings: &mut Settings) -> Vec<(&'static str, &'static str)> {
         .map(|tag| tag.trim().to_ascii_lowercase())
         .collect();
 
-    if !(1..=80).contains(&settings.name.chars().count())
-        || has_control_chars(&settings.name, false)
-    {
+    if !metadata::name_ok(&settings.name) {
         problems.push((
             "name",
             "Must be 1 to 80 characters without control characters",
         ));
     }
-    if settings.description.chars().count() > 500 || has_control_chars(&settings.description, true)
-    {
+    if !metadata::description_ok(&settings.description) {
         problems.push(("description", "Must be at most 500 characters"));
     }
     if settings.accent_color.as_deref().is_some_and(|color| {
@@ -104,37 +95,16 @@ fn validate(settings: &mut Settings) -> Vec<(&'static str, &'static str)> {
     }) {
         problems.push(("accentColor", "Must be a colour like #3a7bd5"));
     }
-    let language_ok = match settings.language.split_once('-') {
-        None => is_language(&settings.language),
-        Some((language, region)) => {
-            is_language(language)
-                && region.len() == 2
-                && region.bytes().all(|b| b.is_ascii_uppercase())
-        }
-    };
-    if !language_ok {
+    if !metadata::language_ok(&settings.language) {
         problems.push(("language", "Must be a language tag like en or pt-BR"));
     }
-    let mut seen = std::collections::HashSet::new();
-    if settings.tags.len() > 10
-        || settings.tags.iter().any(|tag| {
-            !(1..=24).contains(&tag.len())
-                || !tag
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                || !seen.insert(tag.clone())
-        })
-    {
+    if !metadata::tags_ok(&settings.tags) {
         problems.push((
             "tags",
             "At most 10 distinct tags of 1 to 24 letters, digits or dashes",
         ));
     }
     problems
-}
-
-fn is_language(value: &str) -> bool {
-    (2..=3).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_lowercase())
 }
 
 const SETTINGS_QUERY: &str = "SELECT name, description, accent_color, language, tags,

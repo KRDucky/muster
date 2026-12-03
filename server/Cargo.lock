@@ -1409,6 +1409,7 @@ dependencies = [
  "hex",
  "ipnet",
  "opendal",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
