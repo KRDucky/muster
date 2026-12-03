@@ -11,7 +11,7 @@ use axum::{Json, extract::State};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{AppState, api::ApiResult, registration};
+use crate::{AppState, api::ApiResult, instance, registration};
 
 /// API versions this build serves under `/api/<version>/`.
 const API_VERSIONS: &[&str] = &["v1"];
@@ -36,6 +36,8 @@ pub struct Capabilities {
     instance_id: Uuid,
     api_versions: &'static [&'static str],
     features: &'static [&'static str],
+    /// Name, description and accent colour, for branding before sign-in.
+    instance: instance::Identity,
     /// `open`, `invite`, `application` or `closed`; see `POST /api/v1/auth/register`.
     registration: registration::Policy,
 }
@@ -47,6 +49,7 @@ pub(crate) async fn capabilities(State(state): State<AppState>) -> ApiResult<Jso
         instance_id: state.instance_id,
         api_versions: API_VERSIONS,
         features: FEATURES,
+        instance: instance::identity(&state.db).await?,
         registration: registration::policy(&state.db).await?,
     }))
 }

@@ -18,6 +18,7 @@ implements them, through a recorded Weft decision.
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
   "features": ["auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.totp", "admin.web"],
+  "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed"
 }
 ```
@@ -27,6 +28,9 @@ implements them, through a recorded Weft decision.
 - `features` lists only functionality whose routes are mounted in this build.
   Clients **must** treat an absent feature as unsupported and **must** ignore
   unknown fields and unknown feature names.
+- `instance` carries the name, description and optional accent colour an
+  administrator set, for branding the sign-in screen. Clients must treat them
+  as untrusted text (escape them, never render them as HTML).
 - Feature names are `area.capability`, lowercase, and never reused with a
   different meaning. Backend 04 extends this document with instance metadata,
   registration policy, enabled modules and limits; fields are only ever added.
@@ -34,6 +38,31 @@ implements them, through a recorded Weft decision.
   request fields, new response fields, new error codes, new event types.
   Removing or changing the meaning of anything requires a new API version, and
   the previous version keeps working for at least one release.
+
+## Instance settings and public listing — Implemented
+
+`GET /api/v1/admin/instance` returns, and `PUT` replaces (send the whole
+object), the instance settings:
+
+| Field | Rule |
+| --- | --- |
+| `name` | 1–80 characters, trimmed, no control characters. Default `Muster`. |
+| `description` | Up to 500 characters; line breaks allowed. |
+| `accentColor` | `#rrggbb` or `null`; stored lowercase. |
+| `language` | Language tag such as `en` or `pt-BR`. Default `en`. |
+| `tags` | Up to 10 distinct tags of 1–24 lowercase letters, digits or dashes; stored lowercase. |
+| `publicListing` | Publish `/.well-known/muster`. **Default `false`.** |
+| `showMemberCount` | Include the active-account count in that manifest. Default `false`. |
+
+Changes are audited as `instance.settings.update`. The registration policy has
+its own endpoint (below).
+
+`GET /.well-known/muster` is the public manifest that discovery indexers
+(Backend 10) read. It returns `404` unless `publicListing` is on, and then only
+`software`, `version`, `instanceId`, `name`, `description`, `language`, `tags`,
+`registration`, `capabilities` (the path of the capability document) and, when
+opted in, `memberCount`. It never contains accounts or content. It is served
+with `Cache-Control: public, max-age=300`.
 
 ## JSON — Implemented
 
@@ -254,7 +283,8 @@ One authenticated WebSocket per client at `GET /api/v1/realtime`.
 | Method and path | Auth | Since |
 | --- | --- | --- |
 | `GET /health/live`, `GET /health/ready` | none | foundation |
-| `GET /api/capabilities` | none | Backend 01 |
+| `GET /api/capabilities` | none | Backend 01; `instance` added in Backend 04 |
+| `GET /.well-known/muster` (only when listing is on) | none | Backend 04 |
 | `POST /api/v1/auth/login` | none | foundation |
 | `POST /api/v1/auth/logout` | session | foundation |
 | `GET /api/v1/auth/me` | session | foundation |
@@ -273,6 +303,7 @@ One authenticated WebSocket per client at `GET /api/v1/realtime`.
 | `POST /api/v1/admin/users/{id}/password` | instance admin | Backend 02 |
 | `POST /api/v1/admin/users/{id}/2fa/reset` | instance admin | Backend 02 |
 | `GET`, `PUT /api/v1/admin/registration` | instance admin | Backend 02 |
+| `GET`, `PUT /api/v1/admin/instance` | instance admin | Backend 04 |
 | `GET`, `POST /api/v1/admin/invites` (paginated, newest first) | instance admin | Backend 02 |
 | `DELETE /api/v1/admin/invites/{id}` | instance admin | Backend 02 |
 | `GET /api/v1/admin/audit` (paginated, newest first) | instance admin | foundation, paginated in Backend 01 |

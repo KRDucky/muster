@@ -99,6 +99,22 @@
         <tbody id="accounts"></tbody>
       </table></div>
       <button id="more-accounts" class="more" hidden>Load more accounts</button>
+      <h2>Instance</h2>
+      <form id="instance-form">
+        <label for="instance-name">Name</label>
+        <input id="instance-name" required maxlength="80">
+        <label for="instance-description">Description</label>
+        <textarea id="instance-description" maxlength="500" rows="3"></textarea>
+        <label for="instance-accent">Accent colour (optional, like #3a7bd5)</label>
+        <input id="instance-accent" maxlength="7">
+        <label for="instance-language">Language (like en or pt-BR)</label>
+        <input id="instance-language" required maxlength="6">
+        <label for="instance-tags">Tags (comma-separated, up to 10)</label>
+        <input id="instance-tags" maxlength="300">
+        <label class="check"><input type="checkbox" id="instance-listing">List this instance publicly (publishes /.well-known/muster for discovery services)</label>
+        <label class="check"><input type="checkbox" id="instance-members">Include the number of active accounts in the public listing</label>
+        <div class="actions"><button type="submit">Save instance settings</button></div>
+      </form>
       <h2>Registration</h2>
       <form id="policy-form">
         <label for="policy">Who can create an account</label>
