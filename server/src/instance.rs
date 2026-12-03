@@ -173,7 +173,8 @@ struct Manifest {
     /// Where clients read the full capability document.
     capabilities: &'static str,
     /// Communities that are recruiting (`application` or `open`), so
-    /// directories can list them; at most 50, largest first.
+    /// directories can list them; at most 50. Member counts only with
+    /// `showMemberCount`.
     communities: Vec<communities::Published>,
 }
 
@@ -203,7 +204,7 @@ async fn manifest(State(state): State<AppState>) -> ApiResult<Response> {
         registration: registration::policy(&state.db).await?,
         member_count,
         capabilities: "/api/capabilities",
-        communities: communities::published(&state.db).await?,
+        communities: communities::published(&state.db, settings.show_member_count).await?,
     };
     let mut response = Json(manifest).into_response();
     // Public and identical for everyone, so caches and indexers may keep it briefly.
