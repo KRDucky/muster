@@ -82,21 +82,25 @@ fn changed(user: Uuid, presence: Presence) -> serde_json::Value {
 /// the time of sending, so racing connects and disconnects end right.
 pub(super) async fn announce(state: &AppState, user: Uuid, to_self: bool) {
     let hub = &state.realtime;
-    let chosen = match preference(&state.db, user).await {
-        Ok(chosen) => chosen,
+    let ticket = hub.begin_announcement(user);
+    let looked_up = async {
+        let chosen = preference(&state.db, user).await?;
+        let others = audience(&state.db, user, &hub.connected_users()).await?;
+        Ok::<_, sqlx::Error>((chosen, others))
+    };
+    let (chosen, others) = match looked_up.await {
+        Ok(found) => found,
         Err(error) => {
-            tracing::warn!(%error, "presence lookup failed");
+            tracing::warn!(%error, "presence announcement failed");
             return;
         }
     };
-    let connected = hub.is_connected(user);
-    match audience(&state.db, user, &hub.connected_users()).await {
-        Ok(others) => hub.send(&others, &changed(user, chosen.shown(connected))),
-        Err(error) => tracing::warn!(%error, "presence audience lookup failed"),
-    }
-    if to_self && connected {
-        hub.send(&[user], &changed(user, chosen));
-    }
+    hub.finish_announcement(user, ticket, |hub, connected| {
+        hub.send(&others, &changed(user, chosen.shown(connected)));
+        if to_self && connected {
+            hub.send(&[user], &changed(user, chosen));
+        }
+    });
 }
 
 #[derive(Deserialize)]

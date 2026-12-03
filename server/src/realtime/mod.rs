@@ -91,6 +91,11 @@ struct Connection {
 pub struct Hub {
     connections: Mutex<HashMap<Uuid, Vec<Connection>>>,
     next_id: AtomicU64,
+    /// The newest presence announcement started for each user; older ones
+    /// that finish later are dropped, so the last event a client sees
+    /// describes the latest state.
+    announcing: Mutex<HashMap<Uuid, u64>>,
+    next_announcement: AtomicU64,
 }
 
 impl Hub {
@@ -151,6 +156,37 @@ impl Hub {
                     connection.kill.notify_one();
                 }
             }
+        }
+    }
+
+    /// Starts an announcement about `user`, superseding any in flight.
+    pub(crate) fn begin_announcement(&self, user: Uuid) -> u64 {
+        let ticket = self.next_announcement.fetch_add(1, Ordering::Relaxed);
+        self.announcing
+            .lock()
+            .expect("hub lock")
+            .insert(user, ticket);
+        ticket
+    }
+
+    /// Runs `send` with whether `user` is connected right now, unless a newer
+    /// announcement about them has started. Checking, reading the connection
+    /// state and sending happen under one lock, so announcements cannot
+    /// overtake each other.
+    pub(crate) fn finish_announcement(
+        &self,
+        user: Uuid,
+        ticket: u64,
+        send: impl FnOnce(&Self, bool),
+    ) {
+        let mut announcing = self.announcing.lock().expect("hub lock");
+        if announcing.get(&user) != Some(&ticket) {
+            return;
+        }
+        let connected = self.is_connected(user);
+        send(self, connected);
+        if !connected {
+            announcing.remove(&user);
         }
     }
 
@@ -414,6 +450,21 @@ mod tests {
         assert!(!hub.unregister(user, a_id));
         assert!(hub.unregister(user, b_id));
         assert!(!hub.is_connected(user));
+    }
+
+    #[test]
+    fn older_announcements_never_overtake_newer_ones() {
+        let hub = Hub::default();
+        let user = Uuid::now_v7();
+        let older = hub.begin_announcement(user);
+        let newer = hub.begin_announcement(user);
+        let mut sent = Vec::new();
+        hub.finish_announcement(user, newer, |_, connected| sent.push(("newer", connected)));
+        // The older one finishes last, as after a slow query: dropped.
+        hub.finish_announcement(user, older, |_, connected| sent.push(("older", connected)));
+        assert_eq!(sent, [("newer", false)]);
+        // Finished and offline: nothing is kept for the user.
+        assert!(hub.announcing.lock().unwrap().is_empty());
     }
 
     #[test]
