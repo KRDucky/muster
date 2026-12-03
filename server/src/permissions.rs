@@ -87,6 +87,7 @@ permissions! {
     ChannelsView => "channels.view", true, "See a channel; without it the channel does not exist for you";
     ChannelsManage => "channels.manage", true, "Create, edit and delete groups, categories and channels, and set their overrides";
     MessagesSend => "messages.send", true, "Send messages in text channels, and edit your own";
+    MessagesReact => "messages.react", true, "Add reactions to messages";
     MessagesManage => "messages.manage", true, "Post in announcement channels, pin messages, and delete anyone's messages";
 }
 
@@ -95,6 +96,7 @@ pub const DEFAULT_ROLE_PERMISSIONS: &[Permission] = &[
     Permission::MembersInvite,
     Permission::ChannelsView,
     Permission::MessagesSend,
+    Permission::MessagesReact,
 ];
 
 /// Parses permission names; `Err` names the first unknown one. Duplicates

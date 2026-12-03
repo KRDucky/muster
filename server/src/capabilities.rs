@@ -30,6 +30,7 @@ const FEATURES: &[&str] = &[
     "admin.web",
     "communities",
     "messages",
+    "messages.reactions",
 ];
 
 #[derive(Serialize)]

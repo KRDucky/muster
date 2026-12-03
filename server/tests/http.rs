@@ -2046,6 +2046,7 @@ async fn community_roles_hierarchy_and_membership() {
             "channels.view",
             "channels.manage",
             "messages.send",
+            "messages.react",
             "messages.manage"
         ])
     );
@@ -2098,7 +2099,12 @@ async fn community_roles_hierarchy_and_membership() {
         assert_eq!(joined["isOwner"], false);
         assert_eq!(
             joined["permissions"],
-            json!(["members.invite", "channels.view", "messages.send"])
+            json!([
+                "members.invite",
+                "channels.view",
+                "messages.send",
+                "messages.react"
+            ])
         );
     }
     // Two uses are spent; the invite is now invalid for everyone.
@@ -2572,7 +2578,7 @@ async fn community_roles_hierarchy_and_membership() {
         .call(Method::GET, &base, Some(&moderator_token), None)
         .await;
     assert_eq!(now["isOwner"], true);
-    assert_eq!(now["permissions"].as_array().unwrap().len(), 11);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 12);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
         .await;
@@ -2763,7 +2769,12 @@ async fn instance_admin_community_powers_are_minimal() {
     assert_eq!(shown["isOwner"], false);
     assert_eq!(
         shown["permissions"],
-        json!(["members.invite", "channels.view", "messages.send"])
+        json!([
+            "members.invite",
+            "channels.view",
+            "messages.send",
+            "messages.react"
+        ])
     );
 
     // The community sees what the instance did; so does the instance log.
@@ -5970,6 +5981,274 @@ async fn channel_messages() {
         }
     }
     assert!(limited, "sending is rate limited");
+
+    h.cleanup().await;
+}
+
+/// `emoji` percent-encoded for a path segment.
+fn path_emoji(emoji: &str) -> String {
+    emoji.bytes().map(|byte| format!("%{byte:02X}")).collect()
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn message_reactions() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 61]).await;
+    let (owner_id, owner) = h.account("react_owner", false).await;
+    let (_, member) = h.account("react_member", false).await;
+    let (_, outsider) = h.account("react_outsider", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let outsider = h.login(&outsider).await;
+    let address = serve_app(&h).await;
+
+    let unit = community(&h, &owner, "Reaction Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, channel) = h
+        .call(
+            Method::POST,
+            &format!("{base}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "text", "name": "general" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{channel}");
+    let general = channel["id"].as_str().unwrap().to_owned();
+    let post = |body: &'static str| {
+        let (h, owner, general) = (&h, &owner, &general);
+        async move {
+            let (status, _, message) = h
+                .call(
+                    Method::POST,
+                    &format!("/api/v1/channels/{general}/messages"),
+                    Some(owner),
+                    Some(json!({ "body": body })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{message}");
+            message["id"].as_str().unwrap().parse::<Uuid>().unwrap()
+        }
+    };
+    let react = |method: Method, token: &str, message: Uuid, emoji: &str| {
+        let (h, token) = (&h, token.to_owned());
+        let path = format!("/api/v1/messages/{message}/reactions/{}", path_emoji(emoji));
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), None).await;
+            (status, body)
+        }
+    };
+    let hello = post("hello").await;
+
+    let (mut owner_ws, _) = signed_in_socket(address, &owner).await;
+    let (mut member_ws, _) = signed_in_socket(address, &member).await;
+    drain(&mut owner_ws).await;
+    drain(&mut member_ws).await;
+
+    // Adding: the count is shared, `byMe` is each viewer's own.
+    let (status, body) = react(Method::PUT, &member, hello, "🔥").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["reactions"],
+        json!([{ "emoji": "🔥", "count": 1, "byMe": true }])
+    );
+    let event = next_event(&mut member_ws).await;
+    assert_eq!(event["type"], "message.updated");
+    assert_eq!(event["message"], body);
+    let event = next_event(&mut owner_ws).await;
+    assert_eq!(
+        event["message"]["reactions"],
+        json!([{ "emoji": "🔥", "count": 1, "byMe": false }])
+    );
+
+    // Adding again changes nothing and says nothing.
+    let (status, again) = react(Method::PUT, &member, hello, "🔥").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["reactions"], body["reactions"]);
+    quiet(&mut member_ws).await;
+    quiet(&mut owner_ws).await;
+
+    // A second reactor; emoji stay in the order they were first added.
+    let (status, _) = react(Method::PUT, &owner, hello, "🔥").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = react(Method::PUT, &owner, hello, "👍🏽").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["reactions"],
+        json!([
+            { "emoji": "🔥", "count": 2, "byMe": true },
+            { "emoji": "👍🏽", "count": 1, "byMe": true },
+        ])
+    );
+    let _ = next_event(&mut member_ws).await;
+    let event = next_event(&mut member_ws).await;
+    assert_eq!(
+        event["message"]["reactions"],
+        json!([
+            { "emoji": "🔥", "count": 2, "byMe": true },
+            { "emoji": "👍🏽", "count": 1, "byMe": false },
+        ])
+    );
+    drain(&mut owner_ws).await;
+    let (status, _, page) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/channels/{general}/messages"),
+            Some(&member),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["items"][0]["reactions"], event["message"]["reactions"]);
+
+    // Removing, once.
+    let (status, body) = react(Method::DELETE, &member, hello, "🔥").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["reactions"][0],
+        json!({ "emoji": "🔥", "count": 1, "byMe": false })
+    );
+    let _ = next_event(&mut member_ws).await;
+    let _ = next_event(&mut owner_ws).await;
+    let (status, _) = react(Method::DELETE, &member, hello, "🔥").await;
+    assert_eq!(status, StatusCode::OK);
+    quiet(&mut member_ws).await;
+    quiet(&mut owner_ws).await;
+
+    // One emoji only; hidden messages do not exist.
+    for bad in ["o7", "🔥🔥", "🔥 ", "\u{200D}"] {
+        let (status, body) = react(Method::PUT, &member, hello, bad).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    }
+    let (status, body) = react(Method::PUT, &outsider, hello, "🔥").await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, body) = react(Method::PUT, &member, Uuid::now_v7(), "🔥").await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // At most 20 different emoji; existing ones can still be added.
+    let many = post("popular").await;
+    for n in 0..20u32 {
+        let emoji = char::from_u32(0x1F600 + n).unwrap().to_string();
+        sqlx::query(
+            "INSERT INTO message_reactions (message_id, user_id, emoji) VALUES ($1, $2, $3)",
+        )
+        .bind(many)
+        .bind(owner_id)
+        .bind(emoji)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    }
+    let (status, body) = react(Method::PUT, &member, many, "🔥").await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = react(Method::PUT, &member, many, "😀").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["reactions"][0],
+        json!({ "emoji": "😀", "count": 2, "byMe": true })
+    );
+
+    // Concurrent new emoji cannot pass the limit together.
+    for _ in 0..4 {
+        let racing = post("race").await;
+        for n in 0..19u32 {
+            let emoji = char::from_u32(0x1F600 + n).unwrap().to_string();
+            sqlx::query(
+                "INSERT INTO message_reactions (message_id, user_id, emoji) VALUES ($1, $2, $3)",
+            )
+            .bind(racing)
+            .bind(owner_id)
+            .bind(emoji)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        }
+        let ((a, _), (b, _)) = tokio::join!(
+            react(Method::PUT, &member, racing, "🔥"),
+            react(Method::PUT, &owner, racing, "🎉"),
+        );
+        let mut statuses = [a, b];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+        let kinds: i64 = sqlx::query_scalar(
+            "SELECT count(DISTINCT emoji) FROM message_reactions WHERE message_id = $1",
+        )
+        .bind(racing)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(kinds, 20);
+    }
+    drain(&mut owner_ws).await;
+    drain(&mut member_ws).await;
+
+    // Without messages.react members cannot add, but can still remove theirs.
+    let everyone = role_id(&roles(&h, &owner, &unit).await, "everyone");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{general}/overrides"),
+            Some(&owner),
+            Some(json!({ "roleId": everyone, "deny": ["messages.react"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = react(Method::PUT, &member, hello, "🎉").await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = react(Method::DELETE, &member, many, "😀").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["reactions"][0],
+        json!({ "emoji": "😀", "count": 1, "byMe": false })
+    );
+
+    // Archived channels take no reactions.
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{general}"),
+            Some(&owner),
+            Some(json!({ "name": "general", "topic": "", "categoryId": null, "position": 0, "archived": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = react(Method::PUT, &owner, hello, "🎉").await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = react(Method::DELETE, &owner, hello, "🔥").await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    sqlx::query("UPDATE channels SET archived = false WHERE id = $1")
+        .bind(general.parse::<Uuid>().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+    // At most 30 reaction changes per 10 seconds per account.
+    let mut limited = false;
+    for _ in 0..31 {
+        let (status, _) = react(Method::DELETE, &member, hello, "🎈").await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited, "reacting is rate limited");
 
     h.cleanup().await;
 }

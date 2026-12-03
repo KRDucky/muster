@@ -1,13 +1,18 @@
-//! Channel messages (Backend 06): sending, listing, editing, deleting and
-//! pinning in `text` and `announcement` channels, with realtime events.
+//! Channel messages (Backend 06): sending, listing, editing, deleting,
+//! pinning and reacting in `text` and `announcement` channels, with realtime
+//! events.
 //!
 //! Who may do what is decided by `permissions` in the channel:
 //! `channels.view` to read, `messages.send` to post in text channels and
-//! edit your own messages, `messages.manage` to post in announcement
-//! channels, pin, and delete anyone's messages. Events go only to connected
-//! members who can view the channel at the time of sending.
+//! edit your own messages, `messages.react` to add reactions,
+//! `messages.manage` to post in announcement channels, pin, and delete
+//! anyone's messages. Events go only to connected members who can view the
+//! channel at the time of sending.
+
+mod emoji;
 
 use std::{
+    collections::HashMap,
     sync::{Mutex, OnceLock},
     time::Duration,
 };
@@ -40,16 +45,26 @@ const MAX_PINS: i64 = 50;
 /// Messages one account may send per `SEND_WINDOW`.
 const SEND_LIMIT: u32 = 20;
 const SEND_WINDOW: Duration = Duration::from_secs(10);
+/// Different emoji on one message.
+const MAX_REACTIONS: i64 = 20;
+/// Reactions one account may add or remove per `REACT_WINDOW`.
+const REACT_LIMIT: u32 = 30;
+const REACT_WINDOW: Duration = Duration::from_secs(10);
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/channels/{id}/messages", get(list).post(send))
         .route("/api/v1/messages/{id}", patch(edit).delete(remove))
         .route("/api/v1/messages/{id}/pin", put(pin))
+        .route(
+            "/api/v1/messages/{id}/reactions/{emoji}",
+            put(react).delete(unreact),
+        )
 }
 
-/// A message as clients see it (`Message` in `app/src/types/models.ts`).
-#[derive(Serialize, sqlx::FromRow)]
+/// A message as clients see it (`Message` in `app/src/types/models.ts`),
+/// with `byMe` in its reactions for one viewer.
+#[derive(Clone, Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 struct Message {
     id: Uuid,
@@ -65,32 +80,56 @@ struct Message {
     reply_to_id: Option<Uuid>,
     thread_reply_count: i64,
     pinned: bool,
-    /// Not yet supported; always empty (reactions come next in Backend 06,
-    /// attachments with Backend 07, link embeds later).
-    #[sqlx(skip)]
-    reactions: Vec<()>,
+    /// In the order each emoji was first added.
+    #[sqlx(json)]
+    reactions: Vec<Reaction>,
+    /// Not yet supported; always empty (attachments come with Backend 07,
+    /// link embeds later).
     #[sqlx(skip)]
     attachments: Vec<()>,
     #[sqlx(skip)]
     embeds: Vec<()>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Reaction {
+    emoji: String,
+    count: i64,
+    by_me: bool,
+}
+
+/// The columns of `Message` for messages `m`; `$viewer` is the placeholder
+/// of the viewer whose reactions are `byMe`.
 macro_rules! message_columns {
-    () => {
-        "m.id, m.channel_id, m.author_id, m.body, m.markup, m.created_at, m.edited_at,
-         m.reply_to_id,
-         (SELECT count(*) FROM messages r WHERE r.reply_to_id = m.id) AS thread_reply_count,
-         m.pinned_at IS NOT NULL AS pinned"
+    ($viewer:literal) => {
+        concat!(
+            "m.id, m.channel_id, m.author_id, m.body, m.markup, m.created_at, m.edited_at,
+             m.reply_to_id,
+             (SELECT count(*) FROM messages r WHERE r.reply_to_id = m.id) AS thread_reply_count,
+             m.pinned_at IS NOT NULL AS pinned,
+             (SELECT coalesce(jsonb_agg(jsonb_build_object(
+                         'emoji', x.emoji, 'count', x.n, 'byMe', x.mine)
+                         ORDER BY x.first, x.emoji), '[]'::jsonb)
+              FROM (SELECT emoji, count(*) AS n, min(created_at) AS first,
+                           coalesce(bool_or(user_id = ",
+            $viewer,
+            "::uuid), false) AS mine
+                    FROM message_reactions WHERE message_id = m.id GROUP BY emoji) x
+             ) AS reactions"
+        )
     };
 }
 
-async fn load(conn: &mut PgConnection, id: Uuid) -> Result<Message, sqlx::Error> {
+/// A message as `viewer` sees it.
+async fn load(conn: &mut PgConnection, id: Uuid, viewer: Uuid) -> Result<Message, sqlx::Error> {
     sqlx::query_as(concat!(
         "SELECT ",
-        message_columns!(),
+        message_columns!("$2"),
         " FROM messages m WHERE m.id = $1"
     ))
     .bind(id)
+    .bind(viewer)
     .fetch_one(conn)
     .await
 }
@@ -146,11 +185,19 @@ fn body_problem(body: &str) -> Option<&'static str> {
     }
 }
 
-/// Sends `event` to the connected members who can view `channel` now.
-async fn broadcast(state: &AppState, community: Uuid, channel: Uuid, event: serde_json::Value) {
+fn allow_react(user: Uuid) -> bool {
+    static LIMITER: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
+    LIMITER
+        .get_or_init(|| Mutex::new(FixedWindow::new(REACT_LIMIT, REACT_WINDOW)))
+        .lock()
+        .is_ok_and(|mut limiter| limiter.hit(user))
+}
+
+/// The connected members who can view `channel` now.
+async fn audience(state: &AppState, community: Uuid, channel: Uuid) -> Vec<Uuid> {
     let connected = state.realtime.connected_users();
     if connected.is_empty() {
-        return;
+        return Vec::new();
     }
     let viewers = match state.db.acquire().await {
         Ok(mut conn) => {
@@ -158,9 +205,67 @@ async fn broadcast(state: &AppState, community: Uuid, channel: Uuid, event: serd
         }
         Err(error) => Err(error),
     };
-    match viewers {
-        Ok(viewers) => state.realtime.send(&viewers, &event),
-        Err(error) => tracing::warn!(%error, "message event delivery failed"),
+    viewers.unwrap_or_else(|error| {
+        tracing::warn!(%error, "message event delivery failed");
+        Vec::new()
+    })
+}
+
+/// Sends `event` to the connected members who can view `channel` now.
+async fn broadcast(state: &AppState, community: Uuid, channel: Uuid, event: serde_json::Value) {
+    let viewers = audience(state, community, channel).await;
+    state.realtime.send(&viewers, &event);
+}
+
+/// Sends `{type: kind, message}` to the connected members who can view the
+/// message's channel now, each with `byMe` set for them in its reactions.
+async fn broadcast_message(state: &AppState, community: Uuid, kind: &str, message: &Message) {
+    let viewers = audience(state, community, message.channel_id).await;
+    if viewers.is_empty() {
+        return;
+    }
+    let mut base = message.clone();
+    for reaction in &mut base.reactions {
+        reaction.by_me = false;
+    }
+    let mut mine: HashMap<Uuid, Vec<String>> = HashMap::new();
+    if !base.reactions.is_empty() {
+        let rows: Result<Vec<(Uuid, String)>, _> = sqlx::query_as(
+            "SELECT user_id, emoji FROM message_reactions
+             WHERE message_id = $1 AND user_id = ANY($2)",
+        )
+        .bind(message.id)
+        .bind(&viewers)
+        .fetch_all(&state.db)
+        .await;
+        match rows {
+            Ok(rows) => {
+                for (user, emoji) in rows {
+                    mine.entry(user).or_default().push(emoji);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "message event delivery failed");
+                return;
+            }
+        }
+    }
+    let others: Vec<Uuid> = viewers
+        .iter()
+        .filter(|viewer| !mine.contains_key(viewer))
+        .copied()
+        .collect();
+    state
+        .realtime
+        .send(&others, &json!({ "type": kind, "message": &base }));
+    for (viewer, emojis) in mine {
+        let mut own = base.clone();
+        for reaction in &mut own.reactions {
+            reaction.by_me = emojis.contains(&reaction.emoji);
+        }
+        state
+            .realtime
+            .send(&[viewer], &json!({ "type": kind, "message": &own }));
     }
 }
 
@@ -195,13 +300,14 @@ async fn list(
     .await?;
     let rows: Vec<Message> = sqlx::query_as(concat!(
         "SELECT ",
-        message_columns!(),
+        message_columns!("$4"),
         " FROM messages m WHERE m.channel_id = $1 AND ($2::uuid IS NULL OR m.id < $2)
           ORDER BY m.id DESC LIMIT $3"
     ))
     .bind(id)
     .bind(before)
     .bind(page.fetch_limit())
+    .bind(session.user_id)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -249,7 +355,9 @@ async fn retried(
     .await?;
     match earlier {
         None => Ok(None),
-        Some((id, earlier_channel)) if earlier_channel == channel => Ok(Some(load(tx, id).await?)),
+        Some((id, earlier_channel)) if earlier_channel == channel => {
+            Ok(Some(load(tx, id, author).await?))
+        }
         Some(_) => Err(ApiError::conflict(
             "This Idempotency-Key was already used for another channel",
         )),
@@ -349,15 +457,9 @@ async fn send(
         };
     }
     inserted?;
-    let message = load(&mut tx, message_id).await?;
+    let message = load(&mut tx, message_id, session.user_id).await?;
     tx.commit().await?;
-    broadcast(
-        &state,
-        community,
-        id,
-        json!({ "type": "message.created", "message": &message }),
-    )
-    .await;
+    broadcast_message(&state, community, "message.created", &message).await;
     Ok((StatusCode::CREATED, Json(message)))
 }
 
@@ -430,15 +532,9 @@ async fn edit(
         .bind(&input.body)
         .execute(&mut *tx)
         .await?;
-    let message = load(&mut tx, id).await?;
+    let message = load(&mut tx, id, session.user_id).await?;
     tx.commit().await?;
-    broadcast(
-        &state,
-        community,
-        channel_id,
-        json!({ "type": "message.updated", "message": &message }),
-    )
-    .await;
+    broadcast_message(&state, community, "message.updated", &message).await;
     Ok(Json(message))
 }
 
@@ -530,14 +626,106 @@ async fn pin(
     .bind(input.pinned)
     .execute(&mut *tx)
     .await?;
-    let message = load(&mut tx, id).await?;
+    let message = load(&mut tx, id, session.user_id).await?;
     tx.commit().await?;
-    broadcast(
-        &state,
+    broadcast_message(&state, community, "message.updated", &message).await;
+    Ok(Json(message))
+}
+
+// ---- Reactions ----
+
+/// `PUT /api/v1/messages/{id}/reactions/{emoji}`: adds the caller's
+/// reaction; adding it again changes nothing. Needs `messages.react`.
+async fn react(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path((id, emoji)): Path<(Uuid, String)>,
+) -> ApiResult<Json<Message>> {
+    set_reaction(&state, session.user_id, id, &emoji, true).await
+}
+
+/// `DELETE /api/v1/messages/{id}/reactions/{emoji}`: removes the caller's
+/// reaction, if any.
+async fn unreact(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path((id, emoji)): Path<(Uuid, String)>,
+) -> ApiResult<Json<Message>> {
+    set_reaction(&state, session.user_id, id, &emoji, false).await
+}
+
+async fn set_reaction(
+    state: &AppState,
+    user: Uuid,
+    id: Uuid,
+    emoji: &str,
+    add: bool,
+) -> ApiResult<Json<Message>> {
+    if !emoji::is_single(emoji) {
+        return Err(ApiError::validation([("emoji", "Must be one emoji")]));
+    }
+    let mut tx = state.db.begin().await?;
+    let (channel_id, community, _, _) = message_context(&mut tx, id).await?;
+    let membership = permissions::check_in_shared(
+        &mut tx,
         community,
-        channel_id,
-        json!({ "type": "message.updated", "message": &message }),
+        user,
+        Scope::Channel(channel_id),
+        Need::Active,
     )
-    .await;
+    .await?;
+    if add && !membership.has(Permission::MessagesReact) {
+        return Err(ApiError::forbidden());
+    }
+    // Locked so concurrent reactions cannot pass the limit together.
+    lock_message(&mut tx, id, channel_id).await?;
+    if is_archived(&mut tx, channel_id).await? {
+        return Err(archived());
+    }
+    if !allow_react(user) {
+        return Err(ApiError::rate_limited());
+    }
+    let changed = if add {
+        let (kinds, present): (i64, bool) = sqlx::query_as(
+            "SELECT count(DISTINCT emoji), coalesce(bool_or(emoji = $2), false)
+             FROM message_reactions WHERE message_id = $1",
+        )
+        .bind(id)
+        .bind(emoji)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !present && kinds >= MAX_REACTIONS {
+            return Err(ApiError::conflict(
+                "A message can have at most 20 different reactions",
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO message_reactions (message_id, user_id, emoji) VALUES ($1, $2, $3)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(user)
+        .bind(emoji)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0
+    } else {
+        sqlx::query(
+            "DELETE FROM message_reactions WHERE message_id = $1 AND user_id = $2 AND emoji = $3",
+        )
+        .bind(id)
+        .bind(user)
+        .bind(emoji)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0
+    };
+    let message = load(&mut tx, id, user).await?;
+    tx.commit().await?;
+    if changed {
+        broadcast_message(state, community, "message.updated", &message).await;
+    }
     Ok(Json(message))
 }
