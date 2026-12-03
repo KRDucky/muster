@@ -6388,3 +6388,208 @@ async fn message_search() {
 
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn unread_counts() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 63]).await;
+    let (owner_id, owner) = h.account("unread_owner", false).await;
+    let (_, member) = h.account("unread_member", false).await;
+    let (_, outsider) = h.account("unread_outsider", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let outsider = h.login(&outsider).await;
+    let address = serve_app(&h).await;
+
+    let unit = community(&h, &owner, "Unread Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let channel = |kind: &'static str, name: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": kind, "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let general = channel("text", "general").await;
+    let other = channel("text", "other").await;
+    let voice = channel("voice", "radio").await;
+    let post = |token: &str, channel: &str, body: &'static str| {
+        let (h, token, path) = (
+            &h,
+            token.to_owned(),
+            format!("/api/v1/channels/{channel}/messages"),
+        );
+        async move {
+            let (status, _, message) = h
+                .call(
+                    Method::POST,
+                    &path,
+                    Some(&token),
+                    Some(json!({ "body": body })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{message}");
+            message["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let counts = |token: &str| {
+        let (h, token, path) = (&h, token.to_owned(), format!("{base}/channels"));
+        async move {
+            let (status, _, page) = h.call(Method::GET, &path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|channel| {
+                    assert_eq!(channel["mentionCount"], 0);
+                    (
+                        channel["name"].as_str().unwrap().to_owned(),
+                        channel["unreadCount"].as_i64().unwrap(),
+                    )
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        }
+    };
+    let read = |token: &str, channel: &str, body: Value| {
+        let (h, token, path) = (
+            &h,
+            token.to_owned(),
+            format!("/api/v1/channels/{channel}/read"),
+        );
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&token), Some(body)).await;
+            (status, body)
+        }
+    };
+
+    // Messages from before joining are not unread.
+    post(&owner, &general, "before you joined").await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let a = post(&owner, &general, "a").await;
+    let b = post(&owner, &general, "b").await;
+    let c = post(&owner, &general, "c").await;
+    post(&owner, &other, "x").await;
+    let mine = counts(&member).await;
+    assert_eq!(mine["general"], 3);
+    assert_eq!(mine["other"], 1);
+    assert_eq!(mine["radio"], 0);
+    // The author has read their own messages.
+    let theirs = counts(&owner).await;
+    assert_eq!((theirs["general"], theirs["other"]), (0, 0));
+    let (status, _, shown) = h
+        .call(
+            Method::GET,
+            &format!("{base}/channels/{general}"),
+            Some(&member),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shown["unreadCount"], 3);
+
+    // Marking read moves forward only, and tells the reader's other devices.
+    let (mut member_ws, _) = signed_in_socket(address, &member).await;
+    drain(&mut member_ws).await;
+    let (status, body) = read(&member, &general, json!({ "messageId": b })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        next_event(&mut member_ws).await,
+        json!({ "type": "channel.read", "channelId": general, "lastReadId": b })
+    );
+    assert_eq!(counts(&member).await["general"], 1);
+    let (status, _) = read(&member, &general, json!({ "messageId": a })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    quiet(&mut member_ws).await;
+    assert_eq!(counts(&member).await["general"], 1);
+    let (status, _) = read(&member, &general, json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        next_event(&mut member_ws).await,
+        json!({ "type": "channel.read", "channelId": general, "lastReadId": c })
+    );
+    assert_eq!(counts(&member).await["general"], 0);
+    let (status, _) = read(&member, &general, json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    quiet(&mut member_ws).await;
+    // Channels without messages can be marked read too.
+    let (status, _) = read(&member, &voice, json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Writing in a channel marks it read; others' new messages are unread.
+    post(&member, &other, "y").await;
+    post(&owner, &general, "d").await;
+    let mine = counts(&member).await;
+    assert_eq!((mine["general"], mine["other"]), (1, 0));
+    let theirs = counts(&owner).await;
+    assert_eq!((theirs["general"], theirs["other"]), (0, 1));
+    let (status, _, updated) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{other}"),
+            Some(&owner),
+            Some(json!({ "name": "other", "topic": "t", "categoryId": null, "position": 1, "archived": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["unreadCount"], 1);
+    drain(&mut member_ws).await;
+
+    // Validation and visibility.
+    for bad in [
+        json!({ "messageId": a }),
+        json!({ "messageId": Uuid::now_v7() }),
+    ] {
+        let (status, body) = read(&member, &other, bad).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    }
+    let (status, body) = read(&outsider, &general, json!({})).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, body) = read(&member, &Uuid::now_v7().to_string(), json!({})).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Counts stop at 1000.
+    let ids: Vec<Uuid> = (0..1005).map(|_| Uuid::now_v7()).collect();
+    sqlx::query(
+        "INSERT INTO messages (id, channel_id, author_id, body)
+         SELECT id, $2, $3, 'flood' FROM unnest($1::uuid[]) AS id",
+    )
+    .bind(&ids)
+    .bind(other.parse::<Uuid>().unwrap())
+    .bind(owner_id)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(counts(&member).await["other"], 1000);
+    // Only others' messages are unread, however they were written.
+    assert_eq!(counts(&owner).await["other"], 1);
+
+    h.cleanup().await;
+}

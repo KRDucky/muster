@@ -13,7 +13,7 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Page, Path},
     auth::Authenticated,
-    metadata,
+    messages, metadata,
     permissions::{self, Need, Permission, Scope},
 };
 
@@ -276,6 +276,27 @@ pub(super) struct Channel {
     topic: String,
     position: i32,
     archived: bool,
+    /// The caller's unread messages, up to 1000.
+    #[sqlx(default)]
+    unread_count: i64,
+    /// Always 0 until mentions are supported.
+    #[sqlx(default)]
+    mention_count: i64,
+}
+
+/// Fills in the caller's unread counts.
+async fn with_unread(
+    conn: &mut PgConnection,
+    user: Uuid,
+    community: Uuid,
+    channels: &mut [Channel],
+) -> Result<(), sqlx::Error> {
+    let ids: Vec<Uuid> = channels.iter().map(|channel| channel.id).collect();
+    let counts = messages::unread_counts(conn, user, community, &ids).await?;
+    for channel in channels {
+        channel.unread_count = counts.get(&channel.id).copied().unwrap_or(0);
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -359,7 +380,7 @@ pub(super) async fn list(
     .bind(id)
     .fetch_all(&mut *conn)
     .await?;
-    let items = channels
+    let mut items: Vec<Channel> = channels
         .into_iter()
         .filter(|channel| {
             me.is_owner
@@ -368,6 +389,7 @@ pub(super) async fn list(
                     .contains(&Permission::ChannelsView)
         })
         .collect();
+    with_unread(&mut conn, user.user_id, id, &mut items).await?;
     Ok(Json(Page {
         items,
         next_cursor: None,
@@ -449,7 +471,7 @@ pub(super) async fn show(
         Need::View,
     )
     .await?;
-    let channel = sqlx::query_as(concat!(
+    let mut channel: Channel = sqlx::query_as(concat!(
         "SELECT ",
         channel_columns!(),
         " FROM channels WHERE community_id = $1 AND id = $2"
@@ -457,6 +479,13 @@ pub(super) async fn show(
     .bind(id)
     .bind(channel_id)
     .fetch_one(&mut *conn)
+    .await?;
+    with_unread(
+        &mut conn,
+        user.user_id,
+        id,
+        std::slice::from_mut(&mut channel),
+    )
     .await?;
     Ok(Json(channel))
 }
@@ -486,7 +515,7 @@ pub(super) async fn update(
             .fetch_one(&mut *tx)
             .await?;
     validate_details(&mut tx, id, group, &mut details).await?;
-    let channel: Channel = sqlx::query_as(concat!(
+    let mut channel: Channel = sqlx::query_as(concat!(
         "UPDATE channels SET category_id = $3, name = $4, topic = $5, position = $6, archived = $7
          WHERE community_id = $1 AND id = $2 RETURNING ",
         channel_columns!()
@@ -506,6 +535,13 @@ pub(super) async fn update(
         user.user_id,
         "channel.update",
         Some(channel_id),
+    )
+    .await?;
+    with_unread(
+        &mut tx,
+        user.user_id,
+        id,
+        std::slice::from_mut(&mut channel),
     )
     .await?;
     tx.commit().await?;
