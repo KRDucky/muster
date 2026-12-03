@@ -34,18 +34,24 @@ pub(crate) async fn unread_counts(
     community: Uuid,
     channels: &[Uuid],
 ) -> Result<HashMap<Uuid, i64>, sqlx::Error> {
-    // The floor is the smallest UUIDv7 of the millisecond the member joined.
+    // Without a read position, "sent since joining" compares `created_at`
+    // with `joined_at`, both from the database clock. `floor`, the smallest
+    // UUIDv7 of a minute before joining, only narrows the index range: ids
+    // come from the application clock, which may differ slightly.
     let rows: Vec<(Uuid, i64)> = sqlx::query_as(
         "SELECT c.id,
                 (SELECT count(*) FROM (
                     SELECT 1 FROM messages m
                     WHERE m.channel_id = c.id
                       AND m.id > coalesce(r.last_read_id, j.floor)
+                      AND (r.last_read_id IS NOT NULL OR m.created_at > j.joined_at)
                       AND m.author_id IS DISTINCT FROM $1
                     LIMIT $4) x)
          FROM unnest($3::uuid[]) AS c(id)
          CROSS JOIN (
-             SELECT (lpad(to_hex(floor(extract(epoch FROM joined_at) * 1000)::bigint), 12, '0')
+             SELECT joined_at,
+                    (lpad(to_hex(floor(extract(epoch FROM joined_at - interval '1 minute')
+                                       * 1000)::bigint), 12, '0')
                      || repeat('0', 20))::uuid AS floor
              FROM community_members WHERE community_id = $2 AND user_id = $1) j
          LEFT JOIN channel_reads r ON r.channel_id = c.id AND r.user_id = $1",

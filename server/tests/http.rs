@@ -6575,6 +6575,39 @@ async fn unread_counts() {
     let (status, body) = read(&member, &Uuid::now_v7().to_string(), json!({})).await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
 
+    // Joining and a message in the same millisecond: the message counts only
+    // if it was sent after joining.
+    let edge = channel("text", "edge").await;
+    let joined = "2030-01-01 00:00:00.000500+00";
+    sqlx::query(
+        "UPDATE community_members SET joined_at = $2::timestamptz
+         WHERE community_id = $1 AND user_id <> $3",
+    )
+    .bind(unit.parse::<Uuid>().unwrap())
+    .bind(joined)
+    .bind(owner_id)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let same_millisecond = uuid::Timestamp::from_unix(uuid::NoContext, 1_893_456_000, 0);
+    for sent in [
+        "2030-01-01 00:00:00.000400+00",
+        "2030-01-01 00:00:00.000600+00",
+    ] {
+        sqlx::query(
+            "INSERT INTO messages (id, channel_id, author_id, body, created_at)
+             VALUES ($1, $2, $3, 'edge', $4::timestamptz)",
+        )
+        .bind(Uuid::new_v7(same_millisecond))
+        .bind(edge.parse::<Uuid>().unwrap())
+        .bind(owner_id)
+        .bind(sent)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    }
+    assert_eq!(counts(&member).await["edge"], 1);
+
     // Counts stop at 1000.
     let ids: Vec<Uuid> = (0..1005).map(|_| Uuid::now_v7()).collect();
     sqlx::query(
