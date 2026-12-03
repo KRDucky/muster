@@ -137,3 +137,38 @@ jobs:
           kill -TERM "$pid"
           wait "$pid"
           trap - EXIT
+      - name: Discovery indexer smoke test
+        env:
+          MUSTER_INDEXER_DATABASE_URL: postgresql://muster:ci-only-password@127.0.0.1:5432/muster_indexer
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE muster_indexer'
+          target/debug/muster-indexer block blocked.example 'CI check'
+          target/debug/muster-indexer blocked | grep -q '^blocked\.example'
+          target/debug/muster-indexer > indexer.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; cat indexer.log' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --silent --fail --max-time 5 http://127.0.0.1:8790/health/ready > ready.json; then
+              break
+            fi
+            kill -0 "$pid"
+            sleep 1
+          done
+          jq -e '.status == "ready" and .database == "ok"' ready.json
+          curl -fsS http://127.0.0.1:8790/api/capabilities |
+            jq -e '.software == "muster-indexer" and .features == ["directory"] and .contact == null'
+          dir=http://127.0.0.1:8790/api/v1/directory/instances
+          submit() { curl -sS -o response.json -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"url\":\"$1\"}" "$dir"; }
+          # Without MUSTER_INDEXER_ALLOW_LOCAL, plain HTTP, private addresses and
+          # names that resolve to them are refused.
+          test "$(submit http://127.0.0.1:8780)" = 400
+          jq -e '.fields.url == "Must start with https://"' response.json
+          test "$(submit https://169.254.169.254)" = 400
+          test "$(submit https://localhost:8780)" = 422
+          jq -e '.code == "verification_failed" and .message == "The address does not resolve to a public IP address"' response.json
+          test "$(submit https://www.blocked.example)" = 403
+          jq -e '.code == "host_blocked"' response.json
+          curl -fsS "$dir?q=anything&limit=5" | jq -e '.items == [] and .nextCursor == null'
+          kill -TERM "$pid"
+          wait "$pid"
+          trap - EXIT

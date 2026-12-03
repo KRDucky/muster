@@ -12,8 +12,11 @@ pub mod bootstrap;
 mod capabilities;
 pub mod config;
 pub mod db;
+pub mod discovery;
 mod health;
 pub mod instance;
+mod metadata;
+mod rate_limit;
 pub mod registration;
 pub mod storage;
 pub mod users;
@@ -61,6 +64,13 @@ impl AppState {
     }
 }
 
+/// Lets `api::ClientIp` read the trusted proxy list from this state.
+impl axum::extract::FromRef<AppState> for Arc<[IpNet]> {
+    fn from_ref(state: &AppState) -> Self {
+        state.trusted_proxies.clone()
+    }
+}
+
 /// Builds the complete HTTP application.
 pub fn app(state: AppState) -> Router {
     Router::new()
@@ -77,4 +87,26 @@ pub fn app(state: AppState) -> Router {
         .layer(axum::middleware::from_fn(api::default_headers))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Resolves when the process is asked to stop (Ctrl-C, or SIGTERM on Unix).
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("Failed to register SIGTERM handler");
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+
+    tracing::info!("Shutdown requested");
 }

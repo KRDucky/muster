@@ -386,3 +386,21 @@ async fn revoke_invite(
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_names_match_published_metadata_rules() {
+        for policy in [
+            Policy::Open,
+            Policy::Invite,
+            Policy::Application,
+            Policy::Closed,
+        ] {
+            let wire = serde_json::to_value(policy).unwrap();
+            assert!(crate::metadata::REGISTRATION_POLICIES.contains(&wire.as_str().unwrap()));
+        }
+    }
+}

@@ -113,3 +113,35 @@ protected even if their password is guessed.
 
 The database holds TOTP secrets in plain form (see `docs/backend/API.md`), so
 treat PostgreSQL dumps as secrets: encrypt them and restrict who can read them.
+
+## Running a discovery indexer
+
+`muster-indexer` is optional and independent of any instance. Build it with the
+server (`cargo build --release` produces both binaries) and give it its **own**
+PostgreSQL database; it refuses to run without `MUSTER_INDEXER_DATABASE_URL`
+and applies its own migrations at start.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `MUSTER_INDEXER_DATABASE_URL` | required | The indexer's database. Never an instance's database. |
+| `MUSTER_INDEXER_BIND` | `127.0.0.1:8790` | Listen address. Put it behind a TLS proxy as above. |
+| `MUSTER_TRUSTED_PROXIES` | none | As for the server; used for the submission rate limit. |
+| `MUSTER_INDEXER_CONTACT` | none | Where to send abuse reports (URL or `mailto:`), shown in `/api/capabilities`. |
+| `MUSTER_INDEXER_ALLOW_LOCAL` | `false` | Accept `http://` and private addresses. **Development only**: it lets anyone make the indexer request internal services. |
+
+The indexer fetches addresses that strangers submit, so it only ever connects
+to public IP addresses over HTTPS, follows no redirects, ignores proxy
+environment variables, times out after 10 seconds and reads at most 64 KiB.
+Still run it where it cannot reach anything sensitive by other routes (no
+cloud metadata credentials, no internal-only DNS names), and allow it outbound
+HTTPS.
+
+Abuse handling is by command, run with the same environment:
+
+```sh
+muster-indexer block spam.example "reason"   # removes spam.example and its subdomains, refuses them
+muster-indexer unblock spam.example
+muster-indexer blocked                       # lists blocks
+muster-indexer remove https://muster.example.org   # unlists once; it may be resubmitted
+```
+

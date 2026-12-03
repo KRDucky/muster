@@ -64,6 +64,61 @@ its own endpoint (below).
 opted in, `memberCount`. It never contains accounts or content. It is served
 with `Cache-Control: public, max-age=300`.
 
+## Discovery indexer — Implemented (Backend 10)
+
+A discovery indexer is a separate service (`muster-indexer`) that lists
+instances publishing `/.well-known/muster`. Instances never call it; anyone
+may run one. It does not federate: clients use it to find a server's address,
+then connect to that server directly. It follows every convention in this
+document (errors, pagination, JSON). `GET /api/capabilities` on an indexer
+returns `{ "software": "muster-indexer", "version", "apiVersions": ["v1"],
+"features": ["directory"], "contact" }`; `contact` is where the operator takes
+abuse reports, or `null`.
+
+**`POST /api/v1/directory/instances`** with `{ "url": "https://muster.example.org" }`
+verifies and lists an instance. Anyone may submit any address; only instances
+whose administrator turned on public listing can be listed.
+
+- The address must be `https://` with a host and optional port, and nothing
+  else (no path, query, fragment or credentials). It is stored as its origin,
+  lowercase, with internationalized names in punycode.
+- The indexer fetches `<url>/.well-known/muster` at once and answers `201` with
+  the new entry, or `200` when the address was already listed. A resubmission
+  within a minute of the last verification returns the entry without
+  fetching.
+- `400 validation_failed` (`fields.url`): unacceptable address, including
+  private, loopback and other reserved IP addresses.
+- `403 host_blocked`: the operator blocked the host or a parent domain.
+- `422 not_published`: the manifest returned `404`/`410`. An existing entry is
+  removed. This is how an instance leaves a directory at once.
+- `422 verification_failed`: anything else (unreachable, a name with no public
+  address, timeout, redirect, non-200, over 64 KiB, invalid manifest). The
+  message says which, in the indexer's words; nothing from the remote server
+  is echoed.
+- `429 rate_limited`: 10 submissions per client per hour. `503 unavailable`:
+  all four fetch slots busy.
+
+**`GET /api/v1/directory/instances`** lists entries verified in the last three
+days, ordered by name, paginated. Optional filters, each at most 100
+characters: `q` (case-insensitive substring of name or description),
+`language` (`en` matches `en` and `en-GB`), `tag`, `registration`. Each item:
+
+```json
+{ "url": "https://muster.example.org", "instanceId": "01a2…",
+  "name": "Heresy", "description": "", "language": "en", "tags": ["fps"],
+  "registration": "application", "memberCount": null, "version": "0.1.0",
+  "firstSeenAt": "2026-12-03T05:40:00Z", "verifiedAt": "2026-12-03T05:40:00Z" }
+```
+
+`url` is the entry's identity. `name`, `description`, `tags` and `instanceId`
+are what the instance claims about itself; they are not unique and anyone can
+copy them, so clients must show `url` wherever they show a name and treat all
+text as untrusted.
+
+The indexer refetches every entry every 6 hours. Failures are retried after
+10 minutes, doubling up to 6 hours; an entry unverified for 3 days is hidden
+and after 30 days deleted. A `404`/`410` deletes it at once.
+
 ## JSON — Implemented
 
 | Rule | Detail |
@@ -218,10 +273,13 @@ never reveal their cause; it is logged server-side.
 | 403 | `forbidden` | Signed in, but not allowed. |
 | 403 | `registration_closed` | The instance does not accept self-service registration. |
 | 403 | `account_pending` | Correct password, but the account awaits administrator approval. Only returned after the password is verified. |
+| 403 | `host_blocked` | Indexer only: the operator does not list this host. |
 | 403 | `admin_protected` | The target is an administrator; suspending, disabling or resetting them through the admin API is refused. |
 | 404 | `not_found` | No such route or resource, or the caller may not know it exists. |
 | 405 | `method_not_allowed` | |
 | 409 | `conflict` | Uniqueness or revision conflict. |
+| 422 | `not_published` | Indexer only: the instance does not publish `/.well-known/muster`. |
+| 422 | `verification_failed` | Indexer only: the instance's manifest could not be fetched or is invalid; `message` says why. |
 | 413 | `payload_too_large` | |
 | 415 | `unsupported_media_type` | Expected `application/json`. |
 | 429 | `rate_limited` | Slow down. |
@@ -285,6 +343,7 @@ One authenticated WebSocket per client at `GET /api/v1/realtime`.
 | `GET /health/live`, `GET /health/ready` | none | foundation |
 | `GET /api/capabilities` | none | Backend 01; `instance` added in Backend 04 |
 | `GET /.well-known/muster` (only when listing is on) | none | Backend 04 |
+| Indexer: `GET`, `POST /api/v1/directory/instances` | none | Backend 10 |
 | `POST /api/v1/auth/login` | none | foundation |
 | `POST /api/v1/auth/logout` | session | foundation |
 | `GET /api/v1/auth/me` | session | foundation |

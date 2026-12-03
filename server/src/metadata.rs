@@ -1,0 +1,81 @@
+//! Rules for public instance metadata: the fields an administrator sets in
+//! the instance settings and an instance publishes in `/.well-known/muster`.
+//! The instance settings API and the discovery indexer both check them here,
+//! so an indexer accepts exactly what an instance can publish.
+
+use std::collections::HashSet;
+
+/// Accepted `registration` values in a manifest, matching
+/// `registration::Policy` on the wire.
+pub const REGISTRATION_POLICIES: [&str; 4] = ["closed", "invite", "application", "open"];
+
+fn has_control_chars(value: &str, allow_newlines: bool) -> bool {
+    value
+        .chars()
+        .any(|c| c.is_control() && !(allow_newlines && matches!(c, '\n' | '\r' | '\t')))
+}
+
+/// 1 to 80 characters, no control characters.
+pub fn name_ok(name: &str) -> bool {
+    (1..=80).contains(&name.chars().count()) && !has_control_chars(name, false)
+}
+
+/// At most 500 characters; line breaks and tabs allowed.
+pub fn description_ok(description: &str) -> bool {
+    description.chars().count() <= 500 && !has_control_chars(description, true)
+}
+
+/// A language tag like `en` or `pt-BR`.
+pub fn language_ok(language: &str) -> bool {
+    fn is_language(value: &str) -> bool {
+        (2..=3).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_lowercase())
+    }
+    match language.split_once('-') {
+        None => is_language(language),
+        Some((language, region)) => {
+            is_language(language)
+                && region.len() == 2
+                && region.bytes().all(|b| b.is_ascii_uppercase())
+        }
+    }
+}
+
+/// At most 10 distinct tags of 1 to 24 lowercase letters, digits or dashes.
+pub fn tags_ok(tags: &[String]) -> bool {
+    let mut seen = HashSet::new();
+    tags.len() <= 10
+        && tags.iter().all(|tag| {
+            (1..=24).contains(&tag.len())
+                && tag
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && seen.insert(tag.as_str())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tags(values: &[&str]) -> Vec<String> {
+        values.iter().map(|tag| (*tag).to_owned()).collect()
+    }
+
+    #[test]
+    fn field_rules() {
+        assert!(name_ok("Heresy Gaming"));
+        assert!(!name_ok(""));
+        assert!(!name_ok(&"x".repeat(81)));
+        assert!(!name_ok("line\nbreak"));
+        assert!(description_ok("two\nlines"));
+        assert!(!description_ok("bell\u{7}"));
+        assert!(!description_ok(&"x".repeat(501)));
+        assert!(language_ok("en") && language_ok("pt-BR") && language_ok("fil"));
+        assert!(!language_ok("EN") && !language_ok("pt-br") && !language_ok("e"));
+        assert!(tags_ok(&tags(&["fps", "eu-west", "18plus"])));
+        assert!(!tags_ok(&tags(&["fps", "fps"])));
+        assert!(!tags_ok(&tags(&["Upper"])));
+        assert!(!tags_ok(&tags(&[""])));
+        assert!(!tags_ok(&tags(&["a"; 11])));
+    }
+}

@@ -30,14 +30,15 @@ Separately deployable components exist only where independence is the point:
 | `server/` | yes | The instance. |
 | PostgreSQL | yes | System of record. |
 | Object storage (filesystem or S3-compatible, via OpenDAL) | yes (filesystem by default) | Large binary objects stay out of the database. |
-| `indexer/` (Backend 10) | no | Run by whoever operates a directory; instances work without it. |
+| `muster-indexer` (Backend 10) | no | A second binary built from `server/`, with its own process and its own PostgreSQL database. Run by whoever operates a directory; instances work without it and never call it. It shares the `api` conventions, so it is not a separate crate. |
 | Media server (Backend 11 decides: LiveKit, Mumble) and coturn | no, only for voice/video | Media transport belongs in established FOSS servers, not in Muster. |
 | MediaMTX | no | Optional OBS ingest. |
 
 ## Module boundaries
 
 `main.rs` only parses the command line, loads configuration, connects
-PostgreSQL and storage, and calls `muster_server::app(state)`. Everything else
+PostgreSQL and storage, and calls `muster_server::app(state)`;
+`bin/muster-indexer.rs` does the same for `discovery::app(state)`. Everything else
 is in the library crate, so every route can be tested in-process
 (`server/tests/http.rs`).
 
@@ -52,6 +53,9 @@ is in the library crate, so every route can be tested in-process
 | `capabilities` | `GET /api/capabilities`: reports what feature modules are mounted and how they are configured | `api`, feature modules |
 | `admin_web` | Embedded instance-admin WebUI and its API | `api`, `auth` |
 | `config`, `db`, `storage`, `health`, `bootstrap` | Process setup, migrations, OpenDAL operator, probes, first-admin CLI | — |
+| `rate_limit` | The in-memory fixed-window limiter and client address bucketing | — |
+| `metadata` | Rules for public instance metadata (name, description, language, tags, registration policy), shared by `instance` and `discovery` | — |
+| `discovery` | The `muster-indexer` application: directory API, manifest fetching with SSRF controls, refresh, blocklist. Not mounted by `app()` | `api`, `config`, `rate_limit`, `metadata` |
 
 Planned modules follow the same pattern, one module per feature area, each
 exposing a `router()` that `app()` merges:
