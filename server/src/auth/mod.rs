@@ -10,10 +10,15 @@ pub use extract::{Authenticated, BearerToken, InstanceAdmin};
 pub use password::{hash_password, password_problem, verify_password};
 pub use sessions::{
     MAX_ACTIVE_SESSIONS, Principal, SESSION_SECONDS, is_well_formed_token, issue_session,
-    purge_stale_sessions, resolve_session, revoke_all_sessions, revoke_session,
+    issue_session_in, purge_stale_sessions, resolve_session, revoke_all_sessions, revoke_session,
     run_session_cleanup,
 };
 
-pub(crate) use api::{dummy_hash, router};
-pub(crate) use limits::allow_registration;
+pub(crate) use account::reauthenticate;
+pub(crate) use api::{LoginResponse, dummy_hash, router, second_factor, signed_in_tx};
+/// Takes one of the shared password-hashing slots. Exposed for tests that
+/// must show a request does not hash.
+#[doc(hidden)]
+pub use limits::try_hash_slot;
+pub(crate) use limits::{allow_credential_attempt, allow_registration};
 pub(crate) use two_factor::remove_all as remove_two_factor;

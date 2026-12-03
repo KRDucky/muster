@@ -101,13 +101,13 @@ struct Register {
 }
 
 #[derive(Serialize)]
-struct Registered {
-    id: Uuid,
+pub(crate) struct Registered {
+    pub(crate) id: Uuid,
     /// `active`: sign in now. `pending`: an administrator must approve first.
-    status: &'static str,
+    pub(crate) status: &'static str,
 }
 
-fn registration_closed() -> ApiError {
+pub(crate) fn registration_closed() -> ApiError {
     ApiError::new(
         StatusCode::FORBIDDEN,
         "registration_closed",
@@ -126,27 +126,16 @@ async fn register(
     if !allow_registration(client) {
         return Err(ApiError::rate_limited());
     }
-    let username = input.username.trim().to_ascii_lowercase();
-    let email = input
-        .email
-        .as_deref()
-        .map(str::trim)
-        .filter(|email| !email.is_empty());
-    let invite_code = input
-        .invite_code
-        .as_deref()
-        .map(str::trim)
-        .filter(|code| !code.is_empty());
-    let message = input.message.as_deref().unwrap_or("").trim();
-    let mut problems = profile_problems(&input.display_name, email);
-    if let Some(problem) = username_problem(&username) {
-        problems.push(("username", problem));
-    }
+    let account = NewAccount::new(
+        &input.username,
+        &input.display_name,
+        input.email.as_deref(),
+        input.invite_code.as_deref(),
+        input.message.as_deref(),
+    );
+    let mut problems = account.problems();
     if let Some(problem) = password_problem(&input.password) {
         problems.push(("password", problem));
-    }
-    if message.chars().count() > 2000 {
-        problems.push(("message", "Must be at most 2000 characters"));
     }
     if !problems.is_empty() {
         return Err(ApiError::validation(problems));
@@ -156,12 +145,63 @@ async fn register(
         .map_err(|_| ApiError::unavailable("Server is busy; try again shortly"))?;
 
     let mut tx = state.db.begin().await?;
+    let registered = create_account(&mut tx, &account, Some(&hash)).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(registered)))
+}
+
+/// A self-service registration, trimmed but not yet validated.
+pub(crate) struct NewAccount<'a> {
+    username: String,
+    display_name: &'a str,
+    email: Option<&'a str>,
+    invite_code: Option<&'a str>,
+    message: &'a str,
+}
+
+impl<'a> NewAccount<'a> {
+    pub(crate) fn new(
+        username: &str,
+        display_name: &'a str,
+        email: Option<&'a str>,
+        invite_code: Option<&'a str>,
+        message: Option<&'a str>,
+    ) -> Self {
+        Self {
+            username: username.trim().to_ascii_lowercase(),
+            display_name: display_name.trim(),
+            email: email.map(str::trim).filter(|email| !email.is_empty()),
+            invite_code: invite_code.map(str::trim).filter(|code| !code.is_empty()),
+            message: message.unwrap_or("").trim(),
+        }
+    }
+
+    pub(crate) fn problems(&self) -> Vec<(&'static str, &'static str)> {
+        let mut problems = profile_problems(self.display_name, self.email);
+        if let Some(problem) = username_problem(&self.username) {
+            problems.push(("username", problem));
+        }
+        if self.message.chars().count() > 2000 {
+            problems.push(("message", "Must be at most 2000 characters"));
+        }
+        problems
+    }
+}
+
+/// Creates a validated account under the current policy, inside the caller's
+/// transaction. `password_hash` is `None` for accounts that sign in another
+/// way (Steam). An invite is only used up if the transaction commits.
+pub(crate) async fn create_account(
+    tx: &mut Transaction<'_, Postgres>,
+    account: &NewAccount<'_>,
+    password_hash: Option<&str>,
+) -> ApiResult<Registered> {
     // Re-read under a share lock: a policy change waits for this registration.
     let policy: Policy =
         sqlx::query_scalar("SELECT registration_policy FROM instance_settings FOR SHARE")
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
-    let invite_id = match (policy, invite_code) {
+    let invite_id = match (policy, account.invite_code) {
         (Policy::Closed, _) => return Err(registration_closed()),
         (Policy::Invite, None) => {
             return Err(ApiError::validation([(
@@ -170,7 +210,7 @@ async fn register(
             )]));
         }
         (_, None) => None,
-        (_, Some(code)) => Some(consume_invite(&mut tx, code).await?.ok_or_else(|| {
+        (_, Some(code)) => Some(consume_invite(tx, code).await?.ok_or_else(|| {
             ApiError::validation([("inviteCode", "Invalid, expired or already used up")])
         })?),
     };
@@ -185,12 +225,12 @@ async fn register(
          VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(id)
-    .bind(&username)
-    .bind(input.display_name.trim())
-    .bind(email)
+    .bind(&account.username)
+    .bind(account.display_name)
+    .bind(account.email)
     .bind(status)
     .bind(invite_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .map_err(|error| match &error {
         sqlx::Error::Database(db) if db.is_unique_violation() => {
@@ -198,20 +238,21 @@ async fn register(
         }
         _ => ApiError::internal(error),
     })?;
-    sqlx::query("INSERT INTO user_credentials (user_id, password_hash) VALUES ($1, $2)")
-        .bind(id)
-        .bind(hash)
-        .execute(&mut *tx)
-        .await?;
+    if let Some(hash) = password_hash {
+        sqlx::query("INSERT INTO user_credentials (user_id, password_hash) VALUES ($1, $2)")
+            .bind(id)
+            .bind(hash)
+            .execute(&mut **tx)
+            .await?;
+    }
     if status == "pending" {
         sqlx::query("INSERT INTO registration_applications (user_id, message) VALUES ($1, $2)")
             .bind(id)
-            .bind(message)
-            .execute(&mut *tx)
+            .bind(account.message)
+            .execute(&mut **tx)
             .await?;
     }
-    tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(Registered { id, status })))
+    Ok(Registered { id, status })
 }
 
 #[derive(Serialize, Deserialize)]

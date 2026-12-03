@@ -20,6 +20,8 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 const PASSWORD: &str = "integration test passphrase";
+/// `MUSTER_PUBLIC_URL` of the harness used for Steam sign-in.
+const STEAM_TEST_ORIGIN: &str = "https://muster.test";
 
 /// Password hashing is capped at four concurrent workers; running these tests
 /// one at a time keeps them from tripping that limit.
@@ -44,6 +46,11 @@ impl Harness {
 
     /// As `new`, trusting `proxies` (MUSTER_TRUSTED_PROXIES syntax).
     async fn behind(peer: [u8; 4], proxies: &str) -> Self {
+        Self::build(peer, proxies, None).await
+    }
+
+    /// As `behind`, with Steam sign-in pointed at a stand-in OpenID provider.
+    async fn build(peer: [u8; 4], proxies: &str, steam: Option<reqwest::Url>) -> Self {
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
@@ -57,13 +64,19 @@ impl Harness {
             storage_backend: "fs".into(),
             storage_root: root.to_string_lossy().into_owned(),
             trusted_proxies: Vec::new(),
+            public_url: None,
         })
         .await
         .expect("storage");
         let proxies = muster_server::config::parse_trusted_proxies(proxies).unwrap();
-        let state = AppState::new(pool.clone(), storage, instance_id, proxies)
+        let mut state = AppState::new(pool.clone(), storage, instance_id, proxies)
             .await
             .expect("state");
+        if let Some(endpoint) = steam {
+            state = state
+                .with_steam_endpoint(endpoint)
+                .with_public_url(Some(reqwest::Url::parse(STEAM_TEST_ORIGIN).unwrap()));
+        }
         let app = muster_server::app(state).layer(MockConnectInfo(SocketAddr::from((peer, 40000))));
         Self {
             app,
@@ -201,6 +214,30 @@ impl Harness {
         self.send(request.unwrap()).await
     }
 
+    /// As `call`, from client address `client` (via X-Forwarded-For; the
+    /// harness must trust 127.0.0.0/8).
+    async fn call_from(
+        &self,
+        client: &str,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-forwarded-for", client)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let (status, _, body) = self
+            .send(request.body(Body::from(body.to_string())).unwrap())
+            .await;
+        (status, body)
+    }
+
     /// For non-JSON responses such as the admin page.
     async fn call_raw(&self, uri: &str) -> (StatusCode, HeaderMap, String) {
         let response = self
@@ -242,7 +279,7 @@ impl Harness {
         sqlx::query(
             "UPDATE instance_settings SET registration_policy = 'closed', name = 'Muster',
              description = '', accent_color = NULL, language = 'en', tags = '{}',
-             public_listing = false, show_member_count = false",
+             public_listing = false, show_member_count = false, steam_sign_in = false",
         )
         .execute(&self.pool)
         .await
@@ -4045,6 +4082,680 @@ async fn recruitment_and_applications() {
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(!discover(&other_token, "").await.contains(&id));
+
+    h.cleanup().await;
+}
+
+// ---- Steam sign-in ----
+
+/// A stand-in for Steam's OpenID provider: confirms assertions whose
+/// signature is `good-signature`, and can be made to fail.
+#[derive(Clone, Default)]
+struct FakeSteam {
+    /// Every `check_authentication` body received.
+    bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    down: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn fake_steam_check(
+    axum::extract::State(steam): axum::extract::State<FakeSteam>,
+    body: String,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    steam.bodies.lock().unwrap().push(body.clone());
+    if steam.down.load(std::sync::atomic::Ordering::SeqCst) {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    let pairs: std::collections::HashMap<String, String> =
+        reqwest::Url::parse(&format!("http://x/?{body}"))
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+    let valid = pairs.get("openid.mode").map(String::as_str) == Some("check_authentication")
+        && pairs.get("openid.sig").map(String::as_str) == Some("good-signature");
+    format!("ns:http://specs.openid.net/auth/2.0\nis_valid:{valid}\n").into_response()
+}
+
+async fn fake_steam() -> (reqwest::Url, FakeSteam) {
+    let steam = FakeSteam::default();
+    let app = Router::new()
+        .route("/openid/login", axum::routing::post(fake_steam_check))
+        .with_state(steam.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (
+        reqwest::Url::parse(&format!("http://{address}/openid/login")).unwrap(),
+        steam,
+    )
+}
+
+/// What Steam would redirect the browser to after signing in `steam_id`,
+/// for the sign-in address `start` returned.
+fn steam_assertion(
+    sign_in_url: &str,
+    endpoint: &reqwest::Url,
+    steam_id: &str,
+    sig: &str,
+) -> String {
+    let url = reqwest::Url::parse(sign_in_url).unwrap();
+    let return_to = url
+        .query_pairs()
+        .find(|(key, _)| key == "openid.return_to")
+        .unwrap()
+        .1
+        .into_owned();
+    let claimed = format!("https://steamcommunity.com/openid/id/{steam_id}");
+    let mut reply = reqwest::Url::parse(&return_to).unwrap();
+    reply
+        .query_pairs_mut()
+        .append_pair("openid.ns", "http://specs.openid.net/auth/2.0")
+        .append_pair("openid.mode", "id_res")
+        .append_pair("openid.op_endpoint", endpoint.as_str())
+        .append_pair("openid.claimed_id", &claimed)
+        .append_pair("openid.identity", &claimed)
+        .append_pair("openid.return_to", &return_to)
+        .append_pair("openid.response_nonce", "2026-12-03T10:00:00Zunique")
+        .append_pair("openid.assoc_handle", "1234567890")
+        .append_pair(
+            "openid.signed",
+            "signed,op_endpoint,claimed_id,identity,return_to,response_nonce,assoc_handle",
+        )
+        .append_pair("openid.sig", sig);
+    reply.query().unwrap().to_owned()
+}
+
+impl Harness {
+    /// Starts a sign-in from `client` and returns Steam's address.
+    async fn steam_start(&self, client: &str) -> String {
+        let (status, body) = self
+            .call_from(
+                client,
+                Method::POST,
+                "/api/v1/auth/steam/start",
+                None,
+                json!({ "returnTo": "http://127.0.0.1:53682/steam" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body["url"].as_str().unwrap().to_owned()
+    }
+
+    async fn steam_verify(&self, client: &str, assertion: &str) -> (StatusCode, Value) {
+        self.call_from(
+            client,
+            Method::POST,
+            "/api/v1/auth/steam/verify",
+            None,
+            json!({ "assertion": assertion }),
+        )
+        .await
+    }
+
+    /// A full trip through the fake Steam; returns the ticket and `linked`.
+    async fn steam_ticket(
+        &self,
+        client: &str,
+        endpoint: &reqwest::Url,
+        steam_id: &str,
+    ) -> (String, bool) {
+        let url = self.steam_start(client).await;
+        let (status, body) = self
+            .steam_verify(
+                client,
+                &steam_assertion(&url, endpoint, steam_id, "good-signature"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        (
+            body["ticket"].as_str().unwrap().to_owned(),
+            body["linked"].as_bool().unwrap(),
+        )
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn steam_sign_in() {
+    let _serial = serial().await;
+    let (endpoint, steam) = fake_steam().await;
+    let mut h = Harness::build([127, 0, 1, 30], "127.0.0.0/8", Some(endpoint.clone())).await;
+    let (_, admin) = h.account("steam_admin", true).await;
+    let (member_id, member) = h.account("steam_member", false).await;
+    let admin_token = h.login(&admin).await;
+    let member_token = h.login(&member).await;
+    // A SteamID unique to this run.
+    let steam_id = format!("7656119{:010}", Uuid::now_v7().as_u128() % 10_000_000_000);
+    let other_steam_id = format!(
+        "7656119{:010}",
+        (Uuid::now_v7().as_u128() + 1) % 10_000_000_000
+    );
+    let client = |n: u8| format!("127.0.30.{n}");
+
+    // Without MUSTER_PUBLIC_URL, Steam cannot be turned on.
+    let mut plain = Harness::new([127, 0, 1, 31]).await;
+    let (_, plain_admin) = plain.account("steam_plain", true).await;
+    let plain_token = plain.login(&plain_admin).await;
+    let (status, _, body) = plain
+        .call(
+            Method::PUT,
+            "/api/v1/admin/sign-in",
+            Some(&plain_token),
+            Some(json!({ "steam": true })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    plain.cleanup().await;
+
+    // Off by default.
+    let (_, _, caps) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert_eq!(caps["signIn"], json!({ "steam": false }));
+    let (status, body) = h
+        .call_from(
+            &client(1),
+            Method::POST,
+            "/api/v1/auth/steam/start",
+            None,
+            json!({ "returnTo": "http://127.0.0.1:53682/steam" }),
+        )
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::FORBIDDEN,
+        "steam_sign_in_disabled",
+    );
+
+    // Only instance administrators turn it on, and it is audited.
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            "/api/v1/admin/sign-in",
+            Some(&member_token),
+            Some(json!({ "steam": true })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            "/api/v1/admin/sign-in",
+            Some(&admin_token),
+            Some(json!({ "steam": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, caps) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert_eq!(caps["signIn"], json!({ "steam": true }));
+    assert!(
+        caps["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("auth.steam"))
+    );
+    let (_, _, audit) = h
+        .call(
+            Method::GET,
+            "/api/v1/admin/audit?limit=1",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+    assert_eq!(audit["items"][0]["action"], "instance.sign_in.update");
+
+    // Only loopback return addresses.
+    for bad in [
+        "https://evil.example/cb",
+        "http://localhost:53682/",
+        "http://127.0.0.1/cb",
+    ] {
+        let (status, body) = h
+            .call_from(
+                &client(1),
+                Method::POST,
+                "/api/v1/auth/steam/start",
+                None,
+                json!({ "returnTo": bad }),
+            )
+            .await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    }
+
+    // Steam's signature is checked by Steam, at the configured endpoint only,
+    // and each attempt is checked once. The return address names this
+    // server, which clients check so another server cannot relay it.
+    let url = h.steam_start(&client(2)).await;
+    assert!(url.starts_with(endpoint.as_str()), "{url}");
+    let return_to = reqwest::Url::parse(&url)
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == "openid.return_to")
+        .unwrap()
+        .1
+        .into_owned();
+    let named: Vec<(String, String)> = reqwest::Url::parse(&return_to)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect();
+    assert_eq!(named[0], ("muster_server".into(), STEAM_TEST_ORIGIN.into()));
+    assert_eq!(named[1].0, "muster_state");
+    let (status, body) = h
+        .steam_verify(
+            &client(2),
+            &steam_assertion(&url, &endpoint, &steam_id, "forged"),
+        )
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "steam_verification_failed",
+    );
+    let last = steam.bodies.lock().unwrap().last().cloned().unwrap();
+    assert!(last.contains("openid.mode=check_authentication"), "{last}");
+    let (status, body) = h
+        .steam_verify(
+            &client(2),
+            &steam_assertion(&url, &endpoint, &steam_id, "good-signature"),
+        )
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_steam_ticket",
+    );
+
+    // An assertion naming another provider is refused before Steam is asked.
+    let url = h.steam_start(&client(3)).await;
+    let asked = steam.bodies.lock().unwrap().len();
+    let evil = reqwest::Url::parse("https://evil.example/openid/login").unwrap();
+    let (status, body) = h
+        .steam_verify(
+            &client(3),
+            &steam_assertion(&url, &evil, &steam_id, "good-signature"),
+        )
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "steam_verification_failed",
+    );
+    assert_eq!(steam.bodies.lock().unwrap().len(), asked);
+
+    // Steam unreachable.
+    let url = h.steam_start(&client(4)).await;
+    steam.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, body) = h
+        .steam_verify(
+            &client(4),
+            &steam_assertion(&url, &endpoint, &steam_id, "good-signature"),
+        )
+        .await;
+    steam.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_error(
+        status,
+        &body,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+    );
+
+    // Expired attempts are refused.
+    let url = h.steam_start(&client(5)).await;
+    sqlx::query("UPDATE steam_sign_ins SET expires_at = now() - interval '1 second' WHERE checked_at IS NULL")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, body) = h
+        .steam_verify(
+            &client(5),
+            &steam_assertion(&url, &endpoint, &steam_id, "good-signature"),
+        )
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_steam_ticket",
+    );
+
+    // A new Steam identity: not linked. A failed use leaves the ticket usable.
+    let (ticket, linked) = h.steam_ticket(&client(6), &endpoint, &steam_id).await;
+    assert!(!linked);
+    let (status, body) = h
+        .call_from(
+            &client(6),
+            Method::POST,
+            "/api/v1/auth/steam/login",
+            None,
+            json!({ "ticket": ticket }),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "steam_not_linked");
+    let register = |ticket: &str, username: &str| json!({ "ticket": ticket, "username": username, "displayName": "Steam Player" });
+    let (status, body) = h
+        .call_from(
+            &client(6),
+            Method::POST,
+            "/api/v1/auth/steam/register",
+            None,
+            register(&ticket, "steam_player"),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "registration_closed");
+
+    // Registering under an open policy signs in at once, with no password.
+    h.set_policy(&admin_token, "open").await;
+    let username = format!("steam_{}", &Uuid::now_v7().simple().to_string()[20..]);
+    let (status, body) = h
+        .call_from(
+            &client(6),
+            Method::POST,
+            "/api/v1/auth/steam/register",
+            None,
+            register(&ticket, &username),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["status"], "active");
+    let player: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    h.users.push(player);
+    let player_token = body["accessToken"].as_str().unwrap().to_owned();
+    let (status, _, me) = h
+        .call(Method::GET, "/api/v1/auth/me", Some(&player_token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["username"], username.as_str());
+    let (status, _, identity) = h
+        .call(
+            Method::GET,
+            "/api/v1/account/steam",
+            Some(&player_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        identity["steamId"],
+        steam_id.as_str(),
+        "a string, not a number"
+    );
+    let (status, body) = h
+        .call_from(
+            &client(6),
+            Method::POST,
+            "/api/v1/auth/steam/register",
+            None,
+            register(&ticket, "steam_again"),
+        )
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_steam_ticket",
+    );
+    let (status, _) = h.try_login(&username, PASSWORD, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "no password yet");
+
+    // Steam is the only way in, so it cannot be unlinked.
+    let (status, body) = h
+        .call_from(
+            &client(6),
+            Method::POST,
+            "/api/v1/account/steam/unlink",
+            Some(&player_token),
+            json!({ "currentPassword": PASSWORD }),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    // Signing in again through Steam.
+    let (ticket, linked) = h.steam_ticket(&client(7), &endpoint, &steam_id).await;
+    assert!(linked);
+    let (status, body) = h
+        .call_from(
+            &client(7),
+            Method::POST,
+            "/api/v1/auth/steam/login",
+            None,
+            json!({ "ticket": ticket }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["accessToken"].is_string());
+    let (status, body) = h
+        .call_from(
+            &client(7),
+            Method::POST,
+            "/api/v1/auth/steam/register",
+            None,
+            register(
+                &h.steam_ticket(&client(7), &endpoint, &steam_id).await.0,
+                "steam_dupe",
+            ),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    // Recovery: a Steam ticket sets the password and signs out every session.
+    let (ticket, _) = h.steam_ticket(&client(8), &endpoint, &steam_id).await;
+    let (status, body) = h
+        .call_from(
+            &client(8),
+            Method::POST,
+            "/api/v1/auth/steam/password",
+            None,
+            json!({ "ticket": ticket, "newPassword": "short" }),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, body) = h
+        .call_from(
+            &client(8),
+            Method::POST,
+            "/api/v1/auth/steam/password",
+            None,
+            json!({ "ticket": ticket, "newPassword": PASSWORD }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _, _) = h
+        .call(Method::GET, "/api/v1/auth/me", Some(&player_token), None)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "sessions revoked");
+    let player_token = h.login(&username).await;
+
+    // Unlinking needs the current password.
+    let unlink = |password: Option<&str>| json!({ "currentPassword": password });
+    for (password, field) in [
+        (None, "currentPassword"),
+        (Some("wrong password!"), "currentPassword"),
+    ] {
+        let (status, body) = h
+            .call_from(
+                &client(9),
+                Method::POST,
+                "/api/v1/account/steam/unlink",
+                Some(&player_token),
+                unlink(password),
+            )
+            .await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+        assert!(body["fields"][field].is_string());
+    }
+    let (status, body) = h
+        .call_from(
+            &client(9),
+            Method::POST,
+            "/api/v1/account/steam/unlink",
+            Some(&player_token),
+            unlink(Some(PASSWORD)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _, _) = h
+        .call(
+            Method::GET,
+            "/api/v1/account/steam",
+            Some(&player_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Linking Steam to an existing account needs its password.
+    let (ticket, linked) = h.steam_ticket(&client(10), &endpoint, &steam_id).await;
+    assert!(!linked);
+    let link = |ticket: &str, password: Option<&str>| json!({ "ticket": ticket, "currentPassword": password });
+    let (status, body) = h
+        .call_from(
+            &client(10),
+            Method::POST,
+            "/api/v1/account/steam",
+            Some(&member_token),
+            link(&ticket, None),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, body) = h
+        .call_from(
+            &client(10),
+            Method::POST,
+            "/api/v1/account/steam",
+            Some(&member_token),
+            link(&ticket, Some(PASSWORD)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["steamId"], steam_id.as_str());
+    let linked_to: Uuid =
+        sqlx::query_scalar("SELECT user_id FROM user_steam_identities WHERE steam_id = $1::bigint")
+            .bind(&steam_id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(linked_to, member_id);
+    // The same Steam account cannot be linked twice.
+    let (ticket, _) = h.steam_ticket(&client(11), &endpoint, &steam_id).await;
+    let (status, body) = h
+        .call_from(
+            &client(11),
+            Method::POST,
+            "/api/v1/account/steam",
+            Some(&player_token),
+            link(&ticket, Some(PASSWORD)),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    // Under an application policy, a Steam registration waits for approval.
+    h.set_policy(&admin_token, "application").await;
+    let (ticket, _) = h
+        .steam_ticket(&client(12), &endpoint, &other_steam_id)
+        .await;
+    let pending_name = format!("steam_{}", &Uuid::now_v7().simple().to_string()[20..]);
+    let (status, body) = h
+        .call_from(
+            &client(12),
+            Method::POST,
+            "/api/v1/auth/steam/register",
+            None,
+            register(&ticket, &pending_name),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["status"], "pending");
+    assert!(body.get("accessToken").is_none());
+    h.users.push(body["id"].as_str().unwrap().parse().unwrap());
+    let (ticket, _) = h
+        .steam_ticket(&client(13), &endpoint, &other_steam_id)
+        .await;
+    let (status, body) = h
+        .call_from(
+            &client(13),
+            Method::POST,
+            "/api/v1/auth/steam/login",
+            None,
+            json!({ "ticket": ticket }),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "account_pending");
+
+    // Setting a password with a dead ticket is refused before any password
+    // is hashed: with every hashing slot taken, the answer is still about
+    // the ticket, not "busy".
+    let dead = json!({ "ticket": "0".repeat(32), "newPassword": PASSWORD });
+    let slots: Vec<_> = std::iter::from_fn(muster_server::auth::try_hash_slot).collect();
+    assert_eq!(slots.len(), 4, "all hashing slots held");
+    let (status, body) = h
+        .call_from(
+            &client(15),
+            Method::POST,
+            "/api/v1/auth/steam/password",
+            None,
+            dead.clone(),
+        )
+        .await;
+    drop(slots);
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_steam_ticket",
+    );
+    // It also counts against the per-client credential limit.
+    let mut limited = false;
+    for _ in 0..11 {
+        let (status, body) = h
+            .call_from(
+                &client(15),
+                Method::POST,
+                "/api/v1/auth/steam/password",
+                None,
+                dead.clone(),
+            )
+            .await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+        assert_error(
+            status,
+            &body,
+            StatusCode::UNAUTHORIZED,
+            "invalid_steam_ticket",
+        );
+    }
+    assert!(limited, "password route must be rate limited");
+
+    // Turning Steam off stops sign-ins with tickets already issued.
+    let (ticket, _) = h.steam_ticket(&client(14), &endpoint, &steam_id).await;
+    h.call(
+        Method::PUT,
+        "/api/v1/admin/sign-in",
+        Some(&admin_token),
+        Some(json!({ "steam": false })),
+    )
+    .await;
+    let (status, body) = h
+        .call_from(
+            &client(14),
+            Method::POST,
+            "/api/v1/auth/steam/login",
+            None,
+            json!({ "ticket": ticket }),
+        )
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::FORBIDDEN,
+        "steam_sign_in_disabled",
+    );
 
     h.cleanup().await;
 }

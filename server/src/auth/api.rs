@@ -5,10 +5,11 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{
-    Authenticated, BearerToken, SESSION_SECONDS, account, hash_password, issue_session,
+    Authenticated, BearerToken, SESSION_SECONDS, account, hash_password, issue_session_in,
     limits::{
         account_may_attempt, allow_credential_attempt, record_account_failure, try_hash_slot,
     },
@@ -47,7 +48,7 @@ struct LoginRequest {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct LoginResponse {
+pub(crate) struct LoginResponse {
     access_token: String,
     token_type: &'static str,
     expires_in: u32,
@@ -117,37 +118,78 @@ async fn login(
         ));
     }
     let mut tx = state.db.begin().await?;
-    if two_factor::is_enabled(&mut tx, id).await? {
-        // Only reached with the correct password, so these codes reveal
-        // nothing to someone guessing passwords.
-        let Some(code) = input.two_factor_code.as_deref() else {
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "second_factor_required",
-                "Enter the code from your authenticator app or a recovery code",
-            ));
-        };
-        if !two_factor::verify(&mut tx, id, code, false).await? {
-            record_account_failure(&username);
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "invalid_second_factor",
-                "Incorrect or already used code",
-            ));
-        }
-    }
+    // Only reached with the correct password, so the answer reveals nothing
+    // to someone guessing passwords.
+    second_factor(&mut tx, id, &username, input.two_factor_code.as_deref()).await?;
     tx.commit().await?;
+    signed_in(&state, id, &headers, client).await
+}
+
+/// Requires a valid second factor when the account has one, inside the
+/// caller's transaction (a used code is spent only if it commits). Call only
+/// after the first factor succeeded.
+pub(crate) async fn second_factor(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    username: &str,
+    code: Option<&str>,
+) -> ApiResult<()> {
+    if !two_factor::is_enabled(tx, user_id).await? {
+        return Ok(());
+    }
+    if !account_may_attempt(username) {
+        return Err(ApiError::rate_limited());
+    }
+    let Some(code) = code else {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "second_factor_required",
+            "Enter the code from your authenticator app or a recovery code",
+        ));
+    };
+    if !two_factor::verify(tx, user_id, code, false).await? {
+        record_account_failure(username);
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_second_factor",
+            "Incorrect or already used code",
+        ));
+    }
+    Ok(())
+}
+
+/// Issues a session for an account the caller has fully authenticated.
+async fn signed_in(
+    state: &AppState,
+    user_id: Uuid,
+    headers: &HeaderMap,
+    client: std::net::IpAddr,
+) -> ApiResult<Json<LoginResponse>> {
+    let mut tx = state.db.begin().await?;
+    let response = signed_in_tx(&mut tx, user_id, headers, client).await?;
+    tx.commit().await?;
+    Ok(Json(response))
+}
+
+/// As `signed_in`, inside the caller's transaction: the session exists only
+/// if everything else the transaction does commits too.
+pub(crate) async fn signed_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    headers: &HeaderMap,
+    client: std::net::IpAddr,
+) -> ApiResult<LoginResponse> {
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok());
-    let token = issue_session(&state.db, id, user_agent, Some(client))
+    let token = issue_session_in(tx, user_id, user_agent, Some(client))
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(LoginResponse {
+    Ok(LoginResponse {
         access_token: token,
         token_type: "Bearer",
         expires_in: SESSION_SECONDS,
-    }))
+    })
 }
 
 /// Revokes the presented session. Idempotent: an unknown token is not an error.

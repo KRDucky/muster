@@ -9,6 +9,9 @@ pub struct Config {
     pub storage_root: String,
     /// Reverse proxies whose `X-Forwarded-For` header is believed.
     pub trusted_proxies: Vec<IpNet>,
+    /// The origin clients reach this server at (`MUSTER_PUBLIC_URL`), named
+    /// in sign-in requests so they cannot be relayed to another server.
+    pub public_url: Option<reqwest::Url>,
 }
 
 impl Config {
@@ -24,8 +27,31 @@ impl Config {
             trusted_proxies: parse_trusted_proxies(
                 &env::var("MUSTER_TRUSTED_PROXIES").unwrap_or_default(),
             )?,
+            public_url: match env::var("MUSTER_PUBLIC_URL") {
+                Ok(value) if !value.trim().is_empty() => Some(parse_public_url(&value)?),
+                _ => None,
+            },
         })
     }
+}
+
+/// Parses `MUSTER_PUBLIC_URL`: an `https://` origin (scheme, host, optional
+/// port, nothing else), or `http://` for a loopback address in development.
+pub fn parse_public_url(value: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(value.trim()).context("Invalid MUSTER_PUBLIC_URL")?;
+    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
+    let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && loopback);
+    if !scheme_ok
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("MUSTER_PUBLIC_URL must be an origin such as https://muster.example.org");
+    }
+    Ok(url)
 }
 
 /// Parses a comma-separated list of addresses or CIDR ranges.
@@ -63,5 +89,26 @@ mod tests {
         assert!(parse_trusted_proxies("0.0.0.0/0").is_err());
         assert!(parse_trusted_proxies("::/0").is_err());
         assert!(parse_trusted_proxies("not-an-ip").is_err());
+    }
+
+    #[test]
+    fn public_url_parsing() {
+        assert_eq!(
+            parse_public_url(" https://Muster.Example.org ")
+                .unwrap()
+                .as_str(),
+            "https://muster.example.org/"
+        );
+        assert!(parse_public_url("https://muster.example.org:8443").is_ok());
+        assert!(parse_public_url("http://127.0.0.1:8780").is_ok());
+        for bad in [
+            "http://muster.example.org",
+            "https://muster.example.org/path",
+            "https://muster.example.org/?q",
+            "https://user@muster.example.org",
+            "muster.example.org",
+        ] {
+            assert!(parse_public_url(bad).is_err(), "{bad}");
+        }
     }
 }

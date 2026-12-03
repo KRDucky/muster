@@ -88,7 +88,7 @@ pub(super) fn busy() -> ApiError {
 }
 
 /// The caller's account, after re-checking its current password.
-pub(super) struct Reauthenticated {
+pub(crate) struct Reauthenticated {
     pub username: String,
     pub password_hash: String,
 }
@@ -98,7 +98,7 @@ pub(super) struct Reauthenticated {
 /// session cannot become an unlimited password-guessing oracle. A wrong
 /// password is `validation_failed` on `currentPassword`, not `401`, which
 /// would make clients sign out.
-pub(super) async fn reauthenticate(
+pub(crate) async fn reauthenticate(
     state: &AppState,
     client: std::net::IpAddr,
     user_id: Uuid,

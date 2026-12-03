@@ -41,12 +41,15 @@ async fn main() -> Result<()> {
 
     let storage = storage::initialize(&config).await?;
     tokio::spawn(muster_server::auth::run_session_cleanup(db.clone()));
+    tokio::spawn(muster_server::steam::run_cleanup(db.clone()));
     if config.trusted_proxies.is_empty() {
         tracing::info!("No trusted proxies; client addresses are TCP peers");
     } else {
         tracing::info!(proxies = ?config.trusted_proxies, "Trusting X-Forwarded-For from proxies");
     }
-    let state = AppState::new(db, storage, instance_id, config.trusted_proxies.clone()).await?;
+    let state = AppState::new(db, storage, instance_id, config.trusted_proxies.clone())
+        .await?
+        .with_public_url(config.public_url.clone());
     let app = muster_server::app(state);
 
     let listener = tokio::net::TcpListener::bind(config.bind)
