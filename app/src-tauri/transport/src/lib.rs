@@ -201,6 +201,43 @@ fn valid_header_value(value: &str) -> bool {
             .all(|byte| byte == b'\t' || (0x20..=0x7e).contains(&byte))
 }
 
+/// In-flight HTTP calls keyed by client id. Each call gets a token. Cleanup
+/// removes only that token, so a retry that reused the id keeps its own slot.
+pub struct CancelTable<T> {
+    next: u64,
+    slots: std::collections::HashMap<String, (u64, T)>,
+}
+
+impl<T> CancelTable<T> {
+    pub fn new() -> Self {
+        Self {
+            next: 0,
+            slots: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn begin(&mut self, id: &str, value: T) -> Result<u64, &'static str> {
+        if self.slots.contains_key(id) {
+            return Err("request already running");
+        }
+        let token = self.next;
+        self.next = self.next.wrapping_add(1);
+        self.slots.insert(id.to_owned(), (token, value));
+        Ok(token)
+    }
+
+    pub fn cancel(&mut self, id: &str) -> Option<T> {
+        self.slots.remove(id).map(|(_, value)| value)
+    }
+
+    pub fn finish(&mut self, id: &str, token: u64) -> Option<T> {
+        match self.slots.get(id) {
+            Some((slot, _)) if *slot == token => self.slots.remove(id).map(|(_, value)| value),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +357,15 @@ mod tests {
         let message = redact(&format!("keychain failed while storing {token}"), &[token]);
         assert!(!message.contains(token));
         assert!(message.contains("[redacted]"));
+    }
+
+    #[test]
+    fn finishing_a_cancelled_request_does_not_cancel_its_retry() {
+        let mut table = CancelTable::new();
+        let first = table.begin("same-id", "first").expect("first");
+        assert_eq!(table.cancel("same-id"), Some("first"));
+        let second = table.begin("same-id", "retry").expect("retry");
+        assert_eq!(table.finish("same-id", first), None);
+        assert_eq!(table.finish("same-id", second), Some("retry"));
     }
 }

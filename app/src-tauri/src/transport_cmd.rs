@@ -9,7 +9,7 @@ use base64::Engine;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use muster_transport::{
     check_http_request, check_websocket_url, redact, reject_message, validate_request_id,
-    validate_secret_value, CheckedRequest, TransportReject, MAX_FRAME_BYTES,
+    validate_secret_value, CancelTable, CheckedRequest, TransportReject, MAX_FRAME_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -62,7 +62,7 @@ impl SocketRegistry {
 
 pub struct TransportState {
     http: reqwest::Client,
-    cancel: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
+    cancel: Mutex<CancelTable<tokio::sync::oneshot::Sender<()>>>,
     sockets: Mutex<SocketRegistry>,
 }
 
@@ -80,7 +80,7 @@ impl TransportState {
             .expect("http client");
         Self {
             http,
-            cancel: Mutex::new(HashMap::new()),
+            cancel: Mutex::new(CancelTable::new()),
             sockets: Mutex::new(SocketRegistry::new()),
         }
     }
@@ -119,30 +119,29 @@ pub async fn http_request(
     )
     .map_err(public)?;
     let (tx, rx) = tokio::sync::oneshot::channel();
-    {
-        let mut cancel = state.cancel.lock().expect("cancel lock");
-        if cancel.contains_key(&request.id) {
-            return Err("request already running".to_owned());
-        }
-        cancel.insert(request.id.clone(), tx);
-    }
+    let token = state
+        .cancel
+        .lock()
+        .expect("cancel lock")
+        .begin(&request.id, tx)
+        .map_err(str::to_owned)?;
     let timeout = Duration::from_millis(request.timeout_ms.unwrap_or(30_000).clamp(1, 60_000));
     let result = tokio::select! {
         _ = rx => Err("cancelled".to_owned()),
         response = send_http(&state.http, &checked, timeout) => response,
     };
-    state
+    let _ = state
         .cancel
         .lock()
         .expect("cancel lock")
-        .remove(&request.id);
+        .finish(&request.id, token);
     result
 }
 
 #[tauri::command]
 pub fn http_cancel(state: tauri::State<'_, TransportState>, id: String) -> Result<(), String> {
     validate_request_id(&id).map_err(public)?;
-    if let Some(cancel) = state.cancel.lock().expect("cancel lock").remove(&id) {
+    if let Some(cancel) = state.cancel.lock().expect("cancel lock").cancel(&id) {
         let _ = cancel.send(());
     }
     Ok(())

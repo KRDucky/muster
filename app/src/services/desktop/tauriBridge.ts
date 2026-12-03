@@ -11,6 +11,7 @@ import { browserBridge } from './browserBridge';
 export async function createTauriBridge(): Promise<DesktopBridge> {
   const { getCurrentWindow, availableMonitors } = await import('@tauri-apps/api/window');
   const { WebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+  const { invoke } = await import('@tauri-apps/api/core');
   const win = getCurrentWindow();
   const ua = navigator.userAgent;
   const platform = ua.includes('Windows') ? 'windows' : ua.includes('Mac') ? 'macos' : 'linux';
@@ -33,8 +34,13 @@ export async function createTauriBridge(): Promise<DesktopBridge> {
         return ms.map((m, index) => ({ index, name: m.name ?? `Display ${index + 1}`, width: m.size.width, height: m.size.height }));
       },
     },
+    secrets: {
+      get: (key) => invoke<string | null>('secret_get', { key }),
+      set: (key, value) => invoke('secret_set', { key, value }),
+      remove: (key) => invoke('secret_remove', { key }),
+    },
     // TODO(tauri): notify -> @tauri-apps/plugin-notification; registerGlobalShortcut -> @tauri-apps/plugin-global-shortcut;
-    // storage -> @tauri-apps/plugin-store; secrets -> stronghold/keyring command; tray -> TrayIcon API.
+    // storage -> @tauri-apps/plugin-store; tray -> TrayIcon API.
   };
 }
 
