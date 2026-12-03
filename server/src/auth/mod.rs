@@ -15,7 +15,9 @@ pub use sessions::{
 };
 
 pub(crate) use account::reauthenticate;
-pub(crate) use api::{LoginResponse, dummy_hash, router, second_factor, signed_in_tx};
+pub(crate) use api::{
+    LoginResponse, account_usable, dummy_hash, router, second_factor, signed_in_tx,
+};
 /// Takes one of the shared password-hashing slots. Exposed for tests that
 /// must show a request does not hash.
 #[doc(hidden)]

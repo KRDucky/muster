@@ -30,6 +30,11 @@ struct ErrorBody {
 pub type ApiResult<T> = Result<T, ApiError>;
 
 impl ApiError {
+    /// The stable error code clients match on.
+    pub fn code(&self) -> &'static str {
+        self.body.code
+    }
+
     pub fn new(
         status: StatusCode,
         code: &'static str,

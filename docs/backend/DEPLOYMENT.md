@@ -27,8 +27,8 @@ proxy's address.
    `GET /api/v1/realtime`.
 7. **Set `MUSTER_PUBLIC_URL`** to the address clients use, as an origin:
    `https://muster.example.org` (no path). Sign-in requests name it so they
-   cannot be relayed to another server; Steam sign-in cannot be turned on
-   without it. `http://` is accepted only for loopback addresses, for
+   cannot be relayed to another server. Without it there is no key sign-in
+   (the desktop client's usual way to join) and Steam cannot be turned on. `http://` is accepted only for loopback addresses, for
    development. The server makes outbound HTTPS requests to
    `steamcommunity.com` when Steam sign-in is on.
 
