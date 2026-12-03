@@ -1,0 +1,31 @@
+{
+  "identifier": "default",
+  "description": "Main window and detached panels. Only the plugins named in app/docs/INTEGRATION.md, plus the app commands for the keychain and transport.",
+  "windows": ["*"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-start-dragging",
+    "core:window:allow-available-monitors",
+    "core:window:allow-theme",
+    "core:webview:allow-create-webview-window",
+    "window-state:default",
+    "notification:default",
+    "global-shortcut:allow-register",
+    "global-shortcut:allow-unregister",
+    "store:default",
+    "dialog:allow-save",
+    "allow-secret-get",
+    "allow-secret-set",
+    "allow-secret-remove",
+    "allow-http-request",
+    "allow-http-cancel",
+    "allow-ws-open",
+    "allow-ws-send",
+    "allow-ws-close",
+    "allow-tray-set-badge",
+    "allow-tray-set-voice"
+  ]
+}
