@@ -39,7 +39,7 @@ export function normalizeServerOrigin(input: string): string {
     if (
       /^https?:\/\/[^/?#\\]+\/?$/i.test(address) &&
       !address.includes('@') &&
-      !/[\u0000-\u0020\u007f]/.test(address) &&
+      !Array.from(address).some((character) => character <= ' ' || character === '\x7f') &&
       !url.username && !url.password && url.pathname === '/'
     ) return url.origin;
   } catch {
@@ -96,20 +96,20 @@ export function createHttpClient(address: string, options: ClientOptions = {}) {
   const fetcher = options.fetcher ?? globalThis.fetch.bind(globalThis);
   let discovery: Promise<Capabilities> | undefined;
 
-  async function send(url: URL, request: RequestOptions): Promise<unknown> {
+  async function send(url: URL, settings: RequestOptions): Promise<unknown> {
     const headers = new Headers({ Accept: 'application/json' });
-    if (request.body !== undefined) headers.set('Content-Type', 'application/json');
-    if (request.idempotencyKey) headers.set('Idempotency-Key', request.idempotencyKey);
-    if (request.auth) {
+    if (settings.body !== undefined) headers.set('Content-Type', 'application/json');
+    if (settings.idempotencyKey) headers.set('Idempotency-Key', settings.idempotencyKey);
+    if (settings.auth) {
       const token = await options.getAccessToken?.();
       if (!token) throw new ApiError('unauthorized', 'Sign in to this server to continue.');
       headers.set('Authorization', `Bearer ${token}`);
     }
 
     const response = await fetcher(url, {
-      method: request.method ?? 'GET',
-      body: request.body === undefined ? undefined : JSON.stringify(request.body),
-      signal: request.signal,
+      method: settings.method ?? 'GET',
+      body: settings.body === undefined ? undefined : JSON.stringify(settings.body),
+      signal: settings.signal,
       headers,
       credentials: 'omit',
       redirect: 'error',
