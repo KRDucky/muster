@@ -1850,8 +1850,24 @@ async fn instance_settings_and_public_manifest() {
         "no owner, roles or questions"
     );
     assert_eq!(entry["recruitment"], "open");
-    assert_eq!(entry["memberCount"], 1);
+    assert_eq!(
+        entry["memberCount"],
+        Value::Null,
+        "member counts follow showMemberCount"
+    );
     assert_eq!(entry["games"], json!(["Arma 3", "Squad"]));
+
+    h.call(
+        Method::PUT,
+        "/api/v1/admin/instance",
+        Some(&token),
+        Some(settings(json!({ "showMemberCount": true }))),
+    )
+    .await;
+    let (_, _, manifest) = h.call(Method::GET, "/.well-known/muster", None, None).await;
+    assert!(manifest["memberCount"].as_i64().unwrap() >= 2, "{manifest}");
+    let entry = published(&manifest).expect("still published");
+    assert_eq!(entry["memberCount"], 1);
     let (status, _, _) = h
         .call(
             Method::POST,
@@ -1867,16 +1883,6 @@ async fn instance_settings_and_public_manifest() {
         None,
         "suspended communities are hidden"
     );
-
-    h.call(
-        Method::PUT,
-        "/api/v1/admin/instance",
-        Some(&token),
-        Some(settings(json!({ "showMemberCount": true }))),
-    )
-    .await;
-    let (_, _, manifest) = h.call(Method::GET, "/.well-known/muster", None, None).await;
-    assert!(manifest["memberCount"].as_i64().unwrap() >= 2, "{manifest}");
 
     h.call(
         Method::PUT,

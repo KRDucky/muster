@@ -121,20 +121,23 @@ pub(crate) struct Published {
     tag: String,
     description: String,
     recruitment: String,
-    member_count: i64,
+    member_count: Option<i64>,
     /// Games of the community's game groups, at most 10.
     games: Vec<String>,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
 }
 
-/// The instance's recruiting, active communities, largest first. Recruiting
-/// is the community's opt-in to being advertised, so its member count is
-/// included.
-pub(crate) async fn published(db: &sqlx::PgPool) -> Result<Vec<Published>, sqlx::Error> {
+/// The instance's recruiting, active communities. Member counts follow the
+/// instance's `showMemberCount` opt-in: with it, largest first; without it,
+/// counts are omitted and the order (oldest first) says nothing about size.
+pub(crate) async fn published(
+    db: &sqlx::PgPool,
+    show_member_count: bool,
+) -> Result<Vec<Published>, sqlx::Error> {
     sqlx::query_as(
         "SELECT c.id, c.name, c.tag, c.description, c.recruitment, c.created_at,
-                m.count AS member_count,
+                CASE WHEN $2 THEN m.count END AS member_count,
                 array(SELECT DISTINCT g.game FROM community_groups g
                       WHERE g.community_id = c.id AND g.game IS NOT NULL
                       ORDER BY g.game LIMIT 10) AS games
@@ -142,10 +145,11 @@ pub(crate) async fn published(db: &sqlx::PgPool) -> Result<Vec<Published>, sqlx:
          CROSS JOIN LATERAL (SELECT count(*) FROM community_members cm
                              WHERE cm.community_id = c.id) m
          WHERE c.status = 'active' AND c.recruitment <> 'closed'
-         ORDER BY m.count DESC, c.id
+         ORDER BY CASE WHEN $2 THEN m.count END DESC, c.created_at, c.id
          LIMIT $1",
     )
     .bind(MAX_PUBLISHED)
+    .bind(show_member_count)
     .fetch_all(db)
     .await
 }

@@ -461,7 +461,7 @@ async fn lists_recruiting_communities() {
     reset_instance_settings(&instance_db).await;
     sqlx::query(
         "UPDATE instance_settings SET public_listing = true, name = 'Community Host',
-         language = 'de', tags = '{milsim}'",
+         language = 'de', tags = '{milsim}', show_member_count = true",
     )
     .execute(&instance_db)
     .await

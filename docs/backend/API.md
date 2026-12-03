@@ -65,14 +65,15 @@ its own endpoint (below).
 content. It is served with `Cache-Control: public, max-age=300`.
 
 `communities` lists the active communities whose recruitment is `application`
-or `open` (at most 50, largest first); a community appears by opening
+or `open` (at most 50); a community appears by opening
 recruitment and disappears by closing it or being suspended. Each item is
 `{ "id", "name", "tag", "description", "recruitment", "memberCount", "games",
 "createdAt" }`, where `games` are the distinct games of its groups (at most
-10). The community's member count is always included: it is what
-`GET /api/v1/communities/discover` already shows to signed-in users, and
-recruiting is the community's choice to be found. Owners, members, roles and
-application questions are never published.
+10). `memberCount` follows the instance's `showMemberCount`: with it on,
+communities are listed largest first with their counts; with it off, counts
+are `null` and communities are listed oldest first, so the order does not
+reveal size either. Owners, members, roles and application questions are never
+published.
 
 ## Discovery indexer — Implemented (Backend 10)
 
