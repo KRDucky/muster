@@ -9,7 +9,7 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{
-    Authenticated, BearerToken, SESSION_SECONDS, account, hash_password, issue_session,
+    Authenticated, BearerToken, SESSION_SECONDS, account, hash_password, issue_session_in,
     limits::{
         account_may_attempt, allow_credential_attempt, record_account_failure, try_hash_slot,
     },
@@ -159,23 +159,37 @@ pub(crate) async fn second_factor(
 }
 
 /// Issues a session for an account the caller has fully authenticated.
-pub(crate) async fn signed_in(
+async fn signed_in(
     state: &AppState,
     user_id: Uuid,
     headers: &HeaderMap,
     client: std::net::IpAddr,
 ) -> ApiResult<Json<LoginResponse>> {
+    let mut tx = state.db.begin().await?;
+    let response = signed_in_tx(&mut tx, user_id, headers, client).await?;
+    tx.commit().await?;
+    Ok(Json(response))
+}
+
+/// As `signed_in`, inside the caller's transaction: the session exists only
+/// if everything else the transaction does commits too.
+pub(crate) async fn signed_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    headers: &HeaderMap,
+    client: std::net::IpAddr,
+) -> ApiResult<LoginResponse> {
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok());
-    let token = issue_session(&state.db, user_id, user_agent, Some(client))
+    let token = issue_session_in(tx, user_id, user_agent, Some(client))
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(LoginResponse {
+    Ok(LoginResponse {
         access_token: token,
         token_type: "Bearer",
         expires_in: SESSION_SECONDS,
-    }))
+    })
 }
 
 /// Revokes the presented session. Idempotent: an unknown token is not an error.

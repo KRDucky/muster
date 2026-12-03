@@ -36,7 +36,7 @@ use crate::{
     auth::{
         Authenticated, InstanceAdmin, LoginResponse, allow_credential_attempt, allow_registration,
         hash_password, password_problem, reauthenticate, revoke_all_sessions, second_factor,
-        signed_in,
+        signed_in_tx,
     },
     invite_code,
     registration::{self, NewAccount, Registered},
@@ -336,8 +336,10 @@ async fn login(
     let steam_id = redeem(&mut tx, &input.ticket).await?;
     let (id, username) = linked_account(&mut tx, steam_id).await?;
     second_factor(&mut tx, id, &username, input.two_factor_code.as_deref()).await?;
+    // The ticket is spent only together with the session it buys.
+    let session = signed_in_tx(&mut tx, id, &headers, client).await?;
     tx.commit().await?;
-    signed_in(&state, id, &headers, client).await
+    Ok(Json(session))
 }
 
 #[derive(Deserialize)]
@@ -410,12 +412,13 @@ async fn register(
         .execute(&mut *tx)
         .await
         .map_err(already_linked)?;
-    tx.commit().await?;
+    // Account, link, spent ticket and session commit together.
     let session = if registered.status == "active" {
-        Some(signed_in(&state, registered.id, &headers, client).await?.0)
+        Some(signed_in_tx(&mut tx, registered.id, &headers, client).await?)
     } else {
         None
     };
+    tx.commit().await?;
     Ok((
         StatusCode::CREATED,
         Json(SteamRegistered {

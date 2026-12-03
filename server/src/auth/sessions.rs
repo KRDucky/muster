@@ -1,7 +1,7 @@
 use anyhow::{Result, anyhow, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use std::{net::IpAddr, time::Duration};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -24,11 +24,24 @@ pub async fn issue_session(
     user_agent: Option<&str>,
     ip_address: Option<IpAddr>,
 ) -> Result<String> {
+    let mut tx = pool.begin().await?;
+    let token = issue_session_in(&mut tx, user_id, user_agent, ip_address).await?;
+    tx.commit().await?;
+    Ok(token)
+}
+
+/// As `issue_session`, inside the caller's transaction, so a session and
+/// whatever authenticated it (a spent ticket, a new account) commit together.
+pub async fn issue_session_in(
+    tx: &mut PgConnection,
+    user_id: Uuid,
+    user_agent: Option<&str>,
+    ip_address: Option<IpAddr>,
+) -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|error| anyhow!("Random source failed: {error}"))?;
     let token = hex::encode(bytes);
     let user_agent = user_agent.map(|agent| agent.chars().take(256).collect::<String>());
-    let mut tx = pool.begin().await?;
     sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
         .bind(user_id)
         .fetch_optional(&mut *tx)
@@ -66,7 +79,6 @@ pub async fn issue_session(
     .bind(MAX_ACTIVE_SESSIONS)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
     Ok(token)
 }
 
