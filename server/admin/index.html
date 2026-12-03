@@ -14,10 +14,16 @@
       <h1>Administrator sign in</h1>
       <p>Manage your self-hosted Muster instance.</p>
       <form id="login-form">
-        <label for="username">Username</label>
-        <input id="username" autocomplete="username" required maxlength="32">
-        <label for="password">Password</label>
-        <input id="password" type="password" autocomplete="current-password" required maxlength="1024">
+        <div id="login-credentials">
+          <label for="username">Username</label>
+          <input id="username" autocomplete="username" required maxlength="32">
+          <label for="password">Password</label>
+          <input id="password" type="password" autocomplete="current-password" required maxlength="1024">
+        </div>
+        <div id="login-code-row" hidden>
+          <label for="login-code">Authenticator or recovery code</label>
+          <input id="login-code" autocomplete="one-time-code" maxlength="40">
+        </div>
         <button type="submit">Sign in</button>
       </form>
     </section>
@@ -32,6 +38,26 @@
         <article><span>Administrators</span><strong id="admins"></strong></article>
       </div>
       <p id="version"></p>
+      <h2>Your two-factor authentication</h2>
+      <p id="tfa-status"></p>
+      <div class="actions">
+        <button id="tfa-start" hidden>Set up authenticator app</button>
+        <button id="tfa-regenerate" hidden>New recovery codes</button>
+        <button id="tfa-disable" hidden>Turn off</button>
+      </div>
+      <section id="tfa-setup" hidden>
+        <p>Add this account to your authenticator app, then enter the 6-digit code it shows.</p>
+        <p>Secret: <code id="tfa-secret"></code></p>
+        <p>Setup link: <code id="tfa-uri"></code></p>
+      </section>
+      <form id="tfa-form" hidden>
+        <label for="tfa-password">Current password</label>
+        <input id="tfa-password" type="password" autocomplete="current-password" required maxlength="1024">
+        <label for="tfa-code">Authenticator or recovery code</label>
+        <input id="tfa-code" autocomplete="one-time-code" required maxlength="40">
+        <div class="actions"><button type="submit">Confirm</button><button type="button" id="tfa-cancel">Cancel</button></div>
+      </form>
+      <pre id="tfa-codes" hidden></pre>
       <div class="section-heading"><h2>Accounts</h2><button id="refresh">Refresh</button></div>
       <label for="status-filter">Show</label>
       <select id="status-filter"><option value="">All accounts</option><option value="pending">Awaiting approval</option><option value="active">Active</option><option value="suspended">Suspended</option><option value="disabled">Disabled</option></select>
@@ -52,6 +78,7 @@
       <section id="edit-panel" hidden>
         <h3 id="edit-heading">Edit account</h3>
         <p id="edit-application" hidden></p>
+        <div class="actions"><button type="button" id="reset-2fa" hidden>Reset two-factor authentication</button></div>
         <form id="edit-form">
           <label for="edit-name">Display name</label>
           <input id="edit-name" required maxlength="80">

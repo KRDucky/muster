@@ -1,9 +1,8 @@
 //! HTTP API conventions shared by every module: error shape, extractor
-//! wrappers, pagination, capability discovery and common response headers.
+//! wrappers, pagination and common response headers.
 //! Contains no domain logic and depends on no feature module.
 //! See `docs/backend/API.md` for the contract these implement.
 
-mod capabilities;
 mod client_ip;
 mod error;
 mod extract;
@@ -15,19 +14,11 @@ pub use extract::{Json, Path, Query};
 pub use page::{Page, PageQuery};
 
 use axum::{
-    Router,
     extract::Request,
     http::{HeaderValue, header},
     middleware::Next,
     response::Response,
-    routing::get,
 };
-
-use crate::AppState;
-
-pub(crate) fn router() -> Router<AppState> {
-    Router::new().route("/api/capabilities", get(capabilities::capabilities))
-}
 
 pub(crate) async fn not_found() -> ApiError {
     ApiError::not_found()

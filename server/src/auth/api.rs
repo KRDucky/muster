@@ -13,7 +13,7 @@ use super::{
         account_may_attempt, allow_credential_attempt, record_account_failure, try_hash_slot,
     },
     password::verify_with_slot,
-    revoke_session,
+    revoke_session, two_factor,
 };
 use crate::{
     AppState,
@@ -26,6 +26,7 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/me", get(me))
         .merge(account::router())
+        .merge(two_factor::router())
 }
 
 pub(crate) async fn dummy_hash() -> anyhow::Result<String> {
@@ -35,9 +36,13 @@ pub(crate) async fn dummy_hash() -> anyhow::Result<String> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct LoginRequest {
     username: String,
     password: String,
+    /// Required once two-factor authentication is enabled: a 6-digit TOTP
+    /// code or a recovery code.
+    two_factor_code: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -111,6 +116,27 @@ async fn login(
             "This account is waiting for an administrator to approve it",
         ));
     }
+    let mut tx = state.db.begin().await?;
+    if two_factor::is_enabled(&mut tx, id).await? {
+        // Only reached with the correct password, so these codes reveal
+        // nothing to someone guessing passwords.
+        let Some(code) = input.two_factor_code.as_deref() else {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "second_factor_required",
+                "Enter the code from your authenticator app or a recovery code",
+            ));
+        };
+        if !two_factor::verify(&mut tx, id, code, false).await? {
+            record_account_failure(&username);
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid_second_factor",
+                "Incorrect or already used code",
+            ));
+        }
+    }
+    tx.commit().await?;
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok());

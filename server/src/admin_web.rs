@@ -47,6 +47,10 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/v1/admin/users/{id}/password",
             post(users::reset_password),
         )
+        .route(
+            "/api/v1/admin/users/{id}/2fa/reset",
+            post(users::reset_two_factor),
+        )
         .route("/api/v1/admin/audit", get(users::audit_log))
         .layer(axum::middleware::from_fn(security_headers))
 }

@@ -9,6 +9,7 @@ pub mod api;
 pub mod audit;
 pub mod auth;
 pub mod bootstrap;
+mod capabilities;
 pub mod config;
 pub mod db;
 mod health;
@@ -64,7 +65,7 @@ pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/health/live", get(health::live))
         .route("/health/ready", get(health::ready))
-        .merge(api::router())
+        .route("/api/capabilities", get(capabilities::capabilities))
         .merge(auth::router())
         .merge(registration::router())
         .merge(admin_web::router())

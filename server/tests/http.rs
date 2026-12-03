@@ -156,6 +156,25 @@ impl Harness {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
+    /// A login carrying an optional second-factor code, from `client`
+    /// (via X-Forwarded-For; the harness must trust 127.0.0.0/8).
+    async fn login_2fa(
+        &self,
+        username: &str,
+        password: &str,
+        code: Option<&str>,
+        client: &str,
+    ) -> (StatusCode, Value) {
+        let body = json!({ "username": username, "password": password, "twoFactorCode": code });
+        let request = Request::post("/api/v1/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", client)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let (status, _, body) = self.send(request).await;
+        (status, body)
+    }
+
     async fn me_status(&self, token: &str) -> StatusCode {
         self.call(Method::GET, "/api/v1/auth/me", Some(token), None)
             .await
@@ -1292,6 +1311,342 @@ async fn single_use_invite_is_used_once_under_concurrency() {
         .await
         .unwrap();
     assert_eq!(uses, 1);
+
+    h.cleanup().await;
+}
+
+/// The TOTP code for `secret` (base32) at `steps` 30-second steps from now.
+fn totp_code(secret: &str, steps: i64) -> String {
+    let secret = totp_rs::Secret::try_from_base32(secret).unwrap();
+    let totp = totp_rs::Builder::new().with_secret(secret).build().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    totp.generate((now + steps * 30) as u64).to_string()
+}
+
+/// Enrols `token`'s account in TOTP; returns (secret, recovery codes).
+async fn enrol(h: &Harness, token: &str) -> (String, Vec<String>) {
+    let (status, _, setup) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/2fa/totp/setup",
+            Some(token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{setup}");
+    let secret = setup["secret"].as_str().unwrap().to_owned();
+    let (status, _, enabled) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/2fa/totp/enable",
+            Some(token),
+            Some(json!({ "currentPassword": PASSWORD, "code": totp_code(&secret, 0) })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+    let codes = enabled["recoveryCodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|code| code.as_str().unwrap().to_owned())
+        .collect();
+    (secret, codes)
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn two_factor_lifecycle() {
+    let _serial = serial().await;
+    let mut h = Harness::behind([127, 0, 1, 12], "127.0.0.0/8").await;
+    let (_, member) = h.account("http_member", false).await;
+    let current = h.login(&member).await;
+    let other = h.login(&member).await;
+    let confirm = |code: &str| json!({ "currentPassword": PASSWORD, "code": code });
+
+    let (_, _, status) = h
+        .call(Method::GET, "/api/v1/auth/2fa", Some(&current), None)
+        .await;
+    assert_eq!(
+        status,
+        json!({ "totpEnabled": false, "recoveryCodesRemaining": 0 })
+    );
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/2fa/disable",
+            Some(&current),
+            Some(confirm("123456")),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    let (status, _, setup) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/2fa/totp/setup",
+            Some(&current),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{setup}");
+    let secret = setup["secret"].as_str().unwrap().to_owned();
+    let uri = setup["otpauthUri"].as_str().unwrap();
+    assert!(
+        uri.starts_with("otpauth://totp/")
+            && uri.contains(&member)
+            && uri.contains("issuer=Muster"),
+        "{uri}"
+    );
+
+    // Enabling needs the password and a correct code from the new secret.
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/2fa/totp/enable",
+            Some(&current),
+            Some(json!({ "currentPassword": "not the passphrase", "code": totp_code(&secret, 0) })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["currentPassword"].is_string(), "{body}");
+    let unrelated = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/2fa/totp/enable",
+            Some(&current),
+            Some(confirm(&totp_code(unrelated, 0))),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["code"].is_string(), "{body}");
+
+    let enable_code = totp_code(&secret, 0);
+    let (status, _, enabled) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/2fa/totp/enable",
+            Some(&current),
+            Some(confirm(&enable_code)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+    let codes: Vec<String> = enabled["recoveryCodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|code| code.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(codes.len(), 10);
+    assert!(
+        codes
+            .iter()
+            .all(|code| code.len() == 23 && code.matches('-').count() == 3)
+    );
+    assert_eq!(
+        h.me_status(&other).await,
+        StatusCode::UNAUTHORIZED,
+        "other sessions signed out"
+    );
+    assert_eq!(h.me_status(&current).await, StatusCode::OK);
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/2fa/totp/setup",
+            Some(&current),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    // Sign-in now needs a second factor, but only after the right password.
+    let (status, body) = h.login_2fa(&member, PASSWORD, None, "203.0.113.1").await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "second_factor_required",
+    );
+    let (status, body) = h
+        .login_2fa(&member, "not the passphrase", None, "203.0.113.2")
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_credentials",
+    );
+    let (status, body) = h
+        .login_2fa(&member, PASSWORD, Some(&enable_code), "203.0.113.3")
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_second_factor",
+    );
+    let next_code = totp_code(&secret, 1);
+    let (status, body) = h
+        .login_2fa(&member, PASSWORD, Some(&next_code), "203.0.113.4")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = h
+        .login_2fa(&member, PASSWORD, Some(&next_code), "203.0.113.5")
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_second_factor",
+    );
+
+    // Recovery codes work once, however they are typed.
+    let typed = codes[0].replace('-', " ").to_uppercase();
+    let (status, body) = h
+        .login_2fa(&member, PASSWORD, Some(&typed), "203.0.113.6")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = h
+        .login_2fa(&member, PASSWORD, Some(&codes[0]), "203.0.113.7")
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_second_factor",
+    );
+
+    // Regenerating replaces every unused code.
+    let (status, _, fresh) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/2fa/recovery-codes",
+            Some(&current),
+            Some(confirm(&codes[1])),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{fresh}");
+    let (status, body) = h
+        .login_2fa(&member, PASSWORD, Some(&codes[2]), "203.0.113.8")
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_second_factor",
+    );
+    let (_, _, status_body) = h
+        .call(Method::GET, "/api/v1/auth/2fa", Some(&current), None)
+        .await;
+    assert_eq!(
+        status_body,
+        json!({ "totpEnabled": true, "recoveryCodesRemaining": 10 })
+    );
+
+    let fresh_code = fresh["recoveryCodes"][0].as_str().unwrap();
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/2fa/disable",
+            Some(&current),
+            Some(confirm(fresh_code)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = h.login_2fa(&member, PASSWORD, None, "203.0.113.9").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, status_body) = h
+        .call(Method::GET, "/api/v1/auth/2fa", Some(&current), None)
+        .await;
+    assert_eq!(
+        status_body,
+        json!({ "totpEnabled": false, "recoveryCodesRemaining": 0 })
+    );
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn admin_two_factor_reset() {
+    let _serial = serial().await;
+    let mut h = Harness::behind([127, 0, 1, 13], "127.0.0.0/8").await;
+    let (admin_id, admin) = h.account("http_admin", true).await;
+    let (member_id, member) = h.account("http_member", false).await;
+    let token = h.login(&admin).await;
+    let member_token = h.login(&member).await;
+    enrol(&h, &member_token).await;
+    enrol(&h, &token).await;
+    let reset = |id: Uuid| format!("/api/v1/admin/users/{id}/2fa/reset");
+
+    let (_, _, page) = h
+        .call(
+            Method::GET,
+            "/api/v1/admin/users?limit=100",
+            Some(&token),
+            None,
+        )
+        .await;
+    let listed = |page: &Value, id: Uuid| {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == id.to_string())
+            .unwrap()["twoFactorEnabled"]
+            .clone()
+    };
+    assert_eq!(listed(&page, member_id), true);
+
+    let (status, _, body) = h
+        .call(Method::POST, &reset(admin_id), Some(&member_token), None)
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, body) = h
+        .call(Method::POST, &reset(admin_id), Some(&token), None)
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "admin_protected");
+    let (status, _, body) = h
+        .call(Method::POST, &reset(Uuid::now_v7()), Some(&token), None)
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    let (status, _, _) = h
+        .call(Method::POST, &reset(member_id), Some(&token), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(h.me_status(&member_token).await, StatusCode::UNAUTHORIZED);
+    let (status, body) = h.login_2fa(&member, PASSWORD, None, "203.0.113.20").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = h.login_2fa(&admin, PASSWORD, None, "203.0.113.21").await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "second_factor_required",
+    );
+
+    let (_, _, page) = h
+        .call(
+            Method::GET,
+            "/api/v1/admin/users?limit=100",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(listed(&page, member_id), false);
+    let (_, _, audit) = h
+        .call(
+            Method::GET,
+            "/api/v1/admin/audit?limit=1",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(audit["items"][0]["action"], "account.2fa.reset");
 
     h.cleanup().await;
 }

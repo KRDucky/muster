@@ -43,11 +43,12 @@ is in the library crate, so every route can be tested in-process
 
 | Module | Owns | May depend on |
 | --- | --- | --- |
-| `api` | HTTP conventions only: error type, `Json`/`Query`/`Path` wrappers, pagination, capability discovery, default headers | — |
+| `api` | HTTP conventions only: error type, `Json`/`Query`/`Path` wrappers, client address, pagination, default headers | — |
 | `auth` | Credentials, password hashing, sessions, the `Authenticated`/`InstanceAdmin` extractors, login rate limiting, auth routes | `api` |
 | `users` | Account records and account field validation | — |
 | `audit` | The administrative audit log, written in the same transaction as each change | — |
 | `registration` | Registration policy, invites, applications, `POST /auth/register` | `api`, `auth`, `users`, `audit` |
+| `capabilities` | `GET /api/capabilities`: reports what feature modules are mounted and how they are configured | `api`, feature modules |
 | `admin_web` | Embedded instance-admin WebUI and its API | `api`, `auth` |
 | `config`, `db`, `storage`, `health`, `bootstrap` | Process setup, migrations, OpenDAL operator, probes, first-admin CLI | — |
 
@@ -76,7 +77,7 @@ Rules:
    scoped to a community. Authorization is never done in the client and never
    reimplemented inline in a handler.
 4. Modules expose a `router()` and add their feature name to
-   `api::FEATURES` in the same change, never before.
+   `capabilities::FEATURES` in the same change, never before.
 5. A module disabled by instance configuration (Backend 04) mounts no routes
    and starts no background tasks.
 

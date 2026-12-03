@@ -83,6 +83,58 @@ struct ChangePassword {
     new_password: String,
 }
 
+pub(super) fn busy() -> ApiError {
+    ApiError::unavailable("Server is busy; try again shortly")
+}
+
+/// The caller's account, after re-checking its current password.
+pub(super) struct Reauthenticated {
+    pub username: String,
+    pub password_hash: String,
+}
+
+/// Re-checks the caller's password before a security-sensitive change.
+/// Shares login's rate limits and per-account failure budget, so a stolen
+/// session cannot become an unlimited password-guessing oracle. A wrong
+/// password is `validation_failed` on `currentPassword`, not `401`, which
+/// would make clients sign out.
+pub(super) async fn reauthenticate(
+    state: &AppState,
+    client: std::net::IpAddr,
+    user_id: Uuid,
+    password: String,
+) -> ApiResult<Reauthenticated> {
+    if !allow_credential_attempt(client) {
+        return Err(ApiError::rate_limited());
+    }
+    let (username, password_hash): (String, String) = sqlx::query_as(
+        "SELECT u.username, c.password_hash
+         FROM users u JOIN user_credentials c ON c.user_id = u.id WHERE u.id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(ApiError::unauthorized)?;
+    if !account_may_attempt(&username) {
+        return Err(ApiError::rate_limited());
+    }
+    let permit = try_hash_slot().ok_or_else(busy)?;
+    let verified = verify_with_slot(password, password_hash.clone(), permit)
+        .await
+        .map_err(ApiError::internal)?;
+    if !verified {
+        record_account_failure(&username);
+        return Err(ApiError::validation([(
+            "currentPassword",
+            "Incorrect password",
+        )]));
+    }
+    Ok(Reauthenticated {
+        username,
+        password_hash,
+    })
+}
+
 /// Changes the caller's password after re-checking the current one, then
 /// signs out every other session. The current session stays valid.
 async fn change_password(
@@ -94,34 +146,10 @@ async fn change_password(
     if let Some(problem) = password_problem(&input.new_password) {
         return Err(ApiError::validation([("newPassword", problem)]));
     }
-    // A stolen session must not become an unlimited password-guessing oracle.
-    if !allow_credential_attempt(client) {
-        return Err(ApiError::rate_limited());
-    }
-    let busy = || ApiError::unavailable("Server is busy; try again shortly");
-    let (username, old_hash): (String, String) = sqlx::query_as(
-        "SELECT u.username, c.password_hash
-         FROM users u JOIN user_credentials c ON c.user_id = u.id WHERE u.id = $1",
-    )
-    .bind(session.user_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(ApiError::unauthorized)?;
-    // Shares the login failure budget, so a session cannot extend guessing.
-    if !account_may_attempt(&username) {
-        return Err(ApiError::rate_limited());
-    }
-    let permit = try_hash_slot().ok_or_else(busy)?;
-    let verified = verify_with_slot(input.current_password, old_hash.clone(), permit)
-        .await
-        .map_err(ApiError::internal)?;
-    if !verified {
-        record_account_failure(&username);
-        return Err(ApiError::validation([(
-            "currentPassword",
-            "Incorrect password",
-        )]));
-    }
+    let Reauthenticated {
+        password_hash: old_hash,
+        ..
+    } = reauthenticate(&state, client, session.user_id, input.current_password).await?;
     let new_hash = hash_password(input.new_password)
         .await
         .map_err(|_| busy())?;
