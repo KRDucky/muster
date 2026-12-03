@@ -2044,7 +2044,9 @@ async fn community_roles_hierarchy_and_membership() {
             "applications.review",
             "audit.view",
             "channels.view",
-            "channels.manage"
+            "channels.manage",
+            "messages.send",
+            "messages.manage"
         ])
     );
     let id = created["id"].as_str().unwrap().to_owned();
@@ -2096,7 +2098,7 @@ async fn community_roles_hierarchy_and_membership() {
         assert_eq!(joined["isOwner"], false);
         assert_eq!(
             joined["permissions"],
-            json!(["members.invite", "channels.view"])
+            json!(["members.invite", "channels.view", "messages.send"])
         );
     }
     // Two uses are spent; the invite is now invalid for everyone.
@@ -2570,7 +2572,7 @@ async fn community_roles_hierarchy_and_membership() {
         .call(Method::GET, &base, Some(&moderator_token), None)
         .await;
     assert_eq!(now["isOwner"], true);
-    assert_eq!(now["permissions"].as_array().unwrap().len(), 9);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 11);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
         .await;
@@ -2761,7 +2763,7 @@ async fn instance_admin_community_powers_are_minimal() {
     assert_eq!(shown["isOwner"], false);
     assert_eq!(
         shown["permissions"],
-        json!(["members.invite", "channels.view"])
+        json!(["members.invite", "channels.view", "messages.send"])
     );
 
     // The community sees what the instance did; so does the instance log.
@@ -5254,6 +5256,14 @@ async fn quiet(socket: &mut Socket) {
     assert!(got.is_err(), "expected no event, got {got:?}");
 }
 
+/// Discards whatever is queued, until nothing arrives for a short while.
+async fn drain(socket: &mut Socket) {
+    use futures_util::StreamExt;
+    while let Ok(Some(_)) =
+        tokio::time::timeout(std::time::Duration::from_millis(300), socket.next()).await
+    {}
+}
+
 /// The close code the server ends the connection with.
 async fn close_code(socket: &mut Socket) -> u16 {
     use futures_util::StreamExt;
@@ -5521,6 +5531,366 @@ async fn realtime_presence() {
     }
     let (_, status) = refused.expect("the limit refuses a connection");
     assert_eq!(status, 429);
+
+    h.cleanup().await;
+}
+
+// ---- Messages ----
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn channel_messages() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 60]).await;
+    let (_, owner) = h.account("msg_owner", false).await;
+    let (member_id, member) = h.account("msg_member", false).await;
+    let (_, outsider) = h.account("msg_outsider", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let outsider = h.login(&outsider).await;
+    let address = serve_app(&h).await;
+
+    let unit = community(&h, &owner, "Message Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let channel = |kind: &'static str, name: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": kind, "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let general = channel("text", "general").await;
+    let news = channel("announcement", "news").await;
+    let hidden = channel("text", "staff-room").await;
+    let voice = channel("voice", "radio").await;
+
+    let (mut owner_ws, _) = signed_in_socket(address, &owner).await;
+    let (mut member_ws, _) = signed_in_socket(address, &member).await;
+    let (mut outsider_ws, _) = signed_in_socket(address, &outsider).await;
+    // Presence of each other, from connecting: not what this test is about.
+    let _ = next_event(&mut owner_ws).await;
+
+    let messages = |channel: &str| format!("/api/v1/channels/{channel}/messages");
+    let send = |token: &str, channel: &str, body: Value, key: Option<&str>| {
+        let (h, token, path) = (&h, token.to_owned(), messages(channel));
+        let key = key.map(str::to_owned);
+        async move {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(&path)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(key) = key {
+                request = request.header("idempotency-key", key);
+            }
+            let (status, _, body) = h
+                .send(request.body(Body::from(body.to_string())).unwrap())
+                .await;
+            (status, body)
+        }
+    };
+
+    // Sending: members of the channel hear it, others do not.
+    let (status, hello) = send(&member, &general, json!({ "body": "Hello **unit**" }), None).await;
+    assert_eq!(status, StatusCode::CREATED, "{hello}");
+    assert_eq!(hello["authorId"], member_id.to_string());
+    assert_eq!(hello["markup"], "markdown");
+    assert_eq!(hello["editedAt"], Value::Null);
+    assert_eq!(hello["threadReplyCount"], 0);
+    assert_eq!(hello["pinned"], false);
+    assert_eq!(hello["reactions"], json!([]));
+    let created = json!({ "type": "message.created", "message": hello });
+    assert_eq!(next_event(&mut owner_ws).await, created);
+    assert_eq!(next_event(&mut member_ws).await, created);
+    quiet(&mut outsider_ws).await;
+    let hello_id = hello["id"].as_str().unwrap().to_owned();
+
+    // Retries with the same Idempotency-Key return the original.
+    let key = Uuid::now_v7().to_string();
+    let (status, first) = send(&member, &general, json!({ "body": "once" }), Some(&key)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let _ = next_event(&mut member_ws).await;
+    let _ = next_event(&mut owner_ws).await;
+    let (status, again) = send(&member, &general, json!({ "body": "once" }), Some(&key)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["id"], first["id"]);
+    quiet(&mut member_ws).await;
+    let (status, body) = send(&member, &news, json!({ "body": "once" }), Some(&key)).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = send(&owner, &news, json!({ "body": "x" }), Some("not-a-uuid")).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+
+    // Validation.
+    for bad in [
+        json!({ "body": "   " }),
+        json!({ "body": "x".repeat(4001) }),
+        json!({ "body": "bell \u{7}" }),
+        json!({ "body": "x", "markup": "html" }),
+    ] {
+        let (status, body) = send(&member, &general, bad, None).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    }
+    // Replies stay in their channel, and count on the parent.
+    let (status, reply) = send(
+        &owner,
+        &general,
+        json!({ "body": "Welcome", "replyToId": hello_id }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["replyToId"], hello_id.as_str());
+    let (status, body) = send(
+        &owner,
+        &hidden,
+        json!({ "body": "x", "replyToId": hello_id }),
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    while next_event(&mut member_ws).await["message"]["id"] != reply["id"] {}
+
+    // Announcements need messages.manage; channels without chat refuse.
+    let (status, body) = send(&member, &news, json!({ "body": "hi" }), None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _) = send(&owner, &news, json!({ "body": "Ops tonight" }), None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = send(&member, &voice, json!({ "body": "hi" }), None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = send(&outsider, &general, json!({ "body": "hi" }), None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Listing: newest first, paginated, for those who can view.
+    let (status, _, page) = h
+        .call(
+            Method::GET,
+            &format!("{}?limit=2", messages(&general)),
+            Some(&member),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"][0]["id"], reply["id"]);
+    assert_eq!(page["items"][1]["id"], first["id"]);
+    let cursor = page["nextCursor"].as_str().unwrap();
+    let (_, _, rest) = h
+        .call(
+            Method::GET,
+            &format!("{}?limit=2&cursor={cursor}", messages(&general)),
+            Some(&member),
+            None,
+        )
+        .await;
+    assert_eq!(rest["items"][0]["id"], hello_id.as_str());
+    assert_eq!(rest["items"][0]["threadReplyCount"], 1);
+    assert_eq!(rest["nextCursor"], Value::Null);
+    let (status, _, body) = h
+        .call(Method::GET, &messages(&general), Some(&outsider), None)
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Editing: the author only.
+    drain(&mut owner_ws).await;
+    drain(&mut member_ws).await;
+    let message = |id: &str| format!("/api/v1/messages/{id}");
+    let (status, _, body) = h
+        .call(
+            Method::PATCH,
+            &message(&hello_id),
+            Some(&owner),
+            Some(json!({ "body": "hijacked" })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, edited) = h
+        .call(
+            Method::PATCH,
+            &message(&hello_id),
+            Some(&member),
+            Some(json!({ "body": "Hello unit" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert!(edited["editedAt"].is_string());
+    assert_eq!(
+        next_event(&mut owner_ws).await,
+        json!({ "type": "message.updated", "message": edited })
+    );
+
+    // Pinning needs messages.manage.
+    let pin = |id: &str| format!("/api/v1/messages/{id}/pin");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &pin(&hello_id),
+            Some(&member),
+            Some(json!({ "pinned": true })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, pinned) = h
+        .call(
+            Method::PUT,
+            &pin(&hello_id),
+            Some(&owner),
+            Some(json!({ "pinned": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{pinned}");
+    assert_eq!(pinned["pinned"], true);
+
+    // Deleting: the author, or messages.manage.
+    let reply_id = reply["id"].as_str().unwrap();
+    let (status, _, body) = h
+        .call(Method::DELETE, &message(reply_id), Some(&member), None)
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    drain(&mut member_ws).await;
+    drain(&mut owner_ws).await;
+    let (status, _, _) = h
+        .call(Method::DELETE, &message(&hello_id), Some(&owner), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        next_event(&mut member_ws).await,
+        json!({ "type": "message.deleted", "messageId": hello_id, "channelId": general })
+    );
+    let (_, _, reply_now) = h
+        .call(Method::GET, &messages(&general), Some(&member), None)
+        .await;
+    assert!(!reply_now.to_string().contains(&hello_id));
+
+    // A channel hidden from members: no events, no messages, until a role
+    // shows it to them. Event delivery follows the same rules as the API.
+    let everyone = role_id(&roles(&h, &owner, &unit).await, "everyone");
+    let overrides = format!("{base}/channels/{hidden}/overrides");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &overrides,
+            Some(&owner),
+            Some(json!({ "roleId": everyone, "deny": ["channels.view"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    drain(&mut owner_ws).await;
+    let (status, secret) = send(&owner, &hidden, json!({ "body": "staff only" }), None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        next_event(&mut owner_ws).await["message"]["id"],
+        secret["id"]
+    );
+    quiet(&mut member_ws).await;
+    let (status, _, body) = h
+        .call(Method::GET, &messages(&hidden), Some(&member), None)
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (_, _, staff) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&owner),
+            Some(json!({ "name": "Staff", "permissions": [] })),
+        )
+        .await;
+    let staff = staff["id"].as_str().unwrap().to_owned();
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &overrides,
+            Some(&owner),
+            Some(json!({ "roleId": staff, "allow": ["channels.view"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/members/{member_id}/roles/{staff}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, briefing) = send(&owner, &hidden, json!({ "body": "briefing" }), None).await;
+    let _ = next_event(&mut owner_ws).await;
+    assert_eq!(
+        next_event(&mut member_ws).await["message"]["id"],
+        briefing["id"]
+    );
+    let (status, _, _) = h
+        .call(Method::GET, &messages(&hidden), Some(&member), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // The member's own override comes last and wins over the role's allow.
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &overrides,
+            Some(&owner),
+            Some(json!({ "userId": member_id, "deny": ["channels.view"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, after) = send(&owner, &hidden, json!({ "body": "not for you" }), None).await;
+    assert_eq!(
+        next_event(&mut owner_ws).await["message"]["id"],
+        after["id"]
+    );
+    quiet(&mut member_ws).await;
+    let (status, _, _) = h
+        .call(Method::GET, &messages(&hidden), Some(&member), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Archived channels take no new messages.
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{general}"),
+            Some(&owner),
+            Some(json!({ "name": "general", "topic": "", "categoryId": null, "position": 0, "archived": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(&member, &general, json!({ "body": "late" }), None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    // At most 20 messages per 10 seconds per account.
+    let mut limited = false;
+    for n in 0..21 {
+        let (status, _) = send(&owner, &news, json!({ "body": format!("spam {n}") }), None).await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited, "sending is rate limited");
 
     h.cleanup().await;
 }

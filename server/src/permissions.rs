@@ -86,11 +86,16 @@ permissions! {
     AuditView => "audit.view", false, "Read the community audit log";
     ChannelsView => "channels.view", true, "See a channel; without it the channel does not exist for you";
     ChannelsManage => "channels.manage", true, "Create, edit and delete groups, categories and channels, and set their overrides";
+    MessagesSend => "messages.send", true, "Send messages in text channels, and edit your own";
+    MessagesManage => "messages.manage", true, "Post in announcement channels, pin messages, and delete anyone's messages";
 }
 
 /// Permissions the default role starts with in a new community.
-pub const DEFAULT_ROLE_PERMISSIONS: &[Permission] =
-    &[Permission::MembersInvite, Permission::ChannelsView];
+pub const DEFAULT_ROLE_PERMISSIONS: &[Permission] = &[
+    Permission::MembersInvite,
+    Permission::ChannelsView,
+    Permission::MessagesSend,
+];
 
 /// Parses permission names; `Err` names the first unknown one. Duplicates
 /// are removed and the result is in catalog order.
@@ -336,17 +341,46 @@ pub async fn check_in(
     scope: Scope,
     need: Need,
 ) -> ApiResult<Membership> {
-    let row: Option<(Uuid, bool)> = sqlx::query_as(
-        "SELECT c.owner_id, c.status = 'suspended'
-         FROM communities c
-         JOIN community_members m ON m.community_id = c.id AND m.user_id = $2
-         WHERE c.id = $1
-         FOR UPDATE OF c",
-    )
-    .bind(community)
-    .bind(user)
-    .fetch_optional(&mut *conn)
-    .await?;
+    decide(conn, community, user, scope, need, Lock::Exclusive).await
+}
+
+/// As `check_in`, with a shared lock on the community: for frequent actions
+/// that change no roles, members or overrides (sending messages), so they
+/// do not queue behind each other. Role and override changes, which take
+/// the exclusive lock, still wait for them and are waited for.
+pub async fn check_in_shared(
+    conn: &mut PgConnection,
+    community: Uuid,
+    user: Uuid,
+    scope: Scope,
+    need: Need,
+) -> ApiResult<Membership> {
+    decide(conn, community, user, scope, need, Lock::Shared).await
+}
+
+#[derive(Clone, Copy)]
+enum Lock {
+    Exclusive,
+    Shared,
+}
+
+async fn decide(
+    conn: &mut PgConnection,
+    community: Uuid,
+    user: Uuid,
+    scope: Scope,
+    need: Need,
+    lock: Lock,
+) -> ApiResult<Membership> {
+    let query = match lock {
+        Lock::Exclusive => concat!(community_row!(), " FOR UPDATE OF c"),
+        Lock::Shared => concat!(community_row!(), " FOR SHARE OF c"),
+    };
+    let row: Option<(Uuid, bool)> = sqlx::query_as(query)
+        .bind(community)
+        .bind(user)
+        .fetch_optional(&mut *conn)
+        .await?;
     let Some((owner, suspended)) = row else {
         return Err(ApiError::not_found());
     };
@@ -401,6 +435,132 @@ pub async fn check_in(
         return Err(ApiError::forbidden());
     }
     Ok(membership)
+}
+
+macro_rules! community_row {
+    () => {
+        "SELECT c.owner_id, c.status = 'suspended'
+         FROM communities c
+         JOIN community_members m ON m.community_id = c.id AND m.user_id = $2
+         WHERE c.id = $1"
+    };
+}
+use community_row;
+
+/// Of `candidates`, the members of `community` who can view `channel` now:
+/// whom to send the channel's events to. Resolves every candidate with the
+/// same rules as `check_in`, from a fixed number of queries.
+pub async fn channel_viewers(
+    conn: &mut PgConnection,
+    community: Uuid,
+    channel: Uuid,
+    candidates: &[Uuid],
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let Some((owner, group)): Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT c.owner_id, ch.group_id FROM channels ch
+         JOIN communities c ON c.id = ch.community_id
+         WHERE ch.id = $1 AND ch.community_id = $2",
+    )
+    .bind(channel)
+    .bind(community)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(Vec::new());
+    };
+    let members: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM community_members WHERE community_id = $1 AND user_id = ANY($2)",
+    )
+    .bind(community)
+    .bind(candidates)
+    .fetch_all(&mut *conn)
+    .await?;
+    if members.is_empty() {
+        return Ok(members);
+    }
+    let roles: Vec<RoleRow> = sqlx::query_as(
+        "SELECT id, is_default, position, group_id, permissions FROM community_roles
+         WHERE community_id = $1",
+    )
+    .bind(community)
+    .fetch_all(&mut *conn)
+    .await?;
+    let held: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT user_id, role_id FROM community_member_roles
+         WHERE community_id = $1 AND user_id = ANY($2)",
+    )
+    .bind(community)
+    .bind(&members)
+    .fetch_all(&mut *conn)
+    .await?;
+    // Only overrides on this channel or its group can matter here.
+    let overrides: Vec<(Option<Uuid>, OverrideRow)> = sqlx::query_as::<
+        _,
+        (
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<Uuid>,
+            Vec<String>,
+            Vec<String>,
+        ),
+    >(
+        "SELECT user_id, group_id, channel_id, role_id, allow, deny FROM permission_overrides
+         WHERE community_id = $1 AND (channel_id = $2 OR (channel_id IS NULL AND group_id = $3))",
+    )
+    .bind(community)
+    .bind(channel)
+    .bind(group)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|(user, group, channel, role, allow, deny)| (user, (group, channel, role, allow, deny)))
+    .collect();
+
+    let viewers = members
+        .into_iter()
+        .filter(|&member| {
+            let mine: HashSet<Uuid> = held
+                .iter()
+                .filter(|(user, _)| *user == member)
+                .map(|(_, role)| *role)
+                .collect();
+            let grants = Grants {
+                is_owner: member == owner,
+                roles: roles
+                    .iter()
+                    .filter(|role| role.1 || mine.contains(&role.0))
+                    .map(|(id, is_default, position, group, names)| RoleGrant {
+                        id: *id,
+                        is_default: *is_default,
+                        position: *position,
+                        group: *group,
+                        permissions: parse_stored(names),
+                    })
+                    .collect(),
+                overrides: overrides
+                    .iter()
+                    .filter(|(user, (_, _, role, _, _))| {
+                        *user == Some(member)
+                            || role.is_some_and(|role| {
+                                mine.contains(&role) || roles.iter().any(|r| r.0 == role && r.1)
+                            })
+                    })
+                    .map(|(_, (group, channel, role, allow, deny))| Override {
+                        group: *group,
+                        channel: *channel,
+                        role: *role,
+                        allow: parse_stored(allow),
+                        deny: parse_stored(deny),
+                    })
+                    .collect(),
+            };
+            grants
+                .resolve(group, Some(channel))
+                .contains(&Permission::ChannelsView)
+        })
+        .collect();
+    Ok(viewers)
 }
 
 type RoleRow = (Uuid, bool, i32, Option<Uuid>, Vec<String>);
