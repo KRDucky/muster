@@ -88,11 +88,11 @@ fn validate(settings: &mut Settings) -> Vec<(&'static str, &'static str)> {
     if !metadata::description_ok(&settings.description) {
         problems.push(("description", "Must be at most 500 characters"));
     }
-    if settings.accent_color.as_deref().is_some_and(|color| {
-        color.len() != 7
-            || !color.starts_with('#')
-            || !color[1..].bytes().all(|b| b.is_ascii_hexdigit())
-    }) {
+    if settings
+        .accent_color
+        .as_deref()
+        .is_some_and(|color| !metadata::color_ok(color))
+    {
         problems.push(("accentColor", "Must be a colour like #3a7bd5"));
     }
     if !metadata::language_ok(&settings.language) {

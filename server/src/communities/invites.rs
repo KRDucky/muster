@@ -1,0 +1,251 @@
+//! Community invites and joining. Codes are shown once and stored hashed
+//! (`invite_code`). Joining with an invalid, used-up, expired or revoked
+//! code, or into a suspended community, is `404` like an unknown code.
+
+use axum::{extract::State, http::StatusCode};
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::{CommunityDetail, detail, record};
+use crate::{
+    AppState,
+    api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query},
+    auth::Authenticated,
+    invite_code,
+    permissions::{self, Need, Permission},
+};
+
+macro_rules! invite_columns {
+    () => {
+        "id, created_by, max_uses, uses, created_at, expires_at, revoked_at,
+         (revoked_at IS NULL AND expires_at > now() AND uses < max_uses) AS usable"
+    };
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Invite {
+    id: Uuid,
+    created_by: Option<Uuid>,
+    max_uses: i32,
+    uses: i32,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    expires_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    revoked_at: Option<OffsetDateTime>,
+    usable: bool,
+}
+
+/// `GET /api/v1/communities/{id}/invites`: newest first; needs
+/// `members.invite`. Codes are never shown again.
+pub(super) async fn list(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path(id): Path<Uuid>,
+    Query(page): Query<PageQuery>,
+) -> ApiResult<Json<Page<Invite>>> {
+    let cursor = page
+        .cursor
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|_| ApiError::invalid_request("Invalid cursor"))?;
+    let mut conn = state.db.acquire().await?;
+    permissions::check(
+        &mut conn,
+        id,
+        user.user_id,
+        Need::Permission(Permission::MembersInvite),
+    )
+    .await?;
+    let invites: Vec<Invite> = sqlx::query_as(concat!(
+        "SELECT ",
+        invite_columns!(),
+        " FROM community_invites
+         WHERE community_id = $1
+           AND ($2::uuid IS NULL OR (created_at, id) <
+                (SELECT created_at, id FROM community_invites WHERE id = $2 AND community_id = $1))
+         ORDER BY created_at DESC, id DESC
+         LIMIT $3"
+    ))
+    .bind(id)
+    .bind(cursor)
+    .bind(page.fetch_limit())
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(Json(Page::from_rows(invites, &page, |invite| {
+        invite.id.to_string()
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct NewInvite {
+    max_uses: Option<i32>,
+    expires_in_hours: Option<i32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CreatedInvite {
+    /// Shown once; only its hash is stored.
+    code: String,
+    #[serde(flatten)]
+    invite: Invite,
+}
+
+/// `POST /api/v1/communities/{id}/invites`: needs `members.invite`.
+/// Defaults: one use, seven days.
+pub(super) async fn create(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<NewInvite>,
+) -> ApiResult<(StatusCode, Json<CreatedInvite>)> {
+    let max_uses = input.max_uses.unwrap_or(1);
+    let hours = input.expires_in_hours.unwrap_or(7 * 24);
+    let mut problems = Vec::new();
+    if !(1..=1000).contains(&max_uses) {
+        problems.push(("maxUses", "Must be between 1 and 1000"));
+    }
+    if !(1..=30 * 24).contains(&hours) {
+        problems.push(("expiresInHours", "Must be between 1 and 720"));
+    }
+    if !problems.is_empty() {
+        return Err(ApiError::validation(problems));
+    }
+    let mut tx = state.db.begin().await?;
+    permissions::check(
+        &mut tx,
+        id,
+        user.user_id,
+        Need::Permission(Permission::MembersInvite),
+    )
+    .await?;
+    let (code, code_hash) = invite_code::generate()?;
+    let invite_id = Uuid::now_v7();
+    let invite: Invite = sqlx::query_as(concat!(
+        "INSERT INTO community_invites (id, community_id, code_hash, created_by, max_uses, expires_at)
+         VALUES ($1, $2, $3, $4, $5, now() + make_interval(hours => $6))
+         RETURNING ",
+        invite_columns!()
+    ))
+    .bind(invite_id)
+    .bind(id)
+    .bind(code_hash)
+    .bind(user.user_id)
+    .bind(max_uses)
+    .bind(hours)
+    .fetch_one(&mut *tx)
+    .await?;
+    record(&mut tx, id, user.user_id, "invite.create", Some(invite_id)).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(CreatedInvite { code, invite })))
+}
+
+/// `DELETE /api/v1/communities/{id}/invites/{invite_id}`: the creator (while
+/// they hold `members.invite`) or anyone with `community.manage`.
+pub(super) async fn revoke(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path((id, invite_id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    let me = permissions::check(&mut tx, id, user.user_id, Need::Active).await?;
+    let created_by: Option<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT created_by FROM community_invites WHERE community_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(invite_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let created_by = created_by.ok_or_else(ApiError::not_found)?;
+    let own = created_by == Some(user.user_id) && me.has(Permission::MembersInvite);
+    if !own && !me.has(Permission::CommunityManage) {
+        return Err(ApiError::forbidden());
+    }
+    sqlx::query(
+        "UPDATE community_invites SET revoked_at = coalesce(revoked_at, now())
+         WHERE community_id = $1 AND id = $2",
+    )
+    .bind(id)
+    .bind(invite_id)
+    .execute(&mut *tx)
+    .await?;
+    record(&mut tx, id, user.user_id, "invite.revoke", Some(invite_id)).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub(super) struct Join {
+    code: String,
+}
+
+/// `POST /api/v1/communities/join`: joins with a usable invite code. A
+/// member who uses a code for their own community gets it back without the
+/// invite being used.
+pub(super) async fn join(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Json(input): Json<Join>,
+) -> ApiResult<Json<CommunityDetail>> {
+    let hash = invite_code::hash(&input.code).ok_or_else(ApiError::not_found)?;
+    let mut tx = state.db.begin().await?;
+    // Locks are taken community first, then invite: the order every other
+    // route uses, so a concurrent revoke cannot deadlock with a join, and a
+    // concurrent suspension is seen before anyone joins.
+    let community: Option<Uuid> =
+        sqlx::query_scalar("SELECT community_id FROM community_invites WHERE code_hash = $1")
+            .bind(&hash)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let community = community.ok_or_else(ApiError::not_found)?;
+    let active: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM communities WHERE id = $1 AND status = 'active' FOR UPDATE",
+    )
+    .bind(community)
+    .fetch_optional(&mut *tx)
+    .await?;
+    active.ok_or_else(ApiError::not_found)?;
+    let invite_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM community_invites
+         WHERE code_hash = $1 AND revoked_at IS NULL AND expires_at > now() AND uses < max_uses
+         FOR UPDATE",
+    )
+    .bind(&hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let invite_id = invite_id.ok_or_else(ApiError::not_found)?;
+    let joined = sqlx::query(
+        "INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(community)
+    .bind(user.user_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    if joined {
+        sqlx::query("UPDATE community_invites SET uses = uses + 1 WHERE id = $1")
+            .bind(invite_id)
+            .execute(&mut *tx)
+            .await?;
+        record(
+            &mut tx,
+            community,
+            user.user_id,
+            "member.join",
+            Some(invite_id),
+        )
+        .await?;
+    }
+    let membership = permissions::check(&mut tx, community, user.user_id, Need::View).await?;
+    let detail = detail(&mut tx, &membership).await?;
+    tx.commit().await?;
+    Ok(Json(detail))
+}

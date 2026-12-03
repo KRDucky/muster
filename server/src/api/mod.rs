@@ -11,7 +11,7 @@ mod page;
 pub use client_ip::ClientIp;
 pub use error::{ApiError, ApiResult};
 pub use extract::{Json, Path, Query};
-pub use page::{Page, PageQuery};
+pub use page::{Page, PageQuery, key_cursor, parse_key_cursor};
 
 use axum::{
     extract::Request,

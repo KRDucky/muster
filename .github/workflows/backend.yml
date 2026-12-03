@@ -131,6 +131,13 @@ jobs:
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $member_token" -H 'Content-Type: application/json' -d '{"currentPassword":"ci-member-reset-password","newPassword":"ci-member-changed-password"}' "$base/password")" = 204
           curl -fsS -H "Authorization: Bearer $token" "$admin/audit" |
             jq -e '(.items | length) == 5 and any(.items[]; .action == "account.password.reset")'
+          # Communities: the creator owns it; another account cannot see it.
+          curl -fsS http://127.0.0.1:8780/api/capabilities | jq -e '.features | index("communities")'
+          curl -fsS http://127.0.0.1:8780/api/v1/permissions | jq -e 'any(.[]; .name == "roles.manage")'
+          community=$(curl -fsS -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"name":"CI Community","tag":"ci"}' http://127.0.0.1:8780/api/v1/communities | jq -er 'select(.tag == "CI" and .isOwner) | .id')
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $member_token" "http://127.0.0.1:8780/api/v1/communities/$community")" = 404
+          curl -fsS -H "Authorization: Bearer $token" "$admin/communities" |
+            jq -e --arg id "$community" 'any(.items[]; .id == $id and .memberCount == 1 and .status == "active")'
           test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $token" "$base/logout")" = 204
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$admin/users")" = 401
           test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$base/me")" = 401

@@ -6,6 +6,9 @@
 //! so pages never skip or repeat rows when new rows arrive.
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::{ApiError, ApiResult};
 
 const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 100;
@@ -52,9 +55,45 @@ impl<T> Page<T> {
     }
 }
 
+/// Cursor for an ordering by a text key, then id: `<id>.<hex of key>`.
+pub fn key_cursor(key: &str, id: Uuid) -> String {
+    format!("{id}.{}", hex::encode(key))
+}
+
+/// Parses a `key_cursor`.
+pub fn parse_key_cursor(cursor: &str) -> ApiResult<(String, Uuid)> {
+    let invalid = || ApiError::invalid_request("Invalid cursor");
+    let (id, key) = cursor.split_once('.').ok_or_else(invalid)?;
+    let id = Uuid::parse_str(id).map_err(|_| invalid())?;
+    let key = hex::decode(key)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(invalid)?;
+    Ok((key, id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_cursor_round_trip_and_rejection() {
+        let id = Uuid::now_v7();
+        let cursor = key_cursor("heresy gaming. ünïcode", id);
+        assert_eq!(
+            parse_key_cursor(&cursor).unwrap(),
+            ("heresy gaming. ünïcode".to_owned(), id)
+        );
+        for bad in [
+            "",
+            "nodot",
+            "not-a-uuid.00",
+            &format!("{id}.zz"),
+            &format!("{id}.ff"),
+        ] {
+            assert!(parse_key_cursor(bad).is_err(), "{bad} is refused");
+        }
+    }
 
     fn query(limit: Option<u32>) -> PageQuery {
         PageQuery {

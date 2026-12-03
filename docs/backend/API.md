@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.totp", "admin.web"],
+  "features": ["auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.totp", "admin.web", "communities"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed"
 }
@@ -271,6 +271,7 @@ never reveal their cause; it is logged server-side.
 | 401 | `second_factor_required` | Correct password; repeat the login with `twoFactorCode`. Only returned after the password is verified. |
 | 401 | `invalid_second_factor` | The two-factor code was wrong or already used. |
 | 403 | `forbidden` | Signed in, but not allowed. |
+| 403 | `community_suspended` | An instance administrator suspended the community; members may only view it and leave. |
 | 403 | `registration_closed` | The instance does not accept self-service registration. |
 | 403 | `account_pending` | Correct password, but the account awaits administrator approval. Only returned after the password is verified. |
 | 403 | `host_blocked` | Indexer only: the operator does not list this host. |
@@ -304,6 +305,68 @@ GET /api/v1/admin/audit?limit=50&cursor=<opaque>
 - Endpoints use keyset pagination over a stable, indexed order, so concurrent
   inserts never cause skipped or repeated rows. Each endpoint documents its order.
 - This matches `Page<T>` in `app/src/services/types.ts`.
+
+## Communities — Implemented (Backend 03, increment 1)
+
+Any active account may create a community (`POST /api/v1/communities` with
+`{ "name", "tag", "description" }`) and becomes its owner; an account owns at
+most 10. `tag` is 1–4 letters or digits, stored uppercase. A community is
+returned as:
+
+```json
+{ "id": "…", "name": "Heresy Gaming", "tag": "HGN", "description": "",
+  "ownerId": "…", "status": "active", "memberCount": 12,
+  "createdAt": "…", "isOwner": false, "permissions": ["members.invite"] }
+```
+
+`permissions` is the caller's effective set; `isOwner` and `permissions` are
+present on single-community responses, not in lists. A non-member gets `404`
+for every community route, whether or not the community exists.
+
+**Permissions.** `GET /api/v1/permissions` lists every name with a
+description: `community.manage`, `roles.manage`, `members.invite`,
+`members.kick`, `audit.view`. Later increments add more. The owner holds all
+of them; everyone else holds the union of the default role's permissions and
+their assigned roles'.
+
+**Roles.** Ordered by `position`; 0 is the default role (`isDefault`), held by
+every member, which can be edited but not moved, assigned or deleted. A new
+role starts at position 1. With `roles.manage` you may create, edit, move
+(`PUT` with `position`), assign, remove and delete only roles below your own
+highest role, switch on or off only permissions you hold, and change only the
+roles of members you outrank (or your own). Assigning, removing or deleting a
+role gives or takes its permissions, so it also needs every permission the
+role carries: nobody can raise their own permissions by assigning themselves a
+lower role. Breaking these rules is `403`.
+
+**Members.** `members.kick` removes a member you outrank; nobody outranks the
+owner. Anyone but the owner may leave (`POST …/leave`); the owner must first
+transfer ownership (`POST …/owner` with `{ "userId" }`) to an active member.
+
+**Invites.** `members.invite` creates invites (`{ "maxUses": 1–1000,
+"expiresInHours": 1–720 }`, defaults 1 and 168). The `code` is in the creation
+response only. `POST /api/v1/communities/join` with `{ "code" }` joins and
+returns the community; an unknown, used-up, expired or revoked code, or a
+suspended community, is `404`. Using a code for a community you are already in
+returns it without using the invite. Creators revoke their own invites while
+they hold `members.invite`; `community.manage` revokes any.
+
+**Audit log.** `GET …/audit` (needs `audit.view`), newest first: `{ id,
+actorId, action, targetId, createdAt }`. Actions: `community.create`,
+`community.update`, `owner.transfer`, `role.create`, `role.update`,
+`role.delete`, `member.role.add`, `member.role.remove`, `member.join`,
+`member.leave`, `member.kick`, `invite.create`, `invite.revoke`, and the
+instance actions `community.suspend` and `community.restore`.
+
+**Suspension.** When an instance administrator suspends a community, its
+members can still read it and leave, but every other action returns `403
+community_suspended`, and nobody can join.
+
+**Instance administrators** have only these community routes: `GET
+/api/v1/admin/communities` (metadata: name, tag, owner, member count, status),
+`POST …/{id}/suspend`, `POST …/{id}/restore`, `DELETE …/{id}`, and `POST
+…/{id}/owner` with `{ "userId" }` (any active account; it joins if needed).
+Each is recorded in the instance audit log and the community's audit log.
 
 ## Concurrency and idempotency — Planned
 
@@ -365,6 +428,13 @@ One authenticated WebSocket per client at `GET /api/v1/realtime`.
 | `GET`, `PUT /api/v1/admin/instance` | instance admin | Backend 04 |
 | `GET`, `POST /api/v1/admin/invites` (paginated, newest first) | instance admin | Backend 02 |
 | `DELETE /api/v1/admin/invites/{id}` | instance admin | Backend 02 |
+| `GET /api/v1/permissions` | none | Backend 03 |
+| `GET`, `POST /api/v1/communities`; `POST /api/v1/communities/join` | session | Backend 03 |
+| `GET`, `PUT`, `DELETE /api/v1/communities/{id}`; `POST …/owner`, `POST …/leave`, `GET …/audit` | member (+ permission or owner) | Backend 03 |
+| `GET`, `POST …/roles`; `PUT`, `DELETE …/roles/{roleId}` | member (+ `roles.manage`) | Backend 03 |
+| `GET …/members`; `DELETE …/members/{userId}`; `PUT`, `DELETE …/members/{userId}/roles/{roleId}` | member (+ `members.kick` / `roles.manage`) | Backend 03 |
+| `GET`, `POST …/invites`; `DELETE …/invites/{inviteId}` | member (+ `members.invite`) | Backend 03 |
+| `GET /api/v1/admin/communities`; `DELETE …/{id}`; `POST …/{id}/suspend`, `…/restore`, `…/owner` | instance admin | Backend 03 |
 | `GET /api/v1/admin/audit` (paginated, newest first) | instance admin | foundation, paginated in Backend 01 |
 
 ## Frontend alignment

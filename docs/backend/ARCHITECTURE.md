@@ -48,13 +48,16 @@ is in the library crate, so every route can be tested in-process
 | `auth` | Credentials, password hashing, sessions, the `Authenticated`/`InstanceAdmin` extractors, login rate limiting, auth routes | `api` |
 | `users` | Account records and account field validation | — |
 | `audit` | The administrative audit log, written in the same transaction as each change | — |
-| `registration` | Registration policy, invites, applications, `POST /auth/register` | `api`, `auth`, `users`, `audit` |
+| `registration` | Registration policy, invites, applications, `POST /auth/register` | `api`, `auth`, `users`, `audit`, `invite_code` |
 | `instance` | Instance identity settings, their admin API and the opt-in public manifest `/.well-known/muster` | `api`, `auth`, `audit`, `registration` |
 | `capabilities` | `GET /api/capabilities`: reports what feature modules are mounted and how they are configured | `api`, feature modules |
 | `admin_web` | Embedded instance-admin WebUI and its API | `api`, `auth` |
 | `config`, `db`, `storage`, `health`, `bootstrap` | Process setup, migrations, OpenDAL operator, probes, first-admin CLI | — |
 | `rate_limit` | The in-memory fixed-window limiter and client address bucketing | — |
 | `metadata` | Rules for public instance metadata (name, description, language, tags, registration policy), shared by `instance` and `discovery` | — |
+| `permissions` | The community permission catalog and `check`, the only community authorization path | `api`, `auth` |
+| `communities` | Communities, roles, membership, community invites, the community audit log, and the instance-admin community actions | `api`, `auth`, `audit`, `metadata`, `invite_code`, `permissions` |
+| `invite_code` | Random invite codes and their stored hashes, for instance and community invites | `api` |
 | `discovery` | The `muster-indexer` application: directory API, manifest fetching with SSRF controls, refresh, blocklist. Not mounted by `app()` | `api`, `config`, `rate_limit`, `metadata` |
 
 Planned modules follow the same pattern, one module per feature area, each
@@ -62,8 +65,7 @@ exposing a `router()` that `app()` merges:
 
 | Planned module | Milestone | Depends on |
 | --- | --- | --- |
-| `permissions` | 03 | `users` |
-| `communities` (groups, channels, roles, invites, applications) | 03 | `permissions` |
+| `communities` additions: game groups, channels and overrides, bans, applications | 03 (later increments) | `permissions` |
 | `realtime` (WebSocket hub, presence, typing) | 05 | `auth`, `permissions` |
 | `messaging` (channels, DMs, forums, reactions, search, unread) | 06 | `communities`, `permissions`, `realtime` |
 | `files` and `content` (uploads, emotes, documents, blogs) | 07 | `storage`, `permissions` |
@@ -92,10 +94,18 @@ This is the contract Backend 03 implements. It matches the frontend's
 
 - **Two scopes, kept separate.** *Instance administration* is the
   `is_instance_admin` flag: accounts, instance settings, the admin WebUI. It
-  does **not** grant community permissions. *Community permissions* come only
-  from community membership and roles. An instance admin who needs to act inside
-  a community does so through explicit, audited instance-level moderation
-  actions, not by bypassing community roles.
+  grants **no** community permissions: an instance administrator cannot read a
+  community's channels, join it silently, or manage its roles, members or
+  channels unless the community gives them a role like anyone else.
+  *Community permissions* come only from membership and roles.
+- **The instance administrator's community actions** are the minimum needed
+  to run an instance (decided 2026-12-03): list every community with metadata
+  only, suspend and restore a community, delete a community, and transfer its
+  ownership to any active account (for orphaned communities or abuse). Each is
+  a separate route under `/api/v1/admin/communities`, recorded in the instance
+  audit log and in the community's own audit log, so members see what the
+  instance did. A suspended community can be viewed and left by its members;
+  nothing in it can be changed and nobody can join.
 - **Permissions are named strings**, `area.action` (`messages.send`,
   `messages.manage`, `members.kick`, `roles.manage`, `channels.manage`,
   `voice.speak`, `voice.whisper`, `voice.broadcast` …). The server owns the
@@ -112,8 +122,12 @@ This is the contract Backend 03 implements. It matches the frontend's
 - **Hierarchy.** Roles are ordered. A member can only assign, edit or remove
   roles positioned below their own highest role, and can only moderate members
   whose highest role is below theirs. Nobody can grant a permission they do not
-  hold. The owner cannot be kicked, banned or demoted.
-- **One function decides.** `permissions::check(principal, permission, scope)`
+  hold, and nobody can switch off a permission they do not hold. Assigning,
+  removing or deleting a role counts as granting or revoking its permissions. The owner
+  cannot be kicked, banned or demoted, and must transfer ownership before
+  leaving. Role 0 is the default role every member holds; members with only
+  that role outrank nobody.
+- **One function decides.** `permissions::check(conn, community, user, need)`
   is the only authorization path, used by REST handlers, realtime subscriptions
   and media token issuance alike. Its tests cover escalation, inheritance,
   conflicting overrides and ownership transfer.

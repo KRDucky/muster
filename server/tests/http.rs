@@ -265,6 +265,20 @@ impl Harness {
             .execute(&self.pool)
             .await
             .unwrap();
+        // Owners cannot be deleted while they own a community.
+        sqlx::query(
+            "DELETE FROM admin_audit WHERE target_id IN
+             (SELECT id FROM communities WHERE owner_id = ANY($1))",
+        )
+        .bind(&self.users)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM communities WHERE owner_id = ANY($1)")
+            .bind(&self.users)
+            .execute(&self.pool)
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM admin_audit WHERE actor_id = ANY($1) OR target_id = ANY($1)")
             .bind(&self.users)
             .execute(&self.pool)
@@ -1815,5 +1829,954 @@ async fn instance_settings_and_public_manifest() {
     assert_eq!(audit["items"][0]["action"], "instance.settings.update");
     assert_eq!(audit["items"][0]["targetId"], h.instance_id.to_string());
 
+    h.cleanup().await;
+}
+
+/// Creates a community as `token`'s account and returns its id.
+async fn community(h: &Harness, token: &str, name: &str) -> String {
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities",
+            Some(token),
+            Some(json!({ "name": name, "tag": "t1" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["id"].as_str().unwrap().to_owned()
+}
+
+/// Role ids by name, and their positions.
+async fn roles(h: &Harness, token: &str, community: &str) -> Vec<(String, String, i64)> {
+    let (status, _, body) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/communities/{community}/roles"),
+            Some(token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|role| {
+            (
+                role["name"].as_str().unwrap().to_owned(),
+                role["id"].as_str().unwrap().to_owned(),
+                role["position"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn role_id(roles: &[(String, String, i64)], name: &str) -> String {
+    roles
+        .iter()
+        .find(|(role, _, _)| role == name)
+        .unwrap()
+        .1
+        .clone()
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn community_roles_hierarchy_and_membership() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 3, 1]).await;
+    let (_, owner_name) = h.account("cowner", false).await;
+    let (moderator, moderator_name) = h.account("cmod", false).await;
+    let (member, member_name) = h.account("cmember", false).await;
+    let (_, outsider_name) = h.account("coutsider", false).await;
+    let (_, admin_name) = h.account("cadmin", true).await;
+    let owner = h.login(&owner_name).await;
+    let moderator_token = h.login(&moderator_name).await;
+    let member_token = h.login(&member_name).await;
+    let outsider = h.login(&outsider_name).await;
+    let admin = h.login(&admin_name).await;
+
+    // Creation and validation.
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities",
+            Some(&owner),
+            Some(json!({ "name": " ", "tag": "toolong" })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["name"].is_string() && body["fields"]["tag"].is_string());
+    let (status, _, created) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities",
+            Some(&owner),
+            Some(json!({ "name": " Heresy Gaming ", "tag": "hgn", "description": "FPS" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["name"], "Heresy Gaming");
+    assert_eq!(created["tag"], "HGN");
+    assert_eq!(created["isOwner"], true);
+    assert_eq!(created["memberCount"], 1);
+    assert_eq!(
+        created["permissions"],
+        json!([
+            "community.manage",
+            "roles.manage",
+            "members.invite",
+            "members.kick",
+            "audit.view"
+        ])
+    );
+    let id = created["id"].as_str().unwrap().to_owned();
+    let base = format!("/api/v1/communities/{id}");
+
+    // Outsiders, including instance administrators, cannot see it.
+    for token in [&outsider, &admin] {
+        for path in [
+            base.clone(),
+            format!("{base}/members"),
+            format!("{base}/roles"),
+        ] {
+            let (status, _, body) = h.call(Method::GET, &path, Some(token), None).await;
+            assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+        }
+    }
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &base,
+            Some(&admin),
+            Some(json!({ "name": "Taken", "tag": "X" })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Invites: two uses, then exhausted.
+    let (status, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 2 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{invite}");
+    let code = invite["code"].as_str().unwrap().to_owned();
+    // Rejoining while a member does not use the invite.
+    for token in [&moderator_token, &moderator_token, &member_token] {
+        let (status, _, joined) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(token),
+                Some(json!({ "code": code.to_uppercase() })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{joined}");
+        assert_eq!(joined["isOwner"], false);
+        assert_eq!(joined["permissions"], json!(["members.invite"]));
+    }
+    // Two uses are spent; the invite is now invalid for everyone.
+    for bad in [
+        code.as_str(),
+        "not-a-code",
+        "00000000000000000000000000000000",
+    ] {
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&outsider),
+                Some(json!({ "code": bad })),
+            )
+            .await;
+        assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    }
+    let (_, _, invites) = h
+        .call(Method::GET, &format!("{base}/invites"), Some(&owner), None)
+        .await;
+    assert_eq!(invites["items"][0]["uses"], 2);
+    assert_eq!(invites["items"][0]["usable"], false);
+    assert!(
+        invites["items"][0].get("code").is_none(),
+        "codes are shown once"
+    );
+
+    // Roles: unknown permissions are refused; new roles start at position 1.
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&owner),
+            Some(json!({ "name": "Root", "permissions": ["root.everything"] })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    for (name, permissions) in [
+        ("Officer", json!(["roles.manage", "members.kick"])),
+        ("Recruit", json!([])),
+    ] {
+        let (status, _, role) = h
+            .call(
+                Method::POST,
+                &format!("{base}/roles"),
+                Some(&owner),
+                Some(json!({ "name": name, "color": "#3A7BD5", "permissions": permissions })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{role}");
+        assert_eq!(role["position"], 1);
+        assert_eq!(role["color"], "#3a7bd5");
+    }
+    let listed = roles(&h, &owner, &id).await;
+    let order: Vec<_> = listed
+        .iter()
+        .map(|(name, _, position)| (name.as_str(), *position))
+        .collect();
+    assert_eq!(order, [("Officer", 2), ("Recruit", 1), ("everyone", 0)]);
+    let officer = role_id(&listed, "Officer");
+    let recruit = role_id(&listed, "Recruit");
+    let everyone = role_id(&listed, "everyone");
+
+    let assign = |token: &str, user: Uuid, role: &str| {
+        let path = format!("{base}/members/{user}/roles/{role}");
+        let token = token.to_owned();
+        let h = &h;
+        async move { h.call(Method::PUT, &path, Some(&token), None).await }
+    };
+    assert_eq!(
+        assign(&owner, moderator, &officer).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, _, body) = assign(&owner, member, &everyone).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    // The moderator (Officer, position 2) works strictly below their rank.
+    let (status, _, helper) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&moderator_token),
+            Some(json!({ "name": "Helper", "permissions": ["members.kick"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{helper}");
+    let helper = helper["id"].as_str().unwrap().to_owned();
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&moderator_token),
+            Some(json!({ "name": "Auditor", "permissions": ["audit.view"] })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let positions = roles(&h, &owner, &id).await;
+    let order: Vec<_> = positions
+        .iter()
+        .map(|(name, _, position)| (name.as_str(), *position))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("Officer", 3),
+            ("Recruit", 2),
+            ("Helper", 1),
+            ("everyone", 0)
+        ]
+    );
+
+    assert_eq!(
+        assign(&moderator_token, member, &recruit).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, _, body) = assign(&moderator_token, member, &officer).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+
+    let edit = |token: &str, role: &str, body: Value| {
+        let path = format!("{base}/roles/{role}");
+        let token = token.to_owned();
+        let h = &h;
+        async move { h.call(Method::PUT, &path, Some(&token), Some(body)).await }
+    };
+    // Not its own role, not above it, not a permission it lacks.
+    let (status, _, _) = edit(
+        &moderator_token,
+        &officer,
+        json!({ "name": "Boss", "permissions": ["roles.manage", "members.kick"], "position": 3 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = edit(
+        &moderator_token,
+        &recruit,
+        json!({ "name": "Recruit", "permissions": [], "position": 3 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = edit(
+        &moderator_token,
+        &everyone,
+        json!({ "name": "everyone", "permissions": ["members.invite", "community.manage"], "position": 0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, body) = edit(
+        &moderator_token,
+        &everyone,
+        json!({ "name": "everyone", "permissions": ["members.invite"], "position": 1 }),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    // A permitted move: Helper above Recruit.
+    let (status, _, moved) = edit(
+        &moderator_token,
+        &helper,
+        json!({ "name": "Helper", "permissions": ["members.kick"], "position": 2 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    let order: Vec<_> = roles(&h, &owner, &id)
+        .await
+        .into_iter()
+        .map(|(name, _, position)| (name, position))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("Officer".to_owned(), 3),
+            ("Helper".to_owned(), 2),
+            ("Recruit".to_owned(), 1),
+            ("everyone".to_owned(), 0)
+        ]
+    );
+
+    // Revoking a permission the editor lacks is refused too.
+    let (status, _, scribe) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&owner),
+            Some(json!({ "name": "Scribe", "permissions": ["audit.view"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let scribe = scribe["id"].as_str().unwrap().to_owned();
+    let (status, _, _) = edit(
+        &moderator_token,
+        &scribe,
+        json!({ "name": "Scribe", "permissions": [], "position": 1 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Giving or taking a role needs its permissions, even for yourself.
+    let (status, _, _) = assign(&moderator_token, moderator, &scribe).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "no self-escalation");
+    assert_eq!(
+        assign(&owner, member, &scribe).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/members/{member}/roles/{scribe}"),
+            Some(&moderator_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for (token, expected) in [
+        (&moderator_token, StatusCode::FORBIDDEN),
+        (&owner, StatusCode::NO_CONTENT),
+    ] {
+        let (status, _, _) = h
+            .call(
+                Method::DELETE,
+                &format!("{base}/roles/{scribe}"),
+                Some(token),
+                None,
+            )
+            .await;
+        assert_eq!(status, expected, "deleting takes its permissions away");
+    }
+
+    // Invites: creators revoke their own while they may invite; anyone with
+    // community.manage revokes any.
+    let (_, _, own_invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&member_token),
+            Some(json!({})),
+        )
+        .await;
+    let own_invite = own_invite["id"].as_str().unwrap().to_owned();
+    let revoke = |token: &str| {
+        let path = format!("{base}/invites/{own_invite}");
+        let token = token.to_owned();
+        let h = &h;
+        async move { h.call(Method::DELETE, &path, Some(&token), None).await.0 }
+    };
+    assert_eq!(revoke(&moderator_token).await, StatusCode::FORBIDDEN);
+    let (status, _, _) = edit(
+        &owner,
+        &everyone,
+        json!({ "name": "everyone", "permissions": [], "position": 0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revoke(&member_token).await, StatusCode::FORBIDDEN);
+    let (status, _, steward) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&owner),
+            Some(json!({ "name": "Steward", "permissions": ["community.manage"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let steward = steward["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        assign(&owner, moderator, &steward).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        revoke(&moderator_token).await,
+        StatusCode::NO_CONTENT,
+        "community.manage without members.invite"
+    );
+
+    // Members without roles.manage, or with it only on the default role,
+    // cannot manage roles.
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&member_token),
+            Some(json!({ "name": "Mine", "permissions": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = edit(
+        &owner,
+        &everyone,
+        json!({ "name": "everyone", "permissions": ["members.invite", "roles.manage"], "position": 0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/members/{member}/roles/{recruit}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&member_token),
+            Some(json!({ "name": "Mine", "permissions": [] })),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "default-role members outrank nothing"
+    );
+    let (status, _, _) = assign(&member_token, member, &recruit).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Member list.
+    let (_, _, members) = h
+        .call(
+            Method::GET,
+            &format!("{base}/members?limit=2"),
+            Some(&member_token),
+            None,
+        )
+        .await;
+    assert_eq!(members["items"].as_array().unwrap().len(), 2);
+    let cursor = members["nextCursor"].as_str().unwrap().to_owned();
+    let (_, _, rest) = h
+        .call(
+            Method::GET,
+            &format!("{base}/members?limit=2&cursor={cursor}"),
+            Some(&member_token),
+            None,
+        )
+        .await;
+    assert_eq!(rest["items"].as_array().unwrap().len(), 1);
+    assert_eq!(rest["nextCursor"], Value::Null);
+
+    // Kicking: below your rank only; never the owner; never yourself.
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/members/{}", Uuid::now_v7()),
+            Some(&moderator_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let owner_id = created["ownerId"].as_str().unwrap();
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/members/{owner_id}"),
+            Some(&moderator_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Holding members.kick is not enough to act on someone who outranks you.
+    assert_eq!(
+        assign(&owner, member, &helper).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/members/{moderator}"),
+            Some(&member_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = assign(&member_token, moderator, &recruit).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "nor change their roles");
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/members/{moderator}"),
+            Some(&moderator_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/members/{member}"),
+            Some(&moderator_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = h.call(Method::GET, &base, Some(&member_token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "kicked members lose access");
+
+    // Audit log: audit.view only.
+    let (status, _, _) = h
+        .call(
+            Method::GET,
+            &format!("{base}/audit"),
+            Some(&moderator_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, _, audit) = h
+        .call(
+            Method::GET,
+            &format!("{base}/audit?limit=100"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    let actions: Vec<_> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["action"].as_str().unwrap())
+        .collect();
+    for action in [
+        "community.create",
+        "invite.create",
+        "member.join",
+        "role.create",
+        "role.update",
+        "member.role.add",
+        "member.kick",
+    ] {
+        assert!(actions.contains(&action), "{action} in {actions:?}");
+    }
+    assert_eq!(actions.last(), Some(&"community.create"), "newest first");
+
+    // Owner-only actions.
+    let (status, _, _) = h
+        .call(Method::DELETE, &base, Some(&moderator_token), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("{base}/owner"),
+            Some(&moderator_token),
+            Some(json!({ "userId": moderator })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Ownership: transfer to an active member, then the old owner may leave.
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("{base}/owner"),
+            Some(&owner),
+            Some(json!({ "userId": member })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "no longer a member");
+    let (status, _, body) = h
+        .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("{base}/owner"),
+            Some(&owner),
+            Some(json!({ "userId": moderator })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, _, now) = h
+        .call(Method::GET, &base, Some(&moderator_token), None)
+        .await;
+    assert_eq!(now["isOwner"], true);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 5);
+    let (status, _, _) = h
+        .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (_, _, mine) = h
+        .call(
+            Method::GET,
+            "/api/v1/communities",
+            Some(&moderator_token),
+            None,
+        )
+        .await;
+    assert_eq!(mine["items"][0]["id"], id.as_str());
+    let (status, _, _) = h
+        .call(Method::DELETE, &base, Some(&moderator_token), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = h
+        .call(Method::GET, &base, Some(&moderator_token), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn instance_admin_community_powers_are_minimal() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 3, 2]).await;
+    let (owner, owner_name) = h.account("iowner", false).await;
+    let (other, other_name) = h.account("iother", false).await;
+    let (_, admin_name) = h.account("iadmin", true).await;
+    let owner_token = h.login(&owner_name).await;
+    let other_token = h.login(&other_name).await;
+    let admin = h.login(&admin_name).await;
+    let id = community(&h, &owner_token, "Instance Admin Test").await;
+    let base = format!("/api/v1/communities/{id}");
+    let admin_base = format!("/api/v1/admin/communities/{id}");
+
+    // Listing: metadata for administrators only.
+    let (status, _, _) = h
+        .call(
+            Method::GET,
+            "/api/v1/admin/communities",
+            Some(&other_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, listed) = h
+        .call(
+            Method::GET,
+            "/api/v1/admin/communities?limit=100",
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let entry = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(entry["ownerUsername"], owner_name.as_str());
+    assert_eq!(entry["memberCount"], 1);
+    assert_eq!(entry["status"], "active");
+
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner_token),
+            Some(json!({ "maxUses": 5 })),
+        )
+        .await;
+    let code = invite["code"].as_str().unwrap().to_owned();
+
+    // Suspension: members can look and leave, nobody can act or join.
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("{admin_base}/suspend"),
+            Some(&other_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("{admin_base}/suspend"),
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, shown) = h.call(Method::GET, &base, Some(&owner_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shown["status"], "suspended");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &base,
+            Some(&owner_token),
+            Some(json!({ "name": "Renamed", "tag": "R" })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "community_suspended");
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner_token),
+            Some(json!({})),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "community_suspended");
+    let (status, _, _) = h
+        .call(Method::DELETE, &base, Some(&owner_token), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&other_token),
+            Some(json!({ "code": code })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("{admin_base}/restore"),
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &base,
+            Some(&owner_token),
+            Some(json!({ "name": "Renamed", "tag": "R" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Ownership transfer to any active account, which joins if needed.
+    sqlx::query("UPDATE users SET status = 'suspended' WHERE id = $1")
+        .bind(other)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("{admin_base}/owner"),
+            Some(&admin),
+            Some(json!({ "userId": other })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    sqlx::query("UPDATE users SET status = 'active' WHERE id = $1")
+        .bind(other)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let other_token = h.login(&other_name).await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("{admin_base}/owner"),
+            Some(&admin),
+            Some(json!({ "userId": other })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, _, shown) = h.call(Method::GET, &base, Some(&other_token), None).await;
+    assert_eq!(shown["isOwner"], true);
+    assert_eq!(shown["memberCount"], 2);
+    let (_, _, shown) = h.call(Method::GET, &base, Some(&owner_token), None).await;
+    assert_eq!(shown["isOwner"], false);
+    assert_eq!(shown["permissions"], json!(["members.invite"]));
+
+    // The community sees what the instance did; so does the instance log.
+    let (_, _, audit) = h
+        .call(
+            Method::GET,
+            &format!("{base}/audit"),
+            Some(&other_token),
+            None,
+        )
+        .await;
+    let actions: Vec<_> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["action"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        actions[..4],
+        [
+            "owner.transfer",
+            "community.update",
+            "community.restore",
+            "community.suspend"
+        ]
+    );
+    let (_, _, log) = h
+        .call(
+            Method::GET,
+            "/api/v1/admin/audit?limit=100",
+            Some(&admin),
+            None,
+        )
+        .await;
+    let logged: Vec<_> = log["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["targetId"] == id.as_str())
+        .map(|entry| entry["action"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        logged,
+        [
+            "community.owner.transfer",
+            "community.restore",
+            "community.suspend"
+        ]
+    );
+
+    // Deletion.
+    let (status, _, _) = h
+        .call(Method::DELETE, &admin_base, Some(&admin), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = h.call(Method::GET, &base, Some(&other_token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = h
+        .call(Method::DELETE, &admin_base, Some(&admin), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // One account owns at most ten communities.
+    for n in 0..10 {
+        community(&h, &owner_token, &format!("Owned {n}")).await;
+    }
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities",
+            Some(&owner_token),
+            Some(json!({ "name": "Eleventh", "tag": "E" })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let _ = owner;
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn join_locks_the_community_before_the_invite() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 3, 3]).await;
+    let (_, owner_name) = h.account("lowner", false).await;
+    let (_, joiner_name) = h.account("ljoiner", false).await;
+    let owner = h.login(&owner_name).await;
+    let joiner = h.login(&joiner_name).await;
+    let id = community(&h, &owner, "Lock Order").await;
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/communities/{id}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 5 })),
+        )
+        .await;
+    let code = invite["code"].as_str().unwrap().to_owned();
+    let invite_id: Uuid = invite["id"].as_str().unwrap().parse().unwrap();
+    let community_id: Uuid = id.parse().unwrap();
+
+    // An administrator's suspension is in flight, holding the community row.
+    let mut suspension = h.pool.begin().await.unwrap();
+    sqlx::query("UPDATE communities SET status = 'suspended' WHERE id = $1")
+        .bind(community_id)
+        .execute(&mut *suspension)
+        .await
+        .unwrap();
+    let app = h.app.clone();
+    let join = tokio::spawn(async move {
+        let request = Request::post("/api/v1/communities/join")
+            .header(header::AUTHORIZATION, format!("Bearer {joiner}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "code": code }).to_string()))
+            .unwrap();
+        app.oneshot(request).await.unwrap().status()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!join.is_finished(), "the join waits for the community row");
+    // Waiting for the community, the join holds no lock on the invite, so a
+    // revoke (community, then invite) cannot deadlock with it.
+    sqlx::query("SELECT 1 FROM community_invites WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(invite_id)
+        .execute(&mut *suspension)
+        .await
+        .expect("invite not locked by the waiting join");
+    suspension.commit().await.unwrap();
+    assert_eq!(
+        join.await.unwrap(),
+        StatusCode::NOT_FOUND,
+        "the join sees the suspension"
+    );
+    let members: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM community_members WHERE community_id = $1")
+            .bind(community_id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(members, 1);
     h.cleanup().await;
 }
