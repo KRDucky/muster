@@ -9,6 +9,7 @@
 //! anyone's messages. Events go only to connected members who can view the
 //! channel at the time of sending.
 
+mod access;
 mod emoji;
 mod typing;
 mod unread;
@@ -38,9 +39,10 @@ use crate::{
     api::{ApiError, ApiResult, Json, Page, PageQuery},
     auth::Authenticated,
     metadata, notifications,
-    permissions::{self, Need, Permission, Scope},
+    permissions::{Need, Permission},
     rate_limit::FixedWindow,
 };
+use access::Access;
 
 /// Longest message, in characters.
 const MAX_BODY: usize = 4000;
@@ -143,26 +145,6 @@ async fn load(conn: &mut PgConnection, id: Uuid, viewer: Uuid) -> Result<Message
     .await
 }
 
-/// A channel's community, type and archived flag; `404` if it does not exist.
-async fn channel(conn: &mut PgConnection, id: Uuid) -> ApiResult<(Uuid, String, bool)> {
-    sqlx::query_as("SELECT community_id, type, archived FROM channels WHERE id = $1")
-        .bind(id)
-        .fetch_optional(conn)
-        .await?
-        .ok_or_else(ApiError::not_found)
-}
-
-/// Whether the channel is archived, read after `check_in_shared`: archiving
-/// takes the exclusive community lock, so the flag cannot change while the
-/// shared lock is held, but a value read before taking it can be stale.
-async fn is_archived(conn: &mut PgConnection, id: Uuid) -> ApiResult<bool> {
-    sqlx::query_scalar("SELECT archived FROM channels WHERE id = $1")
-        .bind(id)
-        .fetch_optional(conn)
-        .await?
-        .ok_or_else(ApiError::not_found)
-}
-
 /// What posting in a channel of `kind` needs; `409` for channels without chat.
 fn posting_permission(kind: &str) -> ApiResult<Permission> {
     match kind {
@@ -202,34 +184,16 @@ fn allow_react(user: Uuid) -> bool {
         .is_ok_and(|mut limiter| limiter.hit(user))
 }
 
-/// The connected members who can view `channel` now.
-async fn audience(state: &AppState, community: Uuid, channel: Uuid) -> Vec<Uuid> {
-    let connected = state.realtime.connected_users();
-    if connected.is_empty() {
-        return Vec::new();
-    }
-    let viewers = match state.db.acquire().await {
-        Ok(mut conn) => {
-            permissions::channel_viewers(&mut conn, community, channel, &connected).await
-        }
-        Err(error) => Err(error),
-    };
-    viewers.unwrap_or_else(|error| {
-        tracing::warn!(%error, "message event delivery failed");
-        Vec::new()
-    })
-}
-
-/// Sends `event` to the connected members who can view `channel` now.
-async fn broadcast(state: &AppState, community: Uuid, channel: Uuid, event: serde_json::Value) {
-    let viewers = audience(state, community, channel).await;
+/// Sends `event` to the connected users who can view the channel now.
+async fn broadcast(state: &AppState, access: &Access, event: serde_json::Value) {
+    let viewers = access.audience(state).await;
     state.realtime.send(&viewers, &event);
 }
 
-/// Sends `{type: kind, message}` to the connected members who can view the
+/// Sends `{type: kind, message}` to the connected users who can view the
 /// message's channel now, each with `byMe` set for them in its reactions.
-async fn broadcast_message(state: &AppState, community: Uuid, kind: &str, message: &Message) {
-    let viewers = audience(state, community, message.channel_id).await;
+async fn broadcast_message(state: &AppState, access: &Access, kind: &str, message: &Message) {
+    let viewers = access.audience(state).await;
     if viewers.is_empty() {
         return;
     }
@@ -336,15 +300,7 @@ async fn read_page(
         })
         .transpose()?;
     let mut tx = state.db.begin().await?;
-    let (community, _, _) = channel(&mut tx, channel_id).await?;
-    permissions::check_in_shared(
-        &mut tx,
-        community,
-        viewer,
-        Scope::Channel(channel_id),
-        Need::View,
-    )
-    .await?;
+    Access::channel(&mut tx, channel_id, viewer, Need::View).await?;
     // Separate statements, so the search one can always use its index.
     let sql = if search.is_some() {
         concat!(
@@ -448,23 +404,12 @@ async fn send(
     }
 
     let mut tx = state.db.begin().await?;
-    // The community and type never change; `archived` is read under the lock.
-    let (community, kind, _) = channel(&mut tx, id).await?;
     // Viewing first, so a hidden channel is 404 whatever its type.
-    let membership = permissions::check_in_shared(
-        &mut tx,
-        community,
-        session.user_id,
-        Scope::Channel(id),
-        Need::Active,
-    )
-    .await?;
-    if !membership.has(posting_permission(&kind)?) {
+    let access = Access::channel(&mut tx, id, session.user_id, Need::Active).await?;
+    if !access.may_post()? {
         return Err(ApiError::forbidden());
     }
-    if is_archived(&mut tx, id).await? {
-        return Err(archived());
-    }
+    access.ensure_open(&mut tx).await?;
     if let Some(key) = key
         && let Some(original) = retried(&mut tx, session.user_id, key, id).await?
     {
@@ -522,7 +467,7 @@ async fn send(
     unread::advance(&mut tx, session.user_id, id, message_id).await?;
     let mentions = notifications::notify_mentions(
         &mut tx,
-        community,
+        access.community(),
         id,
         message_id,
         session.user_id,
@@ -531,27 +476,9 @@ async fn send(
     .await?;
     let message = load(&mut tx, message_id, session.user_id).await?;
     tx.commit().await?;
-    broadcast_message(&state, community, "message.created", &message).await;
+    broadcast_message(&state, &access, "message.created", &message).await;
     notifications::deliver(&state, &mentions);
     Ok((StatusCode::CREATED, Json(message)))
-}
-
-/// A message's channel, community, channel type and archived flag, read
-/// without locks: take the community lock (`check_in_shared`) next, then
-/// `lock_message`. Locking in that order, the same as channel deletion
-/// (community, then the channel's messages), cannot deadlock with it.
-async fn message_context(
-    conn: &mut PgConnection,
-    id: Uuid,
-) -> ApiResult<(Uuid, Uuid, String, bool)> {
-    sqlx::query_as(
-        "SELECT m.channel_id, c.community_id, c.type, c.archived
-         FROM messages m JOIN channels c ON c.id = m.channel_id WHERE m.id = $1",
-    )
-    .bind(id)
-    .fetch_optional(conn)
-    .await?
-    .ok_or_else(ApiError::not_found)
 }
 
 /// Locks the message once the community is locked, and returns its author.
@@ -584,22 +511,12 @@ async fn edit(
         return Err(ApiError::validation([("body", problem)]));
     }
     let mut tx = state.db.begin().await?;
-    let (channel_id, community, kind, _) = message_context(&mut tx, id).await?;
-    let membership = permissions::check_in_shared(
-        &mut tx,
-        community,
-        session.user_id,
-        Scope::Channel(channel_id),
-        Need::Active,
-    )
-    .await?;
-    let author = lock_message(&mut tx, id, channel_id).await?;
-    if author != Some(session.user_id) || !membership.has(posting_permission(&kind)?) {
+    let access = Access::message(&mut tx, id, session.user_id, Need::Active).await?;
+    let author = lock_message(&mut tx, id, access.channel).await?;
+    if author != Some(session.user_id) || !access.may_post()? {
         return Err(ApiError::forbidden());
     }
-    if is_archived(&mut tx, channel_id).await? {
-        return Err(archived());
-    }
+    access.ensure_open(&mut tx).await?;
     sqlx::query("UPDATE messages SET body = $2, edited_at = now() WHERE id = $1")
         .bind(id)
         .bind(&input.body)
@@ -607,7 +524,7 @@ async fn edit(
         .await?;
     let message = load(&mut tx, id, session.user_id).await?;
     tx.commit().await?;
-    broadcast_message(&state, community, "message.updated", &message).await;
+    broadcast_message(&state, &access, "message.updated", &message).await;
     Ok(Json(message))
 }
 
@@ -619,17 +536,9 @@ async fn remove(
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     let mut tx = state.db.begin().await?;
-    let (channel_id, community, _, _) = message_context(&mut tx, id).await?;
-    let membership = permissions::check_in_shared(
-        &mut tx,
-        community,
-        session.user_id,
-        Scope::Channel(channel_id),
-        Need::Active,
-    )
-    .await?;
-    let author = lock_message(&mut tx, id, channel_id).await?;
-    if author != Some(session.user_id) && !membership.has(Permission::MessagesManage) {
+    let access = Access::message(&mut tx, id, session.user_id, Need::Active).await?;
+    let author = lock_message(&mut tx, id, access.channel).await?;
+    if author != Some(session.user_id) && !access.may_manage() {
         return Err(ApiError::forbidden());
     }
     sqlx::query("DELETE FROM messages WHERE id = $1")
@@ -639,9 +548,8 @@ async fn remove(
     tx.commit().await?;
     broadcast(
         &state,
-        community,
-        channel_id,
-        json!({ "type": "message.deleted", "messageId": id, "channelId": channel_id }),
+        &access,
+        json!({ "type": "message.deleted", "messageId": id, "channelId": access.channel }),
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
@@ -661,15 +569,11 @@ async fn pin(
     Json(input): Json<Pin>,
 ) -> ApiResult<Json<Message>> {
     let mut tx = state.db.begin().await?;
-    let (channel_id, community, _, _) = message_context(&mut tx, id).await?;
-    permissions::check_in_shared(
-        &mut tx,
-        community,
-        session.user_id,
-        Scope::Channel(channel_id),
-        Need::Permission(Permission::MessagesManage),
-    )
-    .await?;
+    let access = Access::message(&mut tx, id, session.user_id, Need::Active).await?;
+    if !access.may_manage() {
+        return Err(ApiError::forbidden());
+    }
+    let channel_id = access.channel;
     if input.pinned {
         // Lock the channel so concurrent pins cannot pass the limit together.
         sqlx::query("SELECT 1 FROM channels WHERE id = $1 FOR UPDATE")
@@ -701,7 +605,7 @@ async fn pin(
     .await?;
     let message = load(&mut tx, id, session.user_id).await?;
     tx.commit().await?;
-    broadcast_message(&state, community, "message.updated", &message).await;
+    broadcast_message(&state, &access, "message.updated", &message).await;
     Ok(Json(message))
 }
 
@@ -738,23 +642,13 @@ async fn set_reaction(
         return Err(ApiError::validation([("emoji", "Must be one emoji")]));
     }
     let mut tx = state.db.begin().await?;
-    let (channel_id, community, _, _) = message_context(&mut tx, id).await?;
-    let membership = permissions::check_in_shared(
-        &mut tx,
-        community,
-        user,
-        Scope::Channel(channel_id),
-        Need::Active,
-    )
-    .await?;
-    if add && !membership.has(Permission::MessagesReact) {
+    let access = Access::message(&mut tx, id, user, Need::Active).await?;
+    if add && !access.may_react() {
         return Err(ApiError::forbidden());
     }
     // Locked so concurrent reactions cannot pass the limit together.
-    lock_message(&mut tx, id, channel_id).await?;
-    if is_archived(&mut tx, channel_id).await? {
-        return Err(archived());
-    }
+    lock_message(&mut tx, id, access.channel).await?;
+    access.ensure_open(&mut tx).await?;
     if !allow_react(user) {
         return Err(ApiError::rate_limited());
     }
@@ -798,7 +692,7 @@ async fn set_reaction(
     let message = load(&mut tx, id, user).await?;
     tx.commit().await?;
     if changed {
-        broadcast_message(state, community, "message.updated", &message).await;
+        broadcast_message(state, &access, "message.updated", &message).await;
     }
     Ok(Json(message))
 }

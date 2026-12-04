@@ -18,11 +18,12 @@ use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use super::access::Access;
 use crate::{
     AppState,
     api::{ApiError, ApiResult, Json},
     auth::Authenticated,
-    permissions::{self, Need, Scope},
+    permissions::Need,
 };
 
 /// Counts stop here: clients show "999+".
@@ -130,19 +131,8 @@ pub(super) async fn mark_read(
     Json(input): Json<MarkRead>,
 ) -> ApiResult<StatusCode> {
     let mut tx = state.db.begin().await?;
-    let community: Uuid = sqlx::query_scalar("SELECT community_id FROM channels WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-    permissions::check_in_shared(
-        &mut tx,
-        community,
-        session.user_id,
-        Scope::Channel(id),
-        Need::View,
-    )
-    .await?;
+    let access = Access::channel(&mut tx, id, session.user_id, Need::View).await?;
+    let community = access.community();
     // Messages from before the caller joined are never positions: they are
     // not unread anyway, and positions are compared by id only.
     let target: Option<Uuid> = match input.message_id {

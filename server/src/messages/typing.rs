@@ -16,12 +16,12 @@ use axum::{
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{archived, audience, channel, is_archived, posting_permission};
+use super::access::Access;
 use crate::{
     AppState,
     api::{ApiError, ApiResult},
     auth::Authenticated,
-    permissions::{self, Need, Scope},
+    permissions::Need,
     rate_limit::FixedWindow,
 };
 
@@ -64,21 +64,11 @@ pub(super) async fn typing(
     static SHOWN: OnceLock<Mutex<LastShown>> = OnceLock::new();
 
     let mut tx = state.db.begin().await?;
-    let (community, kind, _) = channel(&mut tx, id).await?;
-    let membership = permissions::check_in_shared(
-        &mut tx,
-        community,
-        session.user_id,
-        Scope::Channel(id),
-        Need::Active,
-    )
-    .await?;
-    if !membership.has(posting_permission(&kind)?) {
+    let access = Access::channel(&mut tx, id, session.user_id, Need::Active).await?;
+    if !access.may_post()? {
         return Err(ApiError::forbidden());
     }
-    if is_archived(&mut tx, id).await? {
-        return Err(archived());
-    }
+    access.ensure_open(&mut tx).await?;
     tx.commit().await?;
     let call_allowed = CALLS
         .get_or_init(|| Mutex::new(FixedWindow::new(CALL_LIMIT, CALL_WINDOW)))
@@ -92,7 +82,7 @@ pub(super) async fn typing(
         .lock()
         .is_ok_and(|mut shown| shown.show((session.user_id, id), Instant::now()));
     if show {
-        let mut viewers = audience(&state, community, id).await;
+        let mut viewers = access.audience(&state).await;
         viewers.retain(|viewer| *viewer != session.user_id);
         state.realtime.send(
             &viewers,
