@@ -8055,6 +8055,36 @@ async fn forum_threads() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
+    // Without messages.send: no threads, replies or retitling.
+    let everyone = role_id(&roles(&h, &owner, &unit).await, "everyone");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{forum}/overrides"),
+            Some(&owner),
+            Some(json!({ "roleId": everyone, "deny": ["messages.send"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = post_with_key(
+        &member,
+        threads(&forum),
+        json!({ "title": "x", "body": "x" }),
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = post_with_key(&member, posts(&older), json!({ "body": "x" }), None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(
+        Method::PATCH,
+        format!("/api/v1/threads/{older}"),
+        &member,
+        Some(json!({ "title": "x" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+
     // Archived forums take no new threads, replies or changes.
     let (status, _, body) = h
         .call(
