@@ -7476,8 +7476,10 @@ async fn direct_messages() {
     // At most 10 new conversations per 10 minutes per account (Alice has
     // started one).
     let mut limited = false;
+    let mut extra = Vec::new();
     for n in 0..10 {
         let id = Uuid::now_v7();
+        extra.push(id);
         sqlx::query("INSERT INTO users (id, username, display_name) VALUES ($1, $2, $2)")
             .bind(id)
             .bind(format!("dm_many{n}_{}", &id.simple().to_string()[20..]))
@@ -7513,6 +7515,8 @@ async fn direct_messages() {
         .await
         .unwrap();
     assert_eq!(dms().await, before - 1);
+    // Accounts made above without `account` are cleaned up with the rest.
+    h.users.extend(extra);
 
     h.cleanup().await;
 }
