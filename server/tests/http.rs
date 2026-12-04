@@ -6733,3 +6733,129 @@ async fn unread_counts() {
 
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn typing_indicators() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 64]).await;
+    let (owner_id, owner) = h.account("typing_owner", false).await;
+    let (member_id, member) = h.account("typing_member", false).await;
+    let (_, outsider) = h.account("typing_outsider", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let outsider = h.login(&outsider).await;
+    let address = serve_app(&h).await;
+
+    let unit = community(&h, &owner, "Typing Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let channel = |kind: &'static str, name: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": kind, "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let general = channel("text", "general").await;
+    let news = channel("announcement", "news").await;
+    let voice = channel("voice", "radio").await;
+    let old = channel("text", "old").await;
+    let typing = |token: &str, channel: &str| {
+        let (h, token, path) = (
+            &h,
+            token.to_owned(),
+            format!("/api/v1/channels/{channel}/typing"),
+        );
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&token), None).await;
+            (status, body)
+        }
+    };
+
+    let (mut owner_ws, _) = signed_in_socket(address, &owner).await;
+    let (mut member_ws, _) = signed_in_socket(address, &member).await;
+    let (mut outsider_ws, _) = signed_in_socket(address, &outsider).await;
+    drain(&mut owner_ws).await;
+    drain(&mut member_ws).await;
+    drain(&mut outsider_ws).await;
+
+    // Others who can view the channel hear it; the typist and people
+    // outside it do not.
+    let (status, body) = typing(&member, &general).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        next_event(&mut owner_ws).await,
+        json!({ "type": "typing.started", "channelId": general, "userId": member_id })
+    );
+    quiet(&mut member_ws).await;
+    quiet(&mut outsider_ws).await;
+    // Renewing within a few seconds sends nothing new.
+    let (status, _) = typing(&member, &general).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    quiet(&mut owner_ws).await;
+    let (status, _) = typing(&owner, &general).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        next_event(&mut member_ws).await,
+        json!({ "type": "typing.started", "channelId": general, "userId": owner_id })
+    );
+    quiet(&mut owner_ws).await;
+
+    // Only where the caller may post.
+    let (status, body) = typing(&member, &news).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = typing(&member, &voice).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = typing(&outsider, &general).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{old}"),
+            Some(&owner),
+            Some(json!({ "name": "old", "topic": "", "categoryId": null, "position": 0, "archived": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = typing(&member, &old).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    quiet(&mut owner_ws).await;
+
+    // At most 20 calls per 10 seconds per account.
+    let mut limited = false;
+    for _ in 0..21 {
+        let (status, _) = typing(&member, &general).await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited, "typing is rate limited");
+
+    h.cleanup().await;
+}

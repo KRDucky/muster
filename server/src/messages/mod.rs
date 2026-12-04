@@ -10,6 +10,7 @@
 //! channel at the time of sending.
 
 mod emoji;
+mod typing;
 mod unread;
 
 pub(crate) use unread::unread_counts;
@@ -61,6 +62,7 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/channels/{id}/messages", get(list).post(send))
         .route("/api/v1/channels/{id}/messages/search", get(search))
         .route("/api/v1/channels/{id}/read", post(unread::mark_read))
+        .route("/api/v1/channels/{id}/typing", post(typing::typing))
         .route("/api/v1/messages/{id}", patch(edit).delete(remove))
         .route("/api/v1/messages/{id}/pin", put(pin))
         .route(
