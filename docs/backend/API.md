@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "messages", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "notifications"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "notifications"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -615,7 +615,8 @@ Each is recorded in the instance audit log and the community's audit log.
 
 ## Messages — Implemented (Backend 06)
 
-Chat in `text` and `announcement` channels. A message is:
+Chat in `text` and `announcement` channels, and in direct channels (see
+Direct messages). A message is:
 
 ```json
 { "id": "…", "channelId": "…", "authorId": "…", "body": "Hello **unit**",
@@ -787,6 +788,41 @@ invisible; the user always sees their own choice.
   returns `{ "items": [{ userId, presence }] }`: the members who do not appear
   offline, for a client's initial view; events keep it current.
 
+## Direct messages — Implemented (Backend 06)
+
+One-to-one conversations without a community. A direct channel is a
+`Channel` with `type: "dm"`, `communityId: null` and `participantIds`; its
+`name` is the other participant's display name. Messages, search,
+reactions, typing, unread and read positions use the usual channel and
+message routes (see Messages).
+
+**Who.** A member may start a conversation with someone who shares an
+active community with them (`403 no_shared_community` otherwise), unless
+that person has turned new conversations off (`403
+direct_messages_closed`); an existing conversation always opens. Either
+participant may post, react and type while they still share an active
+community and the other account is active (`403` otherwise); the
+conversation stays readable either way, and taking back one's own reaction
+or deleting one's own message still works. Nobody else can see it (`404`).
+There is no `messages.manage` in conversations: nobody deletes the other's
+messages, and pins are not available. Mentions do not notify; a direct
+message is already addressed to its reader, so a direct channel's
+`mentionCount` equals its `unreadCount`. Deleting either account deletes
+the conversation.
+
+- `POST /api/v1/direct-channels` `{ userId }`: the conversation with that
+  user: `200` if it exists, `201` if started now. At most 10 new
+  conversations per 10 minutes per account (`429`).
+- `GET /api/v1/direct-channels?cursor&limit`: the caller's, newest
+  conversation first.
+- `GET /api/v1/account/direct-messages` → `{ acceptNew }`; `PUT` with
+  `{ acceptNew }` (`204`) turns new conversations from others on or off
+  (on by default). Existing conversations are unaffected.
+
+The other participant learns of a new conversation from its first
+`message.created` event; clients that receive one for an unknown channel
+fetch `GET /api/v1/direct-channels`.
+
 ## Notifications — Implemented (Backend 06)
 
 Each account's notifications, newest first. Only `mention` notifications
@@ -874,6 +910,7 @@ was created with: editing the message does not change it.
 | `POST /api/v1/channels/{id}/read` | member who can view | Backend 06 |
 | `POST /api/v1/channels/{id}/typing` | member who can post there | Backend 06 |
 | `GET /api/v1/notifications`; `POST /api/v1/notifications/read`; `PUT /api/v1/notifications/{id}/snooze` | signed in (own notifications) | Backend 06 |
+| `GET`, `POST /api/v1/direct-channels`; `GET`, `PUT /api/v1/account/direct-messages` | signed in | Backend 06 |
 | `PATCH`, `DELETE /api/v1/messages/{id}`; `PUT /api/v1/messages/{id}/pin` | author, or `messages.manage` | Backend 06 |
 | `PUT`, `DELETE /api/v1/messages/{id}/reactions/{emoji}` | member who can view (+ `messages.react` to add) | Backend 06 |
 | `PUT /api/v1/presence` | session | Backend 05 |
