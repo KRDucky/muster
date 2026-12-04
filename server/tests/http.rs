@@ -7444,11 +7444,34 @@ async fn direct_messages() {
     .await;
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
 
-    // No longer sharing a community: readable, not writable.
-    let (status, _, _) = h
-        .call(Method::POST, &format!("{base}/leave"), Some(&bob), None)
-        .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    // No longer sharing a community: readable, not writable. Leaving holds
+    // the community lock; a message sent meanwhile waits for it and is then
+    // refused, rather than slipping in before the leave commits.
+    let mut leaving = h.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM communities WHERE id = $1 FOR UPDATE")
+        .bind(unit.parse::<Uuid>().unwrap())
+        .execute(&mut *leaving)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM community_members WHERE community_id = $1 AND user_id = $2")
+        .bind(unit.parse::<Uuid>().unwrap())
+        .bind(bob_id)
+        .execute(&mut *leaving)
+        .await
+        .unwrap();
+    let ((status, body), ()) = tokio::join!(
+        call(
+            Method::POST,
+            &alice,
+            messages.clone(),
+            Some(json!({ "body": "racing the leave" })),
+        ),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            leaving.commit().await.unwrap();
+        },
+    );
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
     let (status, body) = call(
         Method::POST,
         &alice,

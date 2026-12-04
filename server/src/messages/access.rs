@@ -201,22 +201,44 @@ impl Access {
 }
 
 /// Whether `user` may message `other` directly: they share an active
-/// community and `other`'s account is active.
+/// community and `other`'s account is active. Takes the shared lock on the
+/// communities they share, as community channels do, and checks under it:
+/// leaving, kicks and bans take that lock exclusively, so a message cannot
+/// slip in while a membership change commits.
 pub(super) async fn may_message(
     conn: &mut PgConnection,
     user: Uuid,
     other: Uuid,
 ) -> Result<bool, sqlx::Error> {
+    let shared: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT a.community_id FROM community_members a
+         JOIN community_members b ON b.community_id = a.community_id
+         WHERE a.user_id = $1 AND b.user_id = $2",
+    )
+    .bind(user)
+    .bind(other)
+    .fetch_all(&mut *conn)
+    .await?;
+    if shared.is_empty() {
+        return Ok(false);
+    }
+    let locked: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM communities WHERE id = ANY($1) AND status = 'active'
+         ORDER BY id FOR SHARE",
+    )
+    .bind(&shared)
+    .fetch_all(&mut *conn)
+    .await?;
     sqlx::query_scalar(
         "SELECT EXISTS (
                     SELECT 1 FROM community_members a
                     JOIN community_members b ON b.community_id = a.community_id
-                    JOIN communities c ON c.id = a.community_id
-                    WHERE a.user_id = $1 AND b.user_id = $2 AND c.status = 'active')
+                    WHERE a.community_id = ANY($3) AND a.user_id = $1 AND b.user_id = $2)
                 AND EXISTS (SELECT 1 FROM users WHERE id = $2 AND status = 'active')",
     )
     .bind(user)
     .bind(other)
+    .bind(&locked)
     .fetch_one(conn)
     .await
 }
