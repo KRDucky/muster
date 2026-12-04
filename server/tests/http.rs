@@ -7938,6 +7938,31 @@ async fn forum_threads() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let mine = mine["id"].as_str().unwrap().to_owned();
+    // A reply whose transaction began before the latest activity (it waited
+    // for the thread's lock) does not move the thread back.
+    let later: OffsetDateTime = sqlx::query_scalar(
+        "UPDATE forum_threads SET last_activity_at = now() + interval '1 hour'
+         WHERE id = $1 RETURNING last_activity_at",
+    )
+    .bind(Uuid::parse_str(&mine).unwrap())
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    let (status, _) = post_with_key(&owner, posts(&mine), json!({ "body": "Late" }), None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, shown) = call(
+        Method::GET,
+        format!("/api/v1/threads/{mine}"),
+        &member,
+        None,
+    )
+    .await;
+    assert_eq!(
+        OffsetDateTime::parse(shown["lastActivityAt"].as_str().unwrap(), &Rfc3339).unwrap(),
+        later
+    );
+    drain(&mut owner_ws).await;
+    drain(&mut member_ws).await;
     let (status, body) = call(
         Method::PATCH,
         format!("/api/v1/threads/{mine}"),

@@ -516,10 +516,15 @@ async fn reply(
         return Err(ApiError::conflict("The thread is locked"));
     }
     // Rolled back with the rest when `publish` answers without posting.
-    sqlx::query("UPDATE forum_threads SET last_activity_at = now() WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    // `now()` is when this transaction began: a reply that waited for the
+    // lock behind a later one must not move the thread back.
+    sqlx::query(
+        "UPDATE forum_threads SET last_activity_at = greatest(last_activity_at, now())
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     publish(&state, tx, &access, session.user_id, Some(id), &draft, key).await
 }
 
