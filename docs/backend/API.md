@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "messages", "messages.reactions", "messages.search", "messages.typing", "messages.unread"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "messages", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "notifications"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -580,7 +580,7 @@ instance actions `community.suspend` and `community.restore`.
 ```
 
 `unreadCount` and `mentionCount` are the caller's (see "Unread" under
-Messages); `mentionCount` is always 0 until mentions are supported.
+Messages, and Notifications).
 
 `type` is one of `text`, `announcement`, `forum`, `voice`, `stream`, `welcome`,
 `rules`, `calendar`, `scheduling`, `application`, `form`, `poll`, `blog`,
@@ -685,6 +685,12 @@ Sending a message moves the sender's position to it.
   `channel.read` `{ channelId, lastReadId }`, so other devices can clear the
   count.
 
+**Mentions.** `@username` in a message's body, at the start or after
+whitespace, mentions that account (any case; letters, digits and `_`), as
+clients highlight it. Sending a message notifies each mentioned member who
+can view the channel, except the author and suspended accounts; at most 20
+accounts per message. Edits do not notify. See Notifications.
+
 **Typing.** `POST /api/v1/channels/{id}/typing` (no body) says the caller is
 writing there; it needs the same permission as posting, and archived channels
 and channels without chat answer `409`. `204`. The connected members who can
@@ -734,6 +740,8 @@ client itself, not sent by the server. Implemented so far:
 - `presence.changed` `{ userId, presence }` (below).
 - `message.created`, `message.updated`, `message.deleted` (see Messages).
 - `channel.read`, to the reader's own connections (see Messages, Unread).
+- `notification.created` `{ notification }`, to the recipient's connections
+  (see Notifications).
 - `typing.started` (see Messages, Typing).
 
 Typing indicators and `notification.created` arrive later in Backend 06, and
@@ -778,6 +786,35 @@ invisible; the user always sees their own choice.
 - `GET /api/v1/communities/{id}/presence` (members only, `404` otherwise)
   returns `{ "items": [{ userId, presence }] }`: the members who do not appear
   offline, for a client's initial view; events keep it current.
+
+## Notifications — Implemented (Backend 06)
+
+Each account's notifications, newest first. Only `mention` notifications
+exist so far (see Messages, Mentions); other kinds come with the features
+that raise them. A notification (`AppNotification` in the client):
+
+```json
+{ "id": "…", "kind": "mention", "title": "Kestrel mentioned you in #ops",
+  "body": "first 200 characters of the message", "createdAt": "…",
+  "read": false, "snoozedUntil": null,
+  "target": { "channelId": "…", "messageId": "…" } }
+```
+
+- `GET /api/v1/notifications?cursor&limit`: the caller's, snoozed ones
+  included (clients hide them until `snoozedUntil`).
+- `POST /api/v1/notifications/read` `{ ids, read }`: marks 1–100 of the
+  caller's notifications read or unread; ids that are not the caller's are
+  ignored. `204`.
+- `PUT /api/v1/notifications/{id}/snooze` `{ until }`: `until` is in the
+  future and at most 30 days ahead, or `null` to unsnooze. `404` for others'
+  notifications. `204`.
+
+A channel's `mentionCount` counts the caller's mention notifications for
+messages after their read position; reading the channel clears it, but not
+the notifications' `read`. Deleting the message deletes its notifications,
+leaving a community deletes the notifications from its channels, and
+notifications are deleted after 90 days. A notification keeps the text it
+was created with: editing the message does not change it.
 
 ## Endpoint index
 
@@ -833,6 +870,7 @@ invisible; the user always sees their own choice.
 | `GET /api/v1/channels/{id}/messages/search` | member who can view | Backend 06 |
 | `POST /api/v1/channels/{id}/read` | member who can view | Backend 06 |
 | `POST /api/v1/channels/{id}/typing` | member who can post there | Backend 06 |
+| `GET /api/v1/notifications`; `POST /api/v1/notifications/read`; `PUT /api/v1/notifications/{id}/snooze` | signed in (own notifications) | Backend 06 |
 | `PATCH`, `DELETE /api/v1/messages/{id}`; `PUT /api/v1/messages/{id}/pin` | author, or `messages.manage` | Backend 06 |
 | `PUT`, `DELETE /api/v1/messages/{id}/reactions/{emoji}` | member who can view (+ `messages.react` to add) | Backend 06 |
 | `PUT /api/v1/presence` | session | Backend 05 |

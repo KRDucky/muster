@@ -28,14 +28,23 @@ use crate::{
 /// Counts stop here: clients show "999+".
 pub(crate) const MAX_UNREAD: i64 = 1000;
 
-/// Unread messages for `user` in each of `channels` of `community`, up to
-/// `MAX_UNREAD`. Channels without unread messages are left out.
+/// What is unread in a channel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Unread {
+    /// Messages, up to `MAX_UNREAD`.
+    pub(crate) messages: i64,
+    /// Of those, the ones that mention the reader.
+    pub(crate) mentions: i64,
+}
+
+/// What is unread for `user` in each of `channels` of `community`.
+/// Channels with nothing unread are left out.
 pub(crate) async fn unread_counts(
     conn: &mut PgConnection,
     user: Uuid,
     community: Uuid,
     channels: &[Uuid],
-) -> Result<HashMap<Uuid, i64>, sqlx::Error> {
+) -> Result<HashMap<Uuid, Unread>, sqlx::Error> {
     // Only messages sent since joining count: `created_at > joined_at`,
     // both database time, in both branches, since message ids come from
     // the application clock and need not order the same way. With a read
@@ -43,8 +52,10 @@ pub(crate) async fn unread_counts(
     // join check is written `IS TRUE` so the planner keeps that index rather
     // than scanning everything since the join on (channel_id, created_at).
     // Without a position, that second index is the range. Leaving forgets
-    // positions (migration 0020).
-    let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+    // positions (migration 0020). Mentions are the reader's mention
+    // notifications for messages after the position; leaving drops those
+    // too (migration 0021).
+    let rows: Vec<(Uuid, i64, i64)> = sqlx::query_as(
         "SELECT c.id,
                 (SELECT count(*) FROM (
                     (SELECT 1 FROM messages m
@@ -58,7 +69,10 @@ pub(crate) async fn unread_counts(
                      WHERE r.last_read_id IS NULL
                        AND m.channel_id = c.id AND m.created_at > j.joined_at
                        AND m.author_id IS DISTINCT FROM $1
-                     ORDER BY m.created_at DESC LIMIT $4)) x)
+                     ORDER BY m.created_at DESC LIMIT $4)) x),
+                (SELECT count(*) FROM notifications n
+                 WHERE n.user_id = $1 AND n.channel_id = c.id AND n.kind = 'mention'
+                   AND (r.last_read_id IS NULL OR n.message_id > r.last_read_id))
          FROM unnest($3::uuid[]) AS c(id)
          CROSS JOIN (
              SELECT joined_at FROM community_members
@@ -71,7 +85,11 @@ pub(crate) async fn unread_counts(
     .bind(MAX_UNREAD)
     .fetch_all(conn)
     .await?;
-    Ok(rows.into_iter().filter(|(_, count)| *count > 0).collect())
+    Ok(rows
+        .into_iter()
+        .filter(|(_, messages, mentions)| *messages > 0 || *mentions > 0)
+        .map(|(channel, messages, mentions)| (channel, Unread { messages, mentions }))
+        .collect())
 }
 
 /// Moves `user`'s read position in `channel` forward to `message`; never

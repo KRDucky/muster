@@ -37,7 +37,7 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Page, PageQuery},
     auth::Authenticated,
-    metadata,
+    metadata, notifications,
     permissions::{self, Need, Permission, Scope},
     rate_limit::FixedWindow,
 };
@@ -520,9 +520,19 @@ async fn send(
     inserted?;
     // Writing in a channel means having read it.
     unread::advance(&mut tx, session.user_id, id, message_id).await?;
+    let mentions = notifications::notify_mentions(
+        &mut tx,
+        community,
+        id,
+        message_id,
+        session.user_id,
+        &input.body,
+    )
+    .await?;
     let message = load(&mut tx, message_id, session.user_id).await?;
     tx.commit().await?;
     broadcast_message(&state, community, "message.created", &message).await;
+    notifications::deliver(&state, &mentions);
     Ok((StatusCode::CREATED, Json(message)))
 }
 

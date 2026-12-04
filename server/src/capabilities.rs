@@ -34,6 +34,7 @@ const FEATURES: &[&str] = &[
     "messages.search",
     "messages.typing",
     "messages.unread",
+    "notifications",
 ];
 
 #[derive(Serialize)]
