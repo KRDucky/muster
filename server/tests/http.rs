@@ -7189,3 +7189,330 @@ async fn mention_notifications() {
 
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn direct_messages() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 66]).await;
+    let (alice_id, alice_name) = h.account("dm_alice", false).await;
+    let (bob_id, bob_name) = h.account("dm_bob", false).await;
+    let (carol_id, carol_name) = h.account("dm_carol", false).await;
+    let (dave_id, dave_name) = h.account("dm_dave", false).await;
+    let (_, eve_name) = h.account("dm_eve", false).await;
+    let alice = h.login(&alice_name).await;
+    let bob = h.login(&bob_name).await;
+    let carol = h.login(&carol_name).await;
+    let dave = h.login(&dave_name).await;
+    let eve = h.login(&eve_name).await;
+    let address = serve_app(&h).await;
+
+    let unit = community(&h, &alice, "DM Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    for token in [&bob, &dave, &eve] {
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&alice),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, _) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let start = |token: &str, user: Value| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    "/api/v1/direct-channels",
+                    Some(&token),
+                    Some(json!({ "userId": user })),
+                )
+                .await;
+            (status, body)
+        }
+    };
+    let call = |method: Method, token: &str, path: String, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+
+    // Starting: once per pair, from either side.
+    let (status, channel) = start(&alice, json!(bob_id)).await;
+    assert_eq!(status, StatusCode::CREATED, "{channel}");
+    let dm = channel["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        channel,
+        json!({ "id": dm, "type": "dm", "name": bob_name, "topic": "", "communityId": null,
+                "groupId": null, "categoryId": null, "archived": false, "unreadCount": 0,
+                "mentionCount": 0, "participantIds": [alice_id, bob_id] })
+    );
+    let (status, again) = start(&alice, json!(bob_id)).await;
+    assert_eq!((status, &again["id"]), (StatusCode::OK, &json!(dm)));
+    let (status, theirs) = start(&bob, json!(alice_id)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(theirs["name"], alice_name);
+    assert_eq!(theirs["participantIds"], json!([bob_id, alice_id]));
+
+    // Only with people who share a community; not oneself; not unknown ids.
+    let (status, body) = start(&alice, json!(carol_id)).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "no_shared_community");
+    let (status, body) = start(&carol, json!(alice_id)).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "no_shared_community");
+    let (status, body) = start(&alice, json!(alice_id)).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, body) = start(&alice, json!(Uuid::now_v7())).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Members can turn new conversations off; existing ones still open, and
+    // they can still start their own.
+    let settings = "/api/v1/account/direct-messages".to_owned();
+    let (status, body) = call(Method::GET, &dave, settings.clone(), None).await;
+    assert_eq!(
+        (status, body),
+        (StatusCode::OK, json!({ "acceptNew": true }))
+    );
+    let (status, _) = call(
+        Method::PUT,
+        &dave,
+        settings.clone(),
+        Some(json!({ "acceptNew": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, body) = call(Method::GET, &dave, settings.clone(), None).await;
+    assert_eq!(body, json!({ "acceptNew": false }));
+    let (status, body) = start(&alice, json!(dave_id)).await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::FORBIDDEN,
+        "direct_messages_closed",
+    );
+    let (status, _) = start(&dave, json!(alice_id)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = start(&alice, json!(dave_id)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Messages reach the two participants only; no mention notifications.
+    let (mut alice_ws, _) = signed_in_socket(address, &alice).await;
+    let (mut bob_ws, _) = signed_in_socket(address, &bob).await;
+    let (mut eve_ws, _) = signed_in_socket(address, &eve).await;
+    drain(&mut alice_ws).await;
+    drain(&mut bob_ws).await;
+    drain(&mut eve_ws).await;
+    let messages = format!("/api/v1/channels/{dm}/messages");
+    let (status, hello) = call(
+        Method::POST,
+        &alice,
+        messages.clone(),
+        Some(json!({ "body": format!("hi @{bob_name}, ops tonight?") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{hello}");
+    let hello_id = hello["id"].as_str().unwrap().to_owned();
+    assert_eq!(next_event(&mut bob_ws).await["type"], "message.created");
+    assert_eq!(next_event(&mut alice_ws).await["type"], "message.created");
+    quiet(&mut bob_ws).await;
+    quiet(&mut eve_ws).await;
+    let (_, page) = call(Method::GET, &bob, "/api/v1/direct-channels".into(), None).await;
+    let listed: Vec<&Value> = page["items"].as_array().unwrap().iter().collect();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        (
+            &listed[0]["id"],
+            &listed[0]["unreadCount"],
+            &listed[0]["mentionCount"]
+        ),
+        (&json!(dm), &json!(1), &json!(1))
+    );
+    let (_, page) = call(Method::GET, &alice, "/api/v1/direct-channels".into(), None).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    let (_, notes) = call(Method::GET, &bob, "/api/v1/notifications".into(), None).await;
+    assert_eq!(notes["items"], json!([]));
+    // Not in any community's channel list.
+    let (_, channels) = call(Method::GET, &alice, format!("{base}/channels"), None).await;
+    assert!(
+        channels["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["id"] != json!(dm))
+    );
+
+    // The other features work for participants; others get 404.
+    let (status, page) = call(Method::GET, &bob, messages.clone(), None).await;
+    assert_eq!(
+        (status, page["items"].as_array().unwrap().len()),
+        (StatusCode::OK, 1)
+    );
+    let (status, found) = call(
+        Method::GET,
+        &bob,
+        format!("/api/v1/channels/{dm}/messages/search?q=ops"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, &found["items"][0]["id"]),
+        (StatusCode::OK, &json!(hello_id))
+    );
+    let react = format!(
+        "/api/v1/messages/{hello_id}/reactions/{}",
+        percent_encoded("🔥")
+    );
+    let (status, _) = call(Method::PUT, &bob, react.clone(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        Method::POST,
+        &bob,
+        format!("/api/v1/channels/{dm}/typing"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        Method::POST,
+        &bob,
+        format!("/api/v1/channels/{dm}/read"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, page) = call(Method::GET, &bob, "/api/v1/direct-channels".into(), None).await;
+    assert_eq!(page["items"][0]["unreadCount"], 0);
+    drain(&mut alice_ws).await;
+    drain(&mut bob_ws).await;
+    for (method, path, body) in [
+        (Method::GET, messages.clone(), None),
+        (
+            Method::POST,
+            messages.clone(),
+            Some(json!({ "body": "let me in" })),
+        ),
+        (
+            Method::GET,
+            format!("/api/v1/channels/{dm}/messages/search?q=ops"),
+            None,
+        ),
+        (Method::POST, format!("/api/v1/channels/{dm}/typing"), None),
+        (
+            Method::POST,
+            format!("/api/v1/channels/{dm}/read"),
+            Some(json!({})),
+        ),
+        (Method::PUT, react.clone(), None),
+        (
+            Method::PATCH,
+            format!("/api/v1/messages/{hello_id}"),
+            Some(json!({ "body": "x" })),
+        ),
+        (Method::DELETE, format!("/api/v1/messages/{hello_id}"), None),
+    ] {
+        let (status, body) = call(method.clone(), &eve, path.clone(), body).await;
+        assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    }
+    quiet(&mut eve_ws).await;
+    // Nobody manages others' messages or pins in a conversation.
+    let (status, body) = call(
+        Method::DELETE,
+        &bob,
+        format!("/api/v1/messages/{hello_id}"),
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(
+        Method::PUT,
+        &alice,
+        format!("/api/v1/messages/{hello_id}/pin"),
+        Some(json!({ "pinned": true })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+
+    // No longer sharing a community: readable, not writable.
+    let (status, _, _) = h
+        .call(Method::POST, &format!("{base}/leave"), Some(&bob), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(
+        Method::POST,
+        &alice,
+        messages.clone(),
+        Some(json!({ "body": "still there?" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(
+        Method::POST,
+        &alice,
+        format!("/api/v1/channels/{dm}/typing"),
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(Method::PUT, &alice, react.clone(), None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _) = call(Method::GET, &bob, messages.clone(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    // Taking one's own reaction back needs only reading.
+    let (status, _) = call(Method::DELETE, &bob, react.clone(), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // At most 10 new conversations per 10 minutes per account (Alice has
+    // started one).
+    let mut limited = false;
+    for n in 0..10 {
+        let id = Uuid::now_v7();
+        sqlx::query("INSERT INTO users (id, username, display_name) VALUES ($1, $2, $2)")
+            .bind(id)
+            .bind(format!("dm_many{n}_{}", &id.simple().to_string()[20..]))
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)")
+            .bind(unit.parse::<Uuid>().unwrap())
+            .bind(id)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        let (status, body) = start(&alice, json!(id)).await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    assert!(limited, "starting conversations is rate limited");
+
+    // Deleting an account deletes its conversations, and only those.
+    let dms = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM channels WHERE type = 'dm'")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap()
+    };
+    let before = dms().await;
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(dave_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(dms().await, before - 1);
+
+    h.cleanup().await;
+}

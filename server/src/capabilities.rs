@@ -30,6 +30,7 @@ const FEATURES: &[&str] = &[
     "admin.web",
     "communities",
     "messages",
+    "messages.direct",
     "messages.reactions",
     "messages.search",
     "messages.typing",

@@ -264,7 +264,10 @@ async fn hidden_channels(
         return Ok(channels);
     }
     let communities: Vec<(Uuid, Uuid)> =
-        sqlx::query_as("SELECT id, community_id FROM channels WHERE id = ANY($1)")
+        // Notifications point to community channels only.
+        sqlx::query_as(
+            "SELECT id, community_id FROM channels WHERE id = ANY($1) AND community_id IS NOT NULL",
+        )
             .bind(&channels)
             .fetch_all(&state.db)
             .await?;

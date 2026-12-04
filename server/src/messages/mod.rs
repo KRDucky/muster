@@ -10,6 +10,7 @@
 //! channel at the time of sending.
 
 mod access;
+mod direct;
 mod emoji;
 mod typing;
 mod unread;
@@ -71,6 +72,7 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/v1/messages/{id}/reactions/{emoji}",
             put(react).delete(unreact),
         )
+        .merge(direct::router())
 }
 
 /// A message as clients see it (`Message` in `app/src/types/models.ts`),
@@ -465,15 +467,22 @@ async fn send(
     inserted?;
     // Writing in a channel means having read it.
     unread::advance(&mut tx, session.user_id, id, message_id).await?;
-    let mentions = notifications::notify_mentions(
-        &mut tx,
-        access.community(),
-        id,
-        message_id,
-        session.user_id,
-        &input.body,
-    )
-    .await?;
+    // Mentions notify in community channels; a direct message is already
+    // addressed to its reader.
+    let mentions = match access.community() {
+        Some(community) => {
+            notifications::notify_mentions(
+                &mut tx,
+                community,
+                id,
+                message_id,
+                session.user_id,
+                &input.body,
+            )
+            .await?
+        }
+        None => Vec::new(),
+    };
     let message = load(&mut tx, message_id, session.user_id).await?;
     tx.commit().await?;
     broadcast_message(&state, &access, "message.created", &message).await;

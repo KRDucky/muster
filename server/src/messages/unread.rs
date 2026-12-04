@@ -133,14 +133,15 @@ pub(super) async fn mark_read(
     let mut tx = state.db.begin().await?;
     let access = Access::channel(&mut tx, id, session.user_id, Need::View).await?;
     let community = access.community();
-    // Messages from before the caller joined are never positions: they are
-    // not unread anyway, and positions are compared by id only.
+    // Messages from before the caller joined the community are never
+    // positions: they are not unread anyway, and positions are compared by
+    // id only. Direct channels have no community (no join to compare).
     let target: Option<Uuid> = match input.message_id {
         Some(message) => {
             let since_joining: Option<bool> = sqlx::query_scalar(
-                "SELECT m.created_at > cm.joined_at
+                "SELECT cm.joined_at IS NULL OR m.created_at > cm.joined_at
                  FROM messages m
-                 JOIN community_members cm ON cm.community_id = $3 AND cm.user_id = $4
+                 LEFT JOIN community_members cm ON cm.community_id = $3 AND cm.user_id = $4
                  WHERE m.id = $1 AND m.channel_id = $2",
             )
             .bind(message)
@@ -162,8 +163,8 @@ pub(super) async fn mark_read(
         None => {
             sqlx::query_scalar(
                 "SELECT m.id FROM messages m
-                 JOIN community_members cm ON cm.community_id = $2 AND cm.user_id = $3
-                 WHERE m.channel_id = $1 AND m.created_at > cm.joined_at
+                 LEFT JOIN community_members cm ON cm.community_id = $2 AND cm.user_id = $3
+                 WHERE m.channel_id = $1 AND (cm.joined_at IS NULL OR m.created_at > cm.joined_at)
                  ORDER BY m.id DESC LIMIT 1",
             )
             .bind(id)
