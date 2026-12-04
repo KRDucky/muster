@@ -885,7 +885,7 @@ A file is uploaded to a channel first, then sent with a message:
    `"attachmentIds": ["…"]`, at most 10. The body may then be empty. Each id
    must be the caller's unsent upload to that channel (`400` otherwise).
 
-Messages list their files in `attachments`, in upload order.
+Messages list their files in `attachments`, in the order of `attachmentIds`.
 
 **Who.** Uploading needs the right to post in the channel (including direct
 channels and forums). Until it is sent, only the uploader can download a
