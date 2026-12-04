@@ -670,14 +670,17 @@ now: attachments come with Backend 07, link embeds later.
 
 **Unread.** Each member has a read position per channel: the newest message
 they have read. `unreadCount` on channels counts the messages after it
-written by others, up to 1000 (show "999+"). Without a position, messages
-sent since the member joined the community count, not older ones. Sending a
-message moves the sender's position to it.
+written by others, up to 1000 (show "999+"). Only messages sent since the
+member last joined the community ever count: without a position, counting
+starts at the join; positions are only ever messages sent since joining;
+and leaving (or being removed from) the community forgets its positions.
+Sending a message moves the sender's position to it.
 
 - `POST /api/v1/channels/{id}/read` `{ messageId? }`: moves the caller's
   position to `messageId` (a message in this channel, `400` otherwise), or to
   the channel's newest message without it. Positions only move forward; an
-  older `messageId` changes nothing. Needs `channels.view`. `204`. When the
+  older `messageId`, or one sent before the caller joined, changes nothing.
+  Needs `channels.view`. `204`. When the
   position moves, the caller's connections receive
   `channel.read` `{ channelId, lastReadId }`, so other devices can clear the
   count.

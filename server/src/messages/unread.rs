@@ -1,9 +1,11 @@
 //! Read positions and unread counts.
 //!
 //! Each member has a read position per channel: the newest message they
-//! have read. Messages after it, by others, are unread. Without a position,
-//! messages sent since the member joined the community are unread, so
-//! joining does not bring a backlog of old messages.
+//! have read. Messages after it, by others, are unread. Only messages sent
+//! since the member (last) joined the community count, so joining or
+//! rejoining does not bring a backlog: without a position, counting starts
+//! at the join; positions only ever point at messages sent since joining;
+//! and leaving the community forgets them.
 
 use std::collections::HashMap;
 
@@ -34,26 +36,29 @@ pub(crate) async fn unread_counts(
     community: Uuid,
     channels: &[Uuid],
 ) -> Result<HashMap<Uuid, i64>, sqlx::Error> {
-    // Without a read position, "sent since joining" compares `created_at`
-    // with `joined_at`, both from the database clock. `floor`, the smallest
-    // UUIDv7 of a minute before joining, only narrows the index range: ids
-    // come from the application clock, which may differ slightly.
+    // With a read position, count ids after it; positions are only ever
+    // messages sent since the member joined, and leaving forgets them
+    // (migration 0020), so this needs no join check and ids all come from
+    // the same clock. Without one, compare `created_at` with `joined_at`,
+    // both database time. One branch per case, each on its own index.
     let rows: Vec<(Uuid, i64)> = sqlx::query_as(
         "SELECT c.id,
                 (SELECT count(*) FROM (
-                    SELECT 1 FROM messages m
-                    WHERE m.channel_id = c.id
-                      AND m.id > coalesce(r.last_read_id, j.floor)
-                      AND (r.last_read_id IS NOT NULL OR m.created_at > j.joined_at)
-                      AND m.author_id IS DISTINCT FROM $1
-                    LIMIT $4) x)
+                    (SELECT 1 FROM messages m
+                     WHERE r.last_read_id IS NOT NULL
+                       AND m.channel_id = c.id AND m.id > r.last_read_id
+                       AND m.author_id IS DISTINCT FROM $1
+                     LIMIT $4)
+                    UNION ALL
+                    (SELECT 1 FROM messages m
+                     WHERE r.last_read_id IS NULL
+                       AND m.channel_id = c.id AND m.created_at > j.joined_at
+                       AND m.author_id IS DISTINCT FROM $1
+                     ORDER BY m.created_at DESC LIMIT $4)) x)
          FROM unnest($3::uuid[]) AS c(id)
          CROSS JOIN (
-             SELECT joined_at,
-                    (lpad(to_hex(floor(extract(epoch FROM joined_at - interval '1 minute')
-                                       * 1000)::bigint), 12, '0')
-                     || repeat('0', 20))::uuid AS floor
-             FROM community_members WHERE community_id = $2 AND user_id = $1) j
+             SELECT joined_at FROM community_members
+             WHERE community_id = $2 AND user_id = $1) j
          LEFT JOIN channel_reads r ON r.channel_id = c.id AND r.user_id = $1",
     )
     .bind(user)
@@ -116,28 +121,42 @@ pub(super) async fn mark_read(
         Need::View,
     )
     .await?;
+    // Messages from before the caller joined are never positions: they are
+    // not unread anyway, and positions are compared by id only.
     let target: Option<Uuid> = match input.message_id {
         Some(message) => {
-            let here: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM messages WHERE id = $1 AND channel_id = $2)",
+            let since_joining: Option<bool> = sqlx::query_scalar(
+                "SELECT m.created_at > cm.joined_at
+                 FROM messages m
+                 JOIN community_members cm ON cm.community_id = $3 AND cm.user_id = $4
+                 WHERE m.id = $1 AND m.channel_id = $2",
             )
             .bind(message)
             .bind(id)
-            .fetch_one(&mut *tx)
+            .bind(community)
+            .bind(session.user_id)
+            .fetch_optional(&mut *tx)
             .await?;
-            if !here {
-                return Err(ApiError::validation([(
-                    "messageId",
-                    "Must be a message in this channel",
-                )]));
+            match since_joining {
+                None => {
+                    return Err(ApiError::validation([(
+                        "messageId",
+                        "Must be a message in this channel",
+                    )]));
+                }
+                Some(since_joining) => since_joining.then_some(message),
             }
-            Some(message)
         }
         None => {
             sqlx::query_scalar(
-                "SELECT id FROM messages WHERE channel_id = $1 ORDER BY id DESC LIMIT 1",
+                "SELECT m.id FROM messages m
+                 JOIN community_members cm ON cm.community_id = $2 AND cm.user_id = $3
+                 WHERE m.channel_id = $1 AND m.created_at > cm.joined_at
+                 ORDER BY m.id DESC LIMIT 1",
             )
             .bind(id)
+            .bind(community)
+            .bind(session.user_id)
             .fetch_optional(&mut *tx)
             .await?
         }

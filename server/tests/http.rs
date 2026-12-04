@@ -6473,7 +6473,10 @@ async fn unread_counts() {
     };
 
     // Messages from before joining are not unread.
-    post(&owner, &general, "before you joined").await;
+    let lobby = channel("text", "lobby").await;
+    post(&owner, &lobby, "old news").await;
+    let before = post(&owner, &general, "before you joined").await;
+    post(&owner, &general, "also before you joined").await;
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let (_, _, invite) = h
         .call(
@@ -6516,8 +6519,18 @@ async fn unread_counts() {
     assert_eq!(shown["unreadCount"], 3);
 
     // Marking read moves forward only, and tells the reader's other devices.
+    // Messages from before joining are not positions: marking one read
+    // changes nothing.
     let (mut member_ws, _) = signed_in_socket(address, &member).await;
     drain(&mut member_ws).await;
+    let (status, _) = read(&member, &general, json!({ "messageId": before })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    quiet(&mut member_ws).await;
+    assert_eq!(counts(&member).await["general"], 3);
+    let (status, _) = read(&member, &lobby, json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    quiet(&mut member_ws).await;
+    assert_eq!(counts(&member).await["lobby"], 0);
     let (status, body) = read(&member, &general, json!({ "messageId": b })).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert_eq!(
@@ -6575,9 +6588,50 @@ async fn unread_counts() {
     let (status, body) = read(&member, &Uuid::now_v7().to_string(), json!({})).await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
 
+    // Leaving and rejoining: what was sent before the new join is not
+    // unread, even with a read position kept from before.
+    assert_eq!(counts(&member).await["general"], 1);
+    let (status, _, _) = h
+        .call(Method::POST, &format!("{base}/leave"), Some(&member), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    post(&owner, &general, "while you were away").await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(counts(&member).await["general"], 0);
+    post(&owner, &general, "welcome back").await;
+    assert_eq!(counts(&member).await["general"], 1);
+
     // Joining and a message in the same millisecond: the message counts only
-    // if it was sent after joining.
+    // if it was sent after joining. Message ids come from the application
+    // clock, which may be behind the database's: a message sent after
+    // joining counts even if its id is from earlier.
     let edge = channel("text", "edge").await;
+    let rejoined: String = sqlx::query_scalar(
+        "SELECT joined_at::text FROM community_members WHERE community_id = $1 AND user_id <> $2",
+    )
+    .bind(unit.parse::<Uuid>().unwrap())
+    .bind(owner_id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
     let joined = "2030-01-01 00:00:00.000500+00";
     sqlx::query(
         "UPDATE community_members SET joined_at = $2::timestamptz
@@ -6606,7 +6660,31 @@ async fn unread_counts() {
         .await
         .unwrap();
     }
-    assert_eq!(counts(&member).await["edge"], 1);
+    sqlx::query(
+        "INSERT INTO messages (id, channel_id, author_id, body, created_at)
+         VALUES ($1, $2, $3, 'skewed', '2030-01-01 00:00:01+00')",
+    )
+    .bind(Uuid::new_v7(uuid::Timestamp::from_unix(
+        uuid::NoContext,
+        1_893_456_000 - 120,
+        0,
+    )))
+    .bind(edge.parse::<Uuid>().unwrap())
+    .bind(owner_id)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(counts(&member).await["edge"], 2);
+    sqlx::query(
+        "UPDATE community_members SET joined_at = $2::timestamptz
+         WHERE community_id = $1 AND user_id <> $3",
+    )
+    .bind(unit.parse::<Uuid>().unwrap())
+    .bind(rejoined)
+    .bind(owner_id)
+    .execute(&h.pool)
+    .await
+    .unwrap();
 
     // Counts stop at 1000.
     let ids: Vec<Uuid> = (0..1005).map(|_| Uuid::now_v7()).collect();
