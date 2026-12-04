@@ -8289,6 +8289,10 @@ async fn message_attachments() {
     assert_eq!(headers[header::CONTENT_TYPE], "image/png");
     assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     assert_eq!(
+        headers[header::CONTENT_SECURITY_POLICY],
+        "default-src 'none'; sandbox"
+    );
+    assert_eq!(
         headers[header::CONTENT_DISPOSITION],
         "inline; filename*=UTF-8''hangar%20shot.png"
     );
@@ -8352,6 +8356,54 @@ async fn message_attachments() {
     assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
     let (status, body) = upload(&outsider, &general, "x.png", png.clone(), true).await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    // Only where one may post: not in another channel, an archived one, or
+    // without messages.send.
+    let make = |name: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (_, _, channel) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": "text", "name": name })),
+                )
+                .await;
+            channel["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let elsewhere = make("elsewhere").await;
+    let (status, body) = send(
+        &member,
+        &elsewhere,
+        json!({ "attachmentIds": [other["id"]] }),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let quiet = make("quiet").await;
+    let everyone = role_id(&roles(&h, &owner, &unit).await, "everyone");
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{quiet}/overrides"),
+            Some(&owner),
+            Some(json!({ "roleId": everyone, "deny": ["messages.send"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = upload(&member, &quiet, "x.png", png.clone(), true).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{elsewhere}"),
+            Some(&owner),
+            Some(json!({ "name": "elsewhere", "topic": "", "categoryId": null, "position": 0, "archived": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = upload(&owner, &elsewhere, "x.png", png.clone(), true).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
 
     // Limits: per file, separately for direct messages, and per community.
     let (status, _, body) = h
