@@ -7552,3 +7552,537 @@ async fn direct_messages() {
 
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn forum_threads() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 67]).await;
+    let (_, owner_name) = h.account("fo_owner", false).await;
+    let (member_id, member) = h.account("fo_member", false).await;
+    let (_, outsider) = h.account("fo_outsider", false).await;
+    let owner = h.login(&owner_name).await;
+    let member = h.login(&member).await;
+    let outsider = h.login(&outsider).await;
+    let address = serve_app(&h).await;
+
+    let unit = community(&h, &owner, "Forum Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let channel = |kind: &'static str, name: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": kind, "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let forum = channel("forum", "help").await;
+    let general = channel("text", "general").await;
+
+    let (mut owner_ws, _) = signed_in_socket(address, &owner).await;
+    let (mut member_ws, _) = signed_in_socket(address, &member).await;
+    let (mut outsider_ws, _) = signed_in_socket(address, &outsider).await;
+    // Presence of each other, from connecting: not what this test is about.
+    drain(&mut owner_ws).await;
+    drain(&mut member_ws).await;
+
+    let threads = |channel: &str| format!("/api/v1/channels/{channel}/threads");
+    let posts = |thread: &str| format!("/api/v1/threads/{thread}/posts");
+    let post_with_key = |token: &str, path: String, body: Value, key: Option<String>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(&path)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(key) = key {
+                request = request.header("idempotency-key", key);
+            }
+            let (status, _, body) = h
+                .send(request.body(Body::from(body.to_string())).unwrap())
+                .await;
+            (status, body)
+        }
+    };
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+
+    // Starting a thread: its opening post shares its id; members of the
+    // channel hear both.
+    let key = Uuid::now_v7().to_string();
+    let (status, guide) = post_with_key(
+        &member,
+        threads(&forum),
+        json!({ "title": "  C2 cargo loadouts ", "tags": [" Guide ", "Cargo"], "body": "Start here" }),
+        Some(key.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{guide}");
+    let guide_id = guide["id"].as_str().unwrap().to_owned();
+    assert_eq!(guide["title"], "C2 cargo loadouts");
+    assert_eq!(guide["tags"], json!(["Guide", "Cargo"]));
+    assert_eq!(guide["authorId"], member_id.to_string());
+    assert_eq!(guide["channelId"], forum.as_str());
+    assert_eq!(guide["replyCount"], 0);
+    assert_eq!(guide["pinned"], false);
+    assert_eq!(guide["locked"], false);
+    for ws in [&mut owner_ws, &mut member_ws] {
+        assert_eq!(
+            next_event(ws).await,
+            json!({ "type": "forum.thread.created", "thread": guide })
+        );
+        let event = next_event(ws).await;
+        assert_eq!(event["type"], "message.created");
+        assert_eq!(event["message"]["id"], guide_id.as_str());
+        assert_eq!(event["message"]["threadId"], guide_id.as_str());
+        assert_eq!(event["message"]["body"], "Start here");
+    }
+    quiet(&mut outsider_ws).await;
+
+    // A retry returns the original thread; the key cannot start another.
+    let (status, again) = post_with_key(
+        &member,
+        threads(&forum),
+        json!({ "title": "C2 cargo loadouts", "body": "Start here" }),
+        Some(key.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["id"], guide_id.as_str());
+    quiet(&mut member_ws).await;
+
+    // Validation.
+    for bad in [
+        json!({ "title": " ", "body": "x" }),
+        json!({ "title": "x".repeat(121), "body": "x" }),
+        json!({ "title": "x", "tags": ["a", "b", "c", "d", "e", "f"], "body": "x" }),
+        json!({ "title": "x", "tags": ["Bug", "bug"], "body": "x" }),
+        json!({ "title": "x", "body": " " }),
+        json!({ "title": "x", "body": "x", "markup": "html" }),
+    ] {
+        let (status, body) = post_with_key(&member, threads(&forum), bad, None).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    }
+    // Threads only in forums; forums take posts only in threads; hidden
+    // from outsiders.
+    let (status, body) = call(Method::GET, threads(&general), &member, None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = post_with_key(
+        &member,
+        threads(&general),
+        json!({ "title": "x", "body": "x" }),
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = post_with_key(
+        &member,
+        format!("/api/v1/channels/{forum}/messages"),
+        json!({ "body": "x" }),
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    for path in [
+        threads(&forum),
+        format!("/api/v1/threads/{guide_id}"),
+        posts(&guide_id),
+    ] {
+        let (status, body) = call(Method::GET, path, &outsider, None).await;
+        assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    }
+    let (status, body) = post_with_key(
+        &outsider,
+        threads(&forum),
+        json!({ "title": "x", "body": "x" }),
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Replies: in the thread only, mentions notify, activity moves.
+    let (status, reply) = post_with_key(
+        &member,
+        posts(&guide_id),
+        json!({ "body": format!("@{owner_name} thoughts?"), "replyToId": guide_id }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["threadId"], guide_id.as_str());
+    assert_eq!(reply["replyToId"], guide_id.as_str());
+    assert_eq!(next_event(&mut owner_ws).await["type"], "message.created");
+    let mention = next_event(&mut owner_ws).await;
+    assert_eq!(mention["type"], "notification.created");
+    assert_eq!(mention["notification"]["target"]["messageId"], reply["id"]);
+    assert_eq!(next_event(&mut member_ws).await["type"], "message.created");
+    let reply_id = reply["id"].as_str().unwrap().to_owned();
+    let (status, chat) = post_with_key(
+        &member,
+        format!("/api/v1/channels/{general}/messages"),
+        json!({ "body": "chat" }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    drain(&mut owner_ws).await;
+    drain(&mut member_ws).await;
+    let (status, body) = post_with_key(
+        &member,
+        posts(&guide_id),
+        json!({ "body": "x", "replyToId": chat["id"] }),
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, shown) = call(
+        Method::GET,
+        format!("/api/v1/threads/{guide_id}"),
+        &member,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shown["replyCount"], 1);
+    assert!(shown["lastActivityAt"].as_str() > guide["lastActivityAt"].as_str());
+    // A retried reply returns the original.
+    let key = Uuid::now_v7().to_string();
+    let (status, first) = post_with_key(
+        &owner,
+        posts(&guide_id),
+        json!({ "body": "Use the cargo grid" }),
+        Some(key.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, again) = post_with_key(
+        &owner,
+        posts(&guide_id),
+        json!({ "body": "Use the cargo grid" }),
+        Some(key.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["id"], first["id"]);
+    drain(&mut owner_ws).await;
+    drain(&mut member_ws).await;
+
+    // Posts: oldest first, the opening post first, in pages.
+    let (status, page) = call(
+        Method::GET,
+        format!("{}?limit=2", posts(&guide_id)),
+        &member,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ids: Vec<&str> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|post| post["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [guide_id.as_str(), reply_id.as_str()]);
+    let cursor = page["nextCursor"].as_str().unwrap();
+    let (_, page) = call(
+        Method::GET,
+        format!("{}?limit=2&cursor={cursor}", posts(&guide_id)),
+        &member,
+        None,
+    )
+    .await;
+    assert_eq!(page["items"][0]["id"], first["id"]);
+    assert_eq!(page["nextCursor"], Value::Null);
+
+    // The list: pinned first, then most recently active, in pages.
+    let start = |title: &'static str| {
+        let (post_with_key, member, path) = (&post_with_key, &member, threads(&forum));
+        async move {
+            let (status, body) =
+                post_with_key(member, path, json!({ "title": title, "body": "x" }), None).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let older = start("Bug: quantum spool desync").await;
+    let newer = start("Meetup").await;
+    drain(&mut owner_ws).await;
+    drain(&mut member_ws).await;
+    // Replies and keys stay in their thread.
+    let (status, body) = post_with_key(
+        &member,
+        posts(&guide_id),
+        json!({ "body": "x", "replyToId": older }),
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, body) = post_with_key(
+        &owner,
+        posts(&older),
+        json!({ "body": "Use the cargo grid" }),
+        Some(key.clone()),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = post_with_key(
+        &owner,
+        threads(&forum),
+        json!({ "title": "x", "body": "Use the cargo grid" }),
+        Some(key.clone()),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(
+        Method::PATCH,
+        format!("/api/v1/threads/{older}"),
+        &member,
+        Some(json!({ "pinned": true })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, pinned) = call(
+        Method::PATCH,
+        format!("/api/v1/threads/{older}"),
+        &owner,
+        Some(json!({ "pinned": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pinned}");
+    assert_eq!(pinned["pinned"], true);
+    assert_eq!(pinned["title"], "Bug: quantum spool desync");
+    let updated = json!({ "type": "forum.thread.updated", "thread": pinned });
+    assert_eq!(next_event(&mut member_ws).await, updated);
+    assert_eq!(next_event(&mut owner_ws).await, updated);
+    let mut order = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let path = match &cursor {
+            Some(cursor) => format!("{}?limit=1&cursor={cursor}", threads(&forum)),
+            None => format!("{}?limit=1", threads(&forum)),
+        };
+        let (status, page) = call(Method::GET, path, &member, None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        order.push(page["items"][0]["id"].as_str().unwrap().to_owned());
+        match page["nextCursor"].as_str() {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(order, [older.clone(), newer.clone(), guide_id.clone()]);
+    let (status, body) = call(
+        Method::GET,
+        format!("{}?cursor=garbage", threads(&forum)),
+        &member,
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+
+    // Authors retitle and retag their own threads, not others'.
+    let (status, retitled) = call(
+        Method::PATCH,
+        format!("/api/v1/threads/{guide_id}"),
+        &member,
+        Some(json!({ "title": "C2 loadouts", "tags": ["Guide"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{retitled}");
+    assert_eq!(retitled["title"], "C2 loadouts");
+    assert_eq!(retitled["tags"], json!(["Guide"]));
+    assert_eq!(retitled["replyCount"], 2);
+    let (status, body) = call(
+        Method::PATCH,
+        format!("/api/v1/threads/{guide_id}"),
+        &member,
+        Some(json!({ "tags": ["a", "A"] })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, mine) = post_with_key(
+        &owner,
+        threads(&forum),
+        json!({ "title": "Owner thread", "body": "x" }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mine = mine["id"].as_str().unwrap().to_owned();
+    let (status, body) = call(
+        Method::PATCH,
+        format!("/api/v1/threads/{mine}"),
+        &member,
+        Some(json!({ "title": "Mine now" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    drain(&mut owner_ws).await;
+    drain(&mut member_ws).await;
+
+    // Locked threads take replies only from moderators; posts stay
+    // editable.
+    let (status, locked) = call(
+        Method::PATCH,
+        format!("/api/v1/threads/{guide_id}"),
+        &owner,
+        Some(json!({ "locked": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(locked["locked"], true);
+    let (status, body) =
+        post_with_key(&member, posts(&guide_id), json!({ "body": "x" }), None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, _) =
+        post_with_key(&owner, posts(&guide_id), json!({ "body": "Locked." }), None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, edited) = call(
+        Method::PATCH,
+        format!("/api/v1/messages/{reply_id}"),
+        &member,
+        Some(json!({ "body": "edited" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["threadId"], guide_id.as_str());
+    let (status, unlocked) = call(
+        Method::PATCH,
+        format!("/api/v1/threads/{guide_id}"),
+        &owner,
+        Some(json!({ "locked": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unlocked["locked"], false);
+    let (status, _) =
+        post_with_key(&member, posts(&guide_id), json!({ "body": "open" }), None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    drain(&mut owner_ws).await;
+    drain(&mut member_ws).await;
+
+    // The opening post goes with its thread only; replies go alone.
+    let (status, body) = call(
+        Method::DELETE,
+        format!("/api/v1/messages/{guide_id}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, _) = call(
+        Method::DELETE,
+        format!("/api/v1/messages/{reply_id}"),
+        &member,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    drain(&mut owner_ws).await;
+    drain(&mut member_ws).await;
+
+    // Deleting threads: the author or a moderator, posts included.
+    let (status, body) = call(
+        Method::DELETE,
+        format!("/api/v1/threads/{mine}"),
+        &member,
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _) = call(
+        Method::DELETE,
+        format!("/api/v1/threads/{guide_id}"),
+        &member,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let deleted =
+        json!({ "type": "forum.thread.deleted", "threadId": guide_id, "channelId": forum });
+    assert_eq!(next_event(&mut owner_ws).await, deleted);
+    assert_eq!(next_event(&mut member_ws).await, deleted);
+    quiet(&mut outsider_ws).await;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE thread_id = $1")
+        .bind(Uuid::parse_str(&guide_id).unwrap())
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    let (status, body) = call(
+        Method::GET,
+        format!("/api/v1/threads/{guide_id}"),
+        &member,
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, _) = call(
+        Method::DELETE,
+        format!("/api/v1/threads/{newer}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Archived forums take no new threads, replies or changes.
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{forum}"),
+            Some(&owner),
+            Some(json!({ "name": "help", "topic": "", "categoryId": null, "position": 0, "archived": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post_with_key(
+        &owner,
+        threads(&forum),
+        json!({ "title": "x", "body": "x" }),
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = post_with_key(&owner, posts(&older), json!({ "body": "x" }), None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(
+        Method::PATCH,
+        format!("/api/v1/threads/{older}"),
+        &owner,
+        Some(json!({ "title": "x" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    h.cleanup().await;
+}
