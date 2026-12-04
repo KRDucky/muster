@@ -20,6 +20,8 @@ CREATE TABLE files (
     uploader_id uuid REFERENCES users(id) ON DELETE SET NULL,
     -- NULL until a message is sent with it; unattached files expire.
     message_id uuid REFERENCES messages(id) ON DELETE CASCADE,
+    -- Its place among the message's attachments, as the sender listed them.
+    position smallint,
     -- Display only: never part of a storage path.
     name text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 255),
     size_bytes bigint NOT NULL CHECK (size_bytes > 0),

@@ -8305,12 +8305,12 @@ async fn message_attachments() {
     let (status, message) = send(
         &member,
         &general,
-        json!({ "attachmentIds": [shot["id"], svg["id"]] }),
+        json!({ "attachmentIds": [svg["id"], shot["id"]] }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{message}");
     assert_eq!(message["body"], "");
-    assert_eq!(message["attachments"], json!([shot, svg]));
+    assert_eq!(message["attachments"], json!([svg, shot]));
     let (status, _, page) = h
         .call(
             Method::GET,
@@ -8320,7 +8320,7 @@ async fn message_attachments() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(page["items"][0]["attachments"], json!([shot, svg]));
+    assert_eq!(page["items"][0]["attachments"], json!([svg, shot]));
     let (status, headers, bytes) = download(&owner, &url, Some("bytes=0-3")).await;
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
     assert_eq!(bytes, &png[..4]);
@@ -8509,10 +8509,20 @@ async fn message_attachments() {
         .await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
     set(json!({ "maxUploadBytes": 1000, "maxDirectUploadBytes": 1000, "communityStorageBytes": used + 50 })).await;
+    let queued = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM file_deletions")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap()
+    };
+    let before_full = queued().await;
     for length in [true, false] {
         let (status, body) = upload(&member, &general, "full.png", png.clone(), length).await;
         assert_error(status, &body, StatusCode::CONFLICT, "storage_full");
     }
+    // Refused before reading (with a length) stores nothing; refused after
+    // storing, the object is queued for deletion in case removing it fails.
+    assert_eq!(queued().await, before_full + 1);
     let (status, _) = upload(&member, &dm, "dm.png", png.clone(), true).await;
     assert_eq!(status, StatusCode::CREATED);
 

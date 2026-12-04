@@ -102,7 +102,7 @@ struct Message {
     /// In the order each emoji was first added.
     #[sqlx(json)]
     reactions: Vec<Reaction>,
-    /// In upload order.
+    /// In the order the sender listed them.
     #[sqlx(json)]
     attachments: Vec<attachments::Attachment>,
     /// Not yet supported; always empty (link embeds come later).
@@ -138,7 +138,7 @@ macro_rules! message_columns {
              ) AS reactions,
              (SELECT coalesce(jsonb_agg(jsonb_build_object(
                          'id', f.id, 'name', f.name, 'sizeBytes', f.size_bytes, 'kind', f.kind,
-                         'url', '/api/v1/files/' || f.id) ORDER BY f.id), '[]'::jsonb)
+                         'url', '/api/v1/files/' || f.id) ORDER BY f.position), '[]'::jsonb)
               FROM files f WHERE f.message_id = m.id) AS attachments"
         )
     };

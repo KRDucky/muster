@@ -144,7 +144,13 @@ async fn upload(
 
     let id = Uuid::now_v7();
     let key = files::object_key(id);
-    let stored = files::store(&state.storage, &key, body, max).await?;
+    let stored = match files::store(&state.storage, &key, body, max).await {
+        Ok(stored) => stored,
+        Err(error) => {
+            files::abandon(&state.db, &state.storage, id).await;
+            return Err(error);
+        }
+    };
     let recorded = record(
         &state,
         id,
@@ -156,7 +162,7 @@ async fn upload(
     )
     .await;
     if recorded.is_err() {
-        files::discard(&state.storage, &key).await;
+        files::abandon(&state.db, &state.storage, id).await;
     }
     Ok((StatusCode::CREATED, Json(recorded?)))
 }
@@ -243,8 +249,8 @@ async fn download(
     files::serve(&state.storage, id, size, &content_type, &name, &headers).await
 }
 
-/// Attaches the author's unsent uploads `ids` in `channel` to `message`;
-/// `400` unless every one of them is such an upload.
+/// Attaches the author's unsent uploads `ids` in `channel` to `message`,
+/// in that order; `400` unless every one of them is such an upload.
 pub(super) async fn attach(
     tx: &mut Transaction<'_, Postgres>,
     message: Uuid,
@@ -256,7 +262,7 @@ pub(super) async fn attach(
         return Ok(());
     }
     let attached = sqlx::query(
-        "UPDATE files SET message_id = $1
+        "UPDATE files SET message_id = $1, position = array_position($2, id)
          WHERE id = ANY($2) AND channel_id = $3 AND uploader_id = $4 AND message_id IS NULL",
     )
     .bind(message)

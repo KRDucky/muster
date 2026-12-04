@@ -237,8 +237,20 @@ async fn copy(writer: &mut Writer, body: Body, max: i64) -> ApiResult<Stored> {
     })
 }
 
-/// Removes an object, logging rather than failing: the cleanup task retries
-/// queued deletions.
+/// Removes the object of a file that was never recorded: queued first, so
+/// the cleanup task retries if this removal fails.
+pub(crate) async fn abandon(db: &PgPool, storage: &Operator, id: Uuid) {
+    let queued = sqlx::query("INSERT INTO file_deletions (id) VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(id)
+        .execute(db)
+        .await;
+    if let Err(error) = queued {
+        tracing::warn!(%error, %id, "could not queue an abandoned upload for deletion");
+    }
+    discard(storage, &object_key(id)).await;
+}
+
+/// Removes an object, logging rather than failing.
 pub(crate) async fn discard(storage: &Operator, key: &str) {
     if let Err(error) = storage.delete(key).await {
         tracing::warn!(%error, key, "could not delete a stored object");
