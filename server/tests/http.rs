@@ -7975,7 +7975,16 @@ async fn forum_threads() {
     drain(&mut member_ws).await;
 
     // Locked threads take replies only from moderators; posts stay
-    // editable.
+    // editable, and a retry of a reply from before the lock still answers.
+    let before_lock = Uuid::now_v7().to_string();
+    let (status, early) = post_with_key(
+        &member,
+        posts(&guide_id),
+        json!({ "body": "just in time" }),
+        Some(before_lock.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
     let (status, locked) = call(
         Method::PATCH,
         format!("/api/v1/threads/{guide_id}"),
@@ -7988,6 +7997,15 @@ async fn forum_threads() {
     let (status, body) =
         post_with_key(&member, posts(&guide_id), json!({ "body": "x" }), None).await;
     assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, again) = post_with_key(
+        &member,
+        posts(&guide_id),
+        json!({ "body": "just in time" }),
+        Some(before_lock),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["id"], early["id"]);
     let (status, _) =
         post_with_key(&owner, posts(&guide_id), json!({ "body": "Locked." }), None).await;
     assert_eq!(status, StatusCode::CREATED);

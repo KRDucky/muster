@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::{
     Message, NewMessage, access::Access, allow_send, broadcast, broadcast_message, created, draft,
-    idempotency_key, insert, message_columns, publish,
+    idempotency_key, insert, message_columns, publish, retried,
 };
 use crate::{
     AppState,
@@ -513,6 +513,13 @@ async fn reply(
     access.ensure_open(&mut tx).await?;
     let (_, locked) = lock_thread(&mut tx, id).await?;
     if locked && !access.may_manage() {
+        // A retry of a reply that got in before the lock still gets it.
+        if let Some(key) = key
+            && let Some(original) =
+                retried(&mut tx, session.user_id, key, access.channel, Some(id)).await?
+        {
+            return Ok((StatusCode::OK, Json(original)));
+        }
         return Err(ApiError::conflict("The thread is locked"));
     }
     // Rolled back with the rest when `publish` answers without posting.
