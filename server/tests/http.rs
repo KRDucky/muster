@@ -8345,7 +8345,12 @@ async fn message_attachments() {
     let (_, other) = upload(&member, &general, "other.png", png.clone(), true).await;
     let (status, body) = send(&owner, &general, json!({ "attachmentIds": [other["id"]] })).await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
-    let too_many: Vec<Uuid> = (0..11).map(|_| Uuid::now_v7()).collect();
+    let mut too_many = Vec::new();
+    for _ in 0..11 {
+        let (status, file) = upload(&member, &general, "dot", vec![b'.'], true).await;
+        assert_eq!(status, StatusCode::CREATED, "{file}");
+        too_many.push(file["id"].clone());
+    }
     let (status, body) = send(&member, &general, json!({ "attachmentIds": too_many })).await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
     let (status, body) = send(&member, &general, json!({ "body": " " })).await;
@@ -8435,6 +8440,21 @@ async fn message_attachments() {
         }
     };
     set(json!({ "maxUploadBytes": 100, "maxDirectUploadBytes": 200, "communityStorageBytes": 1_000_000 })).await;
+    // A declared length over the limit is refused before reading the body.
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/v1/channels/{general}/files?name=huge"))
+        .header(header::AUTHORIZATION, format!("Bearer {member}"))
+        .header(header::CONTENT_LENGTH, "1000000000")
+        .body(Body::from(vec![b'.']))
+        .unwrap();
+    let (status, _, body) = h.send(request).await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "file_too_large",
+    );
     for length in [true, false] {
         let (status, body) = upload(&member, &general, "big.png", png.clone(), length).await;
         assert_error(
@@ -8473,8 +8493,8 @@ async fn message_attachments() {
         .call(Method::GET, &format!("{base}/storage"), Some(&member), None)
         .await;
     assert_eq!(status, StatusCode::OK);
-    // The two sent files and the unsent one; direct messages do not count.
-    let used = 108 + 55 + 108;
+    // The two sent files and the unsent ones; direct messages do not count.
+    let used = 108 + 55 + 108 + 11;
     assert_eq!(
         storage,
         json!({ "usedBytes": used, "quotaBytes": 1_000_000, "maxUploadBytes": 100 })
@@ -8511,11 +8531,14 @@ async fn message_attachments() {
     let (status, _, _) = download(&member, &url, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let other_id = Uuid::parse_str(other["id"].as_str().unwrap()).unwrap();
-    sqlx::query("UPDATE files SET created_at = now() - interval '25 hours' WHERE id = $1")
-        .bind(other_id)
-        .execute(&h.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE files SET created_at = now() - interval '25 hours'
+         WHERE community_id = $1 AND message_id IS NULL",
+    )
+    .bind(Uuid::parse_str(&unit).unwrap())
+    .execute(&h.pool)
+    .await
+    .unwrap();
     let shot_id = Uuid::parse_str(shot["id"].as_str().unwrap()).unwrap();
     for id in [shot_id, other_id] {
         assert!(h.storage.exists(&format!("objects/{id}")).await.unwrap());

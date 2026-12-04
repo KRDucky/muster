@@ -90,17 +90,17 @@ async fn admit(
     access.ensure_open(conn).await?;
     let limits = files::limits(conn).await?;
     let max = match access.community() {
-        Some(community) => {
-            let used = files::used(conn, community).await?;
-            if used.saturating_add(pending) > limits.community_storage_bytes {
-                return Err(files::storage_full());
-            }
-            limits.max_upload_bytes
-        }
+        Some(_) => limits.max_upload_bytes,
         None => limits.max_direct_upload_bytes,
     };
     if pending > max {
         return Err(files::too_large(max));
+    }
+    if let Some(community) = access.community() {
+        let used = files::used(conn, community).await?;
+        if used.saturating_add(pending) > limits.community_storage_bytes {
+            return Err(files::storage_full());
+        }
     }
     Ok((access, max))
 }
