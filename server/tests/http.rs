@@ -6859,3 +6859,333 @@ async fn typing_indicators() {
 
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn mention_notifications() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 65]).await;
+    let (_, owner_name) = h.account("mn_owner", false).await;
+    let (member_id, member_name) = h.account("mn_member", false).await;
+    let (_, outsider_name) = h.account("mn_outsider", false).await;
+    let owner = h.login(&owner_name).await;
+    let member = h.login(&member_name).await;
+    let outsider = h.login(&outsider_name).await;
+    let address = serve_app(&h).await;
+
+    let unit = community(&h, &owner, "Mention Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let channel = |name: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": "text", "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let general = channel("general").await;
+    let secret = channel("secret").await;
+    let everyone = role_id(&roles(&h, &owner, &unit).await, "everyone");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{secret}/overrides"),
+            Some(&owner),
+            Some(json!({ "roleId": everyone, "deny": ["channels.view"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let post = |channel: &str, body: String| {
+        let (h, owner, path) = (&h, &owner, format!("/api/v1/channels/{channel}/messages"));
+        async move {
+            let (status, _, message) = h
+                .call(
+                    Method::POST,
+                    &path,
+                    Some(owner),
+                    Some(json!({ "body": body })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{message}");
+            message["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let list = |token: &str, query: &str| {
+        let (h, token, path) = (
+            &h,
+            token.to_owned(),
+            format!("/api/v1/notifications{query}"),
+        );
+        async move {
+            let (status, _, page) = h.call(Method::GET, &path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            page
+        }
+    };
+    let channel_counts = |token: &str| {
+        let (h, token, path) = (&h, token.to_owned(), format!("{base}/channels"));
+        async move {
+            let (_, _, page) = h.call(Method::GET, &path, Some(&token), None).await;
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    (
+                        c["name"].as_str().unwrap().to_owned(),
+                        (
+                            c["unreadCount"].as_i64().unwrap(),
+                            c["mentionCount"].as_i64().unwrap(),
+                        ),
+                    )
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        }
+    };
+
+    let (mut owner_ws, _) = signed_in_socket(address, &owner).await;
+    let (mut member_ws, _) = signed_in_socket(address, &member).await;
+    drain(&mut owner_ws).await;
+    drain(&mut member_ws).await;
+
+    // Members who can view the channel are notified, in any case of the
+    // name; the author, non-members and unknown names are not.
+    let body = format!(
+        "ops at 2000 @{} and @{outsider_name} @{owner_name} @nobody_here",
+        member_name.to_uppercase()
+    );
+    let hello = post(&general, body.clone()).await;
+    assert_eq!(next_event(&mut member_ws).await["type"], "message.created");
+    let event = next_event(&mut member_ws).await;
+    assert_eq!(event["type"], "notification.created");
+    let notification = &event["notification"];
+    assert_eq!(notification["kind"], "mention");
+    assert_eq!(
+        notification["title"],
+        format!("{owner_name} mentioned you in #general")
+    );
+    assert_eq!(notification["body"], body);
+    assert_eq!(notification["read"], false);
+    assert_eq!(notification["snoozedUntil"], Value::Null);
+    assert_eq!(
+        notification["target"],
+        json!({ "channelId": general, "messageId": hello })
+    );
+    assert_eq!(next_event(&mut owner_ws).await["type"], "message.created");
+    quiet(&mut owner_ws).await;
+    assert_eq!(list(&member, "").await["items"], json!([notification]));
+    assert_eq!(list(&owner, "").await["items"], json!([]));
+    assert_eq!(list(&outsider, "").await["items"], json!([]));
+
+    // Channels count unread mentions; reading the channel clears them, not
+    // the notification.
+    assert_eq!(channel_counts(&member).await["general"], (1, 1));
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/channels/{general}/read"),
+            Some(&member),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(channel_counts(&member).await["general"], (0, 0));
+    assert_eq!(list(&member, "").await["items"][0]["read"], false);
+    drain(&mut member_ws).await;
+
+    // Not where the member cannot view.
+    post(&secret, format!("@{member_name} in secret")).await;
+    quiet(&mut member_ws).await;
+    assert_eq!(
+        list(&member, "").await["items"].as_array().unwrap().len(),
+        1
+    );
+
+    // Losing access to the channel hides its notifications, which quote its
+    // messages; regaining access shows them again.
+    let hide = |deny: Value| {
+        let (h, owner, path) = (&h, &owner, format!("{base}/channels/{general}/overrides"));
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::PUT,
+                    &path,
+                    Some(owner),
+                    Some(json!({ "userId": member_id, "allow": [], "deny": deny })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        }
+    };
+    hide(json!(["channels.view"])).await;
+    assert_eq!(list(&member, "").await["items"], json!([]));
+    hide(json!([])).await;
+    assert_eq!(list(&member, "").await["items"], json!([notification]));
+
+    // Marking read and unread; others' ids are ignored.
+    let id = notification["id"].as_str().unwrap().to_owned();
+    let mark = |token: &str, body: Value| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    "/api/v1/notifications/read",
+                    Some(&token),
+                    Some(body),
+                )
+                .await;
+            (status, body)
+        }
+    };
+    let (status, body) = mark(&member, json!({ "ids": [id], "read": true })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(list(&member, "").await["items"][0]["read"], true);
+    let (status, _) = mark(&owner, json!({ "ids": [id], "read": false })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(list(&member, "").await["items"][0]["read"], true);
+    let (status, _) = mark(&member, json!({ "ids": [id], "read": false })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(list(&member, "").await["items"][0]["read"], false);
+    let too_many: Vec<Uuid> = (0..101).map(|_| Uuid::now_v7()).collect();
+    for bad in [
+        json!({ "ids": [], "read": true }),
+        json!({ "ids": too_many, "read": true }),
+    ] {
+        let (status, body) = mark(&member, bad).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    }
+
+    // Snoozing, up to 30 days ahead; only one's own.
+    let snooze = |token: &str, until: Value| {
+        let (h, token, path) = (
+            &h,
+            token.to_owned(),
+            format!("/api/v1/notifications/{id}/snooze"),
+        );
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::PUT,
+                    &path,
+                    Some(&token),
+                    Some(json!({ "until": until })),
+                )
+                .await;
+            (status, body)
+        }
+    };
+    let at = |offset: time::Duration| {
+        (time::OffsetDateTime::now_utc() + offset)
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    let (status, body) = snooze(&member, json!(at(time::Duration::hours(1)))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(list(&member, "").await["items"][0]["snoozedUntil"].is_string());
+    let (status, _) = snooze(&member, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        list(&member, "").await["items"][0]["snoozedUntil"],
+        Value::Null
+    );
+    for bad in [
+        at(-time::Duration::minutes(1)),
+        at(time::Duration::days(31)),
+    ] {
+        let (status, body) = snooze(&member, json!(bad)).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    }
+    let (status, body) = snooze(&owner, json!(at(time::Duration::hours(1)))).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Paginated, newest first; deleting the message removes its notification.
+    let second = post(&general, format!("again @{member_name}")).await;
+    let page = list(&member, "?limit=1").await;
+    assert_eq!(page["items"][0]["target"]["messageId"], second);
+    let cursor = page["nextCursor"].as_str().unwrap().to_owned();
+    let older = list(&member, &format!("?limit=1&cursor={cursor}")).await;
+    assert_eq!(older["items"][0]["id"], id);
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/messages/{second}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        list(&member, "").await["items"].as_array().unwrap().len(),
+        1
+    );
+
+    // Suspended accounts are not notified.
+    sqlx::query("UPDATE users SET status = 'suspended' WHERE id = $1")
+        .bind(member_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    post(&general, format!("while away @{member_name}")).await;
+    sqlx::query("UPDATE users SET status = 'active' WHERE id = $1")
+        .bind(member_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        list(&member, "").await["items"].as_array().unwrap().len(),
+        1
+    );
+
+    // Old notifications are purged; leaving drops the community's.
+    sqlx::query("UPDATE notifications SET created_at = now() - interval '91 days' WHERE id = $1")
+        .bind(id.parse::<Uuid>().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    post(&general, format!("one more @{member_name}")).await;
+    assert_eq!(
+        muster_server::notifications::purge(&h.pool).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        list(&member, "").await["items"].as_array().unwrap().len(),
+        1
+    );
+    let (status, _, _) = h
+        .call(Method::POST, &format!("{base}/leave"), Some(&member), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications WHERE user_id = $1")
+        .bind(member_id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+
+    h.cleanup().await;
+}

@@ -279,7 +279,7 @@ pub(super) struct Channel {
     /// The caller's unread messages, up to 1000.
     #[sqlx(default)]
     unread_count: i64,
-    /// Always 0 until mentions are supported.
+    /// Of those, the ones that mention the caller.
     #[sqlx(default)]
     mention_count: i64,
 }
@@ -294,7 +294,9 @@ async fn with_unread(
     let ids: Vec<Uuid> = channels.iter().map(|channel| channel.id).collect();
     let counts = messages::unread_counts(conn, user, community, &ids).await?;
     for channel in channels {
-        channel.unread_count = counts.get(&channel.id).copied().unwrap_or(0);
+        let unread = counts.get(&channel.id).copied().unwrap_or_default();
+        channel.unread_count = unread.messages;
+        channel.mention_count = unread.mentions;
     }
     Ok(())
 }

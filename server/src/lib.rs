@@ -20,6 +20,7 @@ mod invite_code;
 pub mod keys;
 pub mod messages;
 mod metadata;
+pub mod notifications;
 pub mod permissions;
 mod rate_limit;
 pub mod realtime;
@@ -116,6 +117,7 @@ pub fn app(state: AppState) -> Router {
         .merge(keys::router())
         .merge(realtime::router())
         .merge(messages::router())
+        .merge(notifications::router())
         .merge(instance::router())
         .merge(communities::router())
         .merge(permissions::router())
