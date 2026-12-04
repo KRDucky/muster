@@ -10,6 +10,9 @@
 //! channel at the time of sending.
 
 mod emoji;
+mod unread;
+
+pub(crate) use unread::unread_counts;
 
 use std::{
     collections::HashMap,
@@ -21,7 +24,7 @@ use axum::{
     Router,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    routing::{get, patch, put},
+    routing::{get, patch, post, put},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -57,6 +60,7 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/channels/{id}/messages", get(list).post(send))
         .route("/api/v1/channels/{id}/messages/search", get(search))
+        .route("/api/v1/channels/{id}/read", post(unread::mark_read))
         .route("/api/v1/messages/{id}", patch(edit).delete(remove))
         .route("/api/v1/messages/{id}/pin", put(pin))
         .route(
@@ -512,6 +516,8 @@ async fn send(
         };
     }
     inserted?;
+    // Writing in a channel means having read it.
+    unread::advance(&mut tx, session.user_id, id, message_id).await?;
     let message = load(&mut tx, message_id, session.user_id).await?;
     tx.commit().await?;
     broadcast_message(&state, community, "message.created", &message).await;
