@@ -36,17 +36,21 @@ pub(crate) async fn unread_counts(
     community: Uuid,
     channels: &[Uuid],
 ) -> Result<HashMap<Uuid, i64>, sqlx::Error> {
-    // With a read position, count ids after it; positions are only ever
-    // messages sent since the member joined, and leaving forgets them
-    // (migration 0020), so this needs no join check and ids all come from
-    // the same clock. Without one, compare `created_at` with `joined_at`,
-    // both database time. One branch per case, each on its own index.
+    // Only messages sent since joining count: `created_at > joined_at`,
+    // both database time, in both branches, since message ids come from
+    // the application clock and need not order the same way. With a read
+    // position, the range after it on (channel_id, id) is what to scan; the
+    // join check is written `IS TRUE` so the planner keeps that index rather
+    // than scanning everything since the join on (channel_id, created_at).
+    // Without a position, that second index is the range. Leaving forgets
+    // positions (migration 0020).
     let rows: Vec<(Uuid, i64)> = sqlx::query_as(
         "SELECT c.id,
                 (SELECT count(*) FROM (
                     (SELECT 1 FROM messages m
                      WHERE r.last_read_id IS NOT NULL
                        AND m.channel_id = c.id AND m.id > r.last_read_id
+                       AND (m.created_at > j.joined_at) IS TRUE
                        AND m.author_id IS DISTINCT FROM $1
                      LIMIT $4)
                     UNION ALL

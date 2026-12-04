@@ -6395,7 +6395,7 @@ async fn unread_counts() {
     let _serial = serial().await;
     let mut h = Harness::new([127, 0, 1, 63]).await;
     let (owner_id, owner) = h.account("unread_owner", false).await;
-    let (_, member) = h.account("unread_member", false).await;
+    let (member_id, member) = h.account("unread_member", false).await;
     let (_, outsider) = h.account("unread_outsider", false).await;
     let owner = h.login(&owner).await;
     let member = h.login(&member).await;
@@ -6588,13 +6588,22 @@ async fn unread_counts() {
     let (status, body) = read(&member, &Uuid::now_v7().to_string(), json!({})).await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
 
-    // Leaving and rejoining: what was sent before the new join is not
-    // unread, even with a read position kept from before.
+    // Leaving forgets read positions, and after rejoining, what was sent
+    // before the new join is not unread.
     assert_eq!(counts(&member).await["general"], 1);
+    let positions = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM channel_reads WHERE user_id = $1")
+            .bind(member_id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap()
+    };
+    assert!(positions().await > 0);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&member), None)
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(positions().await, 0);
     post(&owner, &general, "while you were away").await;
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let (_, _, invite) = h
@@ -6618,6 +6627,26 @@ async fn unread_counts() {
     assert_eq!(counts(&member).await["general"], 0);
     post(&owner, &general, "welcome back").await;
     assert_eq!(counts(&member).await["general"], 1);
+
+    // Ids come from the application clock: with clocks that disagree, a
+    // message from before joining can have a newer id than the member's
+    // first post. It still does not count.
+    sqlx::query(
+        "INSERT INTO messages (id, channel_id, author_id, body, created_at)
+         VALUES ($1, $2, $3, 'from a clock ahead', now() - interval '10 days')",
+    )
+    .bind(Uuid::new_v7(uuid::Timestamp::from_unix(
+        uuid::NoContext,
+        1_924_992_000,
+        0,
+    )))
+    .bind(lobby.parse::<Uuid>().unwrap())
+    .bind(owner_id)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    post(&member, &lobby, "first post").await;
+    assert_eq!(counts(&member).await["lobby"], 0);
 
     // Joining and a message in the same millisecond: the message counts only
     // if it was sent after joining. Message ids come from the application
