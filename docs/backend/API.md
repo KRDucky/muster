@@ -801,7 +801,10 @@ that raise them. A notification (`AppNotification` in the client):
 ```
 
 - `GET /api/v1/notifications?cursor&limit`: the caller's, snoozed ones
-  included (clients hide them until `snoozedUntil`).
+  included (clients hide them until `snoozedUntil`). Notifications from
+  channels the caller cannot view now are left out, since they quote those
+  channels' messages, and come back if access returns; so a page can hold
+  fewer than `limit` items while `nextCursor` says there are more.
 - `POST /api/v1/notifications/read` `{ ids, read }`: marks 1–100 of the
   caller's notifications read or unread; ids that are not the caller's are
   ignored. `204`.

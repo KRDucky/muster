@@ -7025,6 +7025,27 @@ async fn mention_notifications() {
         1
     );
 
+    // Losing access to the channel hides its notifications, which quote its
+    // messages; regaining access shows them again.
+    let hide = |deny: Value| {
+        let (h, owner, path) = (&h, &owner, format!("{base}/channels/{general}/overrides"));
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::PUT,
+                    &path,
+                    Some(owner),
+                    Some(json!({ "userId": member_id, "allow": [], "deny": deny })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        }
+    };
+    hide(json!(["channels.view"])).await;
+    assert_eq!(list(&member, "").await["items"], json!([]));
+    hide(json!([])).await;
+    assert_eq!(list(&member, "").await["items"], json!([notification]));
+
     // Marking read and unread; others' ids are ignored.
     let id = notification["id"].as_str().unwrap().to_owned();
     let mark = |token: &str, body: Value| {

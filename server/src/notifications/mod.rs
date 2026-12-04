@@ -210,7 +210,9 @@ pub(crate) fn deliver(state: &AppState, notifications: &[(Uuid, Notification)]) 
 }
 
 /// `GET /api/v1/notifications`: the caller's notifications, newest first,
-/// snoozed ones included.
+/// snoozed ones included. Notifications from channels the caller cannot
+/// view now are left out, since they quote those channels' messages; a page
+/// may hold fewer than `limit` items while `nextCursor` says there are more.
 async fn list(
     State(state): State<AppState>,
     session: Authenticated,
@@ -238,7 +240,45 @@ async fn list(
     .fetch_all(&state.db)
     .await?;
     let items = rows.into_iter().map(Notification::from).collect();
-    Ok(Json(Page::from_rows(items, &page, |n| n.id.to_string())))
+    // The cursor comes from the rows read, before hiding any.
+    let mut page = Page::from_rows(items, &page, |n| n.id.to_string());
+    let hidden = hidden_channels(&state, session.user_id, &page.items).await?;
+    page.items.retain(|n| {
+        n.target
+            .channel_id
+            .is_none_or(|channel| !hidden.contains(&channel))
+    });
+    Ok(Json(page))
+}
+
+/// Of the channels `items` point to, those `user` cannot view now.
+async fn hidden_channels(
+    state: &AppState,
+    user: Uuid,
+    items: &[Notification],
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut channels: Vec<Uuid> = items.iter().filter_map(|n| n.target.channel_id).collect();
+    channels.sort_unstable();
+    channels.dedup();
+    if channels.is_empty() {
+        return Ok(channels);
+    }
+    let communities: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT id, community_id FROM channels WHERE id = ANY($1)")
+            .bind(&channels)
+            .fetch_all(&state.db)
+            .await?;
+    let mut conn = state.db.acquire().await?;
+    let mut hidden = Vec::new();
+    for (channel, community) in communities {
+        if permissions::channel_viewers(&mut conn, community, channel, &[user])
+            .await?
+            .is_empty()
+        {
+            hidden.push(channel);
+        }
+    }
+    Ok(hidden)
 }
 
 #[derive(Deserialize)]
