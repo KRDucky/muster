@@ -505,6 +505,28 @@ mod tests {
         assert_eq!(byte_range("bytes=-", 1000), Ok(None));
     }
 
+    #[tokio::test]
+    async fn store_stops_at_the_limit_and_leaves_nothing() {
+        let root = std::env::temp_dir().join(format!("muster-files-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&root).unwrap();
+        let storage =
+            Operator::new(opendal::services::Fs::default().root(root.to_str().unwrap())).unwrap();
+        let error = store(&storage, "objects/big", Body::from(vec![0u8; 11]), 10)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "file_too_large");
+        assert!(!storage.exists("objects/big").await.unwrap());
+        let stored = store(&storage, "objects/ok", Body::from(b"GIF89a".to_vec()), 10)
+            .await
+            .unwrap();
+        assert_eq!((stored.size, stored.kind), (6, "image"));
+        assert_eq!(
+            storage.read("objects/ok").await.unwrap().to_vec(),
+            b"GIF89a"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn dispositions_cannot_break_the_header() {
         assert_eq!(
