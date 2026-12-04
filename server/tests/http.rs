@@ -7469,9 +7469,18 @@ async fn direct_messages() {
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
     let (status, _) = call(Method::GET, &bob, messages.clone(), None).await;
     assert_eq!(status, StatusCode::OK);
-    // Taking one's own reaction back needs only reading.
+    // Taking one's own reaction back needs only reading, and authors can
+    // still delete what they wrote (Ian, 2026-12-04).
     let (status, _) = call(Method::DELETE, &bob, react.clone(), None).await;
     assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        Method::DELETE,
+        &alice,
+        format!("/api/v1/messages/{hello_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 
     // At most 10 new conversations per 10 minutes per account (Alice has
     // started one).
