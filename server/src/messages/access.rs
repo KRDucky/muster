@@ -72,6 +72,25 @@ impl Access {
         Self::open(conn, channel, community, kind, user, need).await
     }
 
+    /// Opens the channel of forum `thread`, read without locks, like
+    /// `message`.
+    pub(super) async fn thread(
+        conn: &mut PgConnection,
+        thread: Uuid,
+        user: Uuid,
+        need: Need,
+    ) -> ApiResult<Self> {
+        let (channel, community, kind): (Uuid, Option<Uuid>, String) = sqlx::query_as(
+            "SELECT t.channel_id, c.community_id, c.type
+             FROM forum_threads t JOIN channels c ON c.id = t.channel_id WHERE t.id = $1",
+        )
+        .bind(thread)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+        Self::open(conn, channel, community, kind, user, need).await
+    }
+
     async fn open(
         conn: &mut PgConnection,
         channel: Uuid,
@@ -121,6 +140,11 @@ impl Access {
         })
     }
 
+    /// A forum channel: its posts are in threads.
+    pub(super) fn is_forum(&self) -> bool {
+        self.kind == "forum"
+    }
+
     /// The channel's community; `None` for direct channels.
     pub(super) fn community(&self) -> Option<Uuid> {
         match self.place {
@@ -130,7 +154,7 @@ impl Access {
     }
 
     /// May post here (and edit one's own messages): `messages.send` in text
-    /// channels, `messages.manage` in announcement channels; `409` for
+    /// and forum channels, `messages.manage` in announcement channels; `409` for
     /// channels without chat. In direct channels, while the participants
     /// may message each other.
     pub(super) fn may_post(&self) -> ApiResult<bool> {

@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "notifications"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "notifications"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -615,18 +615,19 @@ Each is recorded in the instance audit log and the community's audit log.
 
 ## Messages — Implemented (Backend 06)
 
-Chat in `text` and `announcement` channels, and in direct channels (see
-Direct messages). A message is:
+Chat in `text` and `announcement` channels, in direct channels (see
+Direct messages), and posts in forum threads (see Forums). A message is:
 
 ```json
 { "id": "…", "channelId": "…", "authorId": "…", "body": "Hello **unit**",
   "markup": "markdown", "createdAt": "…", "editedAt": null, "replyToId": null,
-  "threadReplyCount": 0, "pinned": false,
+  "threadId": null, "threadReplyCount": 0, "pinned": false,
   "reactions": [{ "emoji": "🔥", "count": 2, "byMe": true }],
   "attachments": [], "embeds": [] }
 ```
 
-`authorId` is `null` once the author's account is deleted. `reactions` lists
+`authorId` is `null` once the author's account is deleted. `threadId` is the
+forum thread of a forum post, `null` otherwise. `reactions` lists
 each emoji in the order it was first added; `byMe` is whether the account
 reading it reacted with it. `attachments` and `embeds` are always empty for
 now: attachments come with Backend 07, link embeds later.
@@ -744,9 +745,10 @@ client itself, not sent by the server. Implemented so far:
 - `notification.created` `{ notification }`, to the recipient's connections
   (see Notifications).
 - `typing.started` (see Messages, Typing).
+- `forum.thread.created` `{ thread }`, `forum.thread.updated` `{ thread }`,
+  `forum.thread.deleted` `{ threadId, channelId }` (see Forums).
 
-Typing indicators and `notification.created` arrive later in Backend 06, and
-`voice.room.updated` with Backends 11–12.
+`voice.room.updated` arrives with Backends 11–12.
 
 **Delivery** goes only to users allowed to see the event's subject, decided
 when it is sent. Each connection has a bounded queue: a client that cannot
@@ -822,6 +824,54 @@ the conversation.
 The other participant learns of a new conversation from its first
 `message.created` event; clients that receive one for an unknown channel
 fetch `GET /api/v1/direct-channels`.
+
+## Forums — Implemented (Backend 06)
+
+Titled, tagged threads in `forum` channels. A thread is:
+
+```json
+{ "id": "…", "channelId": "…", "title": "C2 cargo loadouts", "tags": ["Guide"],
+  "authorId": "…", "replyCount": 2, "createdAt": "…", "lastActivityAt": "…",
+  "pinned": false, "locked": false }
+```
+
+A thread's posts are messages of its channel with `threadId` set; the
+opening post has the thread's own id. Editing, deleting, reacting, pins,
+mentions, search, unread counts and read positions work through the usual
+message and channel routes (see Messages). A forum channel takes posts only
+in threads: `POST /api/v1/channels/{id}/messages` there is `409`, as are the
+thread routes on other channel types.
+
+**Who.** `messages.send` starts threads and replies. A thread's author may
+change its `title` and `tags` and delete it; `messages.manage` may do that
+to any thread, and pin and lock threads. A locked thread takes no replies
+(`409`), except from `messages.manage`; its posts stay editable. The opening
+post is deleted only with its thread (`409` on `DELETE /api/v1/messages/{id}`);
+deleting a thread deletes its posts. Archived forums take no new threads,
+replies or thread changes (`409`). Starting threads and replying count
+against the message rate limit.
+
+- `GET /api/v1/channels/{id}/threads?cursor&limit`: pinned threads first,
+  then the most recently active.
+- `POST /api/v1/channels/{id}/threads` `{ title, tags?, body, markup? }` →
+  `201` thread. `title` is 1–120 characters on one line; at most 5 `tags`,
+  each 1–24 characters on one line and distinct ignoring case (both are
+  trimmed). `body` and `markup` are as for messages. Takes an
+  `Idempotency-Key` like sending a message: a retry returns the original
+  thread with `200`.
+- `GET`, `PATCH`, `DELETE /api/v1/threads/{id}`. `PATCH` takes any of
+  `{ title, tags, pinned, locked }`.
+- `GET /api/v1/threads/{id}/posts?cursor&limit`: oldest first, the opening
+  post first.
+- `POST /api/v1/threads/{id}/posts` `{ body, markup?, replyToId? }` → `201`
+  message, as sending a message (`Idempotency-Key` included); `replyToId`
+  must be a post in the same thread. Moves the thread's `lastActivityAt`.
+
+Events go to members who can view the channel: `forum.thread.created` and
+then `message.created` for a new thread, `message.created` for replies,
+`forum.thread.updated` for `PATCH`, and `forum.thread.deleted`. Clients
+count a reply from its `message.created` (`threadId`) rather than expecting
+a thread update.
 
 ## Notifications — Implemented (Backend 06)
 
@@ -912,6 +962,7 @@ was created with: editing the message does not change it.
 | `GET /api/v1/notifications`; `POST /api/v1/notifications/read`; `PUT /api/v1/notifications/{id}/snooze` | signed in (own notifications) | Backend 06 |
 | `GET`, `POST /api/v1/direct-channels`; `GET`, `PUT /api/v1/account/direct-messages` | signed in | Backend 06 |
 | `PATCH`, `DELETE /api/v1/messages/{id}`; `PUT /api/v1/messages/{id}/pin` | author, or `messages.manage` | Backend 06 |
+| `GET`, `POST /api/v1/channels/{id}/threads`; `GET`, `PATCH`, `DELETE /api/v1/threads/{id}`; `GET`, `POST /api/v1/threads/{id}/posts` | member who can view (+ `messages.send`; author or `messages.manage` to change) | Backend 06 |
 | `PUT`, `DELETE /api/v1/messages/{id}/reactions/{emoji}` | member who can view (+ `messages.react` to add) | Backend 06 |
 | `PUT /api/v1/presence` | session | Backend 05 |
 | `GET /api/v1/communities/{id}/presence` | member | Backend 05 |
@@ -928,3 +979,4 @@ differ, for Codex to reconcile when wiring `createHttpServices`:
 | HTTP adapter throws `Error(message)` | Errors carry `code` and optional `fields`. | Keep `message` for display, branch on `code`, and map `fields` onto form fields. |
 | `User.handle`, `User.instanceHost` | Accounts have `username`; the host is the server the client connected to. | Map `handle = username` and take `instanceHost` from the connection, not from the payload. |
 | `Page<T>` | Same shape. | No change. |
+| `CollaborationService.getThread` returns `{ thread, posts }`; `ForumPost` | `GET /api/v1/threads/{id}` and paginated `GET …/posts`; posts are `Message`s with `threadId`. | `ForumPost`'s fields are a subset of `Message`. `createThread` maps to `POST …/threads`, `reply` to `POST …/posts`. |

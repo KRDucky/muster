@@ -1,10 +1,10 @@
 //! Channel messages (Backend 06): sending, listing, editing, deleting,
-//! pinning and reacting in `text` and `announcement` channels, with realtime
-//! events.
+//! pinning and reacting in `text` and `announcement` channels, direct
+//! channels, and forum threads (`forum`), with realtime events.
 //!
 //! Who may do what is decided by `permissions` in the channel:
-//! `channels.view` to read, `messages.send` to post in text channels and
-//! edit your own messages, `messages.react` to add reactions,
+//! `channels.view` to read, `messages.send` to post in text and forum
+//! channels and edit your own messages, `messages.react` to add reactions,
 //! `messages.manage` to post in announcement channels, pin, and delete
 //! anyone's messages. Events go only to connected members who can view the
 //! channel at the time of sending.
@@ -12,6 +12,7 @@
 mod access;
 mod direct;
 mod emoji;
+mod forum;
 mod typing;
 mod unread;
 
@@ -73,6 +74,7 @@ pub(crate) fn router() -> Router<AppState> {
             put(react).delete(unreact),
         )
         .merge(direct::router())
+        .merge(forum::router())
 }
 
 /// A message as clients see it (`Message` in `app/src/types/models.ts`),
@@ -91,6 +93,8 @@ struct Message {
     #[serde(with = "time::serde::rfc3339::option")]
     edited_at: Option<OffsetDateTime>,
     reply_to_id: Option<Uuid>,
+    /// The forum thread of a forum post; `null` for chat messages.
+    thread_id: Option<Uuid>,
     thread_reply_count: i64,
     pinned: bool,
     /// In the order each emoji was first added.
@@ -118,7 +122,7 @@ macro_rules! message_columns {
     ($viewer:literal) => {
         concat!(
             "m.id, m.channel_id, m.author_id, m.body, m.markup, m.created_at, m.edited_at,
-             m.reply_to_id,
+             m.reply_to_id, m.thread_id,
              (SELECT count(*) FROM messages r WHERE r.reply_to_id = m.id) AS thread_reply_count,
              m.pinned_at IS NOT NULL AS pinned,
              (SELECT coalesce(jsonb_agg(jsonb_build_object(
@@ -133,6 +137,8 @@ macro_rules! message_columns {
         )
     };
 }
+
+use message_columns;
 
 /// A message as `viewer` sees it.
 async fn load(conn: &mut PgConnection, id: Uuid, viewer: Uuid) -> Result<Message, sqlx::Error> {
@@ -152,6 +158,7 @@ fn posting_permission(kind: &str) -> ApiResult<Permission> {
     match kind {
         "text" => Ok(Permission::MessagesSend),
         "announcement" => Ok(Permission::MessagesManage),
+        "forum" => Ok(Permission::MessagesSend),
         _ => Err(ApiError::conflict("This channel type has no messages")),
     }
 }
@@ -359,14 +366,17 @@ fn idempotency_key(headers: &HeaderMap) -> ApiResult<Option<Uuid>> {
 }
 
 /// The caller's earlier message sent with `key`, if any.
+/// Posts in `thread` (`None` for chat) only match posts in the same thread.
 async fn retried(
     tx: &mut Transaction<'_, Postgres>,
     author: Uuid,
     key: Uuid,
     channel: Uuid,
+    thread: Option<Uuid>,
 ) -> ApiResult<Option<Message>> {
-    let earlier: Option<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT id, channel_id FROM messages WHERE author_id = $1 AND idempotency_key = $2",
+    let earlier: Option<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT id, channel_id, thread_id FROM messages
+         WHERE author_id = $1 AND idempotency_key = $2",
     )
     .bind(author)
     .bind(key)
@@ -374,7 +384,9 @@ async fn retried(
     .await?;
     match earlier {
         None => Ok(None),
-        Some((id, earlier_channel)) if earlier_channel == channel => {
+        Some((id, earlier_channel, earlier_thread))
+            if earlier_channel == channel && earlier_thread == thread =>
+        {
             Ok(Some(load(tx, id, author).await?))
         }
         Some(_) => Err(ApiError::conflict(
@@ -383,8 +395,41 @@ async fn retried(
     }
 }
 
+/// A checked new post.
+struct Draft<'a> {
+    body: &'a str,
+    markup: &'a str,
+    reply_to: Option<Uuid>,
+}
+
+/// Checks a new post's body and markup.
+fn draft<'a>(
+    body: &'a str,
+    markup: Option<&'a str>,
+    reply_to: Option<Uuid>,
+) -> Result<Draft<'a>, Vec<(&'static str, &'static str)>> {
+    let markup = markup.unwrap_or("markdown");
+    let mut problems = Vec::new();
+    if let Some(problem) = body_problem(body) {
+        problems.push(("body", problem));
+    }
+    if !matches!(markup, "markdown" | "bbcode") {
+        problems.push(("markup", "Must be markdown or bbcode"));
+    }
+    if problems.is_empty() {
+        Ok(Draft {
+            body,
+            markup,
+            reply_to,
+        })
+    } else {
+        Err(problems)
+    }
+}
+
 /// `POST /api/v1/channels/{id}/messages`. With an `Idempotency-Key`, a
 /// retry returns the original message (`200`) instead of a duplicate.
+/// Forum channels take posts in threads instead (`forum`).
 async fn send(
     State(state): State<AppState>,
     session: Authenticated,
@@ -393,101 +438,149 @@ async fn send(
     Json(input): Json<NewMessage>,
 ) -> ApiResult<(StatusCode, Json<Message>)> {
     let key = idempotency_key(&headers)?;
-    let markup = input.markup.as_deref().unwrap_or("markdown");
-    let mut problems = Vec::new();
-    if let Some(problem) = body_problem(&input.body) {
-        problems.push(("body", problem));
-    }
-    if !matches!(markup, "markdown" | "bbcode") {
-        problems.push(("markup", "Must be markdown or bbcode"));
-    }
-    if !problems.is_empty() {
-        return Err(ApiError::validation(problems));
-    }
-
+    let draft = draft(&input.body, input.markup.as_deref(), input.reply_to_id)
+        .map_err(ApiError::validation)?;
     let mut tx = state.db.begin().await?;
     // Viewing first, so a hidden channel is 404 whatever its type.
     let access = Access::channel(&mut tx, id, session.user_id, Need::Active).await?;
     if !access.may_post()? {
         return Err(ApiError::forbidden());
     }
+    if access.is_forum() {
+        return Err(ApiError::conflict("Forum channels take posts in threads"));
+    }
     access.ensure_open(&mut tx).await?;
+    publish(&state, tx, &access, session.user_id, None, &draft, key).await
+}
+
+/// Posts `draft` as `author` in the channel of `access` (in `thread`, for
+/// forum posts), after the caller checked that they may: idempotency, rate
+/// limit, reply target, mentions, unread position and events. `201`, or
+/// `200` with the original for a retry.
+async fn publish(
+    state: &AppState,
+    mut tx: Transaction<'_, Postgres>,
+    access: &Access,
+    author: Uuid,
+    thread: Option<Uuid>,
+    draft: &Draft<'_>,
+    key: Option<Uuid>,
+) -> ApiResult<(StatusCode, Json<Message>)> {
+    let channel = access.channel;
     if let Some(key) = key
-        && let Some(original) = retried(&mut tx, session.user_id, key, id).await?
+        && let Some(original) = retried(&mut tx, author, key, channel, thread).await?
     {
         return Ok((StatusCode::OK, Json(original)));
     }
-    if !allow_send(session.user_id) {
+    if !allow_send(author) {
         return Err(ApiError::rate_limited());
     }
-    if let Some(reply) = input.reply_to_id {
-        let same_channel: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM messages WHERE id = $1 AND channel_id = $2)",
-        )
-        .bind(reply)
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !same_channel {
-            return Err(ApiError::validation([(
-                "replyToId",
-                "Must be a message in this channel",
-            )]));
-        }
-    }
+    check_reply(&mut tx, draft.reply_to, channel, thread).await?;
     let message_id = Uuid::now_v7();
-    let inserted = sqlx::query(
-        "INSERT INTO messages (id, channel_id, author_id, body, markup, reply_to_id, idempotency_key)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
-    )
-    .bind(message_id)
-    .bind(id)
-    .bind(session.user_id)
-    .bind(&input.body)
-    .bind(markup)
-    .bind(input.reply_to_id)
-    .bind(key)
-    .execute(&mut *tx)
-    .await;
-    if let Err(sqlx::Error::Database(db)) = &inserted
-        && db.is_unique_violation()
-        && let Some(key) = key
-    {
-        // A concurrent retry with the same key won the race; this
-        // transaction is aborted, so answer from a fresh one.
+    if !insert(&mut tx, message_id, channel, thread, author, draft, key).await? {
         drop(tx);
         let mut fresh = state.db.begin().await?;
-        return match retried(&mut fresh, session.user_id, key, id).await? {
+        return match retried(&mut fresh, author, key.unwrap_or_default(), channel, thread).await? {
             Some(original) => Ok((StatusCode::OK, Json(original))),
             None => Err(ApiError::conflict(
                 "A retry with this Idempotency-Key is in progress",
             )),
         };
     }
-    inserted?;
-    // Writing in a channel means having read it.
-    unread::advance(&mut tx, session.user_id, id, message_id).await?;
-    // Mentions notify in community channels; a direct message is already
-    // addressed to its reader.
+    let (message, mentions) = created(&mut tx, access, author, message_id, draft.body).await?;
+    tx.commit().await?;
+    broadcast_message(state, access, "message.created", &message).await;
+    notifications::deliver(state, &mentions);
+    Ok((StatusCode::CREATED, Json(message)))
+}
+
+/// `400` unless `reply_to` is a message of the same channel and thread.
+async fn check_reply(
+    conn: &mut PgConnection,
+    reply_to: Option<Uuid>,
+    channel: Uuid,
+    thread: Option<Uuid>,
+) -> ApiResult<()> {
+    let Some(reply_to) = reply_to else {
+        return Ok(());
+    };
+    let found: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM messages
+                        WHERE id = $1 AND channel_id = $2 AND thread_id IS NOT DISTINCT FROM $3)",
+    )
+    .bind(reply_to)
+    .bind(channel)
+    .bind(thread)
+    .fetch_one(conn)
+    .await?;
+    if found {
+        Ok(())
+    } else if thread.is_some() {
+        Err(ApiError::validation([(
+            "replyToId",
+            "Must be a post in this thread",
+        )]))
+    } else {
+        Err(ApiError::validation([(
+            "replyToId",
+            "Must be a message in this channel",
+        )]))
+    }
+}
+
+/// Inserts a message. `false` when an earlier message holds `key`: a
+/// concurrent retry won the race, and the transaction is aborted, so the
+/// caller answers from a fresh one.
+async fn insert(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    channel: Uuid,
+    thread: Option<Uuid>,
+    author: Uuid,
+    draft: &Draft<'_>,
+    key: Option<Uuid>,
+) -> ApiResult<bool> {
+    let inserted = sqlx::query(
+        "INSERT INTO messages
+             (id, channel_id, thread_id, author_id, body, markup, reply_to_id, idempotency_key)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(id)
+    .bind(channel)
+    .bind(thread)
+    .bind(author)
+    .bind(draft.body)
+    .bind(draft.markup)
+    .bind(draft.reply_to)
+    .bind(key)
+    .execute(&mut **tx)
+    .await;
+    match inserted {
+        Err(sqlx::Error::Database(db)) if db.is_unique_violation() && key.is_some() => Ok(false),
+        other => other.map(|_| true).map_err(Into::into),
+    }
+}
+
+/// What follows a new message in its transaction: the author has read up
+/// to it, and mentions in community channels notify (a direct message is
+/// already addressed to its reader). Returns the message and the
+/// notifications to deliver after commit.
+async fn created(
+    tx: &mut Transaction<'_, Postgres>,
+    access: &Access,
+    author: Uuid,
+    id: Uuid,
+    body: &str,
+) -> ApiResult<(Message, Vec<(Uuid, notifications::Notification)>)> {
+    let channel = access.channel;
+    unread::advance(tx, author, channel, id).await?;
     let mentions = match access.community() {
         Some(community) => {
-            notifications::notify_mentions(
-                &mut tx,
-                community,
-                id,
-                message_id,
-                session.user_id,
-                &input.body,
-            )
-            .await?
+            notifications::notify_mentions(tx, community, channel, id, author, body).await?
         }
         None => Vec::new(),
     };
-    let message = load(&mut tx, message_id, session.user_id).await?;
-    tx.commit().await?;
-    broadcast_message(&state, &access, "message.created", &message).await;
-    notifications::deliver(&state, &mentions);
-    Ok((StatusCode::CREATED, Json(message)))
+    Ok((load(tx, id, author).await?, mentions))
 }
 
 /// Locks the message once the community is locked, and returns its author.
@@ -549,6 +642,11 @@ async fn remove(
     let author = lock_message(&mut tx, id, access.channel).await?;
     if author != Some(session.user_id) && !access.may_manage() {
         return Err(ApiError::forbidden());
+    }
+    if forum::opens_thread(&mut tx, id).await? {
+        return Err(ApiError::conflict(
+            "This post opens its thread: delete the thread instead",
+        ));
     }
     sqlx::query("DELETE FROM messages WHERE id = $1")
         .bind(id)
