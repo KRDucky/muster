@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "messages", "messages.reactions", "messages.search", "messages.unread"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "messages", "messages.reactions", "messages.search", "messages.typing", "messages.unread"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -685,6 +685,16 @@ Sending a message moves the sender's position to it.
   `channel.read` `{ channelId, lastReadId }`, so other devices can clear the
   count.
 
+**Typing.** `POST /api/v1/channels/{id}/typing` (no body) says the caller is
+writing there; it needs the same permission as posting, and archived channels
+and channels without chat answer `409`. `204`. The connected members who can
+view the channel, except the caller, receive `typing.started`
+`{ channelId, userId }`, at most once per member and channel every 5
+seconds; extra calls are accepted and dropped. Clients call it about every 3
+seconds while the user types, show the indicator for about 10 seconds after
+the last event, and clear it when that member's message arrives. Nothing is
+stored. At most 20 calls per 10 seconds per account (`429`).
+
 **Idempotency.** `POST …/messages` accepts `Idempotency-Key: <client UUID>`.
 A repeat with the same key by the same account returns the original message
 with `200` instead of creating a duplicate, also when two retries race (a
@@ -724,6 +734,7 @@ client itself, not sent by the server. Implemented so far:
 - `presence.changed` `{ userId, presence }` (below).
 - `message.created`, `message.updated`, `message.deleted` (see Messages).
 - `channel.read`, to the reader's own connections (see Messages, Unread).
+- `typing.started` (see Messages, Typing).
 
 Typing indicators and `notification.created` arrive later in Backend 06, and
 `voice.room.updated` with Backends 11–12.
@@ -821,6 +832,7 @@ invisible; the user always sees their own choice.
 | `GET`, `POST /api/v1/channels/{id}/messages` | member who can view (+ `messages.send` / `messages.manage`) | Backend 06 |
 | `GET /api/v1/channels/{id}/messages/search` | member who can view | Backend 06 |
 | `POST /api/v1/channels/{id}/read` | member who can view | Backend 06 |
+| `POST /api/v1/channels/{id}/typing` | member who can post there | Backend 06 |
 | `PATCH`, `DELETE /api/v1/messages/{id}`; `PUT /api/v1/messages/{id}/pin` | author, or `messages.manage` | Backend 06 |
 | `PUT`, `DELETE /api/v1/messages/{id}/reactions/{emoji}` | member who can view (+ `messages.react` to add) | Backend 06 |
 | `PUT /api/v1/presence` | session | Backend 05 |
