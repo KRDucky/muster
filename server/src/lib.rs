@@ -14,6 +14,7 @@ pub mod communities;
 pub mod config;
 pub mod db;
 pub mod discovery;
+pub mod files;
 mod health;
 pub mod instance;
 mod invite_code;
@@ -118,6 +119,7 @@ pub fn app(state: AppState) -> Router {
         .merge(realtime::router())
         .merge(messages::router())
         .merge(notifications::router())
+        .merge(files::router())
         .merge(instance::router())
         .merge(communities::router())
         .merge(permissions::router())

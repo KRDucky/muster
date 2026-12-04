@@ -10,6 +10,8 @@ anyhow = "1.0.105"
 argon2 = { version = "0.6.0", features = ["getrandom"] }
 axum = { version = "0.8.9", features = ["ws", "macros"] }
 dotenvy = "0.15.7"
+# Streams uploads into storage; already built for axum.
+futures-util = "0.3.34"
 getrandom = "0.4.3"
 hex = "0.4.3"
 ipnet = "2.12.3"
@@ -32,6 +34,5 @@ ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"
 base64 = "0.22"
 
 [dev-dependencies]
-futures-util = "0.3.34"
 tokio-tungstenite = "0.29"
 tower = { version = "0.5.3", features = ["util"] }

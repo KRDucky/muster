@@ -148,7 +148,7 @@ This is the contract Backend 03 implements. It matches the frontend's
 - **Non-members see nothing private.** Private community resources return
   `404` to non-members (see API.md).
 
-## Storage contract (implemented in Backend 07)
+## Storage contract (Backend 07; `files`, `messages::attachments`)
 
 - Files go through the OpenDAL `Operator` in `AppState`: the filesystem by
   default, S3-compatible when configured. Code never assumes which.

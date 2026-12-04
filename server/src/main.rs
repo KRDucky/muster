@@ -49,6 +49,10 @@ async fn main() -> Result<()> {
     } else {
         tracing::info!(proxies = ?config.trusted_proxies, "Trusting X-Forwarded-For from proxies");
     }
+    tokio::spawn(muster_server::files::run_cleanup(
+        db.clone(),
+        storage.clone(),
+    ));
     let state = AppState::new(db, storage, instance_id, config.trusted_proxies.clone())
         .await?
         .with_public_url(config.public_url.clone());

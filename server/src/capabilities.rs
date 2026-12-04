@@ -29,6 +29,7 @@ const FEATURES: &[&str] = &[
     "auth.totp",
     "admin.web",
     "communities",
+    "files",
     "forums",
     "messages",
     "messages.direct",

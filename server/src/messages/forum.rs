@@ -219,8 +219,11 @@ struct NewThread {
     title: String,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default)]
     body: String,
     markup: Option<String>,
+    #[serde(default)]
+    attachment_ids: Vec<Uuid>,
 }
 
 /// The caller's earlier thread started with `key`, if any.
@@ -269,7 +272,12 @@ async fn start(
         problems.push(("tags", problem));
         Vec::new()
     });
-    let draft = match draft(&input.body, input.markup.as_deref(), None) {
+    let draft = match draft(
+        &input.body,
+        input.markup.as_deref(),
+        None,
+        &input.attachment_ids,
+    ) {
         Ok(draft) if problems.is_empty() => draft,
         Ok(_) => return Err(ApiError::validation(problems)),
         Err(more) => {
@@ -503,8 +511,13 @@ async fn reply(
     Json(input): Json<NewMessage>,
 ) -> ApiResult<(StatusCode, Json<Message>)> {
     let key = idempotency_key(&headers)?;
-    let draft = draft(&input.body, input.markup.as_deref(), input.reply_to_id)
-        .map_err(ApiError::validation)?;
+    let draft = draft(
+        &input.body,
+        input.markup.as_deref(),
+        input.reply_to_id,
+        &input.attachment_ids,
+    )
+    .map_err(ApiError::validation)?;
     let mut tx: Transaction<'_, Postgres> = state.db.begin().await?;
     let access = Access::thread(&mut tx, id, session.user_id, Need::Active).await?;
     if !access.may_post()? {

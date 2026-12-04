@@ -10,6 +10,7 @@
 //! channel at the time of sending.
 
 mod access;
+mod attachments;
 mod direct;
 mod emoji;
 mod forum;
@@ -75,6 +76,7 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .merge(direct::router())
         .merge(forum::router())
+        .merge(attachments::router())
 }
 
 /// A message as clients see it (`Message` in `app/src/types/models.ts`),
@@ -100,10 +102,10 @@ struct Message {
     /// In the order each emoji was first added.
     #[sqlx(json)]
     reactions: Vec<Reaction>,
-    /// Not yet supported; always empty (attachments come with Backend 07,
-    /// link embeds later).
-    #[sqlx(skip)]
-    attachments: Vec<()>,
+    /// In the order the sender listed them.
+    #[sqlx(json)]
+    attachments: Vec<attachments::Attachment>,
+    /// Not yet supported; always empty (link embeds come later).
     #[sqlx(skip)]
     embeds: Vec<()>,
 }
@@ -133,7 +135,11 @@ macro_rules! message_columns {
             $viewer,
             "::uuid), false) AS mine
                     FROM message_reactions WHERE message_id = m.id GROUP BY emoji) x
-             ) AS reactions"
+             ) AS reactions,
+             (SELECT coalesce(jsonb_agg(jsonb_build_object(
+                         'id', f.id, 'name', f.name, 'sizeBytes', f.size_bytes, 'kind', f.kind,
+                         'url', '/api/v1/files/' || f.id) ORDER BY f.position), '[]'::jsonb)
+              FROM files f WHERE f.message_id = m.id) AS attachments"
         )
     };
 }
@@ -347,9 +353,13 @@ async fn read_page(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct NewMessage {
+    #[serde(default)]
     body: String,
     markup: Option<String>,
     reply_to_id: Option<Uuid>,
+    /// Unsent uploads to this channel (`attachments`).
+    #[serde(default)]
+    attachment_ids: Vec<Uuid>,
 }
 
 fn idempotency_key(headers: &HeaderMap) -> ApiResult<Option<Uuid>> {
@@ -400,27 +410,38 @@ struct Draft<'a> {
     body: &'a str,
     markup: &'a str,
     reply_to: Option<Uuid>,
+    attachments: &'a [Uuid],
 }
 
-/// Checks a new post's body and markup.
+/// Checks a new post's body, markup and attachments. With attachments the
+/// body may be empty.
 fn draft<'a>(
     body: &'a str,
     markup: Option<&'a str>,
     reply_to: Option<Uuid>,
+    attachments: &'a [Uuid],
 ) -> Result<Draft<'a>, Vec<(&'static str, &'static str)>> {
     let markup = markup.unwrap_or("markdown");
     let mut problems = Vec::new();
-    if let Some(problem) = body_problem(body) {
+    let bare = attachments.is_empty() || !body.trim().is_empty();
+    if let Some(problem) = body_problem(body).filter(|_| bare) {
         problems.push(("body", problem));
     }
     if !matches!(markup, "markdown" | "bbcode") {
         problems.push(("markup", "Must be markdown or bbcode"));
+    }
+    let mut distinct = attachments.to_vec();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if attachments.len() > attachments::MAX_ATTACHMENTS || distinct.len() != attachments.len() {
+        problems.push(("attachmentIds", "At most 10 distinct uploads"));
     }
     if problems.is_empty() {
         Ok(Draft {
             body,
             markup,
             reply_to,
+            attachments,
         })
     } else {
         Err(problems)
@@ -438,8 +459,13 @@ async fn send(
     Json(input): Json<NewMessage>,
 ) -> ApiResult<(StatusCode, Json<Message>)> {
     let key = idempotency_key(&headers)?;
-    let draft = draft(&input.body, input.markup.as_deref(), input.reply_to_id)
-        .map_err(ApiError::validation)?;
+    let draft = draft(
+        &input.body,
+        input.markup.as_deref(),
+        input.reply_to_id,
+        &input.attachment_ids,
+    )
+    .map_err(ApiError::validation)?;
     let mut tx = state.db.begin().await?;
     // Viewing first, so a hidden channel is 404 whatever its type.
     let access = Access::channel(&mut tx, id, session.user_id, Need::Active).await?;
@@ -557,7 +583,11 @@ async fn insert(
     .await;
     match inserted {
         Err(sqlx::Error::Database(db)) if db.is_unique_violation() && key.is_some() => Ok(false),
-        other => other.map(|_| true).map_err(Into::into),
+        Err(error) => Err(error.into()),
+        Ok(_) => {
+            attachments::attach(tx, id, channel, author, draft.attachments).await?;
+            Ok(true)
+        }
     }
 }
 
