@@ -35,6 +35,7 @@ struct Harness {
     pool: PgPool,
     instance_id: Uuid,
     users: Vec<Uuid>,
+    storage: opendal::Operator,
 }
 
 impl Harness {
@@ -69,7 +70,7 @@ impl Harness {
         .await
         .expect("storage");
         let proxies = muster_server::config::parse_trusted_proxies(proxies).unwrap();
-        let mut state = AppState::new(pool.clone(), storage, instance_id, proxies)
+        let mut state = AppState::new(pool.clone(), storage.clone(), instance_id, proxies)
             .await
             .expect("state");
         if let Some(endpoint) = steam {
@@ -83,6 +84,7 @@ impl Harness {
             pool,
             instance_id,
             users: Vec::new(),
+            storage,
         }
     }
 
@@ -8157,5 +8159,332 @@ async fn forum_threads() {
     .await;
     assert_error(status, &body, StatusCode::CONFLICT, "conflict");
 
+    h.cleanup().await;
+}
+
+/// A response's status, headers and raw body.
+async fn fetch(h: &Harness, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let response = h.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, headers, bytes.to_vec())
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn message_attachments() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 68]).await;
+    let (_, admin) = h.account("fa_admin", true).await;
+    let (_, owner) = h.account("fa_owner", false).await;
+    let (_, member) = h.account("fa_member", false).await;
+    let (_, outsider) = h.account("fa_outsider", false).await;
+    let admin = h.login(&admin).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let outsider = h.login(&outsider).await;
+    let (_, _, before) = h
+        .call(Method::GET, "/api/v1/admin/storage", Some(&admin), None)
+        .await;
+
+    let unit = community(&h, &owner, "Attachment Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, general) = h
+        .call(
+            Method::POST,
+            &format!("{base}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "text", "name": "general" })),
+        )
+        .await;
+    let general = general["id"].as_str().unwrap().to_owned();
+
+    let upload = |token: &str, channel: &str, name: &str, bytes: Vec<u8>, length: bool| {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!(
+                "/api/v1/channels/{channel}/files?name={}",
+                percent_encoded(name)
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "image/png");
+        if length {
+            request = request.header(header::CONTENT_LENGTH, bytes.len());
+        }
+        let request = request.body(Body::from(bytes)).unwrap();
+        let h = &h;
+        async move {
+            let (status, _, body) = h.send(request).await;
+            (status, body)
+        }
+    };
+    let download = |token: &str, path: &str, range: Option<&str>| {
+        let mut request = Request::builder()
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(range) = range {
+            request = request.header(header::RANGE, range);
+        }
+        fetch(&h, request.body(Body::empty()).unwrap())
+    };
+    let send = |token: &str, channel: &str, body: Value| {
+        let (h, token, path) = (
+            &h,
+            token.to_owned(),
+            format!("/api/v1/channels/{channel}/messages"),
+        );
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&token), Some(body)).await;
+            (status, body)
+        }
+    };
+
+    // Uploading: the type comes from the bytes, not the client.
+    let png: Vec<u8> = [b"\x89PNG\r\n\x1a\n".as_slice(), &[7; 100]].concat();
+    let (status, shot) = upload(&member, &general, "hangar shot.png", png.clone(), true).await;
+    assert_eq!(status, StatusCode::CREATED, "{shot}");
+    assert_eq!(shot["name"], "hangar shot.png");
+    assert_eq!(shot["sizeBytes"], 108);
+    assert_eq!(shot["kind"], "image");
+    let url = shot["url"].as_str().unwrap().to_owned();
+    assert_eq!(
+        url,
+        format!("/api/v1/files/{}", shot["id"].as_str().unwrap())
+    );
+    let (status, svg) = upload(
+        &member,
+        &general,
+        "logo.svg",
+        b"<svg xmlns='http://www.w3.org/2000/svg'><script/></svg>".to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(svg["kind"], "file");
+
+    // Before sending: the uploader only.
+    let (status, headers, bytes) = download(&member, &url, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, png);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(
+        headers[header::CONTENT_DISPOSITION],
+        "inline; filename*=UTF-8''hangar%20shot.png"
+    );
+    for token in [&owner, &outsider] {
+        let (status, _, _) = download(token, &url, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    // Sending: with or without text; the channel's readers can download.
+    let (status, message) = send(
+        &member,
+        &general,
+        json!({ "attachmentIds": [shot["id"], svg["id"]] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{message}");
+    assert_eq!(message["body"], "");
+    assert_eq!(message["attachments"], json!([shot, svg]));
+    let (status, _, page) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/channels/{general}/messages"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["items"][0]["attachments"], json!([shot, svg]));
+    let (status, headers, bytes) = download(&owner, &url, Some("bytes=0-3")).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(bytes, &png[..4]);
+    assert_eq!(headers[header::CONTENT_RANGE], "bytes 0-3/108");
+    let (status, headers, _) = download(&owner, &url, Some("bytes=500-")).await;
+    assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(headers[header::CONTENT_RANGE], "bytes */108");
+    // Not shown inline unless it is an image or a video.
+    let (status, headers, _) = download(&owner, svg["url"].as_str().unwrap(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
+    assert_eq!(
+        headers[header::CONTENT_DISPOSITION],
+        "attachment; filename*=UTF-8''logo.svg"
+    );
+    let (status, _, _) = download(&outsider, &url, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // An upload goes with one message, from its uploader, in its channel.
+    let (status, body) = send(&member, &general, json!({ "attachmentIds": [shot["id"]] })).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (_, other) = upload(&member, &general, "other.png", png.clone(), true).await;
+    let (status, body) = send(&owner, &general, json!({ "attachmentIds": [other["id"]] })).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let too_many: Vec<Uuid> = (0..11).map(|_| Uuid::now_v7()).collect();
+    let (status, body) = send(&member, &general, json!({ "attachmentIds": too_many })).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, body) = send(&member, &general, json!({ "body": " " })).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, body) = upload(&member, &general, " ", png.clone(), true).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, body) = upload(&member, &general, "empty.png", Vec::new(), false).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, body) = upload(&outsider, &general, "x.png", png.clone(), true).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Limits: per file, separately for direct messages, and per community.
+    let (status, _, body) = h
+        .call(Method::GET, "/api/v1/admin/storage", Some(&owner), None)
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            "/api/v1/admin/storage",
+            Some(&admin),
+            Some(json!({ "maxUploadBytes": 0, "maxDirectUploadBytes": 1, "communityStorageBytes": -1 })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert_eq!(body["fields"].as_object().unwrap().len(), 2);
+    let set = |limits: Value| {
+        let (h, admin) = (&h, &admin);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::PUT,
+                    "/api/v1/admin/storage",
+                    Some(admin),
+                    Some(limits),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    set(json!({ "maxUploadBytes": 100, "maxDirectUploadBytes": 200, "communityStorageBytes": 1_000_000 })).await;
+    for length in [true, false] {
+        let (status, body) = upload(&member, &general, "big.png", png.clone(), length).await;
+        assert_error(
+            status,
+            &body,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+        );
+    }
+    let (status, _, dm) = h
+        .call(
+            Method::POST,
+            "/api/v1/direct-channels",
+            Some(&member),
+            Some(json!({ "userId": h.users[1] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{dm}");
+    let dm = dm["id"].as_str().unwrap().to_owned();
+    let (status, direct) = upload(&member, &dm, "dm.png", png.clone(), false).await;
+    assert_eq!(status, StatusCode::CREATED, "{direct}");
+    let (status, message) = send(
+        &member,
+        &dm,
+        json!({ "body": "for you", "attachmentIds": [direct["id"]] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{message}");
+    let (status, _, bytes) = download(&owner, direct["url"].as_str().unwrap(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, png);
+    let (status, _, _) = download(&admin, direct["url"].as_str().unwrap(), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, storage) = h
+        .call(Method::GET, &format!("{base}/storage"), Some(&member), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // The two sent files and the unsent one; direct messages do not count.
+    let used = 108 + 55 + 108;
+    assert_eq!(
+        storage,
+        json!({ "usedBytes": used, "quotaBytes": 1_000_000, "maxUploadBytes": 100 })
+    );
+    let (status, _, body) = h
+        .call(
+            Method::GET,
+            &format!("{base}/storage"),
+            Some(&outsider),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    set(json!({ "maxUploadBytes": 1000, "maxDirectUploadBytes": 1000, "communityStorageBytes": used + 50 })).await;
+    for length in [true, false] {
+        let (status, body) = upload(&member, &general, "full.png", png.clone(), length).await;
+        assert_error(status, &body, StatusCode::CONFLICT, "storage_full");
+    }
+    let (status, _) = upload(&member, &dm, "dm.png", png.clone(), true).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Deleting a message deletes its files; unsent uploads expire after a
+    // day. The cleanup removes their bytes.
+    let message_id = page["items"][0]["id"].as_str().unwrap().to_owned();
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/messages/{message_id}"),
+            Some(&member),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = download(&member, &url, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let other_id = Uuid::parse_str(other["id"].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE files SET created_at = now() - interval '25 hours' WHERE id = $1")
+        .bind(other_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let shot_id = Uuid::parse_str(shot["id"].as_str().unwrap()).unwrap();
+    for id in [shot_id, other_id] {
+        assert!(h.storage.exists(&format!("objects/{id}")).await.unwrap());
+    }
+    muster_server::files::purge(&h.pool, &h.storage)
+        .await
+        .unwrap();
+    for id in [shot_id, other_id] {
+        assert!(!h.storage.exists(&format!("objects/{id}")).await.unwrap());
+    }
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM file_deletions")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 0);
+    let (_, _, storage) = h
+        .call(Method::GET, &format!("{base}/storage"), Some(&member), None)
+        .await;
+    assert_eq!(storage["usedBytes"], 0);
+
+    // Put the instance's limits back for the other tests.
+    set(before).await;
     h.cleanup().await;
 }

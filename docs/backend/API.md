@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "notifications"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "notifications"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -162,7 +162,7 @@ and after 30 days deleted. A `404`/`410` deletes it at once.
 | Identifiers | UUIDv7, as lowercase hyphenated strings. Clients treat them as opaque. |
 | Timestamps | RFC 3339 / ISO 8601 in UTC, e.g. `2026-12-02T09:58:44.063746Z`. |
 | Absent values | `null`, never an empty string. |
-| Request bodies | `Content-Type: application/json`, at most 8 KiB unless an endpoint says otherwise (uploads will). |
+| Request bodies | `Content-Type: application/json`, at most 8 KiB unless an endpoint says otherwise (uploads: see Files). |
 | Created resources | `201 Created` with the resource, or `{ "id": "…" }` where the client must refetch. |
 | No body | `204 No Content`. |
 
@@ -629,8 +629,8 @@ Direct messages), and posts in forum threads (see Forums). A message is:
 `authorId` is `null` once the author's account is deleted. `threadId` is the
 forum thread of a forum post, `null` otherwise. `reactions` lists
 each emoji in the order it was first added; `byMe` is whether the account
-reading it reacted with it. `attachments` and `embeds` are always empty for
-now: attachments come with Backend 07, link embeds later.
+reading it reacted with it. `attachments` lists the files sent with it
+(see Files); `embeds` is always empty for now (link embeds come later).
 
 - `GET /api/v1/channels/{id}/messages?cursor&limit`: newest first; pass the
   previous page's `nextCursor` for older messages. Needs `channels.view`
@@ -873,6 +873,50 @@ then `message.created` for a new thread, `message.created` for replies,
 count a reply from its `message.created` (`threadId`) rather than expecting
 a thread update.
 
+## Files and attachments — Implemented (Backend 07)
+
+A file is uploaded to a channel first, then sent with a message:
+
+1. `POST /api/v1/channels/{id}/files?name=<display name>` with the file as
+   the raw request body (any `Content-Type`; it is kept for reference only)
+   → `201` attachment:
+   `{ "id": "…", "name": "hangar shot.png", "sizeBytes": 108, "kind": "image", "url": "/api/v1/files/…" }`.
+2. `POST /api/v1/channels/{id}/messages` (or a forum thread or reply) with
+   `"attachmentIds": ["…"]`, at most 10. The body may then be empty. Each id
+   must be the caller's unsent upload to that channel (`400` otherwise).
+
+Messages list their files in `attachments`, in upload order.
+
+**Who.** Uploading needs the right to post in the channel (including direct
+channels and forums). Until it is sent, only the uploader can download a
+file; unsent uploads expire after a day. After that, whoever can read the
+channel can. Deleting the message deletes its files.
+
+**Downloading.** `GET /api/v1/files/{id}` with the session, like any other
+route. One `Range` (`bytes=a-b`, `a-`, `-n`) is honoured with `206`, for
+seeking in videos; an unsatisfiable one is `416`. `kind` and the served
+`Content-Type` come from the file's bytes, never from its name or the
+uploader: PNG, JPEG, GIF and WebP are `image`, MP4 and WebM are `video` and
+are served inline; everything else (SVG and HTML included) is a `file`,
+served as `application/octet-stream` with `Content-Disposition: attachment`.
+Every download is `nosniff` with `Content-Security-Policy: default-src 'none'; sandbox`.
+
+**Limits.** Set by the instance administrator; the defaults are starting
+values only.
+- Per file: 25 MiB in community channels and 25 MiB in direct messages,
+  separately adjustable. Bigger uploads are `413 file_too_large`, before
+  reading the body when `Content-Length` says so.
+- Per community: its files share a storage budget (5 GiB by default; `0`
+  stops uploads). An upload that does not fit is `409 storage_full`. Direct
+  message files count against no community.
+- 30 uploads per 10 minutes per account (`429`).
+- `GET /api/v1/communities/{id}/storage` (members) →
+  `{ "usedBytes": 0, "quotaBytes": 5368709120, "maxUploadBytes": 26214400 }`.
+- `GET`, `PUT /api/v1/admin/storage` (instance administrators, audited) →
+  `{ "maxUploadBytes": 26214400, "maxDirectUploadBytes": 26214400, "communityStorageBytes": 5368709120 }`.
+  `PUT` replaces all three; per-file limits are 1 byte to 4 GiB. Lowering a
+  limit keeps existing files.
+
 ## Notifications — Implemented (Backend 06)
 
 Each account's notifications, newest first. Only `mention` notifications
@@ -963,6 +1007,9 @@ was created with: editing the message does not change it.
 | `GET`, `POST /api/v1/direct-channels`; `GET`, `PUT /api/v1/account/direct-messages` | signed in | Backend 06 |
 | `PATCH`, `DELETE /api/v1/messages/{id}`; `PUT /api/v1/messages/{id}/pin` | author, or `messages.manage` | Backend 06 |
 | `GET`, `POST /api/v1/channels/{id}/threads`; `GET`, `PATCH`, `DELETE /api/v1/threads/{id}`; `GET`, `POST /api/v1/threads/{id}/posts` | member who can view (+ `messages.send`; author or `messages.manage` to change) | Backend 06 |
+| `POST /api/v1/channels/{id}/files`; `GET /api/v1/files/{id}` | may post (upload); can read the channel, or the uploader before sending (download) | Backend 07 |
+| `GET /api/v1/communities/{id}/storage` | member | Backend 07 |
+| `GET`, `PUT /api/v1/admin/storage` | instance administrator | Backend 07 |
 | `PUT`, `DELETE /api/v1/messages/{id}/reactions/{emoji}` | member who can view (+ `messages.react` to add) | Backend 06 |
 | `PUT /api/v1/presence` | session | Backend 05 |
 | `GET /api/v1/communities/{id}/presence` | member | Backend 05 |
