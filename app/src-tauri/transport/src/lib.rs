@@ -1,0 +1,371 @@
+//! Checks for the desktop HTTP and WebSocket commands.
+//! The Tauri crate applies these before it touches the network or the keychain.
+//! Error text from here is fixed. It never echoes a URL, a header, or a secret.
+
+use url::Url;
+
+pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+pub const MAX_SECRET_BYTES: usize = 8 * 1024;
+
+const MAX_HEADER_NAME: usize = 64;
+const MAX_HEADER_VALUE: usize = 8 * 1024;
+const MAX_HEADERS: usize = 40;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TransportReject {
+    InvalidUrl,
+    UnsupportedMethod,
+    InvalidHeader,
+    BodyNotAllowed,
+    BodyTooLarge,
+    InvalidSecretKey,
+    SecretTooLarge,
+    InvalidId,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckedRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
+pub fn check_http_request(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+) -> Result<CheckedRequest, TransportReject> {
+    let method = canonical_method(method)?;
+    let url = canonical_http_url(url)?;
+    if body.is_some() && matches!(method.as_str(), "GET" | "HEAD") {
+        return Err(TransportReject::BodyNotAllowed);
+    }
+    let body = match body {
+        Some(text) if text.len() > MAX_BODY_BYTES => return Err(TransportReject::BodyTooLarge),
+        Some(text) => Some(text.to_owned()),
+        None => None,
+    };
+    Ok(CheckedRequest {
+        method,
+        url,
+        headers: filter_headers(headers)?,
+        body,
+    })
+}
+
+pub fn check_websocket_url(url: &str) -> Result<String, TransportReject> {
+    let parsed = parse_url(url)?;
+    if !matches!(parsed.scheme(), "ws" | "wss") {
+        return Err(TransportReject::InvalidUrl);
+    }
+    Ok(parsed.to_string())
+}
+
+pub fn validate_secret_key(key: &str) -> Result<(), TransportReject> {
+    if key.is_empty() || key.len() > 128 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(TransportReject::InvalidSecretKey);
+    }
+    Ok(())
+}
+
+pub fn validate_secret_value(value: &str) -> Result<(), TransportReject> {
+    if value.is_empty() || value.len() > MAX_SECRET_BYTES {
+        return Err(TransportReject::SecretTooLarge);
+    }
+    Ok(())
+}
+
+pub fn validate_request_id(id: &str) -> Result<(), TransportReject> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    {
+        return Err(TransportReject::InvalidId);
+    }
+    Ok(())
+}
+
+/// Replaces any supplied secret and drops oversized text.
+/// Secrets shorter than 8 characters are left alone so a short error word is not wiped.
+pub fn redact(message: &str, secrets: &[&str]) -> String {
+    let mut text = message.to_owned();
+    for secret in secrets {
+        if secret.len() >= 8 {
+            text = text.replace(secret, "[redacted]");
+        }
+    }
+    if text.chars().count() > 180 {
+        return "request failed".to_owned();
+    }
+    text
+}
+
+pub fn reject_message(reject: &TransportReject) -> &'static str {
+    match reject {
+        TransportReject::InvalidUrl => "invalid url",
+        TransportReject::UnsupportedMethod => "unsupported method",
+        TransportReject::InvalidHeader => "invalid header",
+        TransportReject::BodyNotAllowed => "this method does not take a body",
+        TransportReject::BodyTooLarge => "body is too large",
+        TransportReject::InvalidSecretKey => "invalid secret key",
+        TransportReject::SecretTooLarge => "secret is too large",
+        TransportReject::InvalidId => "invalid request id",
+    }
+}
+
+fn canonical_method(method: &str) -> Result<String, TransportReject> {
+    let method = method.trim().to_ascii_uppercase();
+    if matches!(
+        method.as_str(),
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"
+    ) {
+        Ok(method)
+    } else {
+        Err(TransportReject::UnsupportedMethod)
+    }
+}
+
+fn canonical_http_url(url: &str) -> Result<String, TransportReject> {
+    let parsed = parse_url(url)?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(TransportReject::InvalidUrl);
+    }
+    Ok(parsed.to_string())
+}
+
+fn parse_url(url: &str) -> Result<Url, TransportReject> {
+    if url.len() > 2048
+        || url
+            .chars()
+            .any(|character| character.is_whitespace() || character == '#' || character == '\\')
+    {
+        return Err(TransportReject::InvalidUrl);
+    }
+    let parsed = Url::parse(url).map_err(|_| TransportReject::InvalidUrl)?;
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.host_str().is_none() {
+        return Err(TransportReject::InvalidUrl);
+    }
+    Ok(parsed)
+}
+
+fn filter_headers(headers: &[(String, String)]) -> Result<Vec<(String, String)>, TransportReject> {
+    if headers.len() > MAX_HEADERS {
+        return Err(TransportReject::InvalidHeader);
+    }
+    let mut kept = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        if !valid_header_name(name) || !valid_header_value(value) {
+            return Err(TransportReject::InvalidHeader);
+        }
+        if DROP_HEADERS
+            .iter()
+            .any(|dropped| name.eq_ignore_ascii_case(dropped))
+        {
+            continue;
+        }
+        kept.push((name.to_owned(), value.to_owned()));
+    }
+    Ok(kept)
+}
+
+const DROP_HEADERS: &[&str] = &[
+    "host",
+    "connection",
+    "content-length",
+    "transfer-encoding",
+    "cookie",
+    "set-cookie",
+    "proxy-authorization",
+    "te",
+    "upgrade",
+];
+
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_HEADER_NAME
+        && name.bytes().all(|byte| {
+            matches!(byte, b'!' | b'#'..=b'\'' | b'*' | b'+' | b'-' | b'.' | b'0'..=b'9'
+                | b'A'..=b'Z' | b'^'..=b'z' | b'|' | b'~')
+        })
+}
+
+fn valid_header_value(value: &str) -> bool {
+    value.len() <= MAX_HEADER_VALUE
+        && value
+            .bytes()
+            .all(|byte| byte == b'\t' || (0x20..=0x7e).contains(&byte))
+}
+
+/// In-flight HTTP calls keyed by client id. Each call gets a token. Cleanup
+/// removes only that token, so a retry that reused the id keeps its own slot.
+pub struct CancelTable<T> {
+    next: u64,
+    slots: std::collections::HashMap<String, (u64, T)>,
+}
+
+impl<T> CancelTable<T> {
+    pub fn new() -> Self {
+        Self {
+            next: 0,
+            slots: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn begin(&mut self, id: &str, value: T) -> Result<u64, &'static str> {
+        if self.slots.contains_key(id) {
+            return Err("request already running");
+        }
+        let token = self.next;
+        self.next = self.next.wrapping_add(1);
+        self.slots.insert(id.to_owned(), (token, value));
+        Ok(token)
+    }
+
+    pub fn cancel(&mut self, id: &str) -> Option<T> {
+        self.slots.remove(id).map(|(_, value)| value)
+    }
+
+    pub fn finish(&mut self, id: &str, token: u64) -> Option<T> {
+        match self.slots.get(id) {
+            Some((slot, _)) if *slot == token => self.slots.remove(id).map(|(_, value)| value),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_allows_the_client_methods_and_keeps_authorization() {
+        let checked = check_http_request(
+            "post",
+            "https://example.com/api/capabilities",
+            &[
+                ("Accept".into(), "application/json".into()),
+                ("Authorization".into(), "Bearer session-token".into()),
+                ("Cookie".into(), "dropped=1".into()),
+                ("Host".into(), "evil.example".into()),
+            ],
+            Some("{\"ok\":true}"),
+        )
+        .unwrap();
+        assert_eq!(checked.method, "POST");
+        assert_eq!(checked.url, "https://example.com/api/capabilities");
+        assert_eq!(
+            checked.headers,
+            vec![
+                ("Accept".into(), "application/json".into()),
+                ("Authorization".into(), "Bearer session-token".into()),
+            ]
+        );
+        assert_eq!(checked.body.as_deref(), Some("{\"ok\":true}"));
+    }
+
+    #[test]
+    fn http_rejects_unsafe_urls_methods_and_bodies() {
+        assert_eq!(
+            check_http_request("GET", "file:///etc/passwd", &[], None).unwrap_err(),
+            TransportReject::InvalidUrl
+        );
+        assert_eq!(
+            check_http_request("GET", "https://user:secret@example.com/", &[], None).unwrap_err(),
+            TransportReject::InvalidUrl
+        );
+        assert_eq!(
+            check_http_request("GET", "https://example.com/a#b", &[], None).unwrap_err(),
+            TransportReject::InvalidUrl
+        );
+        assert_eq!(
+            check_http_request("TRACE", "https://example.com/", &[], None).unwrap_err(),
+            TransportReject::UnsupportedMethod
+        );
+        assert_eq!(
+            check_http_request("GET", "https://example.com/", &[], Some("nope")).unwrap_err(),
+            TransportReject::BodyNotAllowed
+        );
+        let huge = "x".repeat(MAX_BODY_BYTES + 1);
+        assert_eq!(
+            check_http_request("POST", "https://example.com/", &[], Some(&huge)).unwrap_err(),
+            TransportReject::BodyTooLarge
+        );
+        assert_eq!(
+            check_http_request(
+                "GET",
+                "http://[::1]:9080/api/capabilities",
+                &[("Accept".into(), "application/json".into())],
+                None
+            )
+            .unwrap()
+            .url,
+            "http://[::1]:9080/api/capabilities"
+        );
+    }
+
+    #[test]
+    fn headers_reject_injection() {
+        assert_eq!(
+            check_http_request(
+                "GET",
+                "https://example.com/",
+                &[("Accept".into(), "application/json\r\nX-Injected: 1".into())],
+                None
+            )
+            .unwrap_err(),
+            TransportReject::InvalidHeader
+        );
+    }
+
+    #[test]
+    fn websocket_urls_are_ws_or_wss_only() {
+        assert_eq!(
+            check_websocket_url("wss://example.com/api/v1/realtime").unwrap(),
+            "wss://example.com/api/v1/realtime"
+        );
+        assert_eq!(
+            check_websocket_url("https://example.com/api/v1/realtime").unwrap_err(),
+            TransportReject::InvalidUrl
+        );
+        assert_eq!(
+            check_websocket_url("wss://user@example.com/socket").unwrap_err(),
+            TransportReject::InvalidUrl
+        );
+    }
+
+    #[test]
+    fn secret_keys_are_short_labels_and_errors_hide_the_value() {
+        assert_eq!(validate_secret_key("session:https://example.com"), Ok(()));
+        assert_eq!(
+            validate_secret_key(""),
+            Err(TransportReject::InvalidSecretKey)
+        );
+        assert_eq!(
+            validate_secret_key("has space"),
+            Err(TransportReject::InvalidSecretKey)
+        );
+        assert_eq!(
+            validate_secret_value(""),
+            Err(TransportReject::SecretTooLarge)
+        );
+        let token = "super-secret-token";
+        let message = redact(&format!("keychain failed while storing {token}"), &[token]);
+        assert!(!message.contains(token));
+        assert!(message.contains("[redacted]"));
+    }
+
+    #[test]
+    fn finishing_a_cancelled_request_does_not_cancel_its_retry() {
+        let mut table = CancelTable::new();
+        let first = table.begin("same-id", "first").expect("first");
+        assert_eq!(table.cancel("same-id"), Some("first"));
+        let second = table.begin("same-id", "retry").expect("retry");
+        assert_eq!(table.finish("same-id", first), None);
+        assert_eq!(table.finish("same-id", second), Some("retry"));
+    }
+}

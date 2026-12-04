@@ -91,9 +91,17 @@ interface ClientOptions {
   getAccessToken?: () => string | null | Promise<string | null>;
 }
 
+/** The webview must not fetch the server origin. Desktop injects the Rust command. */
+function defaultFetcher(): typeof fetch {
+  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    return () => Promise.reject(new TypeError('Desktop HTTP must use the Rust transport.'));
+  }
+  return globalThis.fetch.bind(globalThis);
+}
+
 export function createHttpClient(address: string, options: ClientOptions = {}) {
   const origin = normalizeServerOrigin(address);
-  const fetcher = options.fetcher ?? globalThis.fetch.bind(globalThis);
+  const fetcher = options.fetcher ?? defaultFetcher();
   let discovery: Promise<Capabilities> | undefined;
 
   async function send(url: URL, settings: RequestOptions): Promise<unknown> {
