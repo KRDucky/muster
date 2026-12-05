@@ -1076,21 +1076,33 @@ struct ExportQuery {
 /// before its first event to ten years after its last start, found from
 /// PostgreSQL's time-zone database: a daily scan finds the days an offset
 /// changes, a 15-minute scan of that day the moment.
-async fn export_zones(conn: &mut PgConnection, ids: &[Uuid]) -> ApiResult<Vec<crate::ics::Zone>> {
-    let spans: Vec<(String, OffsetDateTime, OffsetDateTime)> = sqlx::query_as(
-        "SELECT time_zone, min(starts_at) - interval '1 day', max(starts_at) + interval '10 years'
-         FROM events WHERE id = ANY($1) GROUP BY time_zone ORDER BY time_zone",
-    )
-    .bind(ids)
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut zones = Vec::with_capacity(spans.len());
-    for (name, from, to) in spans {
+async fn export_zones<'a>(
+    conn: &mut PgConnection,
+    rows: impl Iterator<Item = &'a Row>,
+) -> ApiResult<Vec<crate::ics::Zone>> {
+    // Each zone's first and last start, from the rows as read.
+    let mut starts: BTreeMap<&str, (OffsetDateTime, OffsetDateTime)> = BTreeMap::new();
+    for row in rows {
+        let span = starts
+            .entry(row.time_zone.as_str())
+            .or_insert((row.starts_at, row.starts_at));
+        span.0 = span.0.min(row.starts_at);
+        span.1 = span.1.max(row.starts_at);
+    }
+    let mut zones = Vec::with_capacity(starts.len());
+    for (name, (first, last)) in starts {
+        let (from, to): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
+            "SELECT $1::timestamptz - interval '1 day', $2::timestamptz + interval '10 years'",
+        )
+        .bind(first)
+        .bind(last)
+        .fetch_one(&mut *conn)
+        .await?;
         let (start, offset): (time::PrimitiveDateTime, i32) = sqlx::query_as(
             "SELECT $2 AT TIME ZONE $1,
                     extract(epoch FROM ($2 AT TIME ZONE $1) - ($2 AT TIME ZONE 'UTC'))::int",
         )
-        .bind(&name)
+        .bind(name)
         .bind(from)
         .fetch_one(&mut *conn)
         .await?;
@@ -1109,13 +1121,13 @@ async fn export_zones(conn: &mut PgConnection, ids: &[Uuid]) -> ApiResult<Vec<cr
              WHERE prev IS NOT NULL AND prev <> off
              ORDER BY d",
         )
-        .bind(&name)
+        .bind(name)
         .bind(from)
         .bind(to)
         .fetch_all(&mut *conn)
         .await?;
         zones.push(crate::ics::Zone {
-            name,
+            name: name.to_owned(),
             start,
             offset,
             changes,
@@ -1149,14 +1161,17 @@ async fn export(
     let mut rows = Vec::with_capacity(ids.len());
     for id in &ids {
         let opened = open(&mut tx, *id, session.user_id, false).await?;
+        // Computed from the row as read, not read again, so a concurrent
+        // edit cannot mix two versions of the event in one export.
         let local_start: time::PrimitiveDateTime =
-            sqlx::query_scalar("SELECT starts_at AT TIME ZONE time_zone FROM events WHERE id = $1")
-                .bind(id)
+            sqlx::query_scalar("SELECT $1::timestamptz AT TIME ZONE $2")
+                .bind(opened.row.starts_at)
+                .bind(&opened.row.time_zone)
                 .fetch_one(&mut *tx)
                 .await?;
         rows.push((opened.row, local_start));
     }
-    let zones = export_zones(&mut tx, &ids).await?;
+    let zones = export_zones(&mut tx, rows.iter().map(|(row, _)| row)).await?;
     tx.commit().await?;
     let events: Vec<crate::ics::IcsEvent<'_>> = rows
         .iter()
