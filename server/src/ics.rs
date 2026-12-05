@@ -2,9 +2,10 @@
 //!
 //! Each event is one `VEVENT` whose start is local time in its IANA zone
 //! (`DTSTART;TZID=America/Chicago:…`), so calendar apps keep repeats at the
-//! same local time across daylight saving, as Muster does. No `VTIMEZONE` is
-//! written: Google Calendar, Apple Calendar, Thunderbird and Outlook resolve
-//! IANA names themselves. Repetition becomes an `RRULE`; monthly events on
+//! same local time across daylight saving, as Muster does. Each zone used is
+//! defined by a `VTIMEZONE` listing its offset changes over the exported
+//! span, as PostgreSQL's time-zone database knows them (RFC 5545 requires
+//! one per `TZID`). Repetition becomes an `RRULE`; monthly events on
 //! the 29th to 31st use `BYSETPOS` so they fall on the last day of shorter
 //! months, as Muster expands them.
 
@@ -31,14 +32,45 @@ pub(crate) struct IcsEvent<'a> {
     pub updated_at: OffsetDateTime,
 }
 
-/// A `VCALENDAR` holding `events`, with CRLF line ends and folded lines.
-pub(crate) fn calendar(events: &[IcsEvent<'_>], host: &str) -> String {
+/// A time zone's offsets over the exported span.
+pub(crate) struct Zone {
+    pub name: String,
+    /// Where the span starts, in local time, and the offset then (seconds
+    /// east of UTC).
+    pub start: time::PrimitiveDateTime,
+    pub offset: i32,
+    /// Each change: the local time it happens at (before the change), and
+    /// the offsets before and after.
+    pub changes: Vec<(time::PrimitiveDateTime, i32, i32)>,
+}
+
+/// A `VCALENDAR` holding `zones` and `events`, with CRLF line ends and
+/// folded lines.
+pub(crate) fn calendar(zones: &[Zone], events: &[IcsEvent<'_>], host: &str) -> String {
     let mut out = String::new();
     let mut line = |text: String| fold(&mut out, &text);
     line("BEGIN:VCALENDAR".into());
     line("VERSION:2.0".into());
     line("PRODID:-//Muster//Muster//EN".into());
     line("CALSCALE:GREGORIAN".into());
+    for zone in zones {
+        line("BEGIN:VTIMEZONE".into());
+        line(format!("TZID:{}", zone.name));
+        let observances = std::iter::once((zone.start, zone.offset, zone.offset))
+            .chain(zone.changes.iter().copied());
+        for (at, from, to) in observances {
+            let kind = if to > from { "DAYLIGHT" } else { "STANDARD" };
+            line(format!("BEGIN:{kind}"));
+            line(format!(
+                "DTSTART:{}",
+                at.format(LOCAL).expect("a valid date formats")
+            ));
+            line(format!("TZOFFSETFROM:{}", offset(from)));
+            line(format!("TZOFFSETTO:{}", offset(to)));
+            line(format!("END:{kind}"));
+        }
+        line("END:VTIMEZONE".into());
+    }
     for event in events {
         line("BEGIN:VEVENT".into());
         line(format!("UID:{}@{}", event.id, escape(host)));
@@ -66,6 +98,18 @@ pub(crate) fn calendar(events: &[IcsEvent<'_>], host: &str) -> String {
     }
     line("END:VCALENDAR".into());
     out
+}
+
+/// `+hhmm`, or `+hhmmss` for offsets with seconds.
+fn offset(seconds: i32) -> String {
+    let sign = if seconds < 0 { '-' } else { '+' };
+    let seconds = seconds.unsigned_abs();
+    let (hours, minutes, rest) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if rest == 0 {
+        format!("{sign}{hours:02}{minutes:02}")
+    } else {
+        format!("{sign}{hours:02}{minutes:02}{rest:02}")
+    }
 }
 
 fn utc(at: OffsetDateTime) -> String {
@@ -154,7 +198,7 @@ mod tests {
 
     #[test]
     fn writes_a_repeating_event_in_its_zone() {
-        let text = calendar(&[event()], "muster.example");
+        let text = calendar(&[], &[event()], "muster.example");
         let lines: Vec<&str> = text.split("\r\n").collect();
         assert_eq!(lines[0], "BEGIN:VCALENDAR");
         assert!(lines.contains(&"UID:00000000-0000-0000-0000-000000000000@muster.example"));
@@ -169,11 +213,45 @@ mod tests {
     }
 
     #[test]
+    fn zones_list_their_offset_changes() {
+        let chicago = Zone {
+            name: "America/Chicago".into(),
+            start: datetime!(2026-10-22 0:00),
+            offset: -5 * 3600,
+            changes: vec![
+                (datetime!(2026-11-01 2:00), -5 * 3600, -6 * 3600),
+                (datetime!(2027-03-14 2:00), -6 * 3600, -5 * 3600),
+            ],
+        };
+        let kolkata = Zone {
+            name: "Asia/Kolkata".into(),
+            start: datetime!(2026-10-22 0:00),
+            offset: 19800,
+            changes: Vec::new(),
+        };
+        let text = calendar(&[chicago, kolkata], &[event()], "h");
+        let zones = text.split("BEGIN:VEVENT").next().unwrap();
+        assert_eq!(
+            zones,
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Muster//Muster//EN\r\nCALSCALE:GREGORIAN\r\n\
+             BEGIN:VTIMEZONE\r\nTZID:America/Chicago\r\n\
+             BEGIN:STANDARD\r\nDTSTART:20261022T000000\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0500\r\nEND:STANDARD\r\n\
+             BEGIN:STANDARD\r\nDTSTART:20261101T020000\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0600\r\nEND:STANDARD\r\n\
+             BEGIN:DAYLIGHT\r\nDTSTART:20270314T020000\r\nTZOFFSETFROM:-0600\r\nTZOFFSETTO:-0500\r\nEND:DAYLIGHT\r\n\
+             END:VTIMEZONE\r\n\
+             BEGIN:VTIMEZONE\r\nTZID:Asia/Kolkata\r\n\
+             BEGIN:STANDARD\r\nDTSTART:20261022T000000\r\nTZOFFSETFROM:+0530\r\nTZOFFSETTO:+0530\r\nEND:STANDARD\r\n\
+             END:VTIMEZONE\r\n"
+        );
+        assert_eq!(offset(-(4 * 3600 + 56 * 60 + 2)), "-045602");
+    }
+
+    #[test]
     fn one_off_events_have_no_rule() {
         let mut one_off = event();
         one_off.frequency = None;
         one_off.count = None;
-        assert!(!calendar(&[one_off], "h").contains("RRULE"));
+        assert!(!calendar(&[], &[one_off], "h").contains("RRULE"));
     }
 
     #[test]
@@ -184,13 +262,13 @@ mod tests {
         monthly.count = None;
         monthly.until = Some(datetime!(2027-06-30 0:00 UTC));
         monthly.local_start = datetime!(2026-01-31 20:00);
-        assert!(calendar(&[monthly], "h").replace("\r\n ", "").contains(
+        assert!(calendar(&[], &[monthly], "h").replace("\r\n ", "").contains(
             "RRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=28,29,30,31;BYSETPOS=-1;UNTIL=20270630T000000Z"
         ));
         let mut early = event();
         early.frequency = Some("monthly");
         early.local_start = datetime!(2026-01-15 20:00);
-        assert!(calendar(&[early], "h").contains("RRULE:FREQ=MONTHLY;INTERVAL=2;COUNT=5\r\n"));
+        assert!(calendar(&[], &[early], "h").contains("RRULE:FREQ=MONTHLY;INTERVAL=2;COUNT=5\r\n"));
     }
 
     #[test]
@@ -199,7 +277,7 @@ mod tests {
         daily.frequency = Some("daily");
         daily.interval = 1;
         daily.count = None;
-        assert!(calendar(&[daily], "h").contains("RRULE:FREQ=DAILY;INTERVAL=1\r\n"));
+        assert!(calendar(&[], &[daily], "h").contains("RRULE:FREQ=DAILY;INTERVAL=1\r\n"));
     }
 
     #[test]
@@ -207,7 +285,7 @@ mod tests {
         let mut long = event();
         let title = "a".repeat(300);
         long.title = &title;
-        let text = calendar(&[long], "h");
+        let text = calendar(&[], &[long], "h");
         for physical in text.split("\r\n") {
             assert!(
                 physical.len() <= 75,
@@ -226,7 +304,7 @@ mod tests {
         let mut long = event();
         let title = "é".repeat(60);
         long.title = &title;
-        let text = calendar(&[long], "h");
+        let text = calendar(&[], &[long], "h");
         let summary = text
             .split("\r\nSUMMARY:")
             .nth(1)

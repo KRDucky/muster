@@ -12073,6 +12073,25 @@ async fn event_ics_export() {
     assert!(unfolded.contains("LOCATION:Range 2\r\n"));
     assert!(unfolded.contains(&format!("UID:{}@", id(&op))));
     assert!(unfolded.contains("DTSTART;TZID=UTC:20261102T150000\r\n"));
+    // Each zone used is defined once, with its offset changes.
+    assert_eq!(unfolded.matches("BEGIN:VTIMEZONE").count(), 2);
+    assert!(unfolded.contains("BEGIN:VTIMEZONE\r\nTZID:America/Chicago\r\n"));
+    assert!(unfolded.contains("BEGIN:VTIMEZONE\r\nTZID:UTC\r\n"));
+    assert!(unfolded.contains(
+        "BEGIN:STANDARD\r\nDTSTART:20261101T020000\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0600\r\nEND:STANDARD\r\n"
+    ));
+    assert!(unfolded.contains(
+        "BEGIN:DAYLIGHT\r\nDTSTART:20270314T020000\r\nTZOFFSETFROM:-0600\r\nTZOFFSETTO:-0500\r\nEND:DAYLIGHT\r\n"
+    ));
+    let utc_zone = unfolded
+        .split("TZID:UTC\r\n")
+        .nth(1)
+        .unwrap()
+        .split("END:VTIMEZONE")
+        .next()
+        .unwrap();
+    assert_eq!(utc_zone.matches("BEGIN:").count(), 1, "{utc_zone}");
+    assert!(unfolded.find("END:VTIMEZONE").unwrap() < unfolded.find("BEGIN:VEVENT").unwrap());
     // Each line ends in CRLF and fits 75 octets.
     for line in text.split("\r\n") {
         assert!(line.len() <= 75, "{line}");

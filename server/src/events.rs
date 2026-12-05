@@ -1072,6 +1072,58 @@ struct ExportQuery {
     ids: String,
 }
 
+/// The zones events `ids` use, each with its offset changes from a day
+/// before its first event to ten years after its last start, found from
+/// PostgreSQL's time-zone database: a daily scan finds the days an offset
+/// changes, a 15-minute scan of that day the moment.
+async fn export_zones(conn: &mut PgConnection, ids: &[Uuid]) -> ApiResult<Vec<crate::ics::Zone>> {
+    let spans: Vec<(String, OffsetDateTime, OffsetDateTime)> = sqlx::query_as(
+        "SELECT time_zone, min(starts_at) - interval '1 day', max(starts_at) + interval '10 years'
+         FROM events WHERE id = ANY($1) GROUP BY time_zone ORDER BY time_zone",
+    )
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut zones = Vec::with_capacity(spans.len());
+    for (name, from, to) in spans {
+        let (start, offset): (time::PrimitiveDateTime, i32) = sqlx::query_as(
+            "SELECT $2 AT TIME ZONE $1,
+                    extract(epoch FROM ($2 AT TIME ZONE $1) - ($2 AT TIME ZONE 'UTC'))::int",
+        )
+        .bind(&name)
+        .bind(from)
+        .fetch_one(&mut *conn)
+        .await?;
+        let changes: Vec<(time::PrimitiveDateTime, i32, i32)> = sqlx::query_as(
+            "WITH days AS (
+                 SELECT d, extract(epoch FROM (d AT TIME ZONE $1) - (d AT TIME ZONE 'UTC'))::int AS off
+                 FROM generate_series($2::timestamptz, $3::timestamptz, interval '1 day') d),
+             changed AS (
+                 SELECT d, off, lag(off) OVER (ORDER BY d) AS prev FROM days)
+             SELECT (at + make_interval(secs => prev)) AT TIME ZONE 'UTC', prev, off
+             FROM changed, LATERAL (
+                 SELECT min(s) AS at
+                 FROM generate_series(d - interval '1 day', d, interval '15 minutes') s
+                 WHERE extract(epoch FROM (s AT TIME ZONE $1) - (s AT TIME ZONE 'UTC'))::int = off
+             ) moment
+             WHERE prev IS NOT NULL AND prev <> off
+             ORDER BY d",
+        )
+        .bind(&name)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&mut *conn)
+        .await?;
+        zones.push(crate::ics::Zone {
+            name,
+            start,
+            offset,
+            changes,
+        });
+    }
+    Ok(zones)
+}
+
 /// `GET /api/v1/events.ics?ids=a,b`: up to 100 events the caller can see,
 /// as an iCalendar file (`text/calendar`). `404` if any of them is not
 /// theirs to see, so an export cannot probe for hidden events.
@@ -1104,6 +1156,7 @@ async fn export(
                 .await?;
         rows.push((opened.row, local_start));
     }
+    let zones = export_zones(&mut tx, &ids).await?;
     tx.commit().await?;
     let events: Vec<crate::ics::IcsEvent<'_>> = rows
         .iter()
@@ -1122,7 +1175,7 @@ async fn export(
             updated_at: row.updated_at,
         })
         .collect();
-    let body = crate::ics::calendar(&events, &format!("{}.muster", state.instance_id));
+    let body = crate::ics::calendar(&zones, &events, &format!("{}.muster", state.instance_id));
     Ok((
         [
             (header::CONTENT_TYPE, "text/calendar; charset=utf-8"),

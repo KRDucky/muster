@@ -1133,8 +1133,10 @@ Changing an event's schedule drops answers to occurrences it no longer has.
   `DURATION`, and its repetition as an `RRULE`, so calendar apps keep repeats
   at the same local time across daylight saving. Monthly events on the
   29th–31st use `BYMONTHDAY=28,…,<day>;BYSETPOS=-1`, the last day of shorter
-  months, as Muster expands them. No `VTIMEZONE` is written; current
-  calendar apps resolve IANA zone names. Lines are folded at 75 octets.
+  months, as Muster expands them. Each zone used gets a `VTIMEZONE` listing
+  its offset changes from a day before its first event to ten years after
+  its last start, from PostgreSQL's time-zone database. Lines are folded at
+  75 octets.
 
 ## Polls — Implemented (Backend 08)
 
