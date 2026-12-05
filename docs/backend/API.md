@@ -1011,7 +1011,7 @@ last accepted, or `null`.
   must be the current one (`409 revision_conflict` otherwise, so members
   accept what they read). After the rules change, `acceptedRevision` is
   older than `revision`, for clients to ask again. Acceptance is recorded
-  only; it blocks nothing.
+  only; it blocks nothing. Archived channels refuse it (`409`).
 - `GET /api/v1/channels/{id}/page/acceptances?cursor&limit`
   (`channels.manage`, rules channels): current members' latest acceptances,
   `{ userId, revision, acceptedAt }`, by account id.

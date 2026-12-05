@@ -187,7 +187,8 @@ struct Accept {
 /// `POST /api/v1/channels/{id}/page/accept` `{ revision }`: rules channels.
 /// Records that the caller accepted the rules at `revision`, which must be
 /// the current one (`409 revision_conflict` if they changed since it was
-/// read). Blocks nothing; moderators can list acceptances.
+/// read). Blocks nothing; moderators can list acceptances. Archived
+/// channels refuse it, like every change there.
 async fn accept(
     State(state): State<AppState>,
     session: Authenticated,
@@ -196,6 +197,7 @@ async fn accept(
 ) -> ApiResult<Json<Content>> {
     let mut tx = state.db.begin().await?;
     let space = Space::open(&mut tx, id, session.user_id, Need::Active, &["rules"]).await?;
+    space.ensure_open(&mut tx).await?;
     let current = lock(&mut tx, id).await?;
     if current == 0 {
         return Err(ApiError::conflict("There are no rules to accept yet"));

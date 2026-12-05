@@ -9589,7 +9589,24 @@ async fn channel_pages() {
     let (_, list) = call(Method::GET, acceptances.clone(), &owner, None).await;
     assert_eq!(list["items"], json!([]));
 
-    // Archived channels keep their page as it is.
+    // Archived channels keep their page, and acceptances, as they are.
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{rules}"),
+            Some(&owner),
+            Some(json!({ "name": "rules", "topic": "", "categoryId": null, "position": 0, "archived": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        Method::POST,
+        format!("{}/accept", page(&rules)),
+        &owner,
+        Some(json!({ "revision": 2 })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
     let (status, _, _) = h
         .call(
             Method::PUT,
