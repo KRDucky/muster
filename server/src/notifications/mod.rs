@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::{
     Router,
-    extract::{Path, Query, State},
+    extract::State,
     http::StatusCode,
     routing::{get, post, put},
 };
@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    api::{ApiError, ApiResult, Json, Page, PageQuery},
+    api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query},
     auth::Authenticated,
     permissions,
 };

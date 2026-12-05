@@ -16,7 +16,7 @@ use std::{net::IpAddr, sync::Arc};
 
 use axum::{
     Router,
-    extract::{Path, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    api::{ApiError, ApiResult, ClientIp, Json},
+    api::{ApiError, ApiResult, ClientIp, Json, Path},
     auth::{
         Authenticated, LoginResponse, account_usable, allow_credential_attempt, allow_registration,
         reauthenticate, second_factor, signed_in_tx,

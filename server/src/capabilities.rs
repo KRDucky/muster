@@ -7,11 +7,15 @@
 //! This sits beside `lib.rs` rather than in `api`, because it reports on
 //! feature modules: `api` itself must not depend on any of them.
 
-use axum::{Json, extract::State};
+use axum::extract::State;
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{AppState, api::ApiResult, instance, registration, steam};
+use crate::{
+    AppState,
+    api::{ApiResult, Json},
+    instance, registration, steam,
+};
 
 /// API versions this build serves under `/api/<version>/`.
 const API_VERSIONS: &[&str] = &["v1"];
