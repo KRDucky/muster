@@ -1,4 +1,4 @@
-//! `muster-indexer`: the optional discovery indexer (Backend 10). Serves the
+//! `muster-indexer`: the optional discovery indexer (Backend 11). Serves the
 //! directory API, or runs one operator command against its database.
 
 use anyhow::{Context, Result};

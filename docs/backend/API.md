@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "blogs", "communities", "documents", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "blogs", "calendar", "communities", "documents", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -59,7 +59,7 @@ Changes are audited as `instance.settings.update`. The registration policy has
 its own endpoint (below).
 
 `GET /.well-known/muster` is the public manifest that discovery indexers
-(Backend 10) read. It returns `404` unless `publicListing` is on, and then only
+(Backend 11) read. It returns `404` unless `publicListing` is on, and then only
 `software`, `version`, `instanceId`, `name`, `description`, `language`, `tags`,
 `registration`, `capabilities` (the path of the capability document),
 `communities` and, when opted in, `memberCount`. It never contains accounts or
@@ -76,7 +76,7 @@ are `null` and communities are listed oldest first, so the order does not
 reveal size either. Owners, members, roles and application questions are never
 published.
 
-## Discovery indexer — Implemented (Backend 10)
+## Discovery indexer — Implemented (Backend 11)
 
 A discovery indexer is a separate service (`muster-indexer`) that lists
 instances publishing `/.well-known/muster`. Instances never call it; anyone
@@ -1042,6 +1042,57 @@ last accepted, or `null`.
 
 Other channel types answer `409`.
 
+## Calendar — Implemented (Backend 08)
+
+Community events live in `calendar` channels; personal events belong to one
+account and nobody else sees them. An event is a series:
+
+```json
+{ "id": "…", "channelId": "…", "communityId": "…", "hostId": "…",
+  "title": "CQB training", "description": "", "location": "Platoon Net",
+  "start": "2026-10-24T00:00:00Z", "durationMinutes": 120,
+  "timeZone": "America/Chicago",
+  "recurrence": { "frequency": "weekly", "interval": 1, "until": null, "count": null },
+  "participantLimit": 16, "createdAt": "…", "updatedAt": "…" }
+```
+
+- `start` is the first occurrence. `channelId` and `communityId` are `null`
+  for personal events; `hostId` is `null` once the host's account is gone.
+- `timeZone` is an IANA name. Occurrences repeat at the same local time in
+  that zone, so a 19:00 Chicago event is 00:00 UTC in October and 01:00 UTC
+  after daylight saving ends.
+- `recurrence` is `null` or every `interval` (1–99) days, weeks or months
+  (`daily`, `weekly`, `monthly`), ending at `until` (the last moment an
+  occurrence may start) or after `count` (1–1000) occurrences, or never;
+  not both. Monthly events on the 29th–31st fall on the last day of shorter
+  months.
+- Limits: title 1–200 characters on one line; description up to 4000;
+  location up to 200, one line; `durationMinutes` 1–10080;
+  `participantLimit` 1–10000 or `null`.
+
+Endpoints:
+
+- `GET /api/v1/events?from&to[&channel]`: occurrences overlapping
+  `[from, to)`, at most 100 days apart, in start order, from every calendar
+  channel the caller can view plus their personal events, or from one
+  calendar channel. Each item is the event with `occurrenceStart` and
+  `occurrenceEnd` added. `{ items, truncated }`; `truncated` is `true` when
+  more than 2000 occurrences matched (ask for a narrower window). Write
+  times with `Z` or an encoded `+`.
+- `POST /api/v1/channels/{id}/events` (`messages.send` in a calendar
+  channel): the caller hosts it. `201`.
+- `POST /api/v1/events`: a personal event. `201`; `409` past 1000.
+- `GET /api/v1/events/{id}`: the series.
+- `PATCH /api/v1/events/{id}` (host, `events.manage`, or the personal
+  event's owner): any of the fields above; `recurrence: null` stops
+  repetition and `participantLimit: null` removes the limit. The result is
+  validated as a whole.
+- `DELETE /api/v1/events/{id}` (as for changes): `204`. Deleting someone
+  else's event records `event.delete` in the community audit log.
+
+Archived calendar channels refuse creating, changing and deleting events
+(`409`). Other channel types answer `409`.
+
 ## Notifications — Implemented (Backend 06)
 
 Each account's notifications, newest first. Only `mention` notifications
@@ -1081,7 +1132,7 @@ was created with: editing the message does not change it.
 | `GET /health/live`, `GET /health/ready` | none | foundation |
 | `GET /api/capabilities` | none | Backend 01; `instance` added in Backend 04 |
 | `GET /.well-known/muster` (only when listing is on) | none | Backend 04 |
-| Indexer: `GET`, `POST /api/v1/directory/instances` | none | Backend 10 |
+| Indexer: `GET`, `POST /api/v1/directory/instances` | none | Backend 11 |
 | `POST /api/v1/auth/login` | none | foundation |
 | `POST /api/v1/auth/logout` | session | foundation |
 | `GET /api/v1/auth/me` | session | foundation |
@@ -1144,6 +1195,9 @@ was created with: editing the message does not change it.
 | `POST /api/v1/documents/{id}/comments`; `PUT`, `DELETE /api/v1/document-comments/{id}` | `messages.send` (edit: author; delete: author or `documents.edit`) | Backend 07 |
 | `POST /api/v1/communities/{id}/emotes`; `PATCH`, `DELETE /api/v1/emotes/{id}` | `emotes.manage` | Backend 07 |
 | `GET`, `PUT /api/v1/admin/storage` | instance administrator | Backend 07 |
+| `GET`, `POST /api/v1/events`; `GET /api/v1/events/{id}` | signed in (community events: can view the calendar channel) | Backend 08 |
+| `POST /api/v1/channels/{id}/events` | `messages.send` in a calendar channel | Backend 08 |
+| `PATCH`, `DELETE /api/v1/events/{id}` | host, `events.manage`, or the personal event's owner | Backend 08 |
 | `PUT`, `DELETE /api/v1/messages/{id}/reactions/{emoji}` | member who can view (+ `messages.react` to add) | Backend 06 |
 | `PUT /api/v1/presence` | session | Backend 05 |
 | `GET /api/v1/communities/{id}/presence` | member | Backend 05 |
@@ -1155,8 +1209,9 @@ differ, for Codex to reconcile when wiring `createHttpServices`:
 
 | Frontend today | Server contract | Notes |
 | --- | --- | --- |
-| `FederationService`, `Instance.federation`, `Instance.trust`, "federated instances relay through the home instance" | Muster does not federate. | Accounts live on one instance. Cross-server discovery is the optional, independent indexer (Backend 10) plus direct connection by URL. Multi-server use means one session per server in the client. |
-| `MediaService` implemented by Jitsi (`app/docs/INTEGRATION.md`) | Backend not yet selected. | LiveKit is the primary candidate, pending the Backend 11 benchmark. Keep `MediaService` backend-neutral. |
+| `FederationService`, `Instance.federation`, `Instance.trust`, "federated instances relay through the home instance" | Muster does not federate. | Accounts live on one instance. Cross-server discovery is the optional, independent indexer (Backend 11) plus direct connection by URL. Multi-server use means one session per server in the client. |
+| `MediaService` implemented by Jitsi (`app/docs/INTEGRATION.md`) | Backend not yet selected. | LiveKit is the primary candidate, pending the Backend 12 benchmark. Keep `MediaService` backend-neutral. |
+| `CalendarEvent.recurrence` is `none`/`weekly`/`monthly`; the client expands occurrences; `calendar` is a name | Recurrence is an object (adds `daily`, `interval`, `until`, `count`) with an IANA `timeZone`; `GET /api/v1/events` returns expanded occurrences; events belong to a calendar channel or are personal (`channelId: null`). | Render the server's occurrences instead of `expandOccurrences`; use the channel name as the calendar label. |
 | HTTP adapter throws `Error(message)` | Errors carry `code` and optional `fields`. | Keep `message` for display, branch on `code`, and map `fields` onto form fields. |
 | `User.handle`, `User.instanceHost` | Accounts have `username`; the host is the server the client connected to. | Map `handle = username` and take `instanceHost` from the connection, not from the payload. |
 | `Page<T>` | Same shape. | No change. |
