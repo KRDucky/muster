@@ -63,6 +63,14 @@ struct Target {
     channel_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_id: Option<Uuid>,
+    /// The event occurrence the notification is about.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    occurrence: Option<OffsetDateTime>,
 }
 
 type Row = (
@@ -75,17 +83,32 @@ type Row = (
     Option<OffsetDateTime>,
     Option<Uuid>,
     Option<Uuid>,
+    Option<Uuid>,
+    Option<OffsetDateTime>,
 );
 
 macro_rules! columns {
     () => {
-        "id, kind, title, body, created_at, read_at IS NOT NULL, snoozed_until, channel_id, message_id"
+        "id, kind, title, body, created_at, read_at IS NOT NULL, snoozed_until, channel_id, message_id,
+         event_id, event_occurrence"
     };
 }
 
 impl From<Row> for Notification {
     fn from(row: Row) -> Self {
-        let (id, kind, title, body, created_at, read, snoozed_until, channel_id, message_id) = row;
+        let (
+            id,
+            kind,
+            title,
+            body,
+            created_at,
+            read,
+            snoozed_until,
+            channel_id,
+            message_id,
+            event_id,
+            occurrence,
+        ) = row;
         Notification {
             id,
             kind,
@@ -97,6 +120,8 @@ impl From<Row> for Notification {
             target: Target {
                 channel_id,
                 message_id,
+                event_id,
+                occurrence,
             },
         }
     }
@@ -195,6 +220,41 @@ pub(crate) async fn notify_mentions(
         .fetch_one(&mut *conn)
         .await?;
         notifications.push((user, row.into()));
+    }
+    Ok(notifications)
+}
+
+/// Tells each of `users` that they got a place at an occurrence of event
+/// `event` in calendar channel `channel`. Call inside the changing
+/// transaction; deliver the result with `deliver` after committing.
+pub(crate) async fn notify_event_place(
+    conn: &mut PgConnection,
+    users: &[Uuid],
+    channel: Uuid,
+    event: Uuid,
+    occurrence: OffsetDateTime,
+    event_title: &str,
+) -> Result<Vec<(Uuid, Notification)>, sqlx::Error> {
+    let title = truncated(&format!("You're going: {event_title}"));
+    let body = "A place opened up and you moved off the waitlist.";
+    let mut notifications = Vec::with_capacity(users.len());
+    for user in users {
+        let row: Row = sqlx::query_as(concat!(
+            "INSERT INTO notifications (id, user_id, kind, title, body, channel_id, event_id,
+                 event_occurrence)
+             VALUES ($1, $2, 'event', $3, $4, $5, $6, $7) RETURNING ",
+            columns!()
+        ))
+        .bind(Uuid::now_v7())
+        .bind(user)
+        .bind(&title)
+        .bind(body)
+        .bind(channel)
+        .bind(event)
+        .bind(occurrence)
+        .fetch_one(&mut *conn)
+        .await?;
+        notifications.push((*user, row.into()));
     }
     Ok(notifications)
 }
