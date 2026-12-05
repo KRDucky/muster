@@ -1,5 +1,7 @@
 //! `Json`, `Query` and `Path` behave like Axum's own extractors, except that a
-//! rejection is returned in the standard error shape.
+//! rejection is returned in the standard error shape. Elsewhere, clippy
+//! refuses Axum's own (see `clippy.toml`).
+#![allow(clippy::disallowed_types)]
 
 use axum::extract::{FromRequest, FromRequestParts};
 

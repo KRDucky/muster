@@ -4,7 +4,7 @@
 
 use axum::{
     Router,
-    extract::{Path, State},
+    extract::State,
     routing::{get, put},
 };
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    api::{ApiError, ApiResult, Json},
+    api::{ApiError, ApiResult, Json, Path},
     auth::Authenticated,
     permissions::{self, Need, Scope},
 };

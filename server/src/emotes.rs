@@ -11,7 +11,7 @@ use std::{
 use axum::{
     Router,
     body::Body,
-    extract::{Path, Query, State},
+    extract::State,
     http::{HeaderMap, StatusCode, header},
     response::Response,
     routing::get,
@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    api::{ApiError, ApiResult, Json},
+    api::{ApiError, ApiResult, Json, Path, Query},
     auth::Authenticated,
     communities, files,
     permissions::{self, Need, Permission, Scope},

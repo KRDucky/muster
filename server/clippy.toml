@@ -1,0 +1,8 @@
+# Handlers use `crate::api::{Json, Path, Query}`, which answer a malformed
+# body, path or query string in the standard `{ code, message }` error shape.
+# Axum's own extractors answer in plain text.
+disallowed-types = [
+    { path = "axum::Json", reason = "use crate::api::Json: rejections in the standard error shape" },
+    { path = "axum::extract::Path", reason = "use crate::api::Path: rejections in the standard error shape" },
+    { path = "axum::extract::Query", reason = "use crate::api::Query: rejections in the standard error shape" },
+]
