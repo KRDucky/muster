@@ -9,17 +9,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::{
-    extract::{Path, State},
-    http::StatusCode,
-};
+use axum::{extract::State, http::StatusCode};
 use serde_json::json;
 use uuid::Uuid;
 
 use super::access::Access;
 use crate::{
     AppState,
-    api::{ApiError, ApiResult},
+    api::{ApiError, ApiResult, Path},
     auth::Authenticated,
     permissions::Need,
     rate_limit::FixedWindow,

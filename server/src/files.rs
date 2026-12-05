@@ -14,7 +14,7 @@ use std::{ops::Range, time::Duration};
 use axum::{
     Router,
     body::Body,
-    extract::{Path, State},
+    extract::State,
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    api::{ApiError, ApiResult, Json},
+    api::{ApiError, ApiResult, Json, Path},
     audit,
     auth::{Authenticated, InstanceAdmin},
     permissions::{self, Need, Scope},
