@@ -76,20 +76,25 @@ pub(crate) fn router() -> Router<AppState> {
 
 // ---- Access ----
 
-/// A documents channel, opened for one member.
-struct Space {
-    channel: Uuid,
-    membership: permissions::Membership,
+/// Channel types that hold documents.
+const DOCUMENT_CHANNELS: &[&str] = &["documents"];
+
+/// A content channel (documents, pages), opened for one member.
+pub(crate) struct Space {
+    pub(crate) channel: Uuid,
+    pub(crate) kind: String,
+    pub(crate) membership: permissions::Membership,
 }
 
 impl Space {
     /// Opens channel `channel` for `user` with a shared community lock:
-    /// `404` unless they can view it, `409` unless it holds documents.
-    async fn open(
+    /// `404` unless they can view it, `409` unless it is one of `kinds`.
+    pub(crate) async fn open(
         conn: &mut PgConnection,
         channel: Uuid,
         user: Uuid,
         need: Need,
+        kinds: &[&str],
     ) -> ApiResult<Self> {
         let (community, kind): (Option<Uuid>, String) =
             sqlx::query_as("SELECT community_id, type FROM channels WHERE id = $1")
@@ -101,11 +106,14 @@ impl Space {
         let membership =
             permissions::check_in_shared(conn, community, user, Scope::Channel(channel), need)
                 .await?;
-        if kind != "documents" {
-            return Err(ApiError::conflict("This channel type has no documents"));
+        if !kinds.contains(&kind.as_str()) {
+            return Err(ApiError::conflict(
+                "This channel type does not support this",
+            ));
         }
         Ok(Self {
             channel,
+            kind,
             membership,
         })
     }
@@ -124,7 +132,7 @@ impl Space {
     }
 
     /// `409` if the channel is archived; read under the community lock.
-    async fn ensure_open(&self, conn: &mut PgConnection) -> ApiResult<()> {
+    pub(crate) async fn ensure_open(&self, conn: &mut PgConnection) -> ApiResult<()> {
         let archived: bool = sqlx::query_scalar("SELECT archived FROM channels WHERE id = $1")
             .bind(self.channel)
             .fetch_one(conn)
@@ -162,7 +170,7 @@ async fn open_document(
         .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    let space = Space::open(conn, channel, user, need).await?;
+    let space = Space::open(conn, channel, user, need, DOCUMENT_CHANNELS).await?;
     let query = match hold {
         Hold::Share => "SELECT status = 'draft' FROM documents WHERE id = $1 FOR SHARE",
         Hold::Edit => "SELECT status = 'draft' FROM documents WHERE id = $1",
@@ -291,7 +299,7 @@ async fn list(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Vec<Node>>> {
     let mut tx = state.db.begin().await?;
-    let space = Space::open(&mut tx, id, session.user_id, Need::View).await?;
+    let space = Space::open(&mut tx, id, session.user_id, Need::View, DOCUMENT_CHANNELS).await?;
     let nodes = sqlx::query_as(concat!(
         "SELECT ",
         node_columns!(),
@@ -334,7 +342,14 @@ async fn create(
         return Err(ApiError::validation(problems));
     }
     let mut tx = state.db.begin().await?;
-    let space = Space::open(&mut tx, id, session.user_id, Need::Active).await?;
+    let space = Space::open(
+        &mut tx,
+        id,
+        session.user_id,
+        Need::Active,
+        DOCUMENT_CHANNELS,
+    )
+    .await?;
     space.ensure_editor()?;
     space.ensure_open(&mut tx).await?;
     if let Some(parent) = input.parent_id {
