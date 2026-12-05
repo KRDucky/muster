@@ -12099,6 +12099,18 @@ async fn event_ics_export() {
     // Duplicates collapse.
     let (_, _, text) = export(&owner, format!("{0},{0}", id(&op))).await;
     assert_eq!(text.matches("BEGIN:VEVENT").count(), 1);
+    // Events in the same zone share one VTIMEZONE.
+    let (_, _, briefing) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/channels/{ops}/events"),
+            Some(&owner),
+            Some(json!({ "title": "Briefing", "start": "2026-12-01T18:00:00-06:00", "durationMinutes": 30, "timeZone": "America/Chicago" })),
+        )
+        .await;
+    let (_, _, text) = export(&owner, format!("{},{}", id(&op), id(&briefing))).await;
+    assert_eq!(text.matches("BEGIN:VEVENT").count(), 2);
+    assert_eq!(text.matches("BEGIN:VTIMEZONE").count(), 1);
 
     // Members export what they can see; someone else's personal event, or
     // an unknown id, makes the whole export 404.
