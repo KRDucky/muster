@@ -11119,7 +11119,7 @@ async fn task_lists() {
         Method::POST,
         tasks_in(&todo),
         &lead,
-        Some(json!({ "title": " Restock ammo ", "assigneeId": grunt_id, "due": "2030-01-10", "priority": "high" })),
+        Some(json!({ "title": " Restock ammo ", "assigneeId": grunt_id, "due": "2030-01-10", "priority": "medium" })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{ammo}");
@@ -11127,7 +11127,7 @@ async fn task_lists() {
     assert_eq!(ammo["assigneeId"], grunt_id.to_string());
     assert_eq!(ammo["creatorId"], lead_id.to_string());
     assert_eq!(ammo["due"], "2030-01-10");
-    assert_eq!(ammo["priority"], "high");
+    assert_eq!(ammo["priority"], "medium");
     assert_eq!(ammo["done"], false);
     assert_eq!(ammo["doneAt"], Value::Null);
     let notes = task_notes(&grunt).await;
@@ -11161,7 +11161,7 @@ async fn task_lists() {
         Method::POST,
         tasks_in(&todo),
         &grunt,
-        Some(json!({ "title": "Fuel run", "due": "2030-01-10", "priority": "medium" })),
+        Some(json!({ "title": "Fuel run", "due": "2030-01-10", "priority": "high" })),
     )
     .await;
     // Not elsewhere, not by outsiders, and fields are checked.
@@ -11208,7 +11208,7 @@ async fn task_lists() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         titles(&page),
-        ["Restock ammo", "Fuel run", "Clean hangar", "Write briefing"]
+        ["Fuel run", "Restock ammo", "Clean hangar", "Write briefing"]
     );
     let (status, body) = call(Method::GET, tasks_in(&todo), &outsider, None).await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
@@ -11224,6 +11224,8 @@ async fn task_lists() {
     assert_eq!(status, StatusCode::OK, "{done}");
     assert_eq!(done["done"], true);
     assert!(done["doneAt"].is_string());
+    assert_eq!(done["due"], "2030-01-10");
+    assert_eq!(done["assigneeId"], Value::Null);
     let (_, again) = call(
         Method::PATCH,
         task(&soon["id"]),
