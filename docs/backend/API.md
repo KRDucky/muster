@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "blogs", "calendar", "communities", "documents", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "blogs", "calendar", "communities", "documents", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "tasks"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -1122,11 +1122,49 @@ next in line, else `null`).
 
 Changing an event's schedule drops answers to occurrences it no longer has.
 
+## Task lists — Implemented (Backend 08)
+
+Tasks in `list` channels, and personal to-dos (`TaskItem` in the client):
+
+```json
+{ "id": "…", "channelId": "…", "creatorId": "…", "assigneeId": "…",
+  "title": "Restock ammo", "due": "2030-01-10", "priority": "high",
+  "done": false, "doneAt": null, "createdAt": "…", "updatedAt": "…" }
+```
+
+`due` is a calendar day (`YYYY-MM-DD`) or `null`; `priority` is `high`,
+`medium` (the default) or `low`. Lists are shared: whoever may post in a
+list channel adds tasks and edits, assigns and completes any of them. A task
+is assigned to a member who can view the list, who gets a `task`
+notification (target `{ channelId, taskId }`) unless they assigned it to
+themselves. Personal tasks (`channelId: null`) are their owner's alone and
+are assigned to the owner or nobody. Lists are ordered open tasks first,
+then by due day (none last), priority and age.
+
+- `GET /api/v1/channels/{id}/tasks` (can view): `{ items }`, at most 1000.
+- `POST /api/v1/channels/{id}/tasks` `{ title, assigneeId?, due?, priority? }`
+  (`messages.send`): title 1–200 characters on one line. `201`; `409` once
+  the list has 1000 tasks.
+- `GET /api/v1/tasks?done`: the caller's personal tasks and the tasks
+  assigned to them in list channels they can view; `done=true|false`
+  filters.
+- `POST /api/v1/tasks`: a personal task. `201`; `409` past 1000.
+- `PATCH /api/v1/tasks/{id}` `{ title?, assigneeId?, due?, priority?, done? }`
+  (`messages.send` in its list, or the personal task's owner):
+  `assigneeId: null` unassigns, `due: null` clears the day, `done` sets or
+  clears `doneAt`.
+- `DELETE /api/v1/tasks/{id}` (creator or `messages.manage`, or the
+  personal task's owner): `204`. Deleting someone else's task records
+  `task.delete` in the community audit log.
+
+Archived list channels refuse adding, changing and deleting tasks (`409`).
+Leaving a community unassigns the member from its tasks.
+
 ## Notifications — Implemented (Backend 06)
 
 Each account's notifications, newest first. Kinds so far: `mention` (see
-Messages, Mentions) and `event` (a place opened up for you; see Calendar,
-RSVPs). A notification (`AppNotification` in the client):
+Messages, Mentions), `event` (a place opened up for you; see Calendar,
+RSVPs) and `task` (you were assigned a task; see Task lists). A notification (`AppNotification` in the client):
 
 ```json
 { "id": "…", "kind": "mention", "title": "Kestrel mentioned you in #ops",
@@ -1135,7 +1173,8 @@ RSVPs). A notification (`AppNotification` in the client):
   "target": { "channelId": "…", "messageId": "…" } }
 ```
 
-`event` notifications target `{ channelId, eventId, occurrence }`.
+`event` notifications target `{ channelId, eventId, occurrence }`; `task`
+notifications target `{ channelId, taskId }`.
 
 - `GET /api/v1/notifications?cursor&limit`: the caller's, snoozed ones
   included (clients hide them until `snoozedUntil`). Notifications from
@@ -1230,6 +1269,10 @@ was created with: editing the message does not change it.
 | `POST /api/v1/channels/{id}/events` | `messages.send` in a calendar channel | Backend 08 |
 | `PATCH`, `DELETE /api/v1/events/{id}` | host, `events.manage`, or the personal event's owner | Backend 08 |
 | `PUT /api/v1/events/{id}/rsvp`; `GET /api/v1/events/{id}/rsvps` | can view the calendar channel | Backend 08 |
+| `GET /api/v1/channels/{id}/tasks` | can view the list channel | Backend 08 |
+| `POST /api/v1/channels/{id}/tasks`; `PATCH /api/v1/tasks/{id}` | `messages.send` in the list channel (personal tasks: owner) | Backend 08 |
+| `GET`, `POST /api/v1/tasks` | signed in (own and assigned tasks) | Backend 08 |
+| `DELETE /api/v1/tasks/{id}` | creator or `messages.manage` (personal tasks: owner) | Backend 08 |
 | `PUT`, `DELETE /api/v1/messages/{id}/reactions/{emoji}` | member who can view (+ `messages.react` to add) | Backend 06 |
 | `PUT /api/v1/presence` | session | Backend 05 |
 | `GET /api/v1/communities/{id}/presence` | member | Backend 05 |
@@ -1245,6 +1288,7 @@ differ, for Codex to reconcile when wiring `createHttpServices`:
 | `MediaService` implemented by Jitsi (`app/docs/INTEGRATION.md`) | Backend not yet selected. | LiveKit is the primary candidate, pending the Backend 12 benchmark. Keep `MediaService` backend-neutral. |
 | `Rsvp` is `going`/`maybe`/`declined`/`null`; `setRsvp(eventId, rsvp)` answers the whole series | Answers are per occurrence (`PUT …/rsvp` with `occurrence`); `myRsvp` adds `waitlisted` with `myWaitlistPosition`; counts add `waitlistCount`. | Pass the occurrence start; show the waitlist position. |
 | `CalendarEvent.recurrence` is `none`/`weekly`/`monthly`; the client expands occurrences; `calendar` is a name | Recurrence is an object (adds `daily`, `interval`, `until`, `count`) with an IANA `timeZone`; `GET /api/v1/events` returns expanded occurrences; events belong to a calendar channel or are personal (`channelId: null`). | Render the server's occurrences instead of `expandOccurrences`; use the channel name as the calendar label. |
+| `listTasks(channelId or null)`; `updateTask(id, patch)` | `GET /api/v1/channels/{id}/tasks` for a list, `GET /api/v1/tasks` for "my tasks" (null); responses are `{ items }`; tasks add `creatorId`, `doneAt`, `createdAt`, `updatedAt`. | Map `null` to `GET /api/v1/tasks`. |
 | HTTP adapter throws `Error(message)` | Errors carry `code` and optional `fields`. | Keep `message` for display, branch on `code`, and map `fields` onto form fields. |
 | `User.handle`, `User.instanceHost` | Accounts have `username`; the host is the server the client connected to. | Map `handle = username` and take `instanceHost` from the connection, not from the payload. |
 | `Page<T>` | Same shape. | No change. |

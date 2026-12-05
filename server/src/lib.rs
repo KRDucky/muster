@@ -32,6 +32,7 @@ pub mod realtime;
 pub mod registration;
 pub mod steam;
 pub mod storage;
+mod tasks;
 pub mod users;
 
 use axum::{Router, extract::DefaultBodyLimit, routing::get};
@@ -127,6 +128,7 @@ pub fn app(state: AppState) -> Router {
         .merge(emotes::router())
         .merge(documents::router())
         .merge(pages::router())
+        .merge(tasks::router())
         .merge(events::router())
         .merge(instance::router())
         .merge(communities::router())

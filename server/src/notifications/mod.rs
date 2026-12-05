@@ -65,6 +65,8 @@ struct Target {
     message_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     event_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_id: Option<Uuid>,
     /// The event occurrence the notification is about.
     #[serde(
         skip_serializing_if = "Option::is_none",
@@ -85,12 +87,13 @@ type Row = (
     Option<Uuid>,
     Option<Uuid>,
     Option<OffsetDateTime>,
+    Option<Uuid>,
 );
 
 macro_rules! columns {
     () => {
         "id, kind, title, body, created_at, read_at IS NOT NULL, snoozed_until, channel_id, message_id,
-         event_id, event_occurrence"
+         event_id, event_occurrence, task_id"
     };
 }
 
@@ -108,6 +111,7 @@ impl From<Row> for Notification {
             message_id,
             event_id,
             occurrence,
+            task_id,
         ) = row;
         Notification {
             id,
@@ -122,6 +126,7 @@ impl From<Row> for Notification {
                 message_id,
                 event_id,
                 occurrence,
+                task_id,
             },
         }
     }
@@ -257,6 +262,43 @@ pub(crate) async fn notify_event_place(
         notifications.push((*user, row.into()));
     }
     Ok(notifications)
+}
+
+/// Tells `assignee` that `assigner` gave them task `task` in list channel
+/// `channel`. Call inside the changing transaction; deliver the result with
+/// `deliver` after committing.
+pub(crate) async fn notify_task_assigned(
+    conn: &mut PgConnection,
+    assignee: Uuid,
+    assigner: Uuid,
+    channel: Uuid,
+    task: Uuid,
+    task_title: &str,
+) -> Result<(Uuid, Notification), sqlx::Error> {
+    let (assigner_name, channel_name): (String, String) = sqlx::query_as(
+        "SELECT u.display_name, c.name FROM users u, channels c WHERE u.id = $1 AND c.id = $2",
+    )
+    .bind(assigner)
+    .bind(channel)
+    .fetch_one(&mut *conn)
+    .await?;
+    let title = truncated(&format!(
+        "{assigner_name} assigned you a task in #{channel_name}"
+    ));
+    let row: Row = sqlx::query_as(concat!(
+        "INSERT INTO notifications (id, user_id, kind, title, body, channel_id, task_id)
+         VALUES ($1, $2, 'task', $3, $4, $5, $6) RETURNING ",
+        columns!()
+    ))
+    .bind(Uuid::now_v7())
+    .bind(assignee)
+    .bind(&title)
+    .bind(truncated(task_title))
+    .bind(channel)
+    .bind(task)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok((assignee, row.into()))
 }
 
 /// Sends each notification to its recipient's connections.

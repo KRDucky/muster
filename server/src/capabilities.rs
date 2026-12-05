@@ -44,6 +44,7 @@ const FEATURES: &[&str] = &[
     "messages.unread",
     "notifications",
     "pages",
+    "tasks",
 ];
 
 #[derive(Serialize)]

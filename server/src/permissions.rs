@@ -452,6 +452,49 @@ macro_rules! community_row {
 }
 use community_row;
 
+/// Channels of type `kind` that `user` can view, in every community they
+/// belong to. Takes each community's shared lock, as `check_in_shared` does.
+pub(crate) async fn visible_channels(
+    conn: &mut PgConnection,
+    user: Uuid,
+    kind: &str,
+) -> ApiResult<Vec<Uuid>> {
+    let communities: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT m.community_id FROM community_members m
+         JOIN channels ch ON ch.community_id = m.community_id AND ch.type = $2
+         WHERE m.user_id = $1
+         ORDER BY m.community_id",
+    )
+    .bind(user)
+    .bind(kind)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut visible = Vec::new();
+    for community in communities {
+        let membership =
+            match check_in_shared(conn, community, user, Scope::Community, Need::View).await {
+                Ok(membership) => membership,
+                // Left the community since the list was read.
+                Err(error) if error.code() == "not_found" => continue,
+                Err(error) => return Err(error),
+            };
+        let channels: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id, group_id FROM channels WHERE community_id = $1 AND type = $2",
+        )
+        .bind(community)
+        .bind(kind)
+        .fetch_all(&mut *conn)
+        .await?;
+        visible.extend(channels.into_iter().filter_map(|(channel, group)| {
+            membership
+                .in_channel(group, channel)
+                .contains(&Permission::ChannelsView)
+                .then_some(channel)
+        }));
+    }
+    Ok(visible)
+}
+
 /// Of `candidates`, the members of `community` who can view `channel` now:
 /// whom to send the channel's events to. Resolves every candidate with the
 /// same rules as `check_in`, from a fixed number of queries.
