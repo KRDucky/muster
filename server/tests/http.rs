@@ -12516,6 +12516,23 @@ async fn event_ics_export() {
         .unwrap();
     assert_eq!(utc_zone.matches("BEGIN:").count(), 1, "{utc_zone}");
     assert!(unfolded.find("END:VTIMEZONE").unwrap() < unfolded.find("BEGIN:VEVENT").unwrap());
+    // An offset change off the 15-minute grid keeps its exact moment:
+    // Monrovia moved from -0:44:30 to UTC at 00:44:30 UTC on 1972-01-07.
+    let (status, _, monrovia) = h
+        .call(
+            Method::POST,
+            "/api/v1/events",
+            Some(&owner),
+            Some(json!({ "title": "Old net", "start": "1971-12-20T12:00:00Z", "durationMinutes": 30, "timeZone": "Africa/Monrovia" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{monrovia}");
+    let (_, _, old) = export(&owner, id(&monrovia)).await;
+    assert!(
+        old.replace("\r\n ", "")
+            .contains("DTSTART:19720107T000000\r\nTZOFFSETFROM:-004430\r\nTZOFFSETTO:+0000\r\n"),
+        "{old}"
+    );
     // Each line ends in CRLF and fits 75 octets.
     for line in text.split("\r\n") {
         assert!(line.len() <= 75, "{line}");

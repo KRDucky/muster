@@ -1114,9 +1114,14 @@ async fn export_zones<'a>(
                  SELECT d, off, lag(off) OVER (ORDER BY d) AS prev FROM days)
              SELECT (at + make_interval(secs => prev)) AT TIME ZONE 'UTC', prev, off
              FROM changed, LATERAL (
-                 SELECT min(s) AS at
+                 SELECT min(s) AS near
                  FROM generate_series(d - interval '1 day', d, interval '15 minutes') s
                  WHERE extract(epoch FROM (s AT TIME ZONE $1) - (s AT TIME ZONE 'UTC'))::int = off
+             ) coarse, LATERAL (
+                 -- Changes need not fall on the quarter hour: find the second.
+                 SELECT min(t) AS at
+                 FROM generate_series(near - interval '15 minutes', near, interval '1 second') t
+                 WHERE extract(epoch FROM (t AT TIME ZONE $1) - (t AT TIME ZONE 'UTC'))::int = off
              ) moment
              WHERE prev IS NOT NULL AND prev <> off
              ORDER BY d",
