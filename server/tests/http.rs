@@ -9119,6 +9119,28 @@ async fn channel_documents() {
     assert_eq!(page["items"][0]["note"], "Restored revision 1");
     assert_eq!(page["items"].as_array().unwrap().len(), 3);
 
+    // A reader racing an unpublish waits for it, then sees nothing.
+    let handbook_id = Uuid::parse_str(handbook["id"].as_str().unwrap()).unwrap();
+    let mut unpublishing = h.pool.begin().await.unwrap();
+    sqlx::query("UPDATE documents SET status = 'draft' WHERE id = $1")
+        .bind(handbook_id)
+        .execute(&mut *unpublishing)
+        .await
+        .unwrap();
+    let ((status, body), ()) =
+        tokio::join!(call(Method::GET, content.clone(), &reader, None), async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            unpublishing.commit().await.unwrap();
+        });
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    call(
+        Method::POST,
+        format!("{}/publish", doc(&handbook["id"])),
+        &editor,
+        None,
+    )
+    .await;
+
     // Moving: within the channel, never below itself.
     let (status, body) = call(
         Method::PATCH,
@@ -9162,6 +9184,47 @@ async fn channel_documents() {
         Some(json!({ "parentId": handbook["id"] })),
     )
     .await;
+    // Crossing moves take turns, so they cannot make a loop: a move racing
+    // another waits for it, then sees the loop it would make.
+    let (_, a) = call(
+        Method::POST,
+        docs(&wiki),
+        &editor,
+        Some(json!({ "title": "A" })),
+    )
+    .await;
+    let (_, b) = call(
+        Method::POST,
+        docs(&wiki),
+        &editor,
+        Some(json!({ "title": "B" })),
+    )
+    .await;
+    let mut moving = h.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('documents:' || $1::text, 0))")
+        .bind(Uuid::parse_str(&wiki).unwrap())
+        .execute(&mut *moving)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE documents SET parent_id = $1 WHERE id = $2")
+        .bind(Uuid::parse_str(a["id"].as_str().unwrap()).unwrap())
+        .bind(Uuid::parse_str(b["id"].as_str().unwrap()).unwrap())
+        .execute(&mut *moving)
+        .await
+        .unwrap();
+    let ((status, body), ()) = tokio::join!(
+        call(
+            Method::PATCH,
+            doc(&a["id"]),
+            &editor,
+            Some(json!({ "parentId": b["id"] }))
+        ),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            moving.commit().await.unwrap();
+        }
+    );
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
     let (status, body) = call(
         Method::PATCH,
         doc(&ops["id"]),

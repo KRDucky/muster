@@ -958,7 +958,9 @@ the only way to see drafts. Readers (`channels.view`) see published
 documents; a published page whose parent is a draft shows at the top level
 (`parentId: null`) to them. Commenting needs `messages.send`; a comment's
 author edits it; its author or an editor deletes it. Archived channels take
-no changes (`409`). Other channel types answer `409`.
+no new documents, edits, moves, publishing, restores or comments (`409`);
+deleting documents and comments stays possible there, as for messages, so
+content can still be removed. Other channel types answer `409`.
 
 - `GET /api/v1/channels/{id}/documents`: every document the caller may see,
   by title, for building the tree (at most 1000 per channel).

@@ -137,25 +137,55 @@ impl Space {
     }
 }
 
+/// How `open_document` holds the document while the caller works with it.
+#[derive(Clone, Copy, PartialEq)]
+enum Hold {
+    /// A shared lock, so it cannot become a draft (or be deleted) before the
+    /// caller has read or commented on what was visible.
+    Share,
+    /// None: the caller is an editor who locks it (`lock`) to change it.
+    Edit,
+}
+
 /// Opens the channel of document `id`; `404` if there is none, or if it is
-/// a draft and the member may not edit.
+/// a draft and the member may not edit. Locks the community before the
+/// document, as every writer does.
 async fn open_document(
     conn: &mut PgConnection,
     id: Uuid,
     user: Uuid,
     need: Need,
+    hold: Hold,
 ) -> ApiResult<Space> {
-    let (channel, draft): (Uuid, bool) =
-        sqlx::query_as("SELECT channel_id, status = 'draft' FROM documents WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&mut *conn)
-            .await?
-            .ok_or_else(ApiError::not_found)?;
+    let channel: Uuid = sqlx::query_scalar("SELECT channel_id FROM documents WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
     let space = Space::open(conn, channel, user, need).await?;
+    let query = match hold {
+        Hold::Share => "SELECT status = 'draft' FROM documents WHERE id = $1 FOR SHARE",
+        Hold::Edit => "SELECT status = 'draft' FROM documents WHERE id = $1",
+    };
+    let draft: bool = sqlx::query_scalar(query)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
     if draft && !space.editor() {
         return Err(ApiError::not_found());
     }
     Ok(space)
+}
+
+/// Serializes creating and moving documents in `channel`. Lock order:
+/// community, then this, then documents.
+async fn lock_tree(conn: &mut PgConnection, channel: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('documents:' || $1::text, 0))")
+        .bind(channel)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// Locks document `id` for a change and returns its current revision; `404`
@@ -310,11 +340,8 @@ async fn create(
     if let Some(parent) = input.parent_id {
         check_parent(&mut tx, id, parent, None).await?;
     }
-    // Serializes creation in the channel, so the cap holds.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('documents:' || $1::text, 0))")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    // Creation takes turns too, so the cap holds.
+    lock_tree(&mut tx, id).await?;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM documents WHERE channel_id = $1")
         .bind(id)
         .fetch_one(&mut *tx)
@@ -372,7 +399,7 @@ async fn show(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Node>> {
     let mut tx = state.db.begin().await?;
-    let space = open_document(&mut tx, id, session.user_id, Need::View).await?;
+    let space = open_document(&mut tx, id, session.user_id, Need::View, Hold::Share).await?;
     let node = load(&mut tx, id, space.editor()).await?;
     tx.commit().await?;
     Ok(Json(node))
@@ -425,9 +452,14 @@ async fn update(
         return Err(ApiError::validation(problems));
     }
     let mut tx = state.db.begin().await?;
-    let space = open_document(&mut tx, id, session.user_id, Need::Active).await?;
+    let space = open_document(&mut tx, id, session.user_id, Need::Active, Hold::Edit).await?;
     space.ensure_editor()?;
     space.ensure_open(&mut tx).await?;
+    if input.parent_id.is_some() {
+        // Moves in a channel take turns: two crossing moves checked at once
+        // could each pass and make a loop.
+        lock_tree(&mut tx, space.channel).await?;
+    }
     lock(&mut tx, id).await?;
     if let Some(Some(parent)) = input.parent_id {
         check_parent(&mut tx, space.channel, parent, Some(id)).await?;
@@ -474,7 +506,7 @@ async fn remove(
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     let mut tx = state.db.begin().await?;
-    let space = open_document(&mut tx, id, session.user_id, Need::Active).await?;
+    let space = open_document(&mut tx, id, session.user_id, Need::Active, Hold::Edit).await?;
     space.ensure_editor()?;
     lock(&mut tx, id).await?;
     sqlx::query("DELETE FROM documents WHERE id = $1")
@@ -512,7 +544,7 @@ async fn content(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Content>> {
     let mut tx = state.db.begin().await?;
-    open_document(&mut tx, id, session.user_id, Need::View).await?;
+    open_document(&mut tx, id, session.user_id, Need::View, Hold::Share).await?;
     let content = load_content(&mut tx, id).await?;
     tx.commit().await?;
     Ok(Json(content))
@@ -582,7 +614,7 @@ async fn save(
         return Err(ApiError::validation(problems));
     }
     let mut tx = state.db.begin().await?;
-    let space = open_document(&mut tx, id, session.user_id, Need::Active).await?;
+    let space = open_document(&mut tx, id, session.user_id, Need::Active, Hold::Edit).await?;
     space.ensure_editor()?;
     space.ensure_open(&mut tx).await?;
     let current = lock(&mut tx, id).await?;
@@ -630,7 +662,7 @@ async fn revisions(
         })
         .transpose()?;
     let mut tx = state.db.begin().await?;
-    open_document(&mut tx, id, session.user_id, Need::View).await?;
+    open_document(&mut tx, id, session.user_id, Need::View, Hold::Share).await?;
     let rows: Vec<Revision> = sqlx::query_as(
         "SELECT revision, author_id, created_at, note FROM document_revisions
          WHERE document_id = $1 AND ($2::int IS NULL OR revision < $2)
@@ -666,7 +698,7 @@ async fn revision(
     Path((id, revision)): Path<(Uuid, i32)>,
 ) -> ApiResult<Json<RevisionContent>> {
     let mut tx = state.db.begin().await?;
-    open_document(&mut tx, id, session.user_id, Need::View).await?;
+    open_document(&mut tx, id, session.user_id, Need::View, Hold::Share).await?;
     let found = sqlx::query_as(
         "SELECT revision, markdown, author_id, created_at, note FROM document_revisions
          WHERE document_id = $1 AND revision = $2",
@@ -689,7 +721,7 @@ async fn restore(
     Path((id, revision)): Path<(Uuid, i32)>,
 ) -> ApiResult<Json<Content>> {
     let mut tx = state.db.begin().await?;
-    let space = open_document(&mut tx, id, session.user_id, Need::Active).await?;
+    let space = open_document(&mut tx, id, session.user_id, Need::Active, Hold::Edit).await?;
     space.ensure_editor()?;
     space.ensure_open(&mut tx).await?;
     let current = lock(&mut tx, id).await?;
@@ -754,7 +786,7 @@ async fn comments(
         })
         .transpose()?;
     let mut tx = state.db.begin().await?;
-    open_document(&mut tx, id, session.user_id, Need::View).await?;
+    open_document(&mut tx, id, session.user_id, Need::View, Hold::Share).await?;
     let rows: Vec<Comment> = sqlx::query_as(concat!(
         "SELECT ",
         comment_columns!(),
@@ -805,7 +837,7 @@ async fn comment(
         return Err(ApiError::validation(problems));
     }
     let mut tx = state.db.begin().await?;
-    let space = open_document(&mut tx, id, session.user_id, Need::Active).await?;
+    let space = open_document(&mut tx, id, session.user_id, Need::Active, Hold::Share).await?;
     if !space.membership.has(Permission::MessagesSend) {
         return Err(ApiError::forbidden());
     }
@@ -838,7 +870,7 @@ async fn open_comment(conn: &mut PgConnection, id: Uuid, user: Uuid) -> ApiResul
             .fetch_optional(&mut *conn)
             .await?
             .ok_or_else(ApiError::not_found)?;
-    let space = open_document(conn, document, user, Need::Active).await?;
+    let space = open_document(conn, document, user, Need::Active, Hold::Share).await?;
     Ok((space, author == Some(user)))
 }
 
