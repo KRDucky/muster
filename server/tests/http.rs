@@ -12389,6 +12389,208 @@ async fn channel_forms() {
 
 #[tokio::test]
 #[ignore = "requires a dedicated PostgreSQL test database"]
+async fn event_ics_export() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 80]).await;
+    let (_, owner) = h.account("ix_owner", false).await;
+    let (_, member) = h.account("ix_member", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let unit = community(&h, &owner, "Ics Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, ops) = h
+        .call(
+            Method::POST,
+            &format!("{base}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "calendar", "name": "ops" })),
+        )
+        .await;
+    let ops = ops["id"].as_str().unwrap().to_owned();
+    let (status, _, op) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/channels/{ops}/events"),
+            Some(&owner),
+            Some(json!({
+                "title": "CQB training, night", "description": "Bring NODs.\nComms on Platoon Net.",
+                "location": "Range 2", "start": "2026-10-23T19:00:00-05:00", "durationMinutes": 90,
+                "timeZone": "America/Chicago", "recurrence": { "frequency": "weekly", "count": 6 }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{op}");
+    let (_, _, mine) = h
+        .call(
+            Method::POST,
+            "/api/v1/events",
+            Some(&owner),
+            Some(json!({ "title": "Dentist", "start": "2026-11-02T15:00:00Z", "durationMinutes": 60, "timeZone": "UTC" })),
+        )
+        .await;
+    let export = |token: &str, ids: String| {
+        let request = Request::builder()
+            .uri(format!("/api/v1/events.ics?ids={ids}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let app = h.app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+    };
+    let id = |event: &Value| event["id"].as_str().unwrap().to_owned();
+
+    let (status, headers, text) = export(&owner, format!("{},{}", id(&op), id(&mine))).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        headers[header::CONTENT_TYPE],
+        "text/calendar; charset=utf-8"
+    );
+    assert!(
+        headers[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment")
+    );
+    let unfolded = text.replace("\r\n ", "");
+    assert!(unfolded.starts_with("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"));
+    assert_eq!(unfolded.matches("BEGIN:VEVENT").count(), 2);
+    assert!(unfolded.contains("DTSTART;TZID=America/Chicago:20261023T190000\r\n"));
+    assert!(unfolded.contains("RRULE:FREQ=WEEKLY;INTERVAL=1;COUNT=6\r\n"));
+    assert!(unfolded.contains("DURATION:PT90M\r\n"));
+    assert!(unfolded.contains("SUMMARY:CQB training\\, night\r\n"));
+    assert!(unfolded.contains("DESCRIPTION:Bring NODs.\\nComms on Platoon Net.\r\n"));
+    assert!(unfolded.contains("LOCATION:Range 2\r\n"));
+    assert!(unfolded.contains(&format!("UID:{}@", id(&op))));
+    assert!(unfolded.contains("DTSTART;TZID=UTC:20261102T150000\r\n"));
+    // Each zone used is defined once, with its offset changes.
+    assert_eq!(unfolded.matches("BEGIN:VTIMEZONE").count(), 2);
+    assert!(unfolded.contains("BEGIN:VTIMEZONE\r\nTZID:America/Chicago\r\n"));
+    assert!(unfolded.contains("BEGIN:VTIMEZONE\r\nTZID:UTC\r\n"));
+    // Chicago's yearly daylight saving repeats without end, so repeats
+    // beyond the scanned span keep their local time.
+    assert!(unfolded.contains(
+        "BEGIN:STANDARD\r\nDTSTART:20261101T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0600\r\nEND:STANDARD\r\n"
+    ));
+    assert!(unfolded.contains(
+        "BEGIN:DAYLIGHT\r\nDTSTART:20270314T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\r\nTZOFFSETFROM:-0600\r\nTZOFFSETTO:-0500\r\nEND:DAYLIGHT\r\n"
+    ));
+    let chicago = unfolded
+        .split("TZID:America/Chicago\r\n")
+        .nth(1)
+        .unwrap()
+        .split("END:VTIMEZONE")
+        .next()
+        .unwrap();
+    assert_eq!(chicago.matches("BEGIN:").count(), 3, "{chicago}");
+    let utc_zone = unfolded
+        .split("TZID:UTC\r\n")
+        .nth(1)
+        .unwrap()
+        .split("END:VTIMEZONE")
+        .next()
+        .unwrap();
+    assert_eq!(utc_zone.matches("BEGIN:").count(), 1, "{utc_zone}");
+    assert!(unfolded.find("END:VTIMEZONE").unwrap() < unfolded.find("BEGIN:VEVENT").unwrap());
+    // An offset change off the 15-minute grid keeps its exact moment:
+    // Monrovia moved from -0:44:30 to UTC at 00:44:30 UTC on 1972-01-07.
+    let (status, _, monrovia) = h
+        .call(
+            Method::POST,
+            "/api/v1/events",
+            Some(&owner),
+            Some(json!({ "title": "Old net", "start": "1971-12-20T12:00:00Z", "durationMinutes": 30, "timeZone": "Africa/Monrovia" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{monrovia}");
+    let (_, _, old) = export(&owner, id(&monrovia)).await;
+    assert!(
+        old.replace("\r\n ", "")
+            .contains("DTSTART:19720107T000000\r\nTZOFFSETFROM:-004430\r\nTZOFFSETTO:+0000\r\n"),
+        "{old}"
+    );
+    // Each line ends in CRLF and fits 75 octets.
+    for line in text.split("\r\n") {
+        assert!(line.len() <= 75, "{line}");
+    }
+    // Duplicates collapse.
+    let (_, _, text) = export(&owner, format!("{0},{0}", id(&op))).await;
+    assert_eq!(text.matches("BEGIN:VEVENT").count(), 1);
+    // Events in the same zone share one VTIMEZONE.
+    let (_, _, briefing) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/channels/{ops}/events"),
+            Some(&owner),
+            Some(json!({ "title": "Briefing", "start": "2026-12-01T18:00:00-06:00", "durationMinutes": 30, "timeZone": "America/Chicago" })),
+        )
+        .await;
+    let (_, _, text) = export(&owner, format!("{},{}", id(&op), id(&briefing))).await;
+    assert_eq!(text.matches("BEGIN:VEVENT").count(), 2);
+    assert_eq!(text.matches("BEGIN:VTIMEZONE").count(), 1);
+
+    // Members export what they can see; someone else's personal event, or
+    // an unknown id, makes the whole export 404.
+    let (status, _, text) = export(&member, id(&op)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(text.contains("SUMMARY:CQB"));
+    for ids in [
+        format!("{},{}", id(&op), id(&mine)),
+        "00000000-0000-0000-0000-000000000000".to_owned(),
+    ] {
+        let (status, _, body) = export(&member, ids).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["code"], "not_found");
+    }
+    // Ids are checked.
+    for ids in [
+        "nope".to_owned(),
+        vec![id(&op); 1]
+            .into_iter()
+            .chain((0..100).map(|_| Uuid::now_v7().to_string()))
+            .collect::<Vec<_>>()
+            .join(","),
+    ] {
+        let (status, _, body) = export(&owner, ids).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["code"], "validation_failed");
+    }
+    let (status, _, _) = h
+        .call(Method::GET, "/api/v1/events.ics?ids=x", None, None)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
 async fn levels_and_xp() {
     let _serial = serial().await;
     let mut h = Harness::new([127, 0, 1, 82]).await;
