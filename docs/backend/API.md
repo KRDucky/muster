@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "blogs", "calendar", "communities", "documents", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "availability", "blogs", "calendar", "communities", "documents", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -1193,6 +1193,31 @@ then by due day (none last), priority and age.
 Archived list channels refuse adding, changing and deleting tasks (`409`).
 Leaving a community unassigns the member from its tasks.
 
+## Availability — Implemented (Backend 08)
+
+Members of a `scheduling` channel mark the hours they are free, and see how
+many members are free in each hour, to find a time that suits most of them
+(the client's `AvailabilityPanel`). Each hour is the start of a UTC hour,
+so members in different time zones line up; clients show it in local time.
+Who is free is not shown, only how many. Only members who can view the
+channel now are counted.
+
+```json
+{ "memberCount": 12,
+  "slots": [{ "hour": "2026-12-08T01:00:00Z", "availableCount": 8, "mine": true }] }
+```
+
+- `GET /api/v1/channels/{id}/availability?from&to` (can view): hours in
+  `[from, to)`, at most 31 days apart. `slots` lists, in order, only the
+  hours with anyone free.
+- `PUT /api/v1/channels/{id}/availability` `{ hours, available }` (can
+  view): marks 1–168 of the caller's hours free (`true`) or not. Each is the
+  start of a UTC hour, from a day ago to 90 days ahead. `204`. Marks older
+  than 30 days are dropped when their owner next changes theirs.
+
+Archived channels keep their grid but refuse changes (`409`). Leaving a
+community drops the member's marks there. Other channel types answer `409`.
+
 ## Notifications — Implemented (Backend 06)
 
 Each account's notifications, newest first. Kinds so far: `mention` (see
@@ -1308,6 +1333,7 @@ was created with: editing the message does not change it.
 | `POST /api/v1/channels/{id}/tasks`; `PATCH /api/v1/tasks/{id}` | `messages.send` in the list channel (personal tasks: owner) | Backend 08 |
 | `GET`, `POST /api/v1/tasks` | signed in (own and assigned tasks) | Backend 08 |
 | `DELETE /api/v1/tasks/{id}` | creator or `messages.manage` (personal tasks: owner) | Backend 08 |
+| `GET`, `PUT /api/v1/channels/{id}/availability` | can view the scheduling channel | Backend 08 |
 | `PUT`, `DELETE /api/v1/messages/{id}/reactions/{emoji}` | member who can view (+ `messages.react` to add) | Backend 06 |
 | `PUT /api/v1/presence` | session | Backend 05 |
 | `GET /api/v1/communities/{id}/presence` | member | Backend 05 |
@@ -1325,6 +1351,7 @@ differ, for Codex to reconcile when wiring `createHttpServices`:
 | `CalendarEvent.recurrence` is `none`/`weekly`/`monthly`; the client expands occurrences; `calendar` is a name | Recurrence is an object (adds `daily`, `interval`, `until`, `count`) with an IANA `timeZone`; `GET /api/v1/events` returns expanded occurrences; events belong to a calendar channel or are personal (`channelId: null`). | Render the server's occurrences instead of `expandOccurrences`; use the channel name as the calendar label. |
 | `listPolls(channelId)`, `vote(pollId, optionIndex)` with an index or `null` | `GET …/polls` is paginated (`{ items, nextCursor }`); `vote` returns the updated poll; polls add `authorId`, `totalVotes`, `createdAt`. | Read `items`; no change needed for voting. |
 | `listTasks(channelId or null)`; `updateTask(id, patch)` | `GET /api/v1/channels/{id}/tasks` for a list, `GET /api/v1/tasks` for "my tasks" (null); responses are `{ items }`; tasks add `creatorId`, `doneAt`, `createdAt`, `updatedAt`. | Map `null` to `GET /api/v1/tasks`. |
+| `getAvailability(groupId, weekStart)` returns `{ day, hour, availableCount, memberCount, mine }` per cell; `toggleMyAvailability(groupId, day, hour)` | Availability belongs to a scheduling channel: `GET …/availability?from&to` returns `memberCount` once and sparse `slots` keyed by UTC hour; `PUT` sets many hours at once (`{ hours, available }`). | Convert local day/hour cells to UTC hours; a toggle is a `PUT` of one hour with the opposite of `mine`. |
 | HTTP adapter throws `Error(message)` | Errors carry `code` and optional `fields`. | Keep `message` for display, branch on `code`, and map `fields` onto form fields. |
 | `User.handle`, `User.instanceHost` | Accounts have `username`; the host is the server the client connected to. | Map `handle = username` and take `instanceHost` from the connection, not from the payload. |
 | `Page<T>` | Same shape. | No change. |

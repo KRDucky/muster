@@ -8,6 +8,7 @@ mod admin_web;
 pub mod api;
 pub mod audit;
 pub mod auth;
+mod availability;
 pub mod bootstrap;
 mod capabilities;
 pub mod communities;
@@ -130,6 +131,7 @@ pub fn app(state: AppState) -> Router {
         .merge(documents::router())
         .merge(pages::router())
         .merge(polls::router())
+        .merge(availability::router())
         .merge(tasks::router())
         .merge(events::router())
         .merge(instance::router())
