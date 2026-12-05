@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "blogs", "calendar", "communities", "documents", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "tasks"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "blogs", "calendar", "communities", "documents", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -1122,6 +1122,39 @@ next in line, else `null`).
 
 Changing an event's schedule drops answers to occurrences it no longer has.
 
+## Polls — Implemented (Backend 08)
+
+Single-choice polls in `poll` channels (`Poll` in the client):
+
+```json
+{ "id": "…", "channelId": "…", "authorId": "…", "question": "Next op map?",
+  "options": [{ "label": "Everon", "votes": 3 }, { "label": "Arland", "votes": 1 }],
+  "totalVotes": 4, "myVote": 0, "closesAt": null, "closed": false, "createdAt": "…" }
+```
+
+Votes are secret: members see the counts and their own vote (`myVote`, an
+index into `options`), not who voted for what. A poll closes at `closesAt`
+or when its author or `messages.manage` closes it early; then votes are
+refused.
+
+- `GET /api/v1/channels/{id}/polls?cursor&limit` (can view): newest first.
+- `POST /api/v1/channels/{id}/polls` `{ question, options, closesAt? }`
+  (`messages.send`): question 1–300 characters, 2–10 different options of
+  1–100 characters (compared ignoring case), `closesAt` in the future and at
+  most a year ahead. `201`.
+- `GET /api/v1/polls/{id}` (can view).
+- `PUT /api/v1/polls/{id}/vote` `{ option }` (can view): an index into
+  `options`, replacing any earlier vote, or `null` to withdraw. `409` once
+  closed.
+- `POST /api/v1/polls/{id}/close` (author or `messages.manage`): closing a
+  closed poll changes nothing.
+- `DELETE /api/v1/polls/{id}` (author or `messages.manage`): `204`.
+  Deleting someone else's poll records `poll.delete` in the community audit
+  log.
+
+Archived poll channels refuse creating, voting, closing and deleting
+(`409`). Other channel types answer `409`.
+
 ## Task lists — Implemented (Backend 08)
 
 Tasks in `list` channels, and personal to-dos (`TaskItem` in the client):
@@ -1269,6 +1302,8 @@ was created with: editing the message does not change it.
 | `POST /api/v1/channels/{id}/events` | `messages.send` in a calendar channel | Backend 08 |
 | `PATCH`, `DELETE /api/v1/events/{id}` | host, `events.manage`, or the personal event's owner | Backend 08 |
 | `PUT /api/v1/events/{id}/rsvp`; `GET /api/v1/events/{id}/rsvps` | can view the calendar channel | Backend 08 |
+| `GET`, `POST /api/v1/channels/{id}/polls`; `GET /api/v1/polls/{id}`; `PUT …/vote` | can view the poll channel (create: `messages.send`) | Backend 08 |
+| `POST /api/v1/polls/{id}/close`; `DELETE /api/v1/polls/{id}` | author or `messages.manage` | Backend 08 |
 | `GET /api/v1/channels/{id}/tasks` | can view the list channel | Backend 08 |
 | `POST /api/v1/channels/{id}/tasks`; `PATCH /api/v1/tasks/{id}` | `messages.send` in the list channel (personal tasks: owner) | Backend 08 |
 | `GET`, `POST /api/v1/tasks` | signed in (own and assigned tasks) | Backend 08 |
@@ -1288,6 +1323,7 @@ differ, for Codex to reconcile when wiring `createHttpServices`:
 | `MediaService` implemented by Jitsi (`app/docs/INTEGRATION.md`) | Backend not yet selected. | LiveKit is the primary candidate, pending the Backend 12 benchmark. Keep `MediaService` backend-neutral. |
 | `Rsvp` is `going`/`maybe`/`declined`/`null`; `setRsvp(eventId, rsvp)` answers the whole series | Answers are per occurrence (`PUT …/rsvp` with `occurrence`); `myRsvp` adds `waitlisted` with `myWaitlistPosition`; counts add `waitlistCount`. | Pass the occurrence start; show the waitlist position. |
 | `CalendarEvent.recurrence` is `none`/`weekly`/`monthly`; the client expands occurrences; `calendar` is a name | Recurrence is an object (adds `daily`, `interval`, `until`, `count`) with an IANA `timeZone`; `GET /api/v1/events` returns expanded occurrences; events belong to a calendar channel or are personal (`channelId: null`). | Render the server's occurrences instead of `expandOccurrences`; use the channel name as the calendar label. |
+| `listPolls(channelId)`, `vote(pollId, optionIndex)` with an index or `null` | `GET …/polls` is paginated (`{ items, nextCursor }`); `vote` returns the updated poll; polls add `authorId`, `totalVotes`, `createdAt`. | Read `items`; no change needed for voting. |
 | `listTasks(channelId or null)`; `updateTask(id, patch)` | `GET /api/v1/channels/{id}/tasks` for a list, `GET /api/v1/tasks` for "my tasks" (null); responses are `{ items }`; tasks add `creatorId`, `doneAt`, `createdAt`, `updatedAt`. | Map `null` to `GET /api/v1/tasks`. |
 | HTTP adapter throws `Error(message)` | Errors carry `code` and optional `fields`. | Keep `message` for display, branch on `code`, and map `fields` onto form fields. |
 | `User.handle`, `User.instanceHost` | Accounts have `username`; the host is the server the client connected to. | Map `handle = username` and take `instanceHost` from the connection, not from the payload. |

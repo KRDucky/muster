@@ -866,7 +866,8 @@ async fn notify_promoted(
 struct Respond {
     #[serde(with = "time::serde::rfc3339")]
     occurrence: OffsetDateTime,
-    /// `going`, `maybe`, `declined`, or `null` to withdraw.
+    /// `going`, `maybe`, `declined`, or `null` to withdraw. Required.
+    #[serde(deserialize_with = "crate::api::nullable")]
     status: Option<String>,
 }
 
@@ -1069,6 +1070,18 @@ mod tests {
         assert_eq!(rule.interval, 1);
         assert_eq!(rule.until, None);
         assert_eq!(rule.count, None);
+    }
+
+    #[test]
+    fn rsvp_status_is_required_but_nullable() {
+        let at = r#""occurrence":"2030-01-05T18:00:00Z""#;
+        assert!(serde_json::from_str::<Respond>(&format!("{{{at}}}")).is_err());
+        let withdraw: Respond =
+            serde_json::from_str(&format!(r#"{{{at},"status":null}}"#)).unwrap();
+        assert_eq!(withdraw.status, None);
+        let going: Respond =
+            serde_json::from_str(&format!(r#"{{{at},"status":"going"}}"#)).unwrap();
+        assert_eq!(going.status.as_deref(), Some("going"));
     }
 
     #[test]

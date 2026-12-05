@@ -27,6 +27,7 @@ mod metadata;
 pub mod notifications;
 mod pages;
 pub mod permissions;
+mod polls;
 mod rate_limit;
 pub mod realtime;
 pub mod registration;
@@ -128,6 +129,7 @@ pub fn app(state: AppState) -> Router {
         .merge(emotes::router())
         .merge(documents::router())
         .merge(pages::router())
+        .merge(polls::router())
         .merge(tasks::router())
         .merge(events::router())
         .merge(instance::router())

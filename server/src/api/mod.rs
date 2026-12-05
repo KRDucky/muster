@@ -13,6 +13,18 @@ pub use error::{ApiError, ApiResult};
 pub use extract::{Json, Path, Query};
 pub use page::{Page, PageQuery, key_cursor, parse_key_cursor};
 
+/// For `#[serde(deserialize_with = "crate::api::nullable")]`: a field that
+/// must be present but may be `null`. Plain `Option` fields treat a missing
+/// field as `null`, so a request that leaves out a field meaning "remove"
+/// (a vote, an RSVP) would remove it by accident.
+pub fn nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    serde::Deserialize::deserialize(deserializer)
+}
+
 use axum::{
     extract::Request,
     http::{HeaderValue, header},
