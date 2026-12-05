@@ -13,12 +13,7 @@ use std::{
     time::Duration,
 };
 
-use axum::{
-    Router,
-    extract::{Query, State},
-    http::StatusCode,
-    routing::get,
-};
+use axum::{Router, extract::State, http::StatusCode, routing::get};
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -26,7 +21,7 @@ use uuid::Uuid;
 use super::{access::may_message, unread::MAX_UNREAD};
 use crate::{
     AppState,
-    api::{ApiError, ApiResult, Json, Page, PageQuery},
+    api::{ApiError, ApiResult, Json, Page, PageQuery, Query},
     auth::Authenticated,
     rate_limit::FixedWindow,
 };

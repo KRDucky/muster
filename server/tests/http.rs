@@ -11029,3 +11029,43 @@ async fn event_rsvps() {
 
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn malformed_paths_and_queries_use_the_error_shape() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 76]).await;
+    let (_, account) = h.account("shape_user", false).await;
+    let token = h.login(&account).await;
+    for path in [
+        "/api/v1/notifications?limit=many",
+        "/api/v1/notifications/not-a-uuid/snooze",
+        "/api/v1/documents/not-a-uuid",
+        "/api/v1/channels/not-a-uuid/documents",
+        "/api/v1/channels/not-a-uuid/page",
+        "/api/v1/channels/not-a-uuid/messages",
+        "/api/v1/channels/00000000-0000-0000-0000-000000000000/messages?limit=many",
+        "/api/v1/channels/not-a-uuid/media",
+        "/api/v1/channels/not-a-uuid/threads",
+        "/api/v1/threads/not-a-uuid/posts",
+        "/api/v1/direct-channels?limit=many",
+        "/api/v1/files/not-a-uuid",
+        "/api/v1/emotes/not-a-uuid",
+        "/api/v1/communities/not-a-uuid/emotes",
+        "/api/v1/communities/not-a-uuid/presence",
+        "/api/v1/account/keys/not-a-uuid/remove",
+        "/api/v1/events/not-a-uuid",
+        "/api/v1/events?from=yesterday&to=today",
+    ] {
+        let method = if path.ends_with("/snooze") {
+            Method::PUT
+        } else if path.ends_with("/remove") {
+            Method::POST
+        } else {
+            Method::GET
+        };
+        let (status, _, body) = h.call(method, path, Some(&token), None).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    h.cleanup().await;
+}

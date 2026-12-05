@@ -9,10 +9,7 @@
 
 use std::collections::HashMap;
 
-use axum::{
-    extract::{Path, State},
-    http::StatusCode,
-};
+use axum::{extract::State, http::StatusCode};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgConnection;
@@ -21,7 +18,7 @@ use uuid::Uuid;
 use super::access::Access;
 use crate::{
     AppState,
-    api::{ApiError, ApiResult, Json},
+    api::{ApiError, ApiResult, Json, Path},
     auth::Authenticated,
     permissions::Need,
 };

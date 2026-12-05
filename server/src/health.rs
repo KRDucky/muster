@@ -1,9 +1,9 @@
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{extract::State, http::StatusCode};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::timeout;
 
-use crate::AppState;
+use crate::{AppState, api::Json};
 
 pub async fn live() -> Json<Value> {
     Json(json!({
