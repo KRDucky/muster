@@ -486,7 +486,8 @@ async fn responses(
 }
 
 /// Approves or denies pending application response `id`:
-/// `channels.manage` in an application channel; `409` unless pending.
+/// `channels.manage`; `409` unless pending, which only responses in
+/// application channels are.
 /// Recorded in the community audit log.
 async fn decide(state: AppState, user: Uuid, id: Uuid, approve: bool) -> ApiResult<Json<Response>> {
     let channel: Uuid = sqlx::query_scalar("SELECT channel_id FROM form_responses WHERE id = $1")
@@ -500,7 +501,7 @@ async fn decide(state: AppState, user: Uuid, id: Uuid, approve: bool) -> ApiResu
         channel,
         user,
         Need::Permission(Permission::ChannelsManage),
-        &["application"],
+        FORM_CHANNELS,
     )
     .await?;
     space.ensure_open(&mut tx).await?;
