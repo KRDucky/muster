@@ -9,16 +9,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Keys tracked per window. When full, new keys are refused until the window
-/// resets: memory stays bounded (a few MB) even under a flood of addresses.
+/// Keys tracked at once. When full, new keys are refused until older
+/// windows end: memory stays bounded (a few MB) even under a flood of
+/// addresses.
 const MAX_KEYS: usize = 100_000;
 
-/// Fixed-window counter per key.
+/// Fixed-window counter per key. Each key's window starts at its first
+/// event, so a key's count never resets partway through a burst because
+/// some other key's window ended.
 pub struct FixedWindow<K> {
     limit: u32,
     window: Duration,
-    started: Instant,
-    counts: HashMap<K, u32>,
+    /// When expired keys were last dropped.
+    swept: Instant,
+    /// Per key: when its window started, and its count in it.
+    counts: HashMap<K, (Instant, u32)>,
 }
 
 impl<K: Hash + Eq> FixedWindow<K> {
@@ -26,36 +31,54 @@ impl<K: Hash + Eq> FixedWindow<K> {
         Self {
             limit,
             window,
-            started: Instant::now(),
+            swept: Instant::now(),
             counts: HashMap::new(),
         }
     }
 
-    fn roll(&mut self) {
-        if self.started.elapsed() >= self.window {
-            self.started = Instant::now();
-            self.counts.clear();
+    /// Drops keys whose window ended, at most once per window (or when the
+    /// table is full), so memory stays proportional to recent keys.
+    fn sweep(&mut self, force: bool) {
+        if force || self.swept.elapsed() >= self.window {
+            let window = self.window;
+            self.counts
+                .retain(|_, (started, _)| started.elapsed() < window);
+            self.swept = Instant::now();
+        }
+    }
+
+    /// The count of `key` in its current window.
+    fn count(&self, key: &K) -> u32 {
+        match self.counts.get(key) {
+            Some((started, count)) if started.elapsed() < self.window => *count,
+            _ => 0,
         }
     }
 
     /// Whether `key` is still under its limit, without counting anything.
     pub fn allows(&mut self, key: &K) -> bool {
-        self.roll();
-        self.counts.get(key).is_none_or(|count| *count < self.limit)
+        self.count(key) < self.limit
     }
 
     /// Counts one event for `key`. Returns `false`, counting nothing, when the
     /// key is at its limit or a new key would exceed `MAX_KEYS`.
     pub fn hit(&mut self, key: K) -> bool {
-        self.roll();
+        self.sweep(false);
         if !self.counts.contains_key(&key) && self.counts.len() >= MAX_KEYS {
+            self.sweep(true);
+            if self.counts.len() >= MAX_KEYS {
+                return false;
+            }
+        }
+        let count = self.count(&key);
+        if count >= self.limit {
             return false;
         }
-        let count = self.counts.entry(key).or_default();
-        if *count >= self.limit {
-            return false;
+        let entry = self.counts.entry(key).or_insert((Instant::now(), 0));
+        if count == 0 {
+            *entry = (Instant::now(), 0);
         }
-        *count += 1;
+        entry.1 += 1;
         true
     }
 }
@@ -89,8 +112,25 @@ mod tests {
         assert!(!limiter.allows(&"a"));
         assert!(!limiter.hit("a"));
         assert!(limiter.hit("b"), "keys are independent");
-        limiter.started -= WINDOW;
+        limiter.counts.get_mut("a").unwrap().0 -= WINDOW;
         assert!(limiter.hit("a"), "a new window starts fresh");
+        assert!(limiter.hit("a") && limiter.hit("a"));
+        assert!(!limiter.hit("a"), "and is limited like the first");
+    }
+
+    #[test]
+    fn each_key_has_its_own_window() {
+        let mut limiter = FixedWindow::new(2, WINDOW);
+        assert!(limiter.hit("a"));
+        // An older key's window ending does not reset a newer key's count.
+        limiter.counts.get_mut("a").unwrap().0 -= WINDOW / 2;
+        assert!(limiter.hit("b"));
+        assert!(limiter.hit("b"));
+        limiter.counts.get_mut("a").unwrap().0 -= WINDOW / 2;
+        limiter.swept -= WINDOW;
+        assert!(!limiter.hit("b"), "b is still in its window");
+        assert!(limiter.hit("a"), "a's window ended");
+        assert!(!limiter.counts.is_empty());
     }
 
     #[test]
@@ -101,6 +141,11 @@ mod tests {
         }
         assert!(!limiter.hit(MAX_KEYS), "new keys refused when full");
         assert_eq!(limiter.counts.len(), MAX_KEYS);
+        for (started, _) in limiter.counts.values_mut() {
+            *started -= WINDOW;
+        }
+        assert!(limiter.hit(MAX_KEYS), "ended windows make room");
+        assert_eq!(limiter.counts.len(), 1);
     }
 
     #[test]
