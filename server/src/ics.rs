@@ -5,11 +5,15 @@
 //! same local time across daylight saving, as Muster does. Each zone used is
 //! defined by a `VTIMEZONE` listing its offset changes over the exported
 //! span, as PostgreSQL's time-zone database knows them (RFC 5545 requires
-//! one per `TZID`). Repetition becomes an `RRULE`; monthly events on
+//! one per `TZID`); where the latest changes follow a yearly rule, that rule
+//! repeats without end. Repetition becomes an `RRULE`; monthly events on
 //! the 29th to 31st use `BYSETPOS` so they fall on the last day of shorter
 //! months, as Muster expands them.
 
-use time::{OffsetDateTime, format_description::FormatItem, macros::format_description};
+use time::{
+    OffsetDateTime, PrimitiveDateTime, Weekday, format_description::FormatItem,
+    macros::format_description,
+};
 
 const LOCAL: &[FormatItem<'static>] =
     format_description!("[year][month][day]T[hour][minute][second]");
@@ -56,17 +60,28 @@ pub(crate) fn calendar(zones: &[Zone], events: &[IcsEvent<'_>], host: &str) -> S
     for zone in zones {
         line("BEGIN:VTIMEZONE".into());
         line(format!("TZID:{}", zone.name));
-        let observances = std::iter::once((zone.start, zone.offset, zone.offset))
-            .chain(zone.changes.iter().copied());
-        for (at, from, to) in observances {
-            let kind = if to > from { "DAYLIGHT" } else { "STANDARD" };
+        let initial = Observance {
+            at: zone.start,
+            from: zone.offset,
+            to: zone.offset,
+            rule: None,
+        };
+        for observance in std::iter::once(initial).chain(observances(&zone.changes)) {
+            let kind = if observance.to > observance.from {
+                "DAYLIGHT"
+            } else {
+                "STANDARD"
+            };
             line(format!("BEGIN:{kind}"));
             line(format!(
                 "DTSTART:{}",
-                at.format(LOCAL).expect("a valid date formats")
+                observance.at.format(LOCAL).expect("a valid date formats")
             ));
-            line(format!("TZOFFSETFROM:{}", offset(from)));
-            line(format!("TZOFFSETTO:{}", offset(to)));
+            if let Some(rule) = observance.rule {
+                line(format!("RRULE:{rule}"));
+            }
+            line(format!("TZOFFSETFROM:{}", offset(observance.from)));
+            line(format!("TZOFFSETTO:{}", offset(observance.to)));
             line(format!("END:{kind}"));
         }
         line("END:VTIMEZONE".into());
@@ -97,6 +112,94 @@ pub(crate) fn calendar(zones: &[Zone], events: &[IcsEvent<'_>], host: &str) -> S
         line("END:VEVENT".into());
     }
     line("END:VCALENDAR".into());
+    out
+}
+
+/// One `STANDARD` or `DAYLIGHT` part of a `VTIMEZONE`.
+#[derive(Debug, PartialEq)]
+struct Observance {
+    at: PrimitiveDateTime,
+    from: i32,
+    to: i32,
+    /// A yearly rule repeating it from `at` on, without end.
+    rule: Option<String>,
+}
+
+/// The yearly rule a change at `at` follows: its month, weekday and which
+/// of that weekday in the month (`-1` for the last).
+fn yearly_rule(at: PrimitiveDateTime) -> String {
+    let (year, month, day) = (at.year(), at.month(), at.day());
+    let last = day + 7 > month.length(year);
+    let which = if last {
+        -1
+    } else {
+        i32::from((day - 1) / 7 + 1)
+    };
+    let weekday = match at.weekday() {
+        Weekday::Monday => "MO",
+        Weekday::Tuesday => "TU",
+        Weekday::Wednesday => "WE",
+        Weekday::Thursday => "TH",
+        Weekday::Friday => "FR",
+        Weekday::Saturday => "SA",
+        Weekday::Sunday => "SU",
+    };
+    format!(
+        "FREQ=YEARLY;BYMONTH={};BYDAY={which}{weekday}",
+        u8::from(month)
+    )
+}
+
+/// The observances for `changes`. A zone's offset changes are listed one
+/// by one, except that where the latest changes in each direction follow
+/// one yearly rule (same rule, local time and offsets, at least two years
+/// running), they become a single observance repeating that rule without
+/// end, so repeats exported far into the future keep their local time.
+fn observances(changes: &[(PrimitiveDateTime, i32, i32)]) -> Vec<Observance> {
+    let key =
+        |(at, from, to): &(PrimitiveDateTime, i32, i32)| (yearly_rule(*at), at.time(), *from, *to);
+    let mut repeated = vec![false; changes.len()];
+    let mut rules = Vec::new();
+    for daylight in [true, false] {
+        let group: Vec<usize> = (0..changes.len())
+            .filter(|&i| (changes[i].2 > changes[i].1) == daylight)
+            .collect();
+        let Some(&latest) = group.last() else {
+            continue;
+        };
+        let run: Vec<usize> = group
+            .iter()
+            .rev()
+            .copied()
+            .take_while(|&i| key(&changes[i]) == key(&changes[latest]))
+            .collect();
+        if run.len() >= 2 {
+            let first = *run.last().expect("a run of two or more");
+            for &i in &run {
+                repeated[i] = true;
+            }
+            let (at, from, to) = changes[first];
+            rules.push(Observance {
+                at,
+                from,
+                to,
+                rule: Some(yearly_rule(at)),
+            });
+        }
+    }
+    let mut out: Vec<Observance> = changes
+        .iter()
+        .zip(&repeated)
+        .filter(|(_, repeated)| !**repeated)
+        .map(|(&(at, from, to), _)| Observance {
+            at,
+            from,
+            to,
+            rule: None,
+        })
+        .collect();
+    rules.sort_by_key(|observance| observance.at);
+    out.extend(rules);
     out
 }
 
@@ -244,6 +347,114 @@ mod tests {
              END:VTIMEZONE\r\n"
         );
         assert_eq!(offset(-(4 * 3600 + 56 * 60 + 2)), "-045602");
+    }
+
+    fn change(at: PrimitiveDateTime, from: i32, to: i32) -> (PrimitiveDateTime, i32, i32) {
+        (at, from, to)
+    }
+
+    #[test]
+    fn yearly_changes_become_repeating_rules() {
+        let (cst, cdt) = (-6 * 3600, -5 * 3600);
+        let chicago = [
+            change(datetime!(2026-11-01 2:00), cdt, cst),
+            change(datetime!(2027-03-14 2:00), cst, cdt),
+            change(datetime!(2027-11-07 2:00), cdt, cst),
+            change(datetime!(2028-03-12 2:00), cst, cdt),
+            change(datetime!(2028-11-05 2:00), cdt, cst),
+        ];
+        assert_eq!(
+            observances(&chicago),
+            [
+                Observance {
+                    at: datetime!(2026-11-01 2:00),
+                    from: cdt,
+                    to: cst,
+                    rule: Some("FREQ=YEARLY;BYMONTH=11;BYDAY=1SU".into()),
+                },
+                Observance {
+                    at: datetime!(2027-03-14 2:00),
+                    from: cst,
+                    to: cdt,
+                    rule: Some("FREQ=YEARLY;BYMONTH=3;BYDAY=2SU".into()),
+                },
+            ]
+        );
+        let (cet, cest) = (3600, 7200);
+        let berlin = [
+            change(datetime!(2026-10-25 3:00), cest, cet),
+            change(datetime!(2027-03-28 2:00), cet, cest),
+            change(datetime!(2027-10-31 3:00), cest, cet),
+            change(datetime!(2028-03-26 2:00), cet, cest),
+        ];
+        let rules: Vec<Option<String>> = observances(&berlin)
+            .into_iter()
+            .map(|observance| observance.rule)
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                Some("FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU".into()),
+                Some("FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn rules_name_the_last_weekday_only_when_it_is() {
+        // 24 January 2026 is the 4th Saturday; a 5th falls on the 31st.
+        assert_eq!(
+            yearly_rule(datetime!(2026-01-24 2:00)),
+            "FREQ=YEARLY;BYMONTH=1;BYDAY=4SA"
+        );
+        assert_eq!(
+            yearly_rule(datetime!(2026-01-25 2:00)),
+            "FREQ=YEARLY;BYMONTH=1;BYDAY=-1SU"
+        );
+    }
+
+    #[test]
+    fn irregular_changes_stay_listed() {
+        let (cst, cdt) = (-6 * 3600, -5 * 3600);
+        // An older rule (last Sunday of October), then the current one.
+        let changes = [
+            change(datetime!(2006-10-29 2:00), cdt, cst),
+            change(datetime!(2007-03-11 2:00), cst, cdt),
+            change(datetime!(2007-11-04 2:00), cdt, cst),
+            change(datetime!(2008-03-09 2:00), cst, cdt),
+            change(datetime!(2008-11-02 2:00), cdt, cst),
+        ];
+        let out = observances(&changes);
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(out[0].at, datetime!(2006-10-29 2:00));
+        assert_eq!(out[0].rule, None);
+        assert_eq!(out[1].at, datetime!(2007-03-11 2:00));
+        assert_eq!(
+            out[1].rule.as_deref(),
+            Some("FREQ=YEARLY;BYMONTH=3;BYDAY=2SU")
+        );
+        assert_eq!(out[2].at, datetime!(2007-11-04 2:00));
+        assert_eq!(
+            out[2].rule.as_deref(),
+            Some("FREQ=YEARLY;BYMONTH=11;BYDAY=1SU")
+        );
+        // A change at another local time does not join the rule.
+        let moved = [
+            change(datetime!(2007-03-11 1:00), cst, cdt),
+            change(datetime!(2008-03-09 2:00), cst, cdt),
+            change(datetime!(2009-03-08 2:00), cst, cdt),
+        ];
+        let out = observances(&moved);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(
+            (out[0].at, out[0].rule.as_deref()),
+            (datetime!(2007-03-11 1:00), None)
+        );
+        assert_eq!(out[1].at, datetime!(2008-03-09 2:00));
+        assert!(out[1].rule.is_some());
+        // A single change in a direction is listed, not repeated.
+        let once = [change(datetime!(2026-03-29 2:00), 3600, 7200)];
+        assert_eq!(observances(&once)[0].rule, None);
     }
 
     #[test]

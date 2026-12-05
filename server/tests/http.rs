@@ -12077,12 +12077,22 @@ async fn event_ics_export() {
     assert_eq!(unfolded.matches("BEGIN:VTIMEZONE").count(), 2);
     assert!(unfolded.contains("BEGIN:VTIMEZONE\r\nTZID:America/Chicago\r\n"));
     assert!(unfolded.contains("BEGIN:VTIMEZONE\r\nTZID:UTC\r\n"));
+    // Chicago's yearly daylight saving repeats without end, so repeats
+    // beyond the scanned span keep their local time.
     assert!(unfolded.contains(
-        "BEGIN:STANDARD\r\nDTSTART:20261101T020000\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0600\r\nEND:STANDARD\r\n"
+        "BEGIN:STANDARD\r\nDTSTART:20261101T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0600\r\nEND:STANDARD\r\n"
     ));
     assert!(unfolded.contains(
-        "BEGIN:DAYLIGHT\r\nDTSTART:20270314T020000\r\nTZOFFSETFROM:-0600\r\nTZOFFSETTO:-0500\r\nEND:DAYLIGHT\r\n"
+        "BEGIN:DAYLIGHT\r\nDTSTART:20270314T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\r\nTZOFFSETFROM:-0600\r\nTZOFFSETTO:-0500\r\nEND:DAYLIGHT\r\n"
     ));
+    let chicago = unfolded
+        .split("TZID:America/Chicago\r\n")
+        .nth(1)
+        .unwrap()
+        .split("END:VTIMEZONE")
+        .next()
+        .unwrap();
+    assert_eq!(chicago.matches("BEGIN:").count(), 3, "{chicago}");
     let utc_zone = unfolded
         .split("TZID:UTC\r\n")
         .nth(1)

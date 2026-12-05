@@ -1133,10 +1133,13 @@ Changing an event's schedule drops answers to occurrences it no longer has.
   `DURATION`, and its repetition as an `RRULE`, so calendar apps keep repeats
   at the same local time across daylight saving. Monthly events on the
   29th–31st use `BYMONTHDAY=28,…,<day>;BYSETPOS=-1`, the last day of shorter
-  months, as Muster expands them. Each zone used gets a `VTIMEZONE` listing
-  its offset changes from a day before its first event to ten years after
-  its last start, from PostgreSQL's time-zone database. Lines are folded at
-  75 octets.
+  months, as Muster expands them. Each zone used gets a `VTIMEZONE` with its
+  offset changes from a day before its first event, from PostgreSQL's
+  time-zone database. Where a zone's latest changes follow a yearly rule
+  (such as the 2nd Sunday of March at 02:00), that rule is written as a
+  repeating observance without end, so events repeating indefinitely keep
+  their local time; earlier, irregular changes are listed one by one. Lines
+  are folded at 75 octets.
 
 ## Polls — Implemented (Backend 08)
 
