@@ -16,10 +16,11 @@ use axum::{
     Router,
     extract::State,
     http::StatusCode,
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
+use std::collections::BTreeMap;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
@@ -29,7 +30,7 @@ use crate::{
     auth::Authenticated,
     communities,
     documents::Space,
-    metadata,
+    metadata, notifications,
     permissions::{self, Need, Permission, Scope},
 };
 
@@ -50,6 +51,7 @@ const MAX_OCCURRENCES: i64 = 2000;
 /// Most personal events one account may keep.
 const MAX_PERSONAL_EVENTS: i64 = 1000;
 const FREQUENCIES: &[&str] = &["daily", "weekly", "monthly"];
+const RSVP_STATUSES: &[&str] = &["going", "maybe", "declined"];
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -59,6 +61,8 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/v1/events/{id}",
             get(show).patch(update).delete(remove),
         )
+        .route("/api/v1/events/{id}/rsvp", put(respond))
+        .route("/api/v1/events/{id}/rsvps", get(responses))
 }
 
 /// How an event repeats.
@@ -552,6 +556,7 @@ async fn update(
         fields.participant_limit = limit;
     }
     let fields = fields.validate(&mut tx).await?;
+    let before = places(&mut tx, id, opened.row.participant_limit, None).await?;
     let rule = fields.recurrence.as_ref();
     sqlx::query(
         "UPDATE events SET title = $2, description = $3, location = $4, starts_at = $5,
@@ -574,8 +579,24 @@ async fn update(
     .bind(fields.participant_limit)
     .execute(&mut *tx)
     .await?;
+    // Answers to occurrences the new schedule no longer has are dropped.
+    sqlx::query(
+        "DELETE FROM event_rsvps r USING events e
+         WHERE r.event_id = e.id AND e.id = $1
+           AND NOT EXISTS (
+               SELECT 1 FROM muster_event_occurrences(e.starts_at, e.time_zone,
+                   e.repeat_frequency, e.repeat_interval, e.repeat_until, e.repeat_count,
+                   e.duration_minutes, r.occurrence, r.occurrence + interval '1 microsecond') o
+               WHERE o = r.occurrence)",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    let after = places(&mut tx, id, fields.participant_limit, None).await?;
+    let sent = notify_promoted(&mut tx, &opened.row, &fields.title, &before, &after, None).await?;
     let event = load(&mut tx, id).await?.into();
     tx.commit().await?;
+    notifications::deliver(&state, &sent);
     Ok(Json(event))
 }
 
@@ -631,6 +652,13 @@ struct Occurrence {
     occurrence_start: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     occurrence_end: OffsetDateTime,
+    /// Members with a place (at most the participant limit).
+    going_count: i64,
+    maybe_count: i64,
+    /// Members who answered `going` past the limit.
+    waitlist_count: i64,
+    #[serde(flatten)]
+    mine: MyRsvp,
 }
 
 #[derive(Serialize)]
@@ -646,6 +674,11 @@ struct OccurrenceRow {
     #[sqlx(flatten)]
     event: Row,
     occurrence: OffsetDateTime,
+    going: i64,
+    maybe: i64,
+    my_status: Option<String>,
+    /// The caller's place in line among `going` answers, from 1.
+    my_place: Option<i64>,
 }
 
 /// Calendar channels `user` can view in every community they belong to.
@@ -723,11 +756,22 @@ async fn list(
     let mut rows: Vec<OccurrenceRow> = sqlx::query_as(concat!(
         "SELECT ",
         event_columns!(),
-        ", o AS occurrence",
+        ", o AS occurrence, n.going, n.maybe, me.status AS my_status, me.place AS my_place",
         event_from!(),
         " CROSS JOIN LATERAL muster_event_occurrences(e.starts_at, e.time_zone,
              e.repeat_frequency, e.repeat_interval, e.repeat_until, e.repeat_count,
              e.duration_minutes, $3, $4) AS o
+         CROSS JOIN LATERAL (
+             SELECT count(*) FILTER (WHERE r.status = 'going') AS going,
+                    count(*) FILTER (WHERE r.status = 'maybe') AS maybe
+             FROM event_rsvps r WHERE r.event_id = e.id AND r.occurrence = o) n
+         LEFT JOIN LATERAL (
+             SELECT r.status, (
+                 SELECT count(*) FROM event_rsvps q
+                 WHERE q.event_id = e.id AND q.occurrence = o AND q.status = 'going'
+                   AND (q.going_since, q.user_id) <= (r.going_since, r.user_id)) AS place
+             FROM event_rsvps r
+             WHERE r.event_id = e.id AND r.occurrence = o AND r.user_id = $6) me ON true
          WHERE (e.channel_id = ANY($1) OR e.owner_id = $2)
            AND e.starts_at < $4
          ORDER BY o, e.id
@@ -738,6 +782,7 @@ async fn list(
     .bind(window.from)
     .bind(window.to)
     .bind(MAX_OCCURRENCES + 1)
+    .bind(session.user_id)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -747,14 +792,310 @@ async fn list(
         .into_iter()
         .map(|row| {
             let length = Duration::minutes(row.event.duration_minutes.into());
+            let limit = row.event.participant_limit;
+            let going_count = limit.map_or(row.going, |limit| row.going.min(limit.into()));
             Occurrence {
                 occurrence_start: row.occurrence,
                 occurrence_end: row.occurrence + length,
+                going_count,
+                maybe_count: row.maybe,
+                waitlist_count: row.going - going_count,
+                mine: MyRsvp::new(row.my_status, row.my_place, limit),
                 event: row.event.into(),
             }
         })
         .collect();
     Ok(Json(Occurrences { items, truncated }))
+}
+
+/// The caller's answer for one occurrence.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MyRsvp {
+    /// `going`, `waitlisted`, `maybe`, `declined`, or `null`.
+    my_rsvp: Option<&'static str>,
+    /// On the waitlist: 1 for next in line.
+    my_waitlist_position: Option<i64>,
+}
+
+impl MyRsvp {
+    /// From a stored answer and, for `going`, its place in line (from 1).
+    fn new(status: Option<String>, place: Option<i64>, limit: Option<i32>) -> Self {
+        let (my_rsvp, my_waitlist_position) = match status.as_deref() {
+            Some("going") => {
+                let place = place.unwrap_or(1);
+                match limit.map(i64::from) {
+                    Some(limit) if place > limit => (Some("waitlisted"), Some(place - limit)),
+                    _ => (Some("going"), None),
+                }
+            }
+            Some("maybe") => (Some("maybe"), None),
+            Some("declined") => (Some("declined"), None),
+            _ => (None, None),
+        };
+        MyRsvp {
+            my_rsvp,
+            my_waitlist_position,
+        }
+    }
+}
+
+/// For each occurrence of `event` that has not ended (or only `occurrence`),
+/// the members with a place: the first `limit` `going` answers in line.
+async fn places(
+    conn: &mut PgConnection,
+    event: Uuid,
+    limit: Option<i32>,
+    occurrence: Option<OffsetDateTime>,
+) -> Result<BTreeMap<OffsetDateTime, Vec<Uuid>>, sqlx::Error> {
+    let rows: Vec<(OffsetDateTime, Uuid)> = sqlx::query_as(
+        "SELECT r.occurrence, r.user_id FROM event_rsvps r JOIN events e ON e.id = r.event_id
+         WHERE r.event_id = $1 AND r.status = 'going'
+           AND r.occurrence + make_interval(mins => e.duration_minutes) > now()
+           AND ($2::timestamptz IS NULL OR r.occurrence = $2)
+         ORDER BY r.occurrence, r.going_since, r.user_id",
+    )
+    .bind(event)
+    .bind(occurrence)
+    .fetch_all(conn)
+    .await?;
+    let mut places: BTreeMap<OffsetDateTime, Vec<Uuid>> = BTreeMap::new();
+    for (at, user) in rows {
+        let line = places.entry(at).or_default();
+        if limit.is_none_or(|limit| line.len() < limit as usize) {
+            line.push(user);
+        }
+    }
+    Ok(places)
+}
+
+/// Notifies members who have a place `after` a change but did not `before`,
+/// other than `actor`. Community events only.
+async fn notify_promoted(
+    conn: &mut PgConnection,
+    row: &Row,
+    title: &str,
+    before: &BTreeMap<OffsetDateTime, Vec<Uuid>>,
+    after: &BTreeMap<OffsetDateTime, Vec<Uuid>>,
+    actor: Option<Uuid>,
+) -> Result<Vec<(Uuid, notifications::Notification)>, sqlx::Error> {
+    let Some(channel) = row.channel_id else {
+        return Ok(Vec::new());
+    };
+    let mut sent = Vec::new();
+    for (at, users) in after {
+        let had = before.get(at);
+        let promoted: Vec<Uuid> = users
+            .iter()
+            .copied()
+            .filter(|user| Some(*user) != actor && had.is_none_or(|had| !had.contains(user)))
+            .collect();
+        if !promoted.is_empty() {
+            sent.extend(
+                notifications::notify_event_place(conn, &promoted, channel, row.id, *at, title)
+                    .await?,
+            );
+        }
+    }
+    Ok(sent)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Respond {
+    #[serde(with = "time::serde::rfc3339")]
+    occurrence: OffsetDateTime,
+    /// `going`, `maybe`, `declined`, or `null` to withdraw.
+    status: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RsvpResult {
+    #[serde(with = "time::serde::rfc3339")]
+    occurrence: OffsetDateTime,
+    #[serde(flatten)]
+    mine: MyRsvp,
+}
+
+/// `409` for personal events, which take no answers.
+fn community_only(opened: &Opened) -> ApiResult<&Space> {
+    opened
+        .space
+        .as_ref()
+        .ok_or_else(|| ApiError::conflict("Personal events take no RSVPs"))
+}
+
+/// `PUT /api/v1/events/{id}/rsvp` `{ occurrence, status }`: members who can
+/// view the calendar answer for one occurrence that has not ended. Past the
+/// participant limit, `going` joins the waitlist; when a place frees up, the
+/// next in line gets it and a notification.
+async fn respond(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<Respond>,
+) -> ApiResult<Json<RsvpResult>> {
+    if input
+        .status
+        .as_deref()
+        .is_some_and(|status| !RSVP_STATUSES.contains(&status))
+    {
+        return Err(ApiError::validation([(
+            "status",
+            "going, maybe, declined, or null",
+        )]));
+    }
+    let mut tx = state.db.begin().await?;
+    let opened = open(&mut tx, id, session.user_id, true).await?;
+    community_only(&opened)?.ensure_open(&mut tx).await?;
+    let row = &opened.row;
+    let at = input.occurrence;
+    let is_occurrence: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM events e, muster_event_occurrences(e.starts_at, e.time_zone,
+                 e.repeat_frequency, e.repeat_interval, e.repeat_until, e.repeat_count,
+                 e.duration_minutes, $2, $2 + interval '1 microsecond') o
+             WHERE e.id = $1 AND o = $2)",
+    )
+    .bind(id)
+    .bind(at)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !is_occurrence {
+        return Err(ApiError::validation([(
+            "occurrence",
+            "Not an occurrence of this event",
+        )]));
+    }
+    if at + Duration::minutes(row.duration_minutes.into()) <= OffsetDateTime::now_utc() {
+        return Err(ApiError::conflict("This occurrence is over"));
+    }
+    let before = places(&mut tx, id, row.participant_limit, Some(at)).await?;
+    match input.status.as_deref() {
+        None => {
+            sqlx::query(
+                "DELETE FROM event_rsvps WHERE event_id = $1 AND occurrence = $2 AND user_id = $3",
+            )
+            .bind(id)
+            .bind(at)
+            .bind(session.user_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        Some(status) => {
+            // Choosing `going` again keeps one's place in line. The place is
+            // taken when written, under the event lock, not when the
+            // transaction began, so answers that waited for the lock queue in
+            // the order they got it.
+            sqlx::query(
+                "INSERT INTO event_rsvps (event_id, occurrence, user_id, status, going_since)
+                 VALUES ($1, $2, $3, $4, CASE WHEN $4 = 'going' THEN clock_timestamp() END)
+                 ON CONFLICT (event_id, occurrence, user_id) DO UPDATE
+                 SET status = EXCLUDED.status, updated_at = now(),
+                     going_since = CASE
+                         WHEN EXCLUDED.status <> 'going' THEN NULL
+                         ELSE coalesce(event_rsvps.going_since, clock_timestamp())
+                     END",
+            )
+            .bind(id)
+            .bind(at)
+            .bind(session.user_id)
+            .bind(status)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    let after = places(&mut tx, id, row.participant_limit, Some(at)).await?;
+    let sent = notify_promoted(
+        &mut tx,
+        row,
+        &row.title,
+        &before,
+        &after,
+        Some(session.user_id),
+    )
+    .await?;
+    let (status, place): (Option<String>, Option<i64>) = sqlx::query_as(
+        "SELECT r.status, (
+             SELECT count(*) FROM event_rsvps q
+             WHERE q.event_id = r.event_id AND q.occurrence = r.occurrence AND q.status = 'going'
+               AND (q.going_since, q.user_id) <= (r.going_since, r.user_id))
+         FROM (SELECT 1) one
+         LEFT JOIN event_rsvps r ON r.event_id = $1 AND r.occurrence = $2 AND r.user_id = $3",
+    )
+    .bind(id)
+    .bind(at)
+    .bind(session.user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    notifications::deliver(&state, &sent);
+    Ok(Json(RsvpResult {
+        occurrence: at,
+        mine: MyRsvp::new(status, place, row.participant_limit),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OccurrenceQuery {
+    #[serde(with = "time::serde::rfc3339")]
+    occurrence: OffsetDateTime,
+}
+
+/// Who answered what for one occurrence; account ids in line order.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Responses {
+    #[serde(with = "time::serde::rfc3339")]
+    occurrence: OffsetDateTime,
+    going: Vec<Uuid>,
+    waitlist: Vec<Uuid>,
+    maybe: Vec<Uuid>,
+    declined: Vec<Uuid>,
+}
+
+/// `GET /api/v1/events/{id}/rsvps?occurrence`: whoever can view the
+/// calendar sees the roster.
+async fn responses(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Query(query): Query<OccurrenceQuery>,
+) -> ApiResult<Json<Responses>> {
+    let mut tx = state.db.begin().await?;
+    let opened = open(&mut tx, id, session.user_id, false).await?;
+    community_only(&opened)?;
+    let rows: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT status, user_id FROM event_rsvps WHERE event_id = $1 AND occurrence = $2
+         ORDER BY going_since, updated_at, user_id",
+    )
+    .bind(id)
+    .bind(query.occurrence)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let limit = opened
+        .row
+        .participant_limit
+        .map_or(usize::MAX, |limit| limit as usize);
+    let mut result = Responses {
+        occurrence: query.occurrence,
+        going: Vec::new(),
+        waitlist: Vec::new(),
+        maybe: Vec::new(),
+        declined: Vec::new(),
+    };
+    for (status, user) in rows {
+        match status.as_str() {
+            "going" if result.going.len() < limit => result.going.push(user),
+            "going" => result.waitlist.push(user),
+            "maybe" => result.maybe.push(user),
+            _ => result.declined.push(user),
+        }
+    }
+    Ok(Json(result))
 }
 
 #[cfg(test)]
