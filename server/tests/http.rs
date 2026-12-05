@@ -10213,7 +10213,7 @@ async fn calendar_events() {
         events_in(&ops),
         &host,
         Some(json!({
-            "title": "Server event", "start": "2026-01-01T00:00:00Z", "durationMinutes": 2880, "timeZone": "UTC",
+            "title": "Server event", "start": "2026-01-01T00:00:00Z", "durationMinutes": 4320, "timeZone": "UTC",
             "recurrence": { "frequency": "daily", "count": 10 }
         })),
     )
@@ -10221,14 +10221,18 @@ async fn calendar_events() {
     assert_eq!(status, StatusCode::CREATED, "{marathon}");
     let (_, page) = list(
         &planner,
-        "2026-01-03T12:00:00Z",
-        "2026-01-03T13:00:00Z",
+        "2026-01-04T12:00:00Z",
+        "2026-01-04T13:00:00Z",
         Some(&ops),
     )
     .await;
     assert_eq!(
         starts(&page),
-        ["2026-01-02T00:00:00Z", "2026-01-03T00:00:00Z"]
+        [
+            "2026-01-02T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+            "2026-01-04T00:00:00Z"
+        ]
     );
     for id in [&daily["id"], &monthly["id"], &marathon["id"]] {
         let (status, _) = call(Method::DELETE, event(id), &host, None).await;
