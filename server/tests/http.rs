@@ -8583,6 +8583,8 @@ async fn community_emotes() {
     let (_, owner) = h.account("em_owner", false).await;
     let (_, member) = h.account("em_member", false).await;
     let (_, outsider) = h.account("em_outsider", false).await;
+    let (_, admin) = h.account("em_admin", true).await;
+    let admin = h.login(&admin).await;
     let owner = h.login(&owner).await;
     let member = h.login(&member).await;
     let outsider = h.login(&outsider).await;
@@ -8656,6 +8658,9 @@ async fn community_emotes() {
     }
     let (status, body) = add(&owner, "O7", png.clone()).await;
     assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    // Refused before reading the image.
+    let (status, body) = add(&owner, "O7", b"<svg/>".to_vec()).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
     let (status, body) = add(&owner, "logo", b"<svg/>".to_vec()).await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
     let mut big = png.clone();
@@ -8695,6 +8700,31 @@ async fn community_emotes() {
         .call(Method::GET, &format!("{base}/storage"), Some(&member), None)
         .await;
     assert_eq!(storage["usedBytes"], png.len() + gif.len());
+    let (_, _, limits) = h
+        .call(Method::GET, "/api/v1/admin/storage", Some(&admin), None)
+        .await;
+    let mut full = limits.clone();
+    full["communityStorageBytes"] = storage["usedBytes"].clone();
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            "/api/v1/admin/storage",
+            Some(&admin),
+            Some(full),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = add(&owner, "full", png.clone()).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "storage_full");
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            "/api/v1/admin/storage",
+            Some(&admin),
+            Some(limits),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
 
     // Renaming.
     let rename = |token: &str, id: &Value, name: &str| {
