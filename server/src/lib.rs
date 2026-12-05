@@ -19,6 +19,7 @@ mod emotes;
 mod events;
 pub mod files;
 mod health;
+mod ics;
 pub mod instance;
 mod invite_code;
 pub mod keys;

@@ -15,7 +15,8 @@
 use axum::{
     Router,
     extract::State,
-    http::StatusCode,
+    http::{StatusCode, header},
+    response::IntoResponse,
     routing::{get, post, put},
 };
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,7 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .route("/api/v1/events/{id}/rsvp", put(respond))
         .route("/api/v1/events/{id}/rsvps", get(responses))
+        .route("/api/v1/events.ics", get(export))
 }
 
 /// How an event repeats.
@@ -1058,6 +1060,81 @@ async fn responses(
         }
     }
     Ok(Json(result))
+}
+
+/// Most events one export may hold.
+const MAX_EXPORT: usize = 100;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportQuery {
+    /// Comma-separated event ids.
+    ids: String,
+}
+
+/// `GET /api/v1/events.ics?ids=a,b`: up to 100 events the caller can see,
+/// as an iCalendar file (`text/calendar`). `404` if any of them is not
+/// theirs to see, so an export cannot probe for hidden events.
+async fn export(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Query(query): Query<ExportQuery>,
+) -> ApiResult<axum::response::Response> {
+    let mut ids: Vec<Uuid> = Vec::new();
+    for part in query.ids.split(',') {
+        let id = part
+            .trim()
+            .parse()
+            .map_err(|_| ApiError::validation([("ids", "Comma-separated event ids")]))?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.len() > MAX_EXPORT {
+        return Err(ApiError::validation([("ids", "At most 100 events")]));
+    }
+    let mut tx = state.db.begin().await?;
+    let mut rows = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let opened = open(&mut tx, *id, session.user_id, false).await?;
+        let local_start: time::PrimitiveDateTime =
+            sqlx::query_scalar("SELECT starts_at AT TIME ZONE time_zone FROM events WHERE id = $1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        rows.push((opened.row, local_start));
+    }
+    tx.commit().await?;
+    let events: Vec<crate::ics::IcsEvent<'_>> = rows
+        .iter()
+        .map(|(row, local_start)| crate::ics::IcsEvent {
+            id: row.id,
+            title: &row.title,
+            description: &row.description,
+            location: &row.location,
+            local_start: *local_start,
+            time_zone: &row.time_zone,
+            duration_minutes: row.duration_minutes,
+            frequency: row.repeat_frequency.as_deref(),
+            interval: row.repeat_interval,
+            until: row.repeat_until,
+            count: row.repeat_count,
+            updated_at: row.updated_at,
+        })
+        .collect();
+    let body = crate::ics::calendar(&events, &format!("{}.muster", state.instance_id));
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/calendar; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"muster-events.ics\"",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 #[cfg(test)]
