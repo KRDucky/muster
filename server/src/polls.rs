@@ -345,7 +345,8 @@ async fn show(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Vote {
-    /// An index into `options`, or `null` to withdraw.
+    /// An index into `options`, or `null` to withdraw. Required.
+    #[serde(deserialize_with = "crate::api::nullable")]
     option: Option<i16>,
 }
 
@@ -442,4 +443,26 @@ async fn remove(
     }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vote_option_is_required_but_nullable() {
+        assert!(serde_json::from_str::<Vote>("{}").is_err());
+        assert_eq!(
+            serde_json::from_str::<Vote>(r#"{"option":null}"#)
+                .unwrap()
+                .option,
+            None
+        );
+        assert_eq!(
+            serde_json::from_str::<Vote>(r#"{"option":2}"#)
+                .unwrap()
+                .option,
+            Some(2)
+        );
+    }
 }

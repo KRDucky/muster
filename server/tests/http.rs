@@ -10763,6 +10763,16 @@ async fn event_rsvps() {
     assert_eq!(body["waitlist"], ids(&[ben]));
     assert_eq!(body["maybe"], ids(&[ann]));
     assert_eq!(summary(ann).await["maybeCount"], 1);
+    // Leaving out the status is an error, not a withdrawal.
+    let (status, body) = call(
+        Method::PUT,
+        rsvp.clone(),
+        ann,
+        Some(json!({ "occurrence": first })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+    assert_eq!(roster().await["maybe"], ids(&[ann]));
     // Withdrawing removes the answer.
     let (_, body) = answer(ann, Value::Null).await;
     assert_eq!(body["myRsvp"], Value::Null);
@@ -11215,6 +11225,17 @@ async fn channel_polls() {
     let (_, body) = call(Method::GET, poll(&map["id"]), &author, None).await;
     assert_eq!(counts(&body), [0, 1, 1]);
     assert_eq!(body["myVote"], Value::Null);
+    // Leaving out the option is an error, not a withdrawal.
+    let (status, body) = call(
+        Method::PUT,
+        format!("{}/vote", poll(&map["id"])),
+        &owner,
+        Some(json!({})),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+    let (_, body) = call(Method::GET, poll(&map["id"]), &owner, None).await;
+    assert_eq!(body["myVote"], 1);
     let (_, body) = vote(&owner, Value::Null).await;
     assert_eq!(counts(&body), [0, 0, 1]);
     assert_eq!(body["myVote"], Value::Null);
