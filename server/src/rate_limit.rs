@@ -114,6 +114,8 @@ mod tests {
         assert!(limiter.hit("b"), "keys are independent");
         limiter.counts.get_mut("a").unwrap().0 -= WINDOW;
         assert!(limiter.hit("a"), "a new window starts fresh");
+        assert!(limiter.hit("a") && limiter.hit("a"));
+        assert!(!limiter.hit("a"), "and is limited like the first");
     }
 
     #[test]
