@@ -32,7 +32,7 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query},
     auth::Authenticated,
-    metadata,
+    communities, metadata,
     permissions::{self, Need, Permission, Scope},
     rate_limit::FixedWindow,
 };
@@ -450,6 +450,8 @@ async fn create(
     .execute(&mut *tx)
     .await?;
     record_revision(&mut tx, document, 1, &input.markdown, session.user_id, "").await?;
+    communities::levels::award_activity(&mut tx, space.membership.community_id, session.user_id)
+        .await?;
     let node = load(&mut tx, document, true).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(node)))
@@ -720,6 +722,8 @@ async fn save(
         &input.note,
     )
     .await?;
+    communities::levels::award_activity(&mut tx, space.membership.community_id, session.user_id)
+        .await?;
     tx.commit().await?;
     Ok(Json(content))
 }
@@ -947,6 +951,8 @@ async fn comment(
     .bind(&input.body)
     .fetch_one(&mut *tx)
     .await?;
+    communities::levels::award_activity(&mut tx, space.membership.community_id, session.user_id)
+        .await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(comment)))
 }

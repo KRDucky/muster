@@ -11972,3 +11972,486 @@ async fn task_lists() {
 
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn levels_and_xp() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 82]).await;
+    let (owner_id, owner) = h.account("lv_owner", false).await;
+    let (member_id, member) = h.account("lv_member", false).await;
+    let (outsider_id, outsider) = h.account("lv_outsider", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let outsider = h.login(&outsider).await;
+    let unit = community(&h, &owner, "Level Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let channel = |kind: &'static str, name: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": kind, "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let general = channel("text", "general").await;
+    let forum = channel("forum", "help").await;
+    let wiki = channel("documents", "wiki").await;
+    let ops = channel("calendar", "ops").await;
+    let levels = format!("{base}/levels");
+    let board = format!("{base}/levels/members");
+    let xp = |token: &str| {
+        let fetch = call(Method::GET, levels.clone(), token, None);
+        async move {
+            let (status, body) = fetch.await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["me"]["xp"].as_i64().unwrap()
+        }
+    };
+    let say = |token: &str| {
+        call(
+            Method::POST,
+            format!("/api/v1/channels/{general}/messages"),
+            token,
+            Some(json!({ "body": "o7" })),
+        )
+    };
+    // Lets the next activity earn XP again, as if a minute had passed.
+    let wait_a_minute = |user: Uuid| {
+        let pool = h.pool.clone();
+        async move {
+            sqlx::query(
+                "UPDATE member_xp SET activity_at = activity_at - interval '61 seconds'
+                 WHERE user_id = $1",
+            )
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+
+    // Off by default: settings show, nothing is earned, no leaderboard.
+    let (status, body) = call(Method::GET, levels.clone(), &member, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({ "enabled": false, "rewards": [],
+                "me": { "xp": 0, "level": 0, "levelXp": 0, "nextLevelXp": 100 } })
+    );
+    let (status, _) = say(&member).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(xp(&member).await, 0);
+    let (status, body) = call(Method::GET, board.clone(), &member, None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(Method::GET, levels.clone(), &outsider, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Settings: community.manage; rewards also take what assigning takes.
+    let role = |name: &'static str, permissions: Value| {
+        let fetch = call(
+            Method::POST,
+            format!("{base}/roles"),
+            &owner,
+            Some(json!({ "name": name, "permissions": permissions })),
+        );
+        async move {
+            let (status, body) = fetch.await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let veteran = role("Veteran", json!([])).await;
+    let sergeant = role("Sergeant", json!(["roles.manage"])).await;
+    let admin = role("Admin", json!(["community.manage"])).await;
+    let default_role = roles(&h, &owner, &unit)
+        .await
+        .into_iter()
+        .find(|(_, _, position)| *position == 0)
+        .unwrap()
+        .1;
+    let settings =
+        |rewards: Value, enabled: bool| json!({ "enabled": enabled, "rewards": rewards });
+    let (status, body) = call(
+        Method::PUT,
+        levels.clone(),
+        &member,
+        Some(settings(json!([]), true)),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    for (rewards, field) in [
+        (
+            json!([{ "level": 0, "roleId": veteran }]),
+            "rewards.0.level",
+        ),
+        (
+            json!([{ "level": 1001, "roleId": veteran }]),
+            "rewards.0.level",
+        ),
+        (
+            json!([{ "level": 2, "roleId": veteran }, { "level": 2, "roleId": veteran }]),
+            "rewards.1",
+        ),
+        (
+            json!([{ "level": 1, "roleId": Uuid::now_v7() }]),
+            "rewards.0.roleId",
+        ),
+        (
+            json!([{ "level": 1, "roleId": default_role }]),
+            "rewards.0.roleId",
+        ),
+    ] {
+        let (status, body) = call(
+            Method::PUT,
+            levels.clone(),
+            &owner,
+            Some(settings(rewards, true)),
+        )
+        .await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+        assert!(body["fields"][field].is_string(), "{body}");
+    }
+    let rewards = json!([{ "level": 1, "roleId": veteran }, { "level": 5, "roleId": sergeant }]);
+    let (status, body) = call(
+        Method::PUT,
+        levels.clone(),
+        &owner,
+        Some(settings(rewards.clone(), true)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["rewards"], rewards);
+    // An admin without roles.manage may switch levels and keep the rewards,
+    // but not change them.
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/members/{member_id}/roles/{admin}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(
+        Method::PUT,
+        levels.clone(),
+        &member,
+        Some(settings(json!([{ "level": 1, "roleId": veteran }]), true)),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(
+        Method::PUT,
+        levels.clone(),
+        &member,
+        Some(settings(json!([{ "level": 2, "roleId": admin }, { "level": 1, "roleId": veteran }, { "level": 5, "roleId": sergeant }]), true)),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(
+        Method::PUT,
+        levels.clone(),
+        &member,
+        Some(settings(rewards.clone(), true)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/members/{member_id}/roles/{admin}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Activity earns 10 XP, at most once a minute.
+    let (status, _) = say(&member).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(xp(&member).await, 10);
+    let (status, _) = say(&member).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(xp(&member).await, 10);
+    wait_a_minute(member_id).await;
+    let (status, body) = call(
+        Method::POST,
+        format!("/api/v1/channels/{forum}/threads"),
+        &member,
+        Some(json!({ "title": "Loadouts", "body": "Start here" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(xp(&member).await, 20);
+    wait_a_minute(member_id).await;
+    let thread = body;
+    let (status, body) = call(
+        Method::POST,
+        format!("/api/v1/threads/{}/posts", thread["id"].as_str().unwrap()),
+        &member,
+        Some(json!({ "body": "And here" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(xp(&member).await, 30);
+    // Documents: creating, saving and commenting.
+    let (status, doc) = call(
+        Method::POST,
+        format!("/api/v1/channels/{wiki}/documents"),
+        &owner,
+        Some(json!({ "title": "SOP", "markdown": "# SOP" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{doc}");
+    assert_eq!(xp(&owner).await, 10);
+    let doc = format!("/api/v1/documents/{}", doc["id"].as_str().unwrap());
+    wait_a_minute(owner_id).await;
+    let (status, body) = call(
+        Method::PUT,
+        format!("{doc}/content"),
+        &owner,
+        Some(json!({ "markdown": "# SOP v2", "baseRevision": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(xp(&owner).await, 20);
+    wait_a_minute(owner_id).await;
+    let (status, body) = call(
+        Method::POST,
+        format!("{doc}/comments"),
+        &owner,
+        Some(json!({ "body": "Reviewed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(xp(&owner).await, 30);
+
+    // Attendance: the host marks members who attended a started occurrence.
+    let (status, drill) = call(
+        Method::POST,
+        format!("/api/v1/channels/{ops}/events"),
+        &owner,
+        Some(
+            json!({ "title": "Drill", "start": "2026-01-01T18:00:00Z", "durationMinutes": 60,
+                     "timeZone": "UTC", "recurrence": { "frequency": "weekly" } }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{drill}");
+    let attendance = format!(
+        "/api/v1/events/{}/attendance",
+        drill["id"].as_str().unwrap()
+    );
+    let mark = |token: &str, occurrence: &str, user: &Uuid, attended: bool| {
+        call(
+            Method::PUT,
+            attendance.clone(),
+            token,
+            Some(json!({ "occurrence": occurrence, "userId": user, "attended": attended })),
+        )
+    };
+    let (first, second) = ("2026-01-01T18:00:00Z", "2026-01-08T18:00:00Z");
+    let (status, body) = mark(&member, first, &member_id, true).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = mark(&owner, "2026-01-02T18:00:00Z", &member_id, true).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["occurrence"].is_string(), "{body}");
+    let (status, body) = mark(&owner, "2027-01-07T18:00:00Z", &member_id, true).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = mark(&owner, first, &outsider_id, true).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["userId"].is_string(), "{body}");
+    let (status, _) = mark(&owner, first, &member_id, true).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(xp(&member).await, 80);
+    // Marking again earns nothing more.
+    let (status, _) = mark(&owner, first, &member_id, true).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(xp(&member).await, 80);
+    let (status, body) = call(
+        Method::GET,
+        format!("{attendance}?occurrence={first}"),
+        &member,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({ "occurrence": first, "userIds": [member_id.to_string()] })
+    );
+    // Reaching level 1 grants its reward, once.
+    let member_roles = || {
+        let fetch = call(Method::GET, format!("{base}/members"), &owner, None);
+        let member_id = member_id.to_string();
+        async move {
+            let (_, body) = fetch.await;
+            body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["userId"] == member_id.as_str())
+                .unwrap()["roleIds"]
+                .clone()
+        }
+    };
+    assert_eq!(member_roles().await, json!([]));
+    let (status, _) = mark(&owner, second, &member_id, true).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(Method::GET, levels.clone(), &member, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["me"],
+        json!({ "xp": 130, "level": 1, "levelXp": 100, "nextLevelXp": 400 })
+    );
+    assert_eq!(member_roles().await, json!([veteran]));
+    // Unmarking takes the XP back; the reward stays.
+    let (status, _) = mark(&owner, second, &member_id, false).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(xp(&member).await, 80);
+    assert_eq!(member_roles().await, json!([veteran]));
+    // A moderator's removal sticks until the level is reached again.
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/members/{member_id}/roles/{veteran}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    wait_a_minute(member_id).await;
+    let (status, _) = say(&member).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(xp(&member).await, 90);
+    assert_eq!(member_roles().await, json!([]));
+    // Personal events have no attendance.
+    let (_, personal) = call(
+        Method::POST,
+        "/api/v1/events".to_owned(),
+        &owner,
+        Some(json!({ "title": "Dentist", "start": "2026-01-01T15:00:00Z", "durationMinutes": 60, "timeZone": "UTC" })),
+    )
+    .await;
+    let (status, body) = call(
+        Method::PUT,
+        format!(
+            "/api/v1/events/{}/attendance",
+            personal["id"].as_str().unwrap()
+        ),
+        &owner,
+        Some(json!({ "occurrence": "2026-01-01T15:00:00Z", "userId": owner_id, "attended": true })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    // The leaderboard: most XP first, in pages.
+    let (status, page) = call(Method::GET, format!("{board}?limit=1"), &member, None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"][0]["userId"], member_id.to_string());
+    assert_eq!(page["items"][0]["rank"], 1);
+    assert_eq!(page["items"][0]["xp"], 90);
+    assert_eq!(page["items"][0]["level"], 0);
+    assert!(
+        page["items"][0]["username"]
+            .as_str()
+            .unwrap()
+            .starts_with("lv_member")
+    );
+    let cursor = page["nextCursor"].as_str().unwrap();
+    let (status, page) = call(
+        Method::GET,
+        format!("{board}?limit=1&cursor={cursor}"),
+        &member,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"][0]["userId"], owner_id.to_string());
+    assert_eq!(page["items"][0]["rank"], 2);
+    assert_eq!(page["nextCursor"], Value::Null);
+    let (status, body) = call(Method::GET, format!("{board}?cursor=nope"), &member, None).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+
+    // Switched off: nothing is earned, and unmarking what earned nothing
+    // takes nothing.
+    let (status, _) = call(
+        Method::PUT,
+        levels.clone(),
+        &owner,
+        Some(settings(rewards.clone(), false)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    wait_a_minute(member_id).await;
+    let (status, _) = say(&member).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = mark(&owner, second, &member_id, true).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        Method::PUT,
+        levels.clone(),
+        &owner,
+        Some(settings(rewards.clone(), true)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = mark(&owner, second, &member_id, false).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(xp(&member).await, 90);
+
+    // Deleting a role drops its rewards; leaving forgets XP and attendance.
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/roles/{sergeant}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, body) = call(Method::GET, levels.clone(), &owner, None).await;
+    assert_eq!(body["rewards"], json!([{ "level": 1, "roleId": veteran }]));
+    let (status, _) = call(Method::POST, format!("{base}/leave"), &member, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let left: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM member_xp WHERE user_id = $1),
+                (SELECT count(*) FROM event_attendance WHERE user_id = $1)",
+    )
+    .bind(member_id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, (0, 0));
+
+    h.cleanup().await;
+}

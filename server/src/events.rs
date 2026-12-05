@@ -63,6 +63,10 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .route("/api/v1/events/{id}/rsvp", put(respond))
         .route("/api/v1/events/{id}/rsvps", get(responses))
+        .route(
+            "/api/v1/events/{id}/attendance",
+            get(attendance).put(mark_attendance),
+        )
 }
 
 /// How an event repeats.
@@ -885,7 +889,30 @@ fn community_only(opened: &Opened) -> ApiResult<&Space> {
     opened
         .space
         .as_ref()
-        .ok_or_else(|| ApiError::conflict("Personal events take no RSVPs"))
+        .ok_or_else(|| ApiError::conflict("Personal events take no RSVPs or attendance"))
+}
+
+/// `400` unless `at` is an occurrence of event `id`.
+async fn ensure_occurrence(conn: &mut PgConnection, id: Uuid, at: OffsetDateTime) -> ApiResult<()> {
+    let is_occurrence: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM events e, muster_event_occurrences(e.starts_at, e.time_zone,
+                 e.repeat_frequency, e.repeat_interval, e.repeat_until, e.repeat_count,
+                 e.duration_minutes, $2, $2 + interval '1 microsecond') o
+             WHERE e.id = $1 AND o = $2)",
+    )
+    .bind(id)
+    .bind(at)
+    .fetch_one(conn)
+    .await?;
+    if is_occurrence {
+        Ok(())
+    } else {
+        Err(ApiError::validation([(
+            "occurrence",
+            "Not an occurrence of this event",
+        )]))
+    }
 }
 
 /// `PUT /api/v1/events/{id}/rsvp` `{ occurrence, status }`: members who can
@@ -913,23 +940,7 @@ async fn respond(
     community_only(&opened)?.ensure_open(&mut tx).await?;
     let row = &opened.row;
     let at = input.occurrence;
-    let is_occurrence: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1 FROM events e, muster_event_occurrences(e.starts_at, e.time_zone,
-                 e.repeat_frequency, e.repeat_interval, e.repeat_until, e.repeat_count,
-                 e.duration_minutes, $2, $2 + interval '1 microsecond') o
-             WHERE e.id = $1 AND o = $2)",
-    )
-    .bind(id)
-    .bind(at)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !is_occurrence {
-        return Err(ApiError::validation([(
-            "occurrence",
-            "Not an occurrence of this event",
-        )]));
-    }
+    ensure_occurrence(&mut tx, id, at).await?;
     if at + Duration::minutes(row.duration_minutes.into()) <= OffsetDateTime::now_utc() {
         return Err(ApiError::conflict("This occurrence is over"));
     }
@@ -1058,6 +1069,126 @@ async fn responses(
         }
     }
     Ok(Json(result))
+}
+
+/// Who attended one occurrence, as marked by the host.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Attendance {
+    #[serde(with = "time::serde::rfc3339")]
+    occurrence: OffsetDateTime,
+    /// In the order they were marked.
+    user_ids: Vec<Uuid>,
+}
+
+/// `GET /api/v1/events/{id}/attendance?occurrence`: whoever can view the
+/// calendar.
+async fn attendance(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Query(query): Query<OccurrenceQuery>,
+) -> ApiResult<Json<Attendance>> {
+    let mut tx = state.db.begin().await?;
+    let opened = open(&mut tx, id, session.user_id, false).await?;
+    community_only(&opened)?;
+    let user_ids = sqlx::query_scalar(
+        "SELECT user_id FROM event_attendance WHERE event_id = $1 AND occurrence = $2
+         ORDER BY marked_at, user_id",
+    )
+    .bind(id)
+    .bind(query.occurrence)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(Attendance {
+        occurrence: query.occurrence,
+        user_ids,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Attend {
+    #[serde(with = "time::serde::rfc3339")]
+    occurrence: OffsetDateTime,
+    user_id: Uuid,
+    attended: bool,
+}
+
+/// `PUT /api/v1/events/{id}/attendance` `{ occurrence, userId, attended }`:
+/// the host or `events.manage` marks whether a member who can view the
+/// calendar attended an occurrence that has started. Marking earns the
+/// member attendance XP while levels are on; unmarking takes back what
+/// marking earned.
+async fn mark_attendance(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<Attend>,
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    let opened = open(&mut tx, id, session.user_id, true).await?;
+    let space = community_only(&opened)?;
+    ensure_changeable(&mut tx, &opened).await?;
+    let at = input.occurrence;
+    ensure_occurrence(&mut tx, id, at).await?;
+    if at > OffsetDateTime::now_utc() {
+        return Err(ApiError::conflict("This occurrence has not started"));
+    }
+    let community = space.membership.community_id;
+    let user = input.user_id;
+    if input.attended {
+        let viewers =
+            permissions::channel_viewers(&mut tx, community, space.channel, &[user]).await?;
+        if viewers.is_empty() {
+            return Err(ApiError::validation([(
+                "userId",
+                "Not a member who can view this calendar",
+            )]));
+        }
+        // The event lock orders concurrent marks, so XP is earned once.
+        let marked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM event_attendance
+                            WHERE event_id = $1 AND occurrence = $2 AND user_id = $3)",
+        )
+        .bind(id)
+        .bind(at)
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !marked {
+            let xp = communities::levels::award_attendance(&mut tx, community, user).await?;
+            sqlx::query(
+                "INSERT INTO event_attendance
+                     (event_id, occurrence, community_id, user_id, xp, marked_by)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(id)
+            .bind(at)
+            .bind(community)
+            .bind(user)
+            .bind(xp)
+            .bind(session.user_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    } else {
+        let earned: Option<i32> = sqlx::query_scalar(
+            "DELETE FROM event_attendance WHERE event_id = $1 AND occurrence = $2 AND user_id = $3
+             RETURNING xp",
+        )
+        .bind(id)
+        .bind(at)
+        .bind(user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(earned) = earned.filter(|xp| *xp > 0) {
+            communities::levels::take_back(&mut tx, community, user, earned.into()).await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]

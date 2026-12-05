@@ -41,7 +41,7 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query},
     auth::Authenticated,
-    metadata, notifications,
+    communities, metadata, notifications,
     permissions::{Need, Permission},
     rate_limit::FixedWindow,
 };
@@ -609,6 +609,7 @@ async fn created(
     unread::advance(tx, author, channel, id).await?;
     let mentions = match access.community() {
         Some(community) => {
+            communities::levels::award_activity(tx, community, author).await?;
             notifications::notify_mentions(tx, community, channel, id, author, body).await?
         }
         None => Vec::new(),

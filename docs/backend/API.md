@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "blogs", "calendar", "communities", "documents", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "blogs", "calendar", "communities", "documents", "emotes", "files", "levels", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -1122,6 +1122,22 @@ next in line, else `null`).
 
 Changing an event's schedule drops answers to occurrences it no longer has.
 
+### Attendance
+
+After an occurrence starts, its host (or a member with `events.manage`)
+marks who attended. Attendance earns XP when levels are on (see Levels).
+
+- `PUT /api/v1/events/{id}/attendance` `{ occurrence, userId, attended }`:
+  `204`. `userId` must be a member who can view the calendar (`400`
+  otherwise); marking twice changes nothing. Unmarking takes back the XP
+  that marking earned. `400` if `occurrence` is not an occurrence of the
+  event, `403` for anyone but the host and `events.manage`, `409` before
+  the occurrence starts, for personal events, and in archived channels.
+- `GET /api/v1/events/{id}/attendance?occurrence` (can view the calendar):
+  `{ occurrence, userIds }`, in the order they were marked.
+
+Leaving the community forgets a member's attendance.
+
 ## Polls — Implemented (Backend 08)
 
 Single-choice polls in `poll` channels (`Poll` in the client):
@@ -1192,6 +1208,42 @@ then by due day (none last), priority and age.
 
 Archived list channels refuse adding, changing and deleting tasks (`409`).
 Leaving a community unassigns the member from its tasks.
+
+## Levels — Implemented (Backend 08)
+
+Experience points and levels, off until a community turns them on (Weft
+decision "Backend 08: recurrence, RSVP limits and XP/levels"). Members earn:
+
+- 10 XP for activity — a message, a forum thread or reply, a new or saved
+  document, a document comment — at most once a minute per community;
+- 50 XP for each event occurrence its host marks them as having attended.
+
+Level `n` takes `100·n²` XP (level 1 at 100, 2 at 400, 10 at 10,000).
+Reaching a level grants the roles set as its rewards. They stay if XP later
+drops (attendance unmarked); a moderator who removes one removes it until the
+member reaches that level again. While levels are off nothing is earned and
+earned XP is kept. Leaving the community forgets a member's XP.
+
+```json
+{ "enabled": true,
+  "rewards": [{ "level": 5, "roleId": "…" }],
+  "me": { "xp": 450, "level": 2, "levelXp": 400, "nextLevelXp": 900 } }
+```
+
+- `GET /api/v1/communities/{id}/levels` (member): the settings and the
+  caller's standing. `levelXp` is where the current level began.
+- `PUT /api/v1/communities/{id}/levels` `{ enabled, rewards }`
+  (`community.manage`): replaces the settings and returns them. At most 50
+  rewards, levels 1–1000, each level–role pair once; the default role cannot
+  be a reward (`400`, keyed `rewards.<n>.level`, `rewards.<n>.roleId` or
+  `rewards.<n>`). Adding or removing a reward also needs what assigning its
+  role needs — `roles.manage`, a higher role and every permission it carries
+  (`403`); rewards left as they were need nothing. Audited as
+  `levels.update`; rewards granted are audited as `member.level.reward`.
+  Deleting a role drops its rewards.
+- `GET /api/v1/communities/{id}/levels/members?cursor&limit` (member):
+  members with XP, most first: `{ rank, userId, username, displayName, xp,
+  level }`, members with equal XP sharing a rank. `409` while levels are off.
 
 ## Notifications — Implemented (Backend 06)
 
@@ -1302,6 +1354,10 @@ was created with: editing the message does not change it.
 | `POST /api/v1/channels/{id}/events` | `messages.send` in a calendar channel | Backend 08 |
 | `PATCH`, `DELETE /api/v1/events/{id}` | host, `events.manage`, or the personal event's owner | Backend 08 |
 | `PUT /api/v1/events/{id}/rsvp`; `GET /api/v1/events/{id}/rsvps` | can view the calendar channel | Backend 08 |
+| `GET /api/v1/events/{id}/attendance` | can view the calendar channel | Backend 08 |
+| `PUT /api/v1/events/{id}/attendance` | host or `events.manage` | Backend 08 |
+| `GET /api/v1/communities/{id}/levels`, `…/levels/members` | member | Backend 08 |
+| `PUT /api/v1/communities/{id}/levels` | `community.manage` (+ assigning rights for changed rewards) | Backend 08 |
 | `GET`, `POST /api/v1/channels/{id}/polls`; `GET /api/v1/polls/{id}`; `PUT …/vote` | can view the poll channel (create: `messages.send`) | Backend 08 |
 | `POST /api/v1/polls/{id}/close`; `DELETE /api/v1/polls/{id}` | author or `messages.manage` | Backend 08 |
 | `GET /api/v1/channels/{id}/tasks` | can view the list channel | Backend 08 |
