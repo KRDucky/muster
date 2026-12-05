@@ -12216,6 +12216,16 @@ async fn availability_grid() {
             .await
             .unwrap();
     assert_eq!(old, 1);
+    // A narrower window holds only its own hours.
+    let (status, narrow) = call(
+        Method::GET,
+        format!("{}?from={}&to={}", path(&plan), hour(3), hour(5)),
+        &ann,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(counts(&narrow), [(utc(4), 1, true)]);
 
     // Leaving the community drops the member's marks.
     let (status, _) = call(Method::POST, format!("{base}/leave"), &ben, None).await;
