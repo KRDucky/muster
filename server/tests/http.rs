@@ -10207,7 +10207,30 @@ async fn calendar_events() {
             "2026-03-02T09:00:00Z",
         ]
     );
-    for id in [&daily["id"], &monthly["id"]] {
+    // Occurrences longer than the repeat overlap; all running ones count.
+    let (status, marathon) = call(
+        Method::POST,
+        events_in(&ops),
+        &host,
+        Some(json!({
+            "title": "Server event", "start": "2026-01-01T00:00:00Z", "durationMinutes": 2880, "timeZone": "UTC",
+            "recurrence": { "frequency": "daily", "count": 10 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{marathon}");
+    let (_, page) = list(
+        &planner,
+        "2026-01-03T12:00:00Z",
+        "2026-01-03T13:00:00Z",
+        Some(&ops),
+    )
+    .await;
+    assert_eq!(
+        starts(&page),
+        ["2026-01-02T00:00:00Z", "2026-01-03T00:00:00Z"]
+    );
+    for id in [&daily["id"], &monthly["id"], &marathon["id"]] {
         let (status, _) = call(Method::DELETE, event(id), &host, None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
     }
