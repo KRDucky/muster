@@ -9184,8 +9184,8 @@ async fn channel_documents() {
         Some(json!({ "parentId": handbook["id"] })),
     )
     .await;
-    // Crossing moves take turns, so they cannot make a loop: a move racing
-    // another waits for it, then sees the loop it would make.
+    // Moves take turns, so racing ones cannot make a loop: with C under A,
+    // moving A under B while B moves under C waits, then sees the loop.
     let (_, a) = call(
         Method::POST,
         docs(&wiki),
@@ -9200,6 +9200,13 @@ async fn channel_documents() {
         Some(json!({ "title": "B" })),
     )
     .await;
+    let (_, c) = call(
+        Method::POST,
+        docs(&wiki),
+        &editor,
+        Some(json!({ "title": "C", "parentId": a["id"] })),
+    )
+    .await;
     let mut moving = h.pool.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('documents:' || $1::text, 0))")
         .bind(Uuid::parse_str(&wiki).unwrap())
@@ -9207,7 +9214,7 @@ async fn channel_documents() {
         .await
         .unwrap();
     sqlx::query("UPDATE documents SET parent_id = $1 WHERE id = $2")
-        .bind(Uuid::parse_str(a["id"].as_str().unwrap()).unwrap())
+        .bind(Uuid::parse_str(c["id"].as_str().unwrap()).unwrap())
         .bind(Uuid::parse_str(b["id"].as_str().unwrap()).unwrap())
         .execute(&mut *moving)
         .await
@@ -9358,6 +9365,20 @@ async fn channel_documents() {
     )
     .await;
     assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    let (status, body) = call(Method::DELETE, doc(&handbook["id"]), &editor, None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(Method::DELETE, comment(&reply["id"]), &editor, None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{wiki}"),
+            Some(&owner),
+            Some(json!({ "name": "wiki", "topic": "", "categoryId": null, "position": 0, "archived": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
 
     // Deleting takes the documents below it.
     let (status, body) = call(Method::DELETE, doc(&handbook["id"]), &reader, None).await;

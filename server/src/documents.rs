@@ -498,8 +498,9 @@ async fn publish(
     update(state, session, id, Json(change)).await
 }
 
-/// `DELETE /api/v1/documents/{id}`: editors. Deletes the documents below it,
-/// and every revision and comment, too.
+/// `DELETE /api/v1/documents/{id}`: editors, unless the channel is
+/// archived. Deletes the documents below it, and every revision and comment,
+/// too.
 async fn remove(
     State(state): State<AppState>,
     session: Authenticated,
@@ -508,6 +509,7 @@ async fn remove(
     let mut tx = state.db.begin().await?;
     let space = open_document(&mut tx, id, session.user_id, Need::Active, Hold::Edit).await?;
     space.ensure_editor()?;
+    space.ensure_open(&mut tx).await?;
     lock(&mut tx, id).await?;
     sqlx::query("DELETE FROM documents WHERE id = $1")
         .bind(id)
@@ -920,6 +922,7 @@ async fn delete_comment(
     if !mine && !space.editor() {
         return Err(ApiError::forbidden());
     }
+    space.ensure_open(&mut tx).await?;
     sqlx::query("DELETE FROM document_comments WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
