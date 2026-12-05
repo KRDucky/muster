@@ -18,6 +18,7 @@ mod documents;
 mod emotes;
 mod events;
 pub mod files;
+mod forms;
 mod health;
 pub mod instance;
 mod invite_code;
@@ -130,6 +131,7 @@ pub fn app(state: AppState) -> Router {
         .merge(documents::router())
         .merge(pages::router())
         .merge(polls::router())
+        .merge(forms::router())
         .merge(tasks::router())
         .merge(events::router())
         .merge(instance::router())

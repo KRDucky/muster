@@ -11972,3 +11972,417 @@ async fn task_lists() {
 
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn channel_forms() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 79]).await;
+    let (_, owner) = h.account("fm_owner", false).await;
+    let (applicant_id, applicant) = h.account("fm_applicant", false).await;
+    let (_, other) = h.account("fm_other", false).await;
+    let (_, outsider) = h.account("fm_outsider", false).await;
+    let owner = h.login(&owner).await;
+    let applicant = h.login(&applicant).await;
+    let other = h.login(&other).await;
+    let outsider = h.login(&outsider).await;
+    let unit = community(&h, &owner, "Form Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    for token in [&applicant, &other] {
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, _) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let channel = |kind: &'static str, name: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": kind, "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let officers = channel("application", "officers").await;
+    let signup = channel("form", "signup").await;
+    let general = channel("text", "general").await;
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let form = |channel: &str| format!("/api/v1/channels/{channel}/form");
+    let responses = |channel: &str| format!("/api/v1/channels/{channel}/form/responses");
+    let questions = json!({
+        "title": " Officer application ",
+        "description": "Tell us about yourself.",
+        "fields": [
+            { "id": "name", "label": " In-game name ", "kind": "text", "required": true, "minLength": 2 },
+            { "id": "why", "label": "Why you?", "kind": "textarea", "help": "A few lines." },
+            { "id": "mic", "label": "Microphone?", "kind": "choice", "required": true, "options": [" Yes ", "No"] }
+        ]
+    });
+
+    // No form until one is saved; channels.manage saves it.
+    let (status, body) = call(Method::GET, form(&officers), &applicant, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, body) = call(
+        Method::PUT,
+        form(&officers),
+        &applicant,
+        Some(questions.clone()),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(Method::PUT, form(&general), &owner, Some(questions.clone())).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(
+        Method::PUT,
+        form(&officers),
+        &owner,
+        Some(json!({
+            "title": "",
+            "description": "x".repeat(2001),
+            "fields": [
+                { "id": "Bad Id", "label": "a", "kind": "text" },
+                { "id": "dup", "label": "", "kind": "number" },
+                { "id": "dup", "label": "b", "kind": "choice", "options": ["only"], "minLength": 1 },
+                { "id": "c", "label": "c", "kind": "text", "options": ["a", "b"], "minLength": 201, "help": "h".repeat(301) },
+                { "id": "d", "label": "d", "kind": "choice", "options": ["a", "A ", "a"] }
+            ]
+        })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    for key in [
+        "title",
+        "description",
+        "fields[0].id",
+        "fields[1].label",
+        "fields[1].kind",
+        "fields[2].id",
+        "fields[2].options",
+        "fields[2].minLength",
+        "fields[3].options",
+        "fields[3].minLength",
+        "fields[3].help",
+        "fields[4].options",
+    ] {
+        assert!(body["fields"][key].is_string(), "{key}: {body}");
+    }
+    let (status, body) = call(
+        Method::PUT,
+        form(&officers),
+        &owner,
+        Some(json!({ "title": "Empty", "fields": [] })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["fields"].is_string());
+    let (status, saved) = call(
+        Method::PUT,
+        form(&officers),
+        &owner,
+        Some(questions.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["title"], "Officer application");
+    assert_eq!(saved["kind"], "application");
+    assert_eq!(saved["fields"][0]["label"], "In-game name");
+    assert_eq!(saved["fields"][2]["options"], json!(["Yes", "No"]));
+    assert_eq!(saved["fields"][0].get("options"), None);
+    let (status, shown) = call(Method::GET, form(&officers), &applicant, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shown["id"], officers.as_str());
+    assert_eq!(shown["myResponse"], Value::Null);
+    assert_eq!(shown["myStatus"], Value::Null);
+    assert_eq!(shown["responseCount"], 0);
+    assert_eq!(shown["fields"], saved["fields"]);
+    let (status, body) = call(Method::GET, form(&officers), &outsider, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Answers are checked on the server, each problem named.
+    let (status, body) = call(
+        Method::POST,
+        responses(&officers),
+        &applicant,
+        Some(json!({ "answers": { "name": "K", "mic": "Maybe", "extra": "x" } })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    for key in ["answers.name", "answers.mic", "answers.extra"] {
+        assert!(body["fields"][key].is_string(), "{key}: {body}");
+    }
+    let (status, body) = call(
+        Method::POST,
+        responses(&officers),
+        &applicant,
+        Some(json!({ "answers": { "name": "Two\nlines", "mic": "Yes" } })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, mine) = call(
+        Method::POST,
+        responses(&officers),
+        &applicant,
+        Some(json!({ "answers": { "name": " Kestrel ", "why": "  ", "mic": "Yes" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{mine}");
+    assert_eq!(
+        mine["myResponse"],
+        json!({ "name": "Kestrel", "mic": "Yes" })
+    );
+    assert_eq!(mine["myStatus"], "pending");
+    assert_eq!(mine["responseCount"], 1);
+    // Updating replaces the answers; there is still one response.
+    let (_, mine) = call(
+        Method::POST,
+        responses(&officers),
+        &applicant,
+        Some(json!({ "answers": { "name": "Kestrel", "why": "Led squads for years.", "mic": "No" } })),
+    )
+    .await;
+    assert_eq!(mine["myResponse"]["mic"], "No");
+    assert_eq!(mine["responseCount"], 1);
+    let (status, _) = call(
+        Method::POST,
+        responses(&officers),
+        &other,
+        Some(json!({ "answers": { "name": "Rook", "mic": "Yes" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        Method::POST,
+        responses(&officers),
+        &outsider,
+        Some(json!({ "answers": { "name": "Spy", "mic": "Yes" } })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Reviewers read the responses, oldest first; members cannot.
+    let (status, body) = call(Method::GET, responses(&officers), &applicant, None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, page) = call(
+        Method::GET,
+        format!("{}?limit=1", responses(&officers)),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let first = page["items"][0].clone();
+    assert_eq!(first["userId"], applicant_id.to_string());
+    assert_eq!(first["answers"]["why"], "Led squads for years.");
+    assert_eq!(first["status"], "pending");
+    let cursor = page["nextCursor"].as_str().unwrap().to_owned();
+    let (_, page) = call(
+        Method::GET,
+        format!("{}?cursor={cursor}", responses(&officers)),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(page["items"][0]["answers"]["name"], "Rook");
+    assert_eq!(page["nextCursor"], Value::Null);
+    // Editing the form leaves answered fields as they were.
+    let mut edited = questions.clone();
+    edited["fields"].as_array_mut().unwrap().remove(1);
+    let (status, _) = call(Method::PUT, form(&officers), &owner, Some(edited)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, page) = call(Method::GET, responses(&officers), &owner, None).await;
+    assert_eq!(page["items"][0]["fields"].as_array().unwrap().len(), 3);
+    let (_, shown) = call(Method::GET, form(&officers), &applicant, None).await;
+    assert_eq!(shown["fields"].as_array().unwrap().len(), 2);
+
+    // Approving or denying is for channels.manage, once.
+    let decide = |id: &Value, verdict: &str, token: &str| {
+        call(
+            Method::POST,
+            format!("/api/v1/form-responses/{}/{verdict}", id.as_str().unwrap()),
+            token,
+            None,
+        )
+    };
+    let (status, body) = decide(&first["id"], "approve", &applicant).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, decided) = decide(&first["id"], "approve", &owner).await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(decided["status"], "approved");
+    assert!(decided["reviewerId"].is_string());
+    assert!(decided["reviewedAt"].is_string());
+    let (status, body) = decide(&first["id"], "deny", &owner).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(
+        Method::POST,
+        responses(&officers),
+        &applicant,
+        Some(json!({ "answers": { "name": "Kestrel", "mic": "Yes" } })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (_, shown) = call(Method::GET, form(&officers), &applicant, None).await;
+    assert_eq!(shown["myStatus"], "approved");
+    let (_, page) = call(Method::GET, responses(&officers), &owner, None).await;
+    let (status, denied) = decide(&page["items"][1]["id"], "deny", &owner).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(denied["status"], "denied");
+    let audited: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM community_audit WHERE community_id = $1 AND action LIKE 'form.%' ORDER BY id",
+    )
+    .bind(unit.parse::<Uuid>().unwrap())
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, ["form.approve", "form.deny"]);
+
+    // An update waiting while a decision commits sees it decided.
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&outsider),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        Method::POST,
+        responses(&officers),
+        &outsider,
+        Some(json!({ "answers": { "name": "Vesper", "mic": "Yes" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut deciding = h.pool.begin().await.unwrap();
+    sqlx::query(
+        "UPDATE form_responses SET status = 'approved' WHERE channel_id = $1
+           AND user_id = (SELECT id FROM users WHERE username LIKE 'fm_outsider%')",
+    )
+    .bind(officers.parse::<Uuid>().unwrap())
+    .execute(&mut *deciding)
+    .await
+    .unwrap();
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        deciding.commit().await.unwrap();
+    };
+    let ((status, body), ()) = tokio::join!(
+        call(
+            Method::POST,
+            responses(&officers),
+            &outsider,
+            Some(json!({ "answers": { "name": "Changed", "mic": "No" } })),
+        ),
+        commit
+    );
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let kept: String = sqlx::query_scalar(
+        "SELECT answers->>'name' FROM form_responses WHERE channel_id = $1
+           AND user_id = (SELECT id FROM users WHERE username LIKE 'fm_outsider%')",
+    )
+    .bind(officers.parse::<Uuid>().unwrap())
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(kept, "Vesper");
+
+    // Form channels take responses without review.
+    let (status, _) = call(Method::PUT, form(&signup), &owner, Some(questions.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, signed) = call(
+        Method::POST,
+        responses(&signup),
+        &applicant,
+        Some(json!({ "answers": { "name": "Kestrel", "mic": "Yes" } })),
+    )
+    .await;
+    assert_eq!(signed["kind"], "form");
+    assert_eq!(signed["myStatus"], "submitted");
+    let (_, page) = call(Method::GET, responses(&signup), &owner, None).await;
+    let (status, body) = decide(&page["items"][0]["id"], "approve", &owner).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    // Archived channels are read-only.
+    sqlx::query("UPDATE channels SET archived = true WHERE id = $1")
+        .bind(signup.parse::<Uuid>().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, body) = call(
+        Method::POST,
+        responses(&signup),
+        &other,
+        Some(json!({ "answers": { "name": "Rook", "mic": "Yes" } })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(Method::PUT, form(&signup), &owner, Some(questions.clone())).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, _) = call(Method::GET, form(&signup), &other, None).await;
+    assert_eq!(status, StatusCode::OK);
+    sqlx::query("UPDATE channels SET archived = true WHERE id = $1")
+        .bind(officers.parse::<Uuid>().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE form_responses SET status = 'pending' WHERE id = $1")
+        .bind(
+            page["items"][0]["id"]
+                .as_str()
+                .unwrap()
+                .parse::<Uuid>()
+                .unwrap(),
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (_, page) = call(Method::GET, responses(&officers), &owner, None).await;
+    sqlx::query("UPDATE form_responses SET status = 'pending' WHERE id = $1")
+        .bind(
+            page["items"][1]["id"]
+                .as_str()
+                .unwrap()
+                .parse::<Uuid>()
+                .unwrap(),
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, body) = decide(&page["items"][1]["id"], "approve", &owner).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    h.cleanup().await;
+}
