@@ -1,4 +1,4 @@
-//! Backend 10: the optional, independent discovery indexer (`muster-indexer`).
+//! Backend 11: the optional, independent discovery indexer (`muster-indexer`).
 //!
 //! An indexer is a public directory of Muster instances. It lists an instance
 //! only while that instance publishes `/.well-known/muster`, which its

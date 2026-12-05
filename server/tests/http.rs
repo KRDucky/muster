@@ -2051,7 +2051,8 @@ async fn community_roles_hierarchy_and_membership() {
             "messages.react",
             "messages.manage",
             "emotes.manage",
-            "documents.edit"
+            "documents.edit",
+            "events.manage"
         ])
     );
     let id = created["id"].as_str().unwrap().to_owned();
@@ -2582,7 +2583,7 @@ async fn community_roles_hierarchy_and_membership() {
         .call(Method::GET, &base, Some(&moderator_token), None)
         .await;
     assert_eq!(now["isOwner"], true);
-    assert_eq!(now["permissions"].as_array().unwrap().len(), 14);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 15);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
         .await;
@@ -9954,6 +9955,510 @@ async fn media_gallery() {
     assert_error(status, &body, StatusCode::CONFLICT, "conflict");
     let (status, _, body) = h.call(Method::GET, &gallery, Some(&outsider), None).await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn calendar_events() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 74]).await;
+    let (_, owner) = h.account("ev_owner", false).await;
+    let (_, host) = h.account("ev_host", false).await;
+    let (planner_id, planner) = h.account("ev_planner", false).await;
+    let (_, outsider) = h.account("ev_outsider", false).await;
+    let owner = h.login(&owner).await;
+    let host = h.login(&host).await;
+    let planner = h.login(&planner).await;
+    let outsider = h.login(&outsider).await;
+
+    let unit = community(&h, &owner, "Events Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    for token in [&host, &planner] {
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, _) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let channel = |kind: &'static str, name: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": kind, "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let ops = channel("calendar", "ops").await;
+    let secret = channel("calendar", "staff").await;
+    let general = channel("text", "general").await;
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let events_in = |channel: &str| format!("/api/v1/channels/{channel}/events");
+    let event = |id: &Value| format!("/api/v1/events/{}", id.as_str().unwrap());
+    let list = |token: &str, from: &str, to: &str, channel: Option<&str>| {
+        let mut path = format!("/api/v1/events?from={from}&to={to}");
+        if let Some(channel) = channel {
+            path.push_str(&format!("&channel={channel}"));
+        }
+        call(Method::GET, path, token, None)
+    };
+    let starts = |page: &Value| -> Vec<String> {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["occurrenceStart"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let training = json!({
+        "title": " CQB training ",
+        "description": "Room clearing drills.",
+        "location": "Platoon Net",
+        "start": "2026-10-23T19:00:00-05:00",
+        "durationMinutes": 120,
+        "timeZone": "America/Chicago",
+        "recurrence": { "frequency": "weekly" },
+        "participantLimit": 16
+    });
+
+    // Members create events in calendar channels and host them.
+    let (status, weekly) = call(Method::POST, events_in(&ops), &host, Some(training.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{weekly}");
+    assert_eq!(weekly["title"], "CQB training");
+    assert_eq!(weekly["communityId"], unit.as_str());
+    assert_eq!(weekly["channelId"], ops.as_str());
+    assert_eq!(weekly["start"], "2026-10-24T00:00:00Z");
+    assert_eq!(
+        weekly["recurrence"],
+        json!({ "frequency": "weekly", "interval": 1, "until": null, "count": null })
+    );
+    // Not in other channel types, nor for outsiders.
+    let (status, body) = call(
+        Method::POST,
+        events_in(&general),
+        &host,
+        Some(training.clone()),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(
+        Method::POST,
+        events_in(&ops),
+        &outsider,
+        Some(training.clone()),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Every field is checked, the time zone against PostgreSQL's database.
+    let (status, body) = call(
+        Method::POST,
+        events_in(&ops),
+        &host,
+        Some(json!({
+            "title": "   ",
+            "start": "2026-10-23T19:00:00Z",
+            "durationMinutes": 0,
+            "timeZone": "Mars/Olympus_Mons",
+            "location": "a\nb",
+            "participantLimit": 0,
+            "recurrence": { "frequency": "yearly", "interval": 0, "until": "2026-10-01T00:00:00Z", "count": 0 }
+        })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    for field in [
+        "title",
+        "durationMinutes",
+        "timeZone",
+        "location",
+        "participantLimit",
+        "recurrence",
+        "recurrence.frequency",
+        "recurrence.interval",
+        "recurrence.until",
+        "recurrence.count",
+    ] {
+        assert!(body["fields"][field].is_string(), "{field}: {body}");
+    }
+    let (status, body) = call(
+        Method::POST,
+        events_in(&ops),
+        &host,
+        Some(json!({
+            "title": "Long", "start": "2026-10-23T19:00:00Z", "durationMinutes": 10081,
+            "timeZone": "UTC", "description": "x".repeat(4001),
+            "recurrence": { "frequency": "daily", "interval": 100, "count": 1001 }
+        })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    for field in [
+        "durationMinutes",
+        "description",
+        "recurrence.interval",
+        "recurrence.count",
+    ] {
+        assert!(body["fields"][field].is_string(), "{field}: {body}");
+    }
+
+    // Weekly at 19:00 Chicago time, before and after daylight saving ends.
+    let (status, page) = list(
+        &planner,
+        "2026-10-20T00:00:00Z",
+        "2026-11-20T00:00:00Z",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        starts(&page),
+        [
+            "2026-10-24T00:00:00Z",
+            "2026-10-31T00:00:00Z",
+            "2026-11-07T01:00:00Z",
+            "2026-11-14T01:00:00Z",
+        ]
+    );
+    assert_eq!(page["truncated"], false);
+    assert_eq!(page["items"][0]["occurrenceEnd"], "2026-10-24T02:00:00Z");
+    assert_eq!(page["items"][1]["id"], weekly["id"]);
+    // An occurrence already running at the window's start is included.
+    let (_, page) = list(
+        &planner,
+        "2026-10-31T01:00:00Z",
+        "2026-11-01T00:00:00Z",
+        None,
+    )
+    .await;
+    assert_eq!(starts(&page), ["2026-10-31T00:00:00Z"]);
+    let (_, page) = list(
+        &planner,
+        "2026-10-31T02:00:00Z",
+        "2026-11-01T00:00:00Z",
+        None,
+    )
+    .await;
+    assert_eq!(starts(&page), Vec::<String>::new());
+
+    // Windows are bounded.
+    for (from, to) in [
+        ("2026-10-20T00:00:00Z", "2026-10-20T00:00:00Z"),
+        ("2026-10-20T00:00:00Z", "2027-02-01T00:00:00Z"),
+    ] {
+        let (status, body) = list(&planner, from, to, None).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    }
+    let (_, page) = list(
+        &planner,
+        "2026-10-20T00:00:00Z",
+        "2027-01-28T00:00:00Z",
+        None,
+    )
+    .await;
+    assert_eq!(starts(&page).len(), 14);
+
+    // Personal events are the owner's alone; listings merge them in.
+    let (status, mine) = call(
+        Method::POST,
+        "/api/v1/events".to_owned(),
+        &planner,
+        Some(json!({
+            "title": "Dentist", "start": "2026-10-26T15:00:00Z", "durationMinutes": 60,
+            "timeZone": "UTC", "recurrence": { "frequency": "monthly", "count": 2 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{mine}");
+    assert_eq!(mine["channelId"], Value::Null);
+    assert_eq!(mine["communityId"], Value::Null);
+    let (_, page) = list(
+        &planner,
+        "2026-10-20T00:00:00Z",
+        "2027-01-20T00:00:00Z",
+        None,
+    )
+    .await;
+    let dentist: Vec<&Value> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["id"] == mine["id"])
+        .map(|item| &item["occurrenceStart"])
+        .collect();
+    assert_eq!(dentist, ["2026-10-26T15:00:00Z", "2026-11-26T15:00:00Z"]);
+    let (_, page) = list(&host, "2026-10-20T00:00:00Z", "2027-01-20T00:00:00Z", None).await;
+    assert!(
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["id"] != mine["id"])
+    );
+    let (status, body) = call(Method::GET, event(&mine["id"]), &host, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, body) = call(Method::DELETE, event(&mine["id"]), &host, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    // One channel only, without personal events.
+    let (status, page) = list(
+        &planner,
+        "2026-10-20T00:00:00Z",
+        "2026-11-20T00:00:00Z",
+        Some(&ops),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(starts(&page).len(), 4);
+    let (status, body) = list(
+        &planner,
+        "2026-10-20T00:00:00Z",
+        "2026-11-20T00:00:00Z",
+        Some(&general),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = list(
+        &outsider,
+        "2026-10-20T00:00:00Z",
+        "2026-11-20T00:00:00Z",
+        Some(&ops),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (_, page) = list(
+        &outsider,
+        "2026-10-20T00:00:00Z",
+        "2026-11-20T00:00:00Z",
+        None,
+    )
+    .await;
+    assert_eq!(page["items"], json!([]));
+
+    // Hidden calendars drop out of listings for those who cannot see them.
+    let (status, staff_event) = call(
+        Method::POST,
+        events_in(&secret),
+        &owner,
+        Some(json!({ "title": "Staff meeting", "start": "2026-10-25T18:00:00Z", "durationMinutes": 60, "timeZone": "UTC" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let default_role = {
+        let listed = roles(&h, &owner, &unit).await;
+        role_id(&listed, "everyone")
+    };
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/channels/{secret}/overrides"),
+        &owner,
+        Some(json!({ "roleId": default_role, "deny": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let has = |page: &Value, id: &Value| {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| &item["id"] == id)
+    };
+    let (_, page) = list(
+        &planner,
+        "2026-10-20T00:00:00Z",
+        "2026-11-20T00:00:00Z",
+        None,
+    )
+    .await;
+    assert!(!has(&page, &staff_event["id"]));
+    assert!(has(&page, &weekly["id"]));
+    let (_, page) = list(&owner, "2026-10-20T00:00:00Z", "2026-11-20T00:00:00Z", None).await;
+    assert!(has(&page, &staff_event["id"]));
+    let (status, body) = call(Method::GET, event(&staff_event["id"]), &planner, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // The host edits their event; other members cannot.
+    let (status, body) = call(
+        Method::PATCH,
+        event(&weekly["id"]),
+        &planner,
+        Some(json!({ "title": "Mine now" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(Method::DELETE, event(&weekly["id"]), &planner, None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, changed) = call(
+        Method::PATCH,
+        event(&weekly["id"]),
+        &host,
+        Some(json!({
+            "title": "CQB night", "location": "", "recurrence": { "frequency": "weekly", "interval": 2, "count": 3 },
+            "participantLimit": null
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["title"], "CQB night");
+    assert_eq!(changed["location"], "");
+    assert_eq!(changed["description"], "Room clearing drills.");
+    assert_eq!(changed["participantLimit"], Value::Null);
+    assert_eq!(changed["recurrence"]["interval"], 2);
+    let (_, page) = list(
+        &planner,
+        "2026-10-20T00:00:00Z",
+        "2027-01-20T00:00:00Z",
+        Some(&ops),
+    )
+    .await;
+    assert_eq!(
+        starts(&page),
+        [
+            "2026-10-24T00:00:00Z",
+            "2026-11-07T01:00:00Z",
+            "2026-11-21T01:00:00Z"
+        ]
+    );
+    // A change is validated as a whole.
+    let (status, body) = call(
+        Method::PATCH,
+        event(&weekly["id"]),
+        &host,
+        Some(json!({ "start": "2027-01-01T00:00:00Z", "recurrence": { "frequency": "daily", "until": "2026-12-01T00:00:00Z" } })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["recurrence.until"].is_string(), "{body}");
+    let (status, changed) = call(
+        Method::PATCH,
+        event(&weekly["id"]),
+        &host,
+        Some(json!({ "recurrence": null, "timeZone": "Europe/Berlin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(changed["recurrence"], Value::Null);
+    assert_eq!(changed["timeZone"], "Europe/Berlin");
+    let (status, shown) = call(Method::GET, event(&weekly["id"]), &planner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shown["title"], "CQB night");
+
+    // events.manage edits and deletes anyone's; deleting someone else's is audited.
+    let (status, role) = call(
+        Method::POST,
+        format!("{base}/roles"),
+        &owner,
+        Some(json!({ "name": "Planners", "permissions": ["events.manage"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{role}");
+    let (status, _) = call(
+        Method::PUT,
+        format!(
+            "{base}/members/{planner_id}/roles/{}",
+            role["id"].as_str().unwrap()
+        ),
+        &owner,
+        None,
+    )
+    .await;
+    assert!(status.is_success());
+    let (status, _) = call(
+        Method::PATCH,
+        event(&weekly["id"]),
+        &planner,
+        Some(json!({ "description": "Moved by planning." })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Archived calendars are read-only.
+    sqlx::query("UPDATE channels SET archived = true WHERE id = $1")
+        .bind(ops.parse::<Uuid>().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, body) = call(Method::POST, events_in(&ops), &host, Some(training.clone())).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(
+        Method::PATCH,
+        event(&weekly["id"]),
+        &host,
+        Some(json!({ "title": "x" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(Method::DELETE, event(&weekly["id"]), &planner, None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, _) = call(Method::GET, event(&weekly["id"]), &host, None).await;
+    assert_eq!(status, StatusCode::OK);
+    sqlx::query("UPDATE channels SET archived = false WHERE id = $1")
+        .bind(ops.parse::<Uuid>().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+    let (status, _) = call(Method::DELETE, event(&weekly["id"]), &planner, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(Method::GET, event(&weekly["id"]), &host, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let audited: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM community_audit WHERE community_id = $1 AND target_id = $2",
+    )
+    .bind(unit.parse::<Uuid>().unwrap())
+    .bind(weekly["id"].as_str().unwrap().parse::<Uuid>().unwrap())
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, ["event.delete"]);
+    // A host deleting their own event is not audited.
+    let (status, own) = call(Method::POST, events_in(&ops), &host, Some(training.clone())).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = call(Method::DELETE, event(&own["id"]), &host, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM community_audit WHERE target_id = $1")
+            .bind(own["id"].as_str().unwrap().parse::<Uuid>().unwrap())
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(audited, 0);
+    // The owner of a personal event changes and deletes it.
+    let (status, _) = call(
+        Method::PATCH,
+        event(&mine["id"]),
+        &planner,
+        Some(json!({ "title": "Dentist (moved)" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(Method::DELETE, event(&mine["id"]), &planner, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
     h.cleanup().await;
 }

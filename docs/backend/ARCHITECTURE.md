@@ -3,7 +3,7 @@
 Muster is an independently self-hosted server. Each instance owns its accounts,
 communities and content, and works on its own. There is **no federation**: no
 federated identities, no cross-instance message delivery, no content
-synchronization. The optional discovery indexer (Backend 10) only lists public
+synchronization. The optional discovery indexer (Backend 11) only lists public
 metadata that an instance chooses to publish, and clients can always connect to
 a server directly by URL.
 
@@ -30,8 +30,8 @@ Separately deployable components exist only where independence is the point:
 | `server/` | yes | The instance. |
 | PostgreSQL | yes | System of record. |
 | Object storage (filesystem or S3-compatible, via OpenDAL) | yes (filesystem by default) | Large binary objects stay out of the database. |
-| `muster-indexer` (Backend 10) | no | A second binary built from `server/`, with its own process and its own PostgreSQL database. Run by whoever operates a directory; instances work without it and never call it. It shares the `api` conventions, so it is not a separate crate. |
-| Media server (Backend 11 decides: LiveKit, Mumble) and coturn | no, only for voice/video | Media transport belongs in established FOSS servers, not in Muster. |
+| `muster-indexer` (Backend 11) | no | A second binary built from `server/`, with its own process and its own PostgreSQL database. Run by whoever operates a directory; instances work without it and never call it. It shares the `api` conventions, so it is not a separate crate. |
+| Media server (Backend 12 decides: LiveKit, Mumble) and coturn | no, only for voice/video | Media transport belongs in established FOSS servers, not in Muster. |
 | MediaMTX | no | Optional OBS ingest. |
 
 ## Module boundaries
@@ -181,7 +181,7 @@ plane**:
   independent of which media server was chosen.
 - It publishes media health through `/health/ready` and capabilities.
 
-Backend 11 selects the media server from measured results (LiveKit is the
+Backend 12 selects the media server from measured results (LiveKit is the
 primary candidate, Mumble the comparison, TeamSpeak 6 the audio benchmark), and
 the result is recorded in Weft. Native capture, audio processing and hotkeys
 belong to the desktop client, not the server.

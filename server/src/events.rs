@@ -1,0 +1,779 @@
+//! Calendar events (Backend 08): community events in `calendar` channels and
+//! personal events, with optional repetition.
+//!
+//! Who may do what: whoever can view a calendar channel sees its events;
+//! `messages.send` there creates one (the creator hosts it); the host edits
+//! and deletes their own, and `events.manage` anyone's. Personal events are
+//! seen and changed by their owner alone.
+//!
+//! Repetition (Weft decision "Backend 08: recurrence, RSVP limits and
+//! XP/levels"): every N days, weeks or months, optionally until a time or for
+//! a number of occurrences, in the event's IANA time zone. PostgreSQL expands
+//! the rule (`muster_event_occurrences` in migration 0029), so its time-zone
+//! database decides daylight saving.
+
+use axum::{
+    Router,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    routing::{get, post},
+};
+use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::{
+    AppState,
+    api::{ApiError, ApiResult, Json},
+    auth::Authenticated,
+    communities,
+    documents::Space,
+    metadata,
+    permissions::{self, Need, Permission, Scope},
+};
+
+/// Channel types that hold events.
+const CALENDAR_CHANNELS: &[&str] = &["calendar"];
+const MAX_TITLE: usize = 200;
+const MAX_DESCRIPTION: usize = 4000;
+const MAX_LOCATION: usize = 200;
+/// One week.
+const MAX_DURATION_MINUTES: i32 = 10_080;
+const MAX_INTERVAL: i32 = 99;
+const MAX_COUNT: i32 = 1000;
+const MAX_PARTICIPANTS: i32 = 10_000;
+/// Widest window a listing may ask for.
+const MAX_WINDOW_DAYS: i64 = 100;
+/// Most occurrences one listing returns; past it, `truncated` is set.
+const MAX_OCCURRENCES: i64 = 2000;
+/// Most personal events one account may keep.
+const MAX_PERSONAL_EVENTS: i64 = 1000;
+const FREQUENCIES: &[&str] = &["daily", "weekly", "monthly"];
+
+pub(crate) fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/events", get(list).post(create_personal))
+        .route("/api/v1/channels/{id}/events", post(create_in_channel))
+        .route(
+            "/api/v1/events/{id}",
+            get(show).patch(update).delete(remove),
+        )
+}
+
+/// How an event repeats.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Recurrence {
+    /// `daily`, `weekly` or `monthly`.
+    frequency: String,
+    /// Every this many days, weeks or months; `1` if left out.
+    #[serde(default = "one")]
+    interval: i32,
+    /// Last moment an occurrence may start.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    until: Option<OffsetDateTime>,
+    /// Number of occurrences, the first included.
+    #[serde(default)]
+    count: Option<i32>,
+}
+
+fn one() -> i32 {
+    1
+}
+
+/// An event series.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Event {
+    id: Uuid,
+    /// The calendar channel; `null` for a personal event.
+    channel_id: Option<Uuid>,
+    community_id: Option<Uuid>,
+    /// `null` once the host's account is deleted.
+    host_id: Option<Uuid>,
+    title: String,
+    description: String,
+    location: String,
+    /// The first occurrence.
+    #[serde(with = "time::serde::rfc3339")]
+    start: OffsetDateTime,
+    duration_minutes: i32,
+    /// IANA name, e.g. `America/Chicago`.
+    time_zone: String,
+    recurrence: Option<Recurrence>,
+    participant_limit: Option<i32>,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    updated_at: OffsetDateTime,
+}
+
+#[derive(sqlx::FromRow)]
+struct Row {
+    id: Uuid,
+    channel_id: Option<Uuid>,
+    community_id: Option<Uuid>,
+    host_id: Option<Uuid>,
+    title: String,
+    description: String,
+    location: String,
+    starts_at: OffsetDateTime,
+    duration_minutes: i32,
+    time_zone: String,
+    repeat_frequency: Option<String>,
+    repeat_interval: i32,
+    repeat_until: Option<OffsetDateTime>,
+    repeat_count: Option<i32>,
+    participant_limit: Option<i32>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+}
+
+impl From<Row> for Event {
+    fn from(row: Row) -> Self {
+        let recurrence = row.repeat_frequency.map(|frequency| Recurrence {
+            frequency,
+            interval: row.repeat_interval,
+            until: row.repeat_until,
+            count: row.repeat_count,
+        });
+        Event {
+            id: row.id,
+            channel_id: row.channel_id,
+            community_id: row.community_id,
+            host_id: row.host_id,
+            title: row.title,
+            description: row.description,
+            location: row.location,
+            start: row.starts_at,
+            duration_minutes: row.duration_minutes,
+            time_zone: row.time_zone,
+            recurrence,
+            participant_limit: row.participant_limit,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+macro_rules! event_columns {
+    () => {
+        "e.id, e.channel_id, ch.community_id, e.host_id, e.title, e.description,
+         e.location, e.starts_at, e.duration_minutes, e.time_zone, e.repeat_frequency,
+         e.repeat_interval, e.repeat_until, e.repeat_count, e.participant_limit, e.created_at,
+         e.updated_at"
+    };
+}
+
+macro_rules! event_from {
+    () => {
+        " FROM events e LEFT JOIN channels ch ON ch.id = e.channel_id"
+    };
+}
+
+/// What a create or update sets, before validation.
+struct Fields {
+    title: String,
+    description: String,
+    location: String,
+    start: OffsetDateTime,
+    duration_minutes: i32,
+    time_zone: String,
+    recurrence: Option<Recurrence>,
+    participant_limit: Option<i32>,
+}
+
+impl Fields {
+    fn from_row(row: &Row) -> Self {
+        Fields {
+            title: row.title.clone(),
+            description: row.description.clone(),
+            location: row.location.clone(),
+            start: row.starts_at,
+            duration_minutes: row.duration_minutes,
+            time_zone: row.time_zone.clone(),
+            recurrence: row.repeat_frequency.clone().map(|frequency| Recurrence {
+                frequency,
+                interval: row.repeat_interval,
+                until: row.repeat_until,
+                count: row.repeat_count,
+            }),
+            participant_limit: row.participant_limit,
+        }
+    }
+
+    /// `400 validation_failed` naming every bad field. The time zone is
+    /// checked against PostgreSQL's database.
+    async fn validate(mut self, conn: &mut PgConnection) -> ApiResult<Self> {
+        self.title = self.title.trim().to_owned();
+        self.location = self.location.trim().to_owned();
+        let mut problems: Vec<(&str, &str)> = Vec::new();
+        if !metadata::single_line_ok(&self.title, MAX_TITLE) {
+            problems.push((
+                "title",
+                "1 to 200 characters on one line, without control characters",
+            ));
+        }
+        if !metadata::multi_line_ok(&self.description, MAX_DESCRIPTION) {
+            problems.push((
+                "description",
+                "At most 4000 characters, without control characters",
+            ));
+        }
+        if !self.location.is_empty() && !metadata::single_line_ok(&self.location, MAX_LOCATION) {
+            problems.push((
+                "location",
+                "At most 200 characters on one line, without control characters",
+            ));
+        }
+        if !(1..=MAX_DURATION_MINUTES).contains(&self.duration_minutes) {
+            problems.push(("durationMinutes", "1 to 10080 minutes"));
+        }
+        if !(1..=MAX_PARTICIPANTS).contains(&self.participant_limit.unwrap_or(1)) {
+            problems.push(("participantLimit", "1 to 10000, or null for no limit"));
+        }
+        if let Some(rule) = &self.recurrence {
+            if !FREQUENCIES.contains(&rule.frequency.as_str()) {
+                problems.push(("recurrence.frequency", "daily, weekly or monthly"));
+            }
+            if !(1..=MAX_INTERVAL).contains(&rule.interval) {
+                problems.push(("recurrence.interval", "1 to 99"));
+            }
+            if rule.until.is_some() && rule.count.is_some() {
+                problems.push(("recurrence", "Give until or count, not both"));
+            }
+            if rule.until.is_some_and(|until| until < self.start) {
+                problems.push(("recurrence.until", "Not before the start"));
+            }
+            if !(1..=MAX_COUNT).contains(&rule.count.unwrap_or(1)) {
+                problems.push(("recurrence.count", "1 to 1000"));
+            }
+        }
+        let zone_ok = self.time_zone.len() <= 64
+            && sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)",
+            )
+            .bind(&self.time_zone)
+            .fetch_one(conn)
+            .await?;
+        if !zone_ok {
+            problems.push(("timeZone", "An IANA time zone such as America/Chicago"));
+        }
+        if problems.is_empty() {
+            Ok(self)
+        } else {
+            Err(ApiError::validation(problems))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NewEvent {
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    location: String,
+    #[serde(with = "time::serde::rfc3339")]
+    start: OffsetDateTime,
+    duration_minutes: i32,
+    time_zone: String,
+    #[serde(default)]
+    recurrence: Option<Recurrence>,
+    #[serde(default)]
+    participant_limit: Option<i32>,
+}
+
+impl From<NewEvent> for Fields {
+    fn from(input: NewEvent) -> Self {
+        Fields {
+            title: input.title,
+            description: input.description,
+            location: input.location,
+            start: input.start,
+            duration_minutes: input.duration_minutes,
+            time_zone: input.time_zone,
+            recurrence: input.recurrence,
+            participant_limit: input.participant_limit,
+        }
+    }
+}
+
+/// Inserts an event and returns it as stored.
+async fn insert(
+    conn: &mut PgConnection,
+    channel: Option<Uuid>,
+    owner: Option<Uuid>,
+    host: Uuid,
+    fields: &Fields,
+) -> ApiResult<Event> {
+    let id = Uuid::now_v7();
+    let rule = fields.recurrence.as_ref();
+    sqlx::query(
+        "INSERT INTO events (id, channel_id, owner_id, host_id, title, description, location,
+             starts_at, duration_minutes, time_zone, repeat_frequency, repeat_interval,
+             repeat_until, repeat_count, participant_limit)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+    )
+    .bind(id)
+    .bind(channel)
+    .bind(owner)
+    .bind(host)
+    .bind(&fields.title)
+    .bind(&fields.description)
+    .bind(&fields.location)
+    .bind(fields.start)
+    .bind(fields.duration_minutes)
+    .bind(&fields.time_zone)
+    .bind(rule.map(|rule| &rule.frequency))
+    .bind(rule.map_or(1, |rule| rule.interval))
+    .bind(rule.and_then(|rule| rule.until))
+    .bind(rule.and_then(|rule| rule.count))
+    .bind(fields.participant_limit)
+    .execute(&mut *conn)
+    .await?;
+    Ok(load(conn, id).await?.into())
+}
+
+async fn load(conn: &mut PgConnection, id: Uuid) -> Result<Row, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        event_columns!(),
+        event_from!(),
+        " WHERE e.id = $1"
+    ))
+    .bind(id)
+    .fetch_one(conn)
+    .await
+}
+
+/// `POST /api/v1/channels/{id}/events`: `messages.send` in a calendar
+/// channel; the caller hosts it. `201`.
+async fn create_in_channel(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<NewEvent>,
+) -> ApiResult<(StatusCode, Json<Event>)> {
+    let mut tx = state.db.begin().await?;
+    let space = Space::open(
+        &mut tx,
+        id,
+        session.user_id,
+        Need::Permission(Permission::MessagesSend),
+        CALENDAR_CHANNELS,
+    )
+    .await?;
+    space.ensure_open(&mut tx).await?;
+    let fields = Fields::from(input).validate(&mut tx).await?;
+    let event = insert(&mut tx, Some(id), None, session.user_id, &fields).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(event)))
+}
+
+/// `POST /api/v1/events`: a personal event, seen by the caller alone. `201`;
+/// `409` past 1000 personal events.
+async fn create_personal(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Json(input): Json<NewEvent>,
+) -> ApiResult<(StatusCode, Json<Event>)> {
+    let mut tx = state.db.begin().await?;
+    let fields = Fields::from(input).validate(&mut tx).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('events:' || $1::text, 0))")
+        .bind(session.user_id)
+        .execute(&mut *tx)
+        .await?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE owner_id = $1")
+        .bind(session.user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if count >= MAX_PERSONAL_EVENTS {
+        return Err(ApiError::conflict("You have 1000 personal events already"));
+    }
+    let event = insert(
+        &mut tx,
+        None,
+        Some(session.user_id),
+        session.user_id,
+        &fields,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(event)))
+}
+
+/// An event opened for a caller, and what they may do with it.
+struct Opened {
+    row: Row,
+    /// The calendar channel, for community events.
+    space: Option<Space>,
+    /// Whether the caller may change or delete it.
+    may_change: bool,
+}
+
+/// Opens event `id` for `user`: `404` unless it is their personal event or
+/// is in a calendar channel they can view. With `lock`, takes the community
+/// lock and then the event row's, as every writer does.
+async fn open(conn: &mut PgConnection, id: Uuid, user: Uuid, lock: bool) -> ApiResult<Opened> {
+    let (channel, owner): (Option<Uuid>, Option<Uuid>) =
+        sqlx::query_as("SELECT channel_id, owner_id FROM events WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+    let space = match channel {
+        Some(channel) => {
+            let need = if lock { Need::Active } else { Need::View };
+            Some(Space::open(conn, channel, user, need, CALENDAR_CHANNELS).await?)
+        }
+        None if owner == Some(user) => None,
+        None => return Err(ApiError::not_found()),
+    };
+    if lock {
+        sqlx::query("SELECT 1 FROM events WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    // Reloaded under the locks: the event may have changed or gone since.
+    let row: Row = sqlx::query_as(concat!(
+        "SELECT ",
+        event_columns!(),
+        event_from!(),
+        " WHERE e.id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    let may_change = match &space {
+        Some(space) => row.host_id == Some(user) || space.membership.has(Permission::EventsManage),
+        None => true,
+    };
+    Ok(Opened {
+        row,
+        space,
+        may_change,
+    })
+}
+
+/// `403` unless the caller may change the event; `409` if its channel is
+/// archived.
+async fn ensure_changeable(conn: &mut PgConnection, opened: &Opened) -> ApiResult<()> {
+    if !opened.may_change {
+        return Err(ApiError::forbidden());
+    }
+    if let Some(space) = &opened.space {
+        space.ensure_open(conn).await?;
+    }
+    Ok(())
+}
+
+/// `GET /api/v1/events/{id}`: the series.
+async fn show(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Event>> {
+    let mut tx = state.db.begin().await?;
+    let opened = open(&mut tx, id, session.user_id, false).await?;
+    tx.commit().await?;
+    Ok(Json(opened.row.into()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EventChange {
+    title: Option<String>,
+    description: Option<String>,
+    location: Option<String>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    start: Option<OffsetDateTime>,
+    duration_minutes: Option<i32>,
+    time_zone: Option<String>,
+    /// `null` stops it repeating.
+    #[serde(default, with = "double_option")]
+    recurrence: Option<Option<Recurrence>>,
+    /// `null` removes the limit.
+    #[serde(default, with = "double_option")]
+    participant_limit: Option<Option<i32>>,
+}
+
+/// Tells an absent field (`None`) from an explicit `null` (`Some(None)`).
+mod double_option {
+    use serde::{Deserialize, Deserializer};
+
+    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        Option::<T>::deserialize(deserializer).map(Some)
+    }
+}
+
+/// `PATCH /api/v1/events/{id}`: the host, `events.manage`, or the owner of
+/// a personal event. Fields left out keep their values.
+async fn update(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(change): Json<EventChange>,
+) -> ApiResult<Json<Event>> {
+    let mut tx = state.db.begin().await?;
+    let opened = open(&mut tx, id, session.user_id, true).await?;
+    ensure_changeable(&mut tx, &opened).await?;
+    let mut fields = Fields::from_row(&opened.row);
+    if let Some(title) = change.title {
+        fields.title = title;
+    }
+    if let Some(description) = change.description {
+        fields.description = description;
+    }
+    if let Some(location) = change.location {
+        fields.location = location;
+    }
+    if let Some(start) = change.start {
+        fields.start = start;
+    }
+    if let Some(duration) = change.duration_minutes {
+        fields.duration_minutes = duration;
+    }
+    if let Some(zone) = change.time_zone {
+        fields.time_zone = zone;
+    }
+    if let Some(recurrence) = change.recurrence {
+        fields.recurrence = recurrence;
+    }
+    if let Some(limit) = change.participant_limit {
+        fields.participant_limit = limit;
+    }
+    let fields = fields.validate(&mut tx).await?;
+    let rule = fields.recurrence.as_ref();
+    sqlx::query(
+        "UPDATE events SET title = $2, description = $3, location = $4, starts_at = $5,
+             duration_minutes = $6, time_zone = $7, repeat_frequency = $8,
+             repeat_interval = $9, repeat_until = $10, repeat_count = $11,
+             participant_limit = $12, updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&fields.title)
+    .bind(&fields.description)
+    .bind(&fields.location)
+    .bind(fields.start)
+    .bind(fields.duration_minutes)
+    .bind(&fields.time_zone)
+    .bind(rule.map(|rule| &rule.frequency))
+    .bind(rule.map_or(1, |rule| rule.interval))
+    .bind(rule.and_then(|rule| rule.until))
+    .bind(rule.and_then(|rule| rule.count))
+    .bind(fields.participant_limit)
+    .execute(&mut *tx)
+    .await?;
+    let event = load(&mut tx, id).await?.into();
+    tx.commit().await?;
+    Ok(Json(event))
+}
+
+/// `DELETE /api/v1/events/{id}`: as for changes. Deleting someone else's
+/// event is recorded in the community audit log. `204`.
+async fn remove(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    let opened = open(&mut tx, id, session.user_id, true).await?;
+    ensure_changeable(&mut tx, &opened).await?;
+    sqlx::query("DELETE FROM events WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    if let (Some(community), true) = (
+        opened.row.community_id,
+        opened.row.host_id != Some(session.user_id),
+    ) {
+        communities::record(
+            &mut tx,
+            community,
+            session.user_id,
+            "event.delete",
+            Some(id),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Window {
+    #[serde(with = "time::serde::rfc3339")]
+    from: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    to: OffsetDateTime,
+    /// Only this calendar channel's events.
+    channel: Option<Uuid>,
+}
+
+/// One occurrence of an event series.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Occurrence {
+    #[serde(flatten)]
+    event: Event,
+    #[serde(with = "time::serde::rfc3339")]
+    occurrence_start: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    occurrence_end: OffsetDateTime,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Occurrences {
+    items: Vec<Occurrence>,
+    /// More than 2000 occurrences fell in the window; ask for a narrower one.
+    truncated: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct OccurrenceRow {
+    #[sqlx(flatten)]
+    event: Row,
+    occurrence: OffsetDateTime,
+}
+
+/// Calendar channels `user` can view in every community they belong to.
+/// Takes each community's shared lock, as `check_in_shared` does.
+async fn visible_calendars(conn: &mut PgConnection, user: Uuid) -> ApiResult<Vec<Uuid>> {
+    let communities: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT m.community_id FROM community_members m
+         JOIN channels ch ON ch.community_id = m.community_id AND ch.type = 'calendar'
+         WHERE m.user_id = $1
+         ORDER BY m.community_id",
+    )
+    .bind(user)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut visible = Vec::new();
+    for community in communities {
+        let membership =
+            match permissions::check_in_shared(conn, community, user, Scope::Community, Need::View)
+                .await
+            {
+                Ok(membership) => membership,
+                // Left the community since the list was read.
+                Err(error) if error.code() == "not_found" => continue,
+                Err(error) => return Err(error),
+            };
+        let channels: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id, group_id FROM channels WHERE community_id = $1 AND type = 'calendar'",
+        )
+        .bind(community)
+        .fetch_all(&mut *conn)
+        .await?;
+        visible.extend(channels.into_iter().filter_map(|(channel, group)| {
+            (membership.is_owner
+                || membership
+                    .in_channel(group, channel)
+                    .contains(&Permission::ChannelsView))
+            .then_some(channel)
+        }));
+    }
+    Ok(visible)
+}
+
+/// `GET /api/v1/events?from&to[&channel]`: occurrences overlapping
+/// `[from, to)` (at most 100 days apart), in start order: from every
+/// calendar channel the caller can view and their personal events, or from
+/// one calendar channel.
+async fn list(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Query(window): Query<Window>,
+) -> ApiResult<Json<Occurrences>> {
+    if window.to <= window.from || window.to - window.from > Duration::days(MAX_WINDOW_DAYS) {
+        return Err(ApiError::validation([(
+            "to",
+            "After from, and at most 100 days later",
+        )]));
+    }
+    let mut tx = state.db.begin().await?;
+    let (channels, personal) = match window.channel {
+        Some(channel) => {
+            Space::open(
+                &mut tx,
+                channel,
+                session.user_id,
+                Need::View,
+                CALENDAR_CHANNELS,
+            )
+            .await?;
+            (vec![channel], None)
+        }
+        None => (
+            visible_calendars(&mut tx, session.user_id).await?,
+            Some(session.user_id),
+        ),
+    };
+    let mut rows: Vec<OccurrenceRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        event_columns!(),
+        ", o AS occurrence",
+        event_from!(),
+        " CROSS JOIN LATERAL muster_event_occurrences(e.starts_at, e.time_zone,
+             e.repeat_frequency, e.repeat_interval, e.repeat_until, e.repeat_count,
+             e.duration_minutes, $3, $4) AS o
+         WHERE (e.channel_id = ANY($1) OR e.owner_id = $2)
+           AND e.starts_at < $4
+         ORDER BY o, e.id
+         LIMIT $5"
+    ))
+    .bind(&channels)
+    .bind(personal)
+    .bind(window.from)
+    .bind(window.to)
+    .bind(MAX_OCCURRENCES + 1)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let truncated = rows.len() as i64 > MAX_OCCURRENCES;
+    rows.truncate(MAX_OCCURRENCES as usize);
+    let items = rows
+        .into_iter()
+        .map(|row| {
+            let length = Duration::minutes(row.event.duration_minutes.into());
+            Occurrence {
+                occurrence_start: row.occurrence,
+                occurrence_end: row.occurrence + length,
+                event: row.event.into(),
+            }
+        })
+        .collect();
+    Ok(Json(Occurrences { items, truncated }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recurrence_defaults_interval_to_one() {
+        let rule: Recurrence = serde_json::from_str(r#"{"frequency":"weekly"}"#).unwrap();
+        assert_eq!(rule.interval, 1);
+        assert_eq!(rule.until, None);
+        assert_eq!(rule.count, None);
+    }
+
+    #[test]
+    fn recurrence_rejects_unknown_fields() {
+        assert!(
+            serde_json::from_str::<Recurrence>(r#"{"frequency":"weekly","byDay":"MO"}"#).is_err()
+        );
+    }
+}
