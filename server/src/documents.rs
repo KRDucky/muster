@@ -56,6 +56,7 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/v1/documents/{id}",
             get(show).patch(update).delete(remove),
         )
+        .route("/api/v1/channels/{id}/posts", get(posts))
         .route("/api/v1/documents/{id}/publish", post(publish))
         .route("/api/v1/documents/{id}/content", get(content).put(save))
         .route("/api/v1/documents/{id}/revisions", get(revisions))
@@ -76,8 +77,9 @@ pub(crate) fn router() -> Router<AppState> {
 
 // ---- Access ----
 
-/// Channel types that hold documents.
-const DOCUMENT_CHANNELS: &[&str] = &["documents"];
+/// Channel types that hold documents: wikis, and blogs, whose documents are
+/// posts (never nested, listed newest first by `posts`).
+const DOCUMENT_CHANNELS: &[&str] = &["documents", "blog"];
 
 /// A content channel (documents, pages), opened for one member.
 pub(crate) struct Space {
@@ -223,6 +225,10 @@ struct Node {
     revision: i32,
     #[serde(with = "time::serde::rfc3339")]
     updated_at: OffsetDateTime,
+    /// When it was first published; `null` until then. Kept if it is made
+    /// a draft and published again.
+    #[serde(with = "time::serde::rfc3339::option")]
+    published_at: Option<OffsetDateTime>,
 }
 
 /// The columns of `Node` for documents `d`; `$2` is whether the viewer may
@@ -232,7 +238,7 @@ macro_rules! node_columns {
         "d.id, d.channel_id AS space_id,
          CASE WHEN $2 OR (SELECT p.status FROM documents p WHERE p.id = d.parent_id) = 'published'
               THEN d.parent_id END AS parent_id,
-         d.title, d.status, d.revision, d.updated_at"
+         d.title, d.status, d.revision, d.updated_at, d.published_at"
     };
 }
 
@@ -257,6 +263,18 @@ fn title_problem(title: &str) -> Option<&'static str> {
 fn markdown_problem(markdown: &str) -> Option<&'static str> {
     (!metadata::multi_line_ok(markdown, MAX_MARKDOWN))
         .then_some("At most 100000 characters, without control characters")
+}
+
+/// `400` in blogs: posts are not nested.
+fn ensure_nestable(space: &Space) -> ApiResult<()> {
+    if space.kind == "blog" {
+        Err(ApiError::validation([(
+            "parentId",
+            "Blog posts are not nested",
+        )]))
+    } else {
+        Ok(())
+    }
 }
 
 /// `400` unless `parent` is another document of `channel` that `id` (when
@@ -314,6 +332,57 @@ async fn list(
     Ok(Json(nodes))
 }
 
+/// A post list position: `microseconds.id` of the last post's
+/// `publishedAt`.
+fn parse_cursor(cursor: &str) -> Option<(OffsetDateTime, Uuid)> {
+    let (micros, id) = cursor.split_once('.')?;
+    let micros: i128 = micros.parse().ok()?;
+    let at = OffsetDateTime::from_unix_timestamp_nanos(micros.checked_mul(1000)?).ok()?;
+    Some((at, id.parse().ok()?))
+}
+
+/// `GET /api/v1/channels/{id}/posts?cursor&limit`: a blog's published
+/// posts, newest first. Editors find drafts in the document list.
+async fn posts(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Query(page): Query<PageQuery>,
+) -> ApiResult<Json<Page<Node>>> {
+    let after = page
+        .cursor
+        .as_deref()
+        .map(|cursor| {
+            parse_cursor(cursor).ok_or_else(|| ApiError::validation([("cursor", "Invalid cursor")]))
+        })
+        .transpose()?;
+    let mut tx = state.db.begin().await?;
+    Space::open(&mut tx, id, session.user_id, Need::View, &["blog"]).await?;
+    let rows: Vec<Node> = sqlx::query_as(concat!(
+        "SELECT ",
+        node_columns!(),
+        " FROM documents d WHERE d.channel_id = $1 AND d.status = 'published'
+            AND ($3::timestamptz IS NULL OR (d.published_at, d.id) < ($3, $4))
+          ORDER BY d.published_at DESC, d.id DESC LIMIT $5"
+    ))
+    .bind(id)
+    .bind(false)
+    .bind(after.map(|(at, _)| at))
+    .bind(after.map(|(_, id)| id))
+    .bind(page.fetch_limit())
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(Page::from_rows(rows, &page, |node| {
+        format!(
+            "{}.{}",
+            node.published_at
+                .map_or(0, |at| at.unix_timestamp_nanos() / 1000),
+            node.id
+        )
+    })))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct NewDocument {
@@ -353,6 +422,7 @@ async fn create(
     space.ensure_editor()?;
     space.ensure_open(&mut tx).await?;
     if let Some(parent) = input.parent_id {
+        ensure_nestable(&space)?;
         check_parent(&mut tx, id, parent, None).await?;
     }
     // Creation takes turns too, so the cap holds.
@@ -477,6 +547,7 @@ async fn update(
     }
     lock(&mut tx, id).await?;
     if let Some(Some(parent)) = input.parent_id {
+        ensure_nestable(&space)?;
         check_parent(&mut tx, space.channel, parent, Some(id)).await?;
     }
     sqlx::query(
@@ -484,6 +555,8 @@ async fn update(
              title = coalesce($2, title),
              parent_id = CASE WHEN $3 THEN $4 ELSE parent_id END,
              status = coalesce($5, status),
+             published_at = CASE WHEN coalesce($5, status) = 'published'
+                                 THEN coalesce(published_at, now()) ELSE published_at END,
              updated_at = now()
          WHERE id = $1",
     )
