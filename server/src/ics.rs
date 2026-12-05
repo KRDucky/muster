@@ -194,6 +194,34 @@ mod tests {
     }
 
     #[test]
+    fn daily_events_repeat_daily() {
+        let mut daily = event();
+        daily.frequency = Some("daily");
+        daily.interval = 1;
+        daily.count = None;
+        assert!(calendar(&[daily], "h").contains("RRULE:FREQ=DAILY;INTERVAL=1\r\n"));
+    }
+
+    #[test]
+    fn continuation_lines_fit_too() {
+        let mut long = event();
+        let title = "a".repeat(300);
+        long.title = &title;
+        let text = calendar(&[long], "h");
+        for physical in text.split("\r\n") {
+            assert!(
+                physical.len() <= 75,
+                "{} octets: {physical}",
+                physical.len()
+            );
+        }
+        assert!(
+            text.replace("\r\n ", "")
+                .contains(&format!("SUMMARY:{title}\r\n"))
+        );
+    }
+
+    #[test]
     fn long_lines_fold_without_splitting_characters() {
         let mut long = event();
         let title = "é".repeat(60);
