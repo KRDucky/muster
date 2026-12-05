@@ -9627,3 +9627,164 @@ async fn channel_pages() {
 
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn media_gallery() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 73]).await;
+    let (_, owner) = h.account("md_owner", false).await;
+    let (member_id, member) = h.account("md_member", false).await;
+    let (_, outsider) = h.account("md_outsider", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let outsider = h.login(&outsider).await;
+
+    let unit = community(&h, &owner, "Media Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let channel = |kind: &'static str, name: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": kind, "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let media = channel("media", "screenshots").await;
+    let general = channel("text", "general").await;
+    let upload = |channel: &str, name: &str, bytes: Vec<u8>| {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/v1/channels/{channel}/files?name={name}"))
+            .header(header::AUTHORIZATION, format!("Bearer {member}"))
+            .body(Body::from(bytes))
+            .unwrap();
+        let h = &h;
+        async move {
+            let (status, _, body) = h.send(request).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].clone()
+        }
+    };
+    let send = |channel: &str, body: Value| {
+        let (h, member, path) = (&h, &member, format!("/api/v1/channels/{channel}/messages"));
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(member), Some(body)).await;
+            (status, body)
+        }
+    };
+    let png = || [b"\x89PNG\r\n\x1a\n".as_slice(), &[1; 10]].concat();
+    let webm = || [b"\x1a\x45\xdf\xa3".as_slice(), &[2; 10]].concat();
+
+    // Media posts carry images or videos, nothing else.
+    let (status, body) = send(&media, json!({ "body": "just words" })).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let svg = upload(&media, "logo.svg", b"<svg/>".to_vec()).await;
+    let shot = upload(&media, "shot.png", png()).await;
+    let (status, body) = send(&media, json!({ "attachmentIds": [shot, svg] })).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, first) = send(&media, json!({ "body": "Hangar", "attachmentIds": [shot] })).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let clip = upload(&media, "clip.webm", webm()).await;
+    let second_shot = upload(&media, "shot2.png", png()).await;
+    let (status, second) = send(&media, json!({ "attachmentIds": [second_shot, clip] })).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let _unsent = upload(&media, "unsent.png", png()).await;
+    // Text channels still take anything.
+    let (status, _) = send(&general, json!({ "body": "hi" })).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // The gallery: sent images and videos, newest first.
+    let gallery = format!("/api/v1/channels/{media}/media");
+    let (status, _, page) = h.call(Method::GET, &gallery, Some(&owner), None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let ids: Vec<&Value> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| &item["id"])
+        .collect();
+    assert_eq!(ids, [&second_shot, &clip, &shot]);
+    assert_eq!(page["items"][1]["kind"], "video");
+    assert_eq!(page["items"][1]["messageId"], second["id"]);
+    assert_eq!(page["items"][1]["authorId"], member_id.to_string());
+    assert_eq!(
+        page["items"][2]["url"],
+        format!("/api/v1/files/{}", shot.as_str().unwrap())
+    );
+    let (_, _, videos) = h
+        .call(
+            Method::GET,
+            &format!("{gallery}?kind=video"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(videos["items"].as_array().unwrap().len(), 1);
+    assert_eq!(videos["items"][0]["id"], clip);
+    let (_, _, page) = h
+        .call(
+            Method::GET,
+            &format!("{gallery}?limit=2"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    let cursor = page["nextCursor"].as_str().unwrap().to_owned();
+    let (_, _, page) = h
+        .call(
+            Method::GET,
+            &format!("{gallery}?limit=2&cursor={cursor}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(page["items"][0]["id"], shot);
+    assert_eq!(page["nextCursor"], Value::Null);
+    let (status, _, body) = h
+        .call(
+            Method::GET,
+            &format!("{gallery}?kind=file"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, _, body) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/channels/{general}/media"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, _, body) = h.call(Method::GET, &gallery, Some(&outsider), None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    h.cleanup().await;
+}

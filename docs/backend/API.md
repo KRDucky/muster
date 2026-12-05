@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "documents", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "notifications", "pages"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "documents", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -646,8 +646,9 @@ reading it reacted with it. `attachments` lists the files sent with it
   `body` is 1–4000 characters, not only whitespace, without control
   characters other than line breaks and tabs; `markup` is `markdown`
   (default) or `bbcode`; `replyToId` must be a message in the same channel.
-  Needs `messages.send` in text channels and `messages.manage` in
-  announcement channels; other channel types answer `409`, as do archived
+  Needs `messages.send` in text and media channels (see Media channels)
+  and `messages.manage` in announcement channels; other channel types
+  answer `409`, as do archived
   channels. `201` with the message. At most 20 messages per 10 seconds per
   account (`429`).
 - `PATCH /api/v1/messages/{id}` `{ body }`: the author only, while they may
@@ -917,6 +918,17 @@ values only.
   `PUT` replaces all three; per-file limits are 1 byte to 4 GiB. Lowering a
   limit keeps existing files.
 
+### Media channels
+
+`media` channels are galleries: every post (sent as a message, with
+`messages.send`) carries at least one attachment, and only images and
+videos (`400` otherwise); the body is an optional caption.
+
+- `GET /api/v1/channels/{id}/media?kind=image|video&cursor&limit` (can view;
+  media channels, `409` otherwise): sent images and videos, newest upload
+  first, each `{ id, name, sizeBytes, kind, url, messageId, authorId,
+  createdAt }`.
+
 ## Emotes — Implemented (Backend 07)
 
 A community's custom emotes, written `:name:` in messages:
@@ -1110,6 +1122,7 @@ was created with: editing the message does not change it.
 | `GET`, `POST /api/v1/channels/{id}/threads`; `GET`, `PATCH`, `DELETE /api/v1/threads/{id}`; `GET`, `POST /api/v1/threads/{id}/posts` | member who can view (+ `messages.send`; author or `messages.manage` to change) | Backend 06 |
 | `POST /api/v1/channels/{id}/files`; `GET /api/v1/files/{id}` | may post (upload); can read the channel, or the uploader before sending (download) | Backend 07 |
 | `GET /api/v1/communities/{id}/storage` | member | Backend 07 |
+| `GET /api/v1/channels/{id}/media` | can view (media channels) | Backend 07 |
 | `GET /api/v1/communities/{id}/emotes`; `GET /api/v1/emotes/{id}` | member | Backend 07 |
 | `GET /api/v1/channels/{id}/page`; `POST …/page/accept` | can view (accept: rules channels) | Backend 07 |
 | `PUT /api/v1/channels/{id}/page`; `GET …/page/acceptances` | `channels.manage` | Backend 07 |
