@@ -1093,6 +1093,35 @@ Endpoints:
 Archived calendar channels refuse creating, changing and deleting events
 (`409`). Other channel types answer `409`.
 
+### RSVPs
+
+Members who can view a calendar channel answer each occurrence separately:
+`going`, `maybe` or `declined`. Past an event's `participantLimit`, `going`
+joins a waitlist: the first `participantLimit` members to choose `going` are
+in, the rest wait in the order they chose it (Weft decision "Backend 08:
+recurrence, RSVP limits and XP/levels"). When a place frees up (someone
+changes their answer or leaves the community, or the limit is raised), the
+next in line has it at once. A member promoted by an answer change or a
+limit change gets an `event` notification. Lowering the limit sends the
+latest to answer back to wait; choosing `going` again keeps one's place,
+choosing something else and then `going` goes to the back.
+
+Occurrences in `GET /api/v1/events` carry `goingCount` (members with a
+place), `maybeCount`, `waitlistCount`, and the caller's `myRsvp` (`going`,
+`waitlisted`, `maybe`, `declined` or `null`) with `myWaitlistPosition` (1 =
+next in line, else `null`).
+
+- `PUT /api/v1/events/{id}/rsvp` `{ occurrence, status }` (can view the
+  calendar): `status` is `going`, `maybe`, `declined`, or `null` to withdraw;
+  `occurrence` is an occurrence's start. `{ occurrence, myRsvp,
+  myWaitlistPosition }`. `400` if it is not an occurrence of the event,
+  `409` once it has ended, for personal events, and in archived channels.
+- `GET /api/v1/events/{id}/rsvps?occurrence` (can view the calendar):
+  `{ occurrence, going, waitlist, maybe, declined }`, account ids, `going`
+  and `waitlist` in line order. `409` for personal events.
+
+Changing an event's schedule drops answers to occurrences it no longer has.
+
 ## Polls — Implemented (Backend 08)
 
 Single-choice polls in `poll` channels (`Poll` in the client):
@@ -1128,9 +1157,9 @@ Archived poll channels refuse creating, voting, closing and deleting
 
 ## Notifications — Implemented (Backend 06)
 
-Each account's notifications, newest first. Only `mention` notifications
-exist so far (see Messages, Mentions); other kinds come with the features
-that raise them. A notification (`AppNotification` in the client):
+Each account's notifications, newest first. Kinds so far: `mention` (see
+Messages, Mentions) and `event` (a place opened up for you; see Calendar,
+RSVPs). A notification (`AppNotification` in the client):
 
 ```json
 { "id": "…", "kind": "mention", "title": "Kestrel mentioned you in #ops",
@@ -1138,6 +1167,8 @@ that raise them. A notification (`AppNotification` in the client):
   "read": false, "snoozedUntil": null,
   "target": { "channelId": "…", "messageId": "…" } }
 ```
+
+`event` notifications target `{ channelId, eventId, occurrence }`.
 
 - `GET /api/v1/notifications?cursor&limit`: the caller's, snoozed ones
   included (clients hide them until `snoozedUntil`). Notifications from
@@ -1231,6 +1262,7 @@ was created with: editing the message does not change it.
 | `GET`, `POST /api/v1/events`; `GET /api/v1/events/{id}` | signed in (community events: can view the calendar channel) | Backend 08 |
 | `POST /api/v1/channels/{id}/events` | `messages.send` in a calendar channel | Backend 08 |
 | `PATCH`, `DELETE /api/v1/events/{id}` | host, `events.manage`, or the personal event's owner | Backend 08 |
+| `PUT /api/v1/events/{id}/rsvp`; `GET /api/v1/events/{id}/rsvps` | can view the calendar channel | Backend 08 |
 | `GET`, `POST /api/v1/channels/{id}/polls`; `GET /api/v1/polls/{id}`; `PUT …/vote` | can view the poll channel (create: `messages.send`) | Backend 08 |
 | `POST /api/v1/polls/{id}/close`; `DELETE /api/v1/polls/{id}` | author or `messages.manage` | Backend 08 |
 | `PUT`, `DELETE /api/v1/messages/{id}/reactions/{emoji}` | member who can view (+ `messages.react` to add) | Backend 06 |
@@ -1246,8 +1278,9 @@ differ, for Codex to reconcile when wiring `createHttpServices`:
 | --- | --- | --- |
 | `FederationService`, `Instance.federation`, `Instance.trust`, "federated instances relay through the home instance" | Muster does not federate. | Accounts live on one instance. Cross-server discovery is the optional, independent indexer (Backend 11) plus direct connection by URL. Multi-server use means one session per server in the client. |
 | `MediaService` implemented by Jitsi (`app/docs/INTEGRATION.md`) | Backend not yet selected. | LiveKit is the primary candidate, pending the Backend 12 benchmark. Keep `MediaService` backend-neutral. |
+| `Rsvp` is `going`/`maybe`/`declined`/`null`; `setRsvp(eventId, rsvp)` answers the whole series | Answers are per occurrence (`PUT …/rsvp` with `occurrence`); `myRsvp` adds `waitlisted` with `myWaitlistPosition`; counts add `waitlistCount`. | Pass the occurrence start; show the waitlist position. |
 | `CalendarEvent.recurrence` is `none`/`weekly`/`monthly`; the client expands occurrences; `calendar` is a name | Recurrence is an object (adds `daily`, `interval`, `until`, `count`) with an IANA `timeZone`; `GET /api/v1/events` returns expanded occurrences; events belong to a calendar channel or are personal (`channelId: null`). | Render the server's occurrences instead of `expandOccurrences`; use the channel name as the calendar label. |
-| `listPolls(channelId)`, `vote(pollId, optionIndex | null)` | `GET …/polls` is paginated (`{ items, nextCursor }`); `vote` returns the updated poll; polls add `authorId`, `totalVotes`, `createdAt`. | Read `items`; no change needed for voting. |
+| `listPolls(channelId)`, `vote(pollId, optionIndex)` with an index or `null` | `GET …/polls` is paginated (`{ items, nextCursor }`); `vote` returns the updated poll; polls add `authorId`, `totalVotes`, `createdAt`. | Read `items`; no change needed for voting. |
 | HTTP adapter throws `Error(message)` | Errors carry `code` and optional `fields`. | Keep `message` for display, branch on `code`, and map `fields` onto form fields. |
 | `User.handle`, `User.instanceHost` | Accounts have `username`; the host is the server the client connected to. | Map `handle = username` and take `instanceHost` from the connection, not from the payload. |
 | `Page<T>` | Same shape. | No change. |

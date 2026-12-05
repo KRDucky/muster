@@ -10584,6 +10584,454 @@ async fn calendar_events() {
 
 #[tokio::test]
 #[ignore = "requires a dedicated PostgreSQL test database"]
+async fn event_rsvps() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 75]).await;
+    let (_, owner) = h.account("rv_owner", false).await;
+    let owner = h.login(&owner).await;
+    let mut members = Vec::new();
+    for name in ["rv_ann", "rv_ben", "rv_cat", "rv_dan"] {
+        let (id, account) = h.account(name, false).await;
+        members.push((id.to_string(), h.login(&account).await));
+    }
+    let (_, outsider) = h.account("rv_outsider", false).await;
+    let outsider = h.login(&outsider).await;
+    let unit = community(&h, &owner, "RSVP Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    for (_, token) in &members {
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, _) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (_, _, ops) = h
+        .call(
+            Method::POST,
+            &format!("{base}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "calendar", "name": "ops" })),
+        )
+        .await;
+    let ops = ops["id"].as_str().unwrap().to_owned();
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let (ann, ben, cat, dan) = (&members[0].1, &members[1].1, &members[2].1, &members[3].1);
+    let (status, op) = call(
+        Method::POST,
+        format!("/api/v1/channels/{ops}/events"),
+        &owner,
+        Some(json!({
+            "title": "Op Anvil", "start": "2030-01-05T18:00:00Z", "durationMinutes": 120,
+            "timeZone": "UTC", "recurrence": { "frequency": "weekly" }, "participantLimit": 2
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{op}");
+    let rsvp = format!("/api/v1/events/{}/rsvp", op["id"].as_str().unwrap());
+    let roster_of = |at: &str| {
+        format!(
+            "/api/v1/events/{}/rsvps?occurrence={at}",
+            op["id"].as_str().unwrap()
+        )
+    };
+    let first = "2030-01-05T18:00:00Z";
+    let answer = |token: &str, status: Value| {
+        call(
+            Method::PUT,
+            rsvp.clone(),
+            token,
+            Some(json!({ "occurrence": first, "status": status })),
+        )
+    };
+    let id_of = |token: &str| members.iter().find(|(_, t)| t == token).unwrap().0.clone();
+    let roster = || async {
+        let (status, body) = call(Method::GET, roster_of(first), &owner, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    };
+    let ids = |tokens: &[&String]| -> Value {
+        json!(tokens.iter().map(|t| id_of(t)).collect::<Vec<_>>())
+    };
+    let summary = |token: &str| {
+        let path = "/api/v1/events?from=2030-01-05T00:00:00Z&to=2030-01-06T00:00:00Z".to_owned();
+        let call = &call;
+        let token = token.to_owned();
+        async move {
+            let (status, page) = call(Method::GET, path, &token, None).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            page["items"][0].clone()
+        }
+    };
+    let event_notes = |token: &str| {
+        let call = &call;
+        let token = token.to_owned();
+        async move {
+            let (_, notes) = call(Method::GET, "/api/v1/notifications".into(), &token, None).await;
+            notes["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|n| n["kind"] == "event")
+                .cloned()
+                .collect::<Vec<_>>()
+        }
+    };
+
+    // Two places: the third and fourth `going` wait in line.
+    let (status, body) = answer(ann, json!("going")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({ "occurrence": first, "myRsvp": "going", "myWaitlistPosition": null })
+    );
+    answer(ben, json!("going")).await;
+    let (_, body) = answer(cat, json!("going")).await;
+    assert_eq!(body["myRsvp"], "waitlisted");
+    assert_eq!(body["myWaitlistPosition"], 1);
+    let (_, body) = answer(dan, json!("going")).await;
+    assert_eq!(body["myWaitlistPosition"], 2);
+    let item = summary(cat).await;
+    assert_eq!(item["goingCount"], 2);
+    assert_eq!(item["waitlistCount"], 2);
+    assert_eq!(item["maybeCount"], 0);
+    assert_eq!(item["myRsvp"], "waitlisted");
+    assert_eq!(item["myWaitlistPosition"], 1);
+    let item = summary(&owner).await;
+    assert_eq!(item["myRsvp"], Value::Null);
+    assert_eq!(item["myWaitlistPosition"], Value::Null);
+    let body = roster().await;
+    assert_eq!(body["going"], ids(&[ann, ben]));
+    assert_eq!(body["waitlist"], ids(&[cat, dan]));
+    // Other occurrences are separate.
+    let (_, page) = call(
+        Method::GET,
+        "/api/v1/events?from=2030-01-12T00:00:00Z&to=2030-01-13T00:00:00Z".into(),
+        ann,
+        None,
+    )
+    .await;
+    assert_eq!(page["items"][0]["goingCount"], 0);
+    assert_eq!(page["items"][0]["myRsvp"], Value::Null);
+
+    // Choosing going again keeps one's place.
+    let (_, body) = answer(ann, json!("going")).await;
+    assert_eq!(body["myRsvp"], "going");
+    assert!(event_notes(cat).await.is_empty());
+
+    // A place frees up: the next in line gets it and is told.
+    let (_, body) = answer(ben, json!("declined")).await;
+    assert_eq!(body["myRsvp"], "declined");
+    let notes = event_notes(cat).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0]["title"], "You're going: Op Anvil");
+    assert_eq!(notes[0]["target"]["eventId"], op["id"]);
+    assert_eq!(notes[0]["target"]["occurrence"], first);
+    assert_eq!(notes[0]["target"]["channelId"], ops.as_str());
+    assert!(event_notes(dan).await.is_empty());
+    assert!(event_notes(ben).await.is_empty());
+    assert_eq!(summary(dan).await["myWaitlistPosition"], 1);
+    // Rejoining goes to the back of the line.
+    let (_, body) = answer(ben, json!("going")).await;
+    assert_eq!(body["myRsvp"], "waitlisted");
+    assert_eq!(body["myWaitlistPosition"], 2);
+    let item = summary(ben).await;
+    assert_eq!(item["myRsvp"], "waitlisted");
+    assert_eq!(item["myWaitlistPosition"], 2);
+    let (_, body) = answer(ann, json!("maybe")).await;
+    assert_eq!(body["myRsvp"], "maybe");
+    assert_eq!(event_notes(dan).await.len(), 1);
+    let body = roster().await;
+    assert_eq!(body["going"], ids(&[cat, dan]));
+    assert_eq!(body["waitlist"], ids(&[ben]));
+    assert_eq!(body["maybe"], ids(&[ann]));
+    assert_eq!(summary(ann).await["maybeCount"], 1);
+    // Withdrawing removes the answer.
+    let (_, body) = answer(ann, Value::Null).await;
+    assert_eq!(body["myRsvp"], Value::Null);
+    assert_eq!(roster().await["maybe"], json!([]));
+
+    // Raising the limit promotes the waitlist; lowering it sends the last
+    // in back to wait.
+    let event_path = format!("/api/v1/events/{}", op["id"].as_str().unwrap());
+    let (status, _) = call(
+        Method::PATCH,
+        event_path.clone(),
+        &owner,
+        Some(json!({ "participantLimit": 3 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(event_notes(ben).await.len(), 1);
+    assert_eq!(roster().await["going"], ids(&[cat, dan, ben]));
+    let (status, _) = call(
+        Method::PATCH,
+        event_path.clone(),
+        &owner,
+        Some(json!({ "participantLimit": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(roster().await["waitlist"], ids(&[dan, ben]));
+    let (status, _) = call(
+        Method::PATCH,
+        event_path.clone(),
+        &owner,
+        Some(json!({ "participantLimit": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(roster().await["going"], ids(&[cat, dan, ben]));
+    assert_eq!(event_notes(dan).await.len(), 2);
+    assert_eq!(event_notes(ben).await.len(), 2);
+    assert_eq!(event_notes(cat).await.len(), 1);
+    // A change that keeps the occurrence keeps the answers; leaving the
+    // community drops them.
+    let (status, _) = call(
+        Method::PATCH,
+        event_path.clone(),
+        &owner,
+        Some(json!({ "title": "Op Anvil II" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(roster().await["going"], ids(&[cat, dan, ben]));
+    let (status, _) = call(Method::POST, format!("{base}/leave"), dan, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(roster().await["going"], ids(&[cat, ben]));
+    // Moving the schedule drops answers to occurrences that no longer exist,
+    // even where a new occurrence is running at the old start.
+    let (status, _) = call(
+        Method::PATCH,
+        event_path.clone(),
+        &owner,
+        Some(json!({ "start": "2030-01-05T17:30:00Z" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(roster().await["going"], json!([]));
+
+    // Racing for the last place: whoever is told `going` is on the roster.
+    // Both wait on the community lock, the first having started well
+    // before the second; then either may take the event lock first.
+    let (status, _) = call(
+        Method::PATCH,
+        event_path.clone(),
+        &owner,
+        Some(json!({ "participantLimit": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let event_id: Uuid = op["id"].as_str().unwrap().parse().unwrap();
+    let unit_id: Uuid = unit.parse().unwrap();
+    for (week, next) in [
+        "2030-02-02T17:30:00Z",
+        "2030-02-09T17:30:00Z",
+        "2030-02-16T17:30:00Z",
+        "2030-02-23T17:30:00Z",
+        "2030-03-02T17:30:00Z",
+        "2030-03-09T17:30:00Z",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let race = |token: &str| {
+            call(
+                Method::PUT,
+                rsvp.clone(),
+                token,
+                Some(json!({ "occurrence": next, "status": "going" })),
+            )
+        };
+        let (first, second) = if week % 2 == 0 {
+            (cat, ben)
+        } else {
+            (ben, cat)
+        };
+        let mut holding = h.pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM communities WHERE id = $1 FOR UPDATE")
+            .bind(unit_id)
+            .execute(&mut *holding)
+            .await
+            .unwrap();
+        let late = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            race(second).await
+        };
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            holding.commit().await.unwrap();
+        };
+        let ((_, first_answer), (_, second_answer), ()) = tokio::join!(race(first), late, release);
+        let (_, line) = call(
+            Method::GET,
+            format!("/api/v1/events/{event_id}/rsvps?occurrence={next}"),
+            &owner,
+            None,
+        )
+        .await;
+        let winner = if first_answer["myRsvp"] == "going" {
+            first
+        } else {
+            second
+        };
+        let loser = if winner == first { second } else { first };
+        assert_eq!(
+            line["going"],
+            ids(&[winner]),
+            "{first_answer} {second_answer}"
+        );
+        assert_eq!(line["waitlist"], ids(&[loser]));
+    }
+
+    // Answers to occurrences that have ended are history: limit changes
+    // promote nobody there.
+    let (status, _) = call(
+        Method::PATCH,
+        event_path.clone(),
+        &owner,
+        Some(json!({ "start": "2020-01-04T17:30:00Z", "recurrence": { "frequency": "weekly", "count": 1 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    sqlx::query(
+        "INSERT INTO event_rsvps (event_id, occurrence, user_id, status, going_since)
+         VALUES ($1, '2020-01-04T17:30:00Z', $2, 'going', now() - interval '1 day'),
+                ($1, '2020-01-04T17:30:00Z', $3, 'going', now())",
+    )
+    .bind(event_id)
+    .bind(members[2].0.parse::<Uuid>().unwrap())
+    .bind(members[1].0.parse::<Uuid>().unwrap())
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let ben_notes = event_notes(ben).await.len();
+    let (status, _) = call(
+        Method::PATCH,
+        event_path.clone(),
+        &owner,
+        Some(json!({ "participantLimit": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(event_notes(ben).await.len(), ben_notes);
+    let (status, _) = call(
+        Method::PATCH,
+        event_path.clone(),
+        &owner,
+        Some(json!({ "start": "2030-01-05T17:30:00Z", "participantLimit": 1, "recurrence": { "frequency": "weekly" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Answers are checked.
+    let (status, body) = call(
+        Method::PUT,
+        rsvp.clone(),
+        ann,
+        Some(json!({ "occurrence": "2030-01-12T17:30:00Z", "status": "attending" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["status"].is_string(), "{body}");
+    let (status, body) = answer(ann, json!("going")).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["occurrence"].is_string());
+    let (status, body) = call(
+        Method::PUT,
+        rsvp.clone(),
+        ann,
+        Some(json!({ "occurrence": "2030-01-12T17:30:00Z", "status": "going" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        Method::PUT,
+        rsvp.clone(),
+        &outsider,
+        Some(json!({ "occurrence": "2030-01-12T17:30:00Z", "status": "going" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, body) = call(Method::GET, roster_of(first), &outsider, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    // Over occurrences and personal events take none.
+    let (_, past) = call(
+        Method::POST,
+        format!("/api/v1/channels/{ops}/events"),
+        &owner,
+        Some(json!({ "title": "Old op", "start": "2020-01-01T18:00:00Z", "durationMinutes": 60, "timeZone": "UTC" })),
+    )
+    .await;
+    let (status, body) = call(
+        Method::PUT,
+        format!("/api/v1/events/{}/rsvp", past["id"].as_str().unwrap()),
+        ann,
+        Some(json!({ "occurrence": "2020-01-01T18:00:00Z", "status": "going" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (_, personal) = call(
+        Method::POST,
+        "/api/v1/events".into(),
+        ann,
+        Some(json!({ "title": "Mine", "start": "2030-01-01T18:00:00Z", "durationMinutes": 60, "timeZone": "UTC" })),
+    )
+    .await;
+    let personal_id = personal["id"].as_str().unwrap();
+    let (status, body) = call(
+        Method::PUT,
+        format!("/api/v1/events/{personal_id}/rsvp"),
+        ann,
+        Some(json!({ "occurrence": "2030-01-01T18:00:00Z", "status": "going" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(
+        Method::GET,
+        format!("/api/v1/events/{personal_id}/rsvps?occurrence=2030-01-01T18:00:00Z"),
+        ann,
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    // Archived calendars take no answers.
+    sqlx::query("UPDATE channels SET archived = true WHERE id = $1")
+        .bind(ops.parse::<Uuid>().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, body) = call(
+        Method::PUT,
+        rsvp.clone(),
+        ben,
+        Some(json!({ "occurrence": "2030-01-12T17:30:00Z", "status": "going" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
 async fn channel_polls() {
     let _serial = serial().await;
     let mut h = Harness::new([127, 0, 1, 77]).await;
@@ -10714,6 +11162,37 @@ async fn channel_polls() {
         assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
         assert!(body["fields"][field].is_string(), "{field}: {body}");
     }
+
+    // Creating needs messages.send in the channel.
+    let default_role = {
+        let listed = roles(&h, &owner, &unit).await;
+        role_id(&listed, "everyone")
+    };
+    let overrides = format!("{base}/channels/{votes}/overrides");
+    let (status, body) = call(
+        Method::PUT,
+        overrides.clone(),
+        &owner,
+        Some(json!({ "roleId": default_role, "deny": ["messages.send"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = call(
+        Method::POST,
+        polls_in(&votes),
+        &author,
+        Some(json!({ "question": "?", "options": ["a", "b"] })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _) = call(
+        Method::PUT,
+        overrides,
+        &owner,
+        Some(json!({ "roleId": default_role })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
     // Votes are counted; each member has one, which they can change or withdraw.
     let vote = |token: &str, option: Value| {
