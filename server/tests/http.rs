@@ -10752,6 +10752,9 @@ async fn event_rsvps() {
     let (_, body) = answer(ben, json!("going")).await;
     assert_eq!(body["myRsvp"], "waitlisted");
     assert_eq!(body["myWaitlistPosition"], 2);
+    let item = summary(ben).await;
+    assert_eq!(item["myRsvp"], "waitlisted");
+    assert_eq!(item["myWaitlistPosition"], 2);
     let (_, body) = answer(ann, json!("maybe")).await;
     assert_eq!(body["myRsvp"], "maybe");
     assert_eq!(event_notes(dan).await.len(), 1);
@@ -10813,19 +10816,21 @@ async fn event_rsvps() {
     let (status, _) = call(Method::POST, format!("{base}/leave"), dan, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(roster().await["going"], ids(&[cat, ben]));
-    // Moving the schedule drops answers to occurrences that no longer exist.
+    // Moving the schedule drops answers to occurrences that no longer exist,
+    // even where a new occurrence is running at the old start.
     let (status, _) = call(
         Method::PATCH,
         event_path.clone(),
         &owner,
-        Some(json!({ "start": "2030-01-05T19:00:00Z" })),
+        Some(json!({ "start": "2030-01-05T17:30:00Z" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(roster().await["going"], json!([]));
 
     // Racing for the last place: whoever is told `going` is on the roster.
-    let next = "2030-01-19T19:00:00Z";
+    // Both wait on the community lock, the first having started well
+    // before the second; then either may take the event lock first.
     let (status, _) = call(
         Method::PATCH,
         event_path.clone(),
@@ -10834,45 +10839,118 @@ async fn event_rsvps() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let race = |token: &str| {
-        call(
-            Method::PUT,
-            rsvp.clone(),
-            token,
-            Some(json!({ "occurrence": next, "status": "going" })),
-        )
-    };
     let event_id: Uuid = op["id"].as_str().unwrap().parse().unwrap();
-    let mut holding = h.pool.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM events WHERE id = $1 FOR UPDATE")
-        .bind(event_id)
-        .execute(&mut *holding)
-        .await
-        .unwrap();
-    let release = async {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        holding.commit().await.unwrap();
-    };
-    let ((_, cat_answer), (_, ben_answer), ()) = tokio::join!(race(cat), race(ben), release);
-    let (_, line) = call(
-        Method::GET,
-        format!("/api/v1/events/{event_id}/rsvps?occurrence={next}"),
+    let unit_id: Uuid = unit.parse().unwrap();
+    for (week, next) in [
+        "2030-02-02T17:30:00Z",
+        "2030-02-09T17:30:00Z",
+        "2030-02-16T17:30:00Z",
+        "2030-02-23T17:30:00Z",
+        "2030-03-02T17:30:00Z",
+        "2030-03-09T17:30:00Z",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let race = |token: &str| {
+            call(
+                Method::PUT,
+                rsvp.clone(),
+                token,
+                Some(json!({ "occurrence": next, "status": "going" })),
+            )
+        };
+        let (first, second) = if week % 2 == 0 {
+            (cat, ben)
+        } else {
+            (ben, cat)
+        };
+        let mut holding = h.pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM communities WHERE id = $1 FOR UPDATE")
+            .bind(unit_id)
+            .execute(&mut *holding)
+            .await
+            .unwrap();
+        let late = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            race(second).await
+        };
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            holding.commit().await.unwrap();
+        };
+        let ((_, first_answer), (_, second_answer), ()) = tokio::join!(race(first), late, release);
+        let (_, line) = call(
+            Method::GET,
+            format!("/api/v1/events/{event_id}/rsvps?occurrence={next}"),
+            &owner,
+            None,
+        )
+        .await;
+        let winner = if first_answer["myRsvp"] == "going" {
+            first
+        } else {
+            second
+        };
+        let loser = if winner == first { second } else { first };
+        assert_eq!(
+            line["going"],
+            ids(&[winner]),
+            "{first_answer} {second_answer}"
+        );
+        assert_eq!(line["waitlist"], ids(&[loser]));
+    }
+
+    // Answers to occurrences that have ended are history: limit changes
+    // promote nobody there.
+    let (status, _) = call(
+        Method::PATCH,
+        event_path.clone(),
         &owner,
-        None,
+        Some(json!({ "start": "2020-01-04T17:30:00Z", "recurrence": { "frequency": "weekly", "count": 1 } })),
     )
     .await;
-    let winner = if cat_answer["myRsvp"] == "going" {
-        cat
-    } else {
-        ben
-    };
-    let loser = if winner == cat { ben } else { cat };
-    assert_eq!(line["going"], ids(&[winner]), "{cat_answer} {ben_answer}");
-    assert_eq!(line["waitlist"], ids(&[loser]));
+    assert_eq!(status, StatusCode::OK);
+    sqlx::query(
+        "INSERT INTO event_rsvps (event_id, occurrence, user_id, status, going_since)
+         VALUES ($1, '2020-01-04T17:30:00Z', $2, 'going', now() - interval '1 day'),
+                ($1, '2020-01-04T17:30:00Z', $3, 'going', now())",
+    )
+    .bind(event_id)
+    .bind(members[2].0.parse::<Uuid>().unwrap())
+    .bind(members[1].0.parse::<Uuid>().unwrap())
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let ben_notes = event_notes(ben).await.len();
+    let (status, _) = call(
+        Method::PATCH,
+        event_path.clone(),
+        &owner,
+        Some(json!({ "participantLimit": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(event_notes(ben).await.len(), ben_notes);
+    let (status, _) = call(
+        Method::PATCH,
+        event_path.clone(),
+        &owner,
+        Some(json!({ "start": "2030-01-05T17:30:00Z", "participantLimit": 1, "recurrence": { "frequency": "weekly" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
     // Answers are checked.
-    let (status, body) = answer(ann, json!("attending")).await;
+    let (status, body) = call(
+        Method::PUT,
+        rsvp.clone(),
+        ann,
+        Some(json!({ "occurrence": "2030-01-12T17:30:00Z", "status": "attending" })),
+    )
+    .await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["status"].is_string(), "{body}");
     let (status, body) = answer(ann, json!("going")).await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
     assert!(body["fields"]["occurrence"].is_string());
@@ -10880,7 +10958,7 @@ async fn event_rsvps() {
         Method::PUT,
         rsvp.clone(),
         ann,
-        Some(json!({ "occurrence": "2030-01-12T19:00:00Z", "status": "going" })),
+        Some(json!({ "occurrence": "2030-01-12T17:30:00Z", "status": "going" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -10888,7 +10966,7 @@ async fn event_rsvps() {
         Method::PUT,
         rsvp.clone(),
         &outsider,
-        Some(json!({ "occurrence": "2030-01-12T19:00:00Z", "status": "going" })),
+        Some(json!({ "occurrence": "2030-01-12T17:30:00Z", "status": "going" })),
     )
     .await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
@@ -10944,7 +11022,7 @@ async fn event_rsvps() {
         Method::PUT,
         rsvp.clone(),
         ben,
-        Some(json!({ "occurrence": "2030-01-12T19:00:00Z", "status": "going" })),
+        Some(json!({ "occurrence": "2030-01-12T17:30:00Z", "status": "going" })),
     )
     .await;
     assert_error(status, &body, StatusCode::CONFLICT, "conflict");
