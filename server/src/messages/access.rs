@@ -145,6 +145,11 @@ impl Access {
         self.kind == "forum"
     }
 
+    /// A media channel: every post carries images or videos.
+    pub(super) fn is_media(&self) -> bool {
+        self.kind == "media"
+    }
+
     /// The channel's community; `None` for direct channels.
     pub(super) fn community(&self) -> Option<Uuid> {
         match self.place {

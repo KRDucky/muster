@@ -164,7 +164,7 @@ fn posting_permission(kind: &str) -> ApiResult<Permission> {
     match kind {
         "text" => Ok(Permission::MessagesSend),
         "announcement" => Ok(Permission::MessagesManage),
-        "forum" => Ok(Permission::MessagesSend),
+        "forum" | "media" => Ok(Permission::MessagesSend),
         _ => Err(ApiError::conflict("This channel type has no messages")),
     }
 }
@@ -474,6 +474,9 @@ async fn send(
     }
     if access.is_forum() {
         return Err(ApiError::conflict("Forum channels take posts in threads"));
+    }
+    if access.is_media() {
+        attachments::ensure_media(&mut tx, draft.attachments).await?;
     }
     access.ensure_open(&mut tx).await?;
     publish(&state, tx, &access, session.user_id, None, &draft, key).await

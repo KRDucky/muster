@@ -34,6 +34,7 @@ const FEATURES: &[&str] = &[
     "emotes",
     "files",
     "forums",
+    "media",
     "messages",
     "messages.direct",
     "messages.reactions",

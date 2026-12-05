@@ -28,7 +28,7 @@ use uuid::Uuid;
 use super::access::Access;
 use crate::{
     AppState,
-    api::{ApiError, ApiResult, Json},
+    api::{ApiError, ApiResult, Json, Page, PageQuery},
     auth::Authenticated,
     files, metadata,
     permissions::Need,
@@ -44,7 +44,106 @@ const UPLOAD_WINDOW: Duration = Duration::from_secs(10 * 60);
 pub(super) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/channels/{id}/files", post(upload))
+        .route("/api/v1/channels/{id}/media", get(gallery))
         .route("/api/v1/files/{id}", get(download))
+}
+
+/// `400` unless a media channel post carries at least one upload, and only
+/// images and videos (Weft decision "Blogs, rules, welcome and media
+/// channels"). Which uploads they are is checked when attaching.
+pub(super) async fn ensure_media(conn: &mut PgConnection, ids: &[Uuid]) -> ApiResult<()> {
+    let others: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM files WHERE id = ANY($1) AND kind NOT IN ('image', 'video')",
+    )
+    .bind(ids)
+    .fetch_one(conn)
+    .await?;
+    if ids.is_empty() || others > 0 {
+        Err(ApiError::validation([(
+            "attachmentIds",
+            "Media channels take posts with images or videos only",
+        )]))
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GalleryQuery {
+    kind: Option<String>,
+    cursor: Option<String>,
+    limit: Option<u32>,
+}
+
+/// An item of a media channel's gallery: a sent image or video.
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct GalleryItem {
+    id: Uuid,
+    name: String,
+    size_bytes: i64,
+    kind: String,
+    url: String,
+    message_id: Uuid,
+    /// `null` once the uploader's account is deleted.
+    author_id: Option<Uuid>,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: time::OffsetDateTime,
+}
+
+/// `GET /api/v1/channels/{id}/media?kind=image|video&cursor&limit`: a media
+/// channel's sent images and videos, newest first.
+async fn gallery(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(channel): Path<Uuid>,
+    Query(query): Query<GalleryQuery>,
+) -> ApiResult<Json<Page<GalleryItem>>> {
+    let page = PageQuery {
+        cursor: query.cursor,
+        limit: query.limit,
+    };
+    if query
+        .kind
+        .as_deref()
+        .is_some_and(|kind| !matches!(kind, "image" | "video"))
+    {
+        return Err(ApiError::validation([("kind", "Must be image or video")]));
+    }
+    let before = page
+        .cursor
+        .as_deref()
+        .map(|cursor| {
+            cursor
+                .parse::<Uuid>()
+                .map_err(|_| ApiError::validation([("cursor", "Invalid cursor")]))
+        })
+        .transpose()?;
+    let mut tx = state.db.begin().await?;
+    let access = Access::channel(&mut tx, channel, session.user_id, Need::View).await?;
+    if !access.is_media() {
+        return Err(ApiError::conflict("Only media channels have a gallery"));
+    }
+    let items: Vec<GalleryItem> = sqlx::query_as(
+        "SELECT f.id, f.name, f.size_bytes, f.kind, '/api/v1/files/' || f.id AS url,
+                f.message_id, m.author_id, f.created_at
+         FROM files f JOIN messages m ON m.id = f.message_id
+         WHERE f.channel_id = $1 AND f.kind IN ('image', 'video')
+           AND ($2::text IS NULL OR f.kind = $2)
+           AND ($3::uuid IS NULL OR f.id < $3)
+         ORDER BY f.id DESC LIMIT $4",
+    )
+    .bind(channel)
+    .bind(query.kind)
+    .bind(before)
+    .bind(page.fetch_limit())
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(Page::from_rows(items, &page, |item| {
+        item.id.to_string()
+    })))
 }
 
 /// An attachment as clients see it (`Attachment` in
