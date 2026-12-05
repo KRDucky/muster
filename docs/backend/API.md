@@ -957,7 +957,8 @@ creates, edits, moves, publishes, restores and deletes documents, and is
 the only way to see drafts. Readers (`channels.view`) see published
 documents; a published page whose parent is a draft shows at the top level
 (`parentId: null`) to them. Commenting needs `messages.send`; a comment's
-author edits it; its author or an editor deletes it. Archived channels are
+author edits it while they may still comment; its author or an editor
+deletes it. Archived channels are
 read-only: every change, deleting included, is `409` until the channel is
 unarchived. Other channel types answer `409`.
 

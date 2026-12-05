@@ -9308,7 +9308,16 @@ async fn channel_documents() {
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
     let (status, _) = call(Method::DELETE, comment(&note["id"]), &editor, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    // Without messages.send, no commenting.
+    let (status, kept) = call(
+        Method::POST,
+        comments.clone(),
+        &reader,
+        Some(json!({ "body": "Second thought" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    // Without messages.send, no commenting or editing; deleting one's own
+    // comment stays possible, as for messages.
     let everyone = role_id(&roles(&h, &owner, &unit).await, "everyone");
     let (status, _, _) = h
         .call(
@@ -9327,6 +9336,16 @@ async fn channel_documents() {
     )
     .await;
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(
+        Method::PUT,
+        comment(&kept["id"]),
+        &reader,
+        Some(json!({ "body": "Changed" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _) = call(Method::DELETE, comment(&kept["id"]), &reader, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
     // Unpublishing hides it again.
     call(

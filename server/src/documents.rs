@@ -882,7 +882,8 @@ struct CommentChange {
     body: String,
 }
 
-/// `PUT /api/v1/document-comments/{id}` `{ body }`: its author.
+/// `PUT /api/v1/document-comments/{id}` `{ body }`: its author, while they
+/// may still comment there (like editing a message).
 async fn edit_comment(
     State(state): State<AppState>,
     session: Authenticated,
@@ -895,7 +896,7 @@ async fn edit_comment(
     }
     let mut tx = state.db.begin().await?;
     let (space, mine) = open_comment(&mut tx, id, session.user_id).await?;
-    if !mine {
+    if !mine || !space.membership.has(Permission::MessagesSend) {
         return Err(ApiError::forbidden());
     }
     space.ensure_open(&mut tx).await?;
@@ -911,7 +912,8 @@ async fn edit_comment(
     Ok(Json(comment))
 }
 
-/// `DELETE /api/v1/document-comments/{id}`: its author, or an editor.
+/// `DELETE /api/v1/document-comments/{id}`: its author (even without
+/// `messages.send` any more, like deleting one's own message), or an editor.
 async fn delete_comment(
     State(state): State<AppState>,
     session: Authenticated,
