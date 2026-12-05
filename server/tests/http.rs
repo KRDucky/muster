@@ -8755,6 +8755,15 @@ async fn community_emotes() {
     assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
     let (status, body) = rename(&member, &o7["id"], "mine").await;
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, body) = h
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/emotes/{}", o7["id"].as_str().unwrap()),
+            Some(&member),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
     let (status, body) = rename(&outsider, &o7["id"], "mine").await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
 
