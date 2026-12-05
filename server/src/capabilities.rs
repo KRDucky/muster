@@ -41,6 +41,7 @@ const FEATURES: &[&str] = &[
     "files",
     "forms",
     "forums",
+    "levels",
     "media",
     "messages",
     "messages.direct",

@@ -7,6 +7,7 @@ mod bans;
 mod channels;
 mod groups;
 mod invites;
+pub(crate) mod levels;
 mod members;
 mod overrides;
 mod recruitment;
@@ -78,6 +79,14 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/v1/communities/{id}/roles/{role_id}",
             put(roles::update).delete(roles::remove),
+        )
+        .route(
+            "/api/v1/communities/{id}/levels",
+            get(levels::show).put(levels::update),
+        )
+        .route(
+            "/api/v1/communities/{id}/levels/members",
+            get(levels::leaderboard),
         )
         .route("/api/v1/communities/{id}/members", get(members::list))
         .route(
