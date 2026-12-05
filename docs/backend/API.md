@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "blogs", "calendar", "communities", "documents", "emotes", "files", "levels", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "blogs", "calendar", "communities", "documents", "emotes", "files", "forms", "levels", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -1244,6 +1244,54 @@ earned XP is kept. Leaving the community forgets a member's XP.
 - `GET /api/v1/communities/{id}/levels/members?cursor&limit` (member):
   members with XP, most first: `{ rank, userId, username, displayName, xp,
   level }`, members with equal XP sharing a rank. `409` while levels are off.
+## Forms — Implemented (Backend 08)
+
+A `form` or `application` channel holds one form (`FormDefinition` in the
+client), and each member keeps one response (Weft decision "Backend 08
+forms: engineering defaults"). These are separate from membership
+applications (Communities), which outsiders send to join.
+
+```json
+{ "id": "<channel id>", "channelId": "…", "title": "Officer application",
+  "description": "", "kind": "application",
+  "fields": [
+    { "id": "name", "label": "In-game name", "kind": "text", "required": true, "minLength": 2 },
+    { "id": "mic", "label": "Microphone?", "kind": "choice", "required": true, "options": ["Yes", "No"] }
+  ],
+  "myResponse": { "name": "Kestrel", "mic": "Yes" }, "myStatus": "pending",
+  "responseCount": 4, "updatedAt": "…" }
+```
+
+- Fields: 1–20, each with an `id` (1–40 lowercase letters, digits, `-` or
+  `_`, unique), a `label` (1–200 characters, one line), a `kind` (`text`,
+  one line up to 200 characters; `textarea`, up to 4000; `choice`, 2–20
+  different options of 1–100 characters), `required`, optional `help` (up to
+  300) and, for text kinds, `minLength`.
+- Answers are checked on the server: each problem is named in `fields` as
+  `answers.<field id>` (`Required`, too short or long, not one of the
+  options, or no such field). Answers are trimmed; blank ones are dropped.
+- `myStatus` is `submitted` in form channels, and `pending`, `approved` or
+  `denied` in application channels. Approving or denying is recorded only;
+  it grants nothing.
+
+Endpoints:
+
+- `GET /api/v1/channels/{id}/form` (can view): `404` until a form is saved.
+- `PUT /api/v1/channels/{id}/form` `{ title, description, fields }`
+  (`channels.manage`): creates or replaces it. Responses keep the fields
+  they answered.
+- `POST /api/v1/channels/{id}/form/responses` `{ answers }` (can view):
+  saves the caller's response, replacing an earlier one; returns the form.
+  `409` once an application was decided.
+- `GET /api/v1/channels/{id}/form/responses?cursor&limit`
+  (`channels.manage`): oldest first, `{ id, channelId, userId, fields,
+  answers, status, reviewerId, reviewedAt, createdAt, updatedAt }`.
+- `POST /api/v1/form-responses/{id}/approve`, `…/deny` (`channels.manage`,
+  application channels): `409` unless pending. Recorded in the community
+  audit log as `form.approve` or `form.deny`.
+
+Archived channels refuse saving the form, responding and deciding (`409`).
+Other channel types answer `409`.
 
 ## Notifications — Implemented (Backend 06)
 
@@ -1364,6 +1412,8 @@ was created with: editing the message does not change it.
 | `POST /api/v1/channels/{id}/tasks`; `PATCH /api/v1/tasks/{id}` | `messages.send` in the list channel (personal tasks: owner) | Backend 08 |
 | `GET`, `POST /api/v1/tasks` | signed in (own and assigned tasks) | Backend 08 |
 | `DELETE /api/v1/tasks/{id}` | creator or `messages.manage` (personal tasks: owner) | Backend 08 |
+| `GET /api/v1/channels/{id}/form`; `POST …/form/responses` | can view the form or application channel | Backend 08 |
+| `PUT /api/v1/channels/{id}/form`; `GET …/form/responses`; `POST /api/v1/form-responses/{id}/approve`, `…/deny` | `channels.manage` | Backend 08 |
 | `PUT`, `DELETE /api/v1/messages/{id}/reactions/{emoji}` | member who can view (+ `messages.react` to add) | Backend 06 |
 | `PUT /api/v1/presence` | session | Backend 05 |
 | `GET /api/v1/communities/{id}/presence` | member | Backend 05 |
@@ -1381,6 +1431,7 @@ differ, for Codex to reconcile when wiring `createHttpServices`:
 | `CalendarEvent.recurrence` is `none`/`weekly`/`monthly`; the client expands occurrences; `calendar` is a name | Recurrence is an object (adds `daily`, `interval`, `until`, `count`) with an IANA `timeZone`; `GET /api/v1/events` returns expanded occurrences; events belong to a calendar channel or are personal (`channelId: null`). | Render the server's occurrences instead of `expandOccurrences`; use the channel name as the calendar label. |
 | `listPolls(channelId)`, `vote(pollId, optionIndex)` with an index or `null` | `GET …/polls` is paginated (`{ items, nextCursor }`); `vote` returns the updated poll; polls add `authorId`, `totalVotes`, `createdAt`. | Read `items`; no change needed for voting. |
 | `listTasks(channelId or null)`; `updateTask(id, patch)` | `GET /api/v1/channels/{id}/tasks` for a list, `GET /api/v1/tasks` for "my tasks" (null); responses are `{ items }`; tasks add `creatorId`, `doneAt`, `createdAt`, `updatedAt`. | Map `null` to `GET /api/v1/tasks`. |
+| `getForm(channelId)`; `submitForm(formId, answers)` | `formId` is the channel id (`POST /api/v1/channels/{id}/form/responses`); forms add `myStatus`, `updatedAt`; problems come back as `fields["answers.<id>"]`. | Map `answers.<id>` errors onto the form's fields. |
 | HTTP adapter throws `Error(message)` | Errors carry `code` and optional `fields`. | Keep `message` for display, branch on `code`, and map `fields` onto form fields. |
 | `User.handle`, `User.instanceHost` | Accounts have `username`; the host is the server the client connected to. | Map `handle = username` and take `instanceHost` from the connection, not from the payload. |
 | `Page<T>` | Same shape. | No change. |
