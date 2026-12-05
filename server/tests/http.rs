@@ -2050,7 +2050,8 @@ async fn community_roles_hierarchy_and_membership() {
             "messages.send",
             "messages.react",
             "messages.manage",
-            "emotes.manage"
+            "emotes.manage",
+            "documents.edit"
         ])
     );
     let id = created["id"].as_str().unwrap().to_owned();
@@ -2581,7 +2582,7 @@ async fn community_roles_hierarchy_and_membership() {
         .call(Method::GET, &base, Some(&moderator_token), None)
         .await;
     assert_eq!(now["isOwner"], true);
-    assert_eq!(now["permissions"].as_array().unwrap().len(), 13);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 14);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
         .await;
@@ -8838,6 +8839,470 @@ async fn community_emotes() {
             "emote.create"
         ]
     );
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn channel_documents() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 70]).await;
+    let (_, owner) = h.account("dc_owner", false).await;
+    let (editor_id, editor) = h.account("dc_editor", false).await;
+    let (_, reader) = h.account("dc_reader", false).await;
+    let (_, outsider) = h.account("dc_outsider", false).await;
+    let owner = h.login(&owner).await;
+    let editor = h.login(&editor).await;
+    let reader = h.login(&reader).await;
+    let outsider = h.login(&outsider).await;
+
+    let unit = community(&h, &owner, "Docs Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    for token in [&editor, &reader] {
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, _) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let channel = |kind: &'static str, name: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": kind, "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let wiki = channel("documents", "wiki").await;
+    let other_wiki = channel("documents", "other").await;
+    let general = channel("text", "general").await;
+    let (status, _, role) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&owner),
+            Some(json!({ "name": "Editors", "permissions": ["documents.edit"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{role}");
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!(
+                "{base}/members/{editor_id}/roles/{}",
+                role["id"].as_str().unwrap()
+            ),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert!(status.is_success());
+
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let docs = |channel: &str| format!("/api/v1/channels/{channel}/documents");
+    let doc = |id: &Value| format!("/api/v1/documents/{}", id.as_str().unwrap());
+
+    // Editors create drafts; nobody else sees them.
+    let (status, body) = call(
+        Method::POST,
+        docs(&wiki),
+        &reader,
+        Some(json!({ "title": "Mine" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, handbook) = call(
+        Method::POST,
+        docs(&wiki),
+        &editor,
+        Some(json!({ "title": " Handbook ", "markdown": "# Hi" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{handbook}");
+    assert_eq!(handbook["title"], "Handbook");
+    assert_eq!(handbook["status"], "draft");
+    assert_eq!(handbook["revision"], 1);
+    assert_eq!(handbook["spaceId"], wiki.as_str());
+    assert_eq!(handbook["parentId"], Value::Null);
+    let (status, ops) = call(
+        Method::POST,
+        docs(&wiki),
+        &editor,
+        Some(json!({ "title": "Ops", "parentId": handbook["id"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ops}");
+    assert_eq!(ops["parentId"], handbook["id"]);
+    let (_, list) = call(Method::GET, docs(&wiki), &reader, None).await;
+    assert_eq!(list, json!([]));
+    let (status, body) = call(Method::GET, doc(&handbook["id"]), &reader, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, body) = call(
+        Method::GET,
+        format!("{}/content", doc(&handbook["id"])),
+        &reader,
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (_, list) = call(Method::GET, docs(&wiki), &editor, None).await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    let (status, body) = call(Method::GET, docs(&general), &reader, None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(Method::GET, docs(&wiki), &outsider, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    for bad in [
+        json!({ "title": " " }),
+        json!({ "title": "x".repeat(121) }),
+        json!({ "title": "x", "parentId": Uuid::now_v7() }),
+    ] {
+        let (status, body) = call(Method::POST, docs(&wiki), &editor, Some(bad)).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    }
+    let (status, body) = call(
+        Method::POST,
+        docs(&other_wiki),
+        &editor,
+        Some(json!({ "title": "x", "parentId": handbook["id"] })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+
+    // Publishing: a published page under a draft shows at the top level.
+    let (status, published) = call(
+        Method::POST,
+        format!("{}/publish", doc(&ops["id"])),
+        &editor,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{published}");
+    assert_eq!(published["status"], "published");
+    let (status, body) = call(
+        Method::POST,
+        format!("{}/publish", doc(&handbook["id"])),
+        &reader,
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (_, list) = call(Method::GET, docs(&wiki), &reader, None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], ops["id"]);
+    assert_eq!(list[0]["parentId"], Value::Null);
+    call(
+        Method::POST,
+        format!("{}/publish", doc(&handbook["id"])),
+        &editor,
+        None,
+    )
+    .await;
+    let (_, list) = call(Method::GET, docs(&wiki), &reader, None).await;
+    let titles: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["Handbook", "Ops"]);
+    assert_eq!(list[1]["parentId"], handbook["id"]);
+
+    // Saving needs the revision it was based on.
+    let content = format!("{}/content", doc(&handbook["id"]));
+    let (status, current) = call(Method::GET, content.clone(), &reader, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        current,
+        json!({ "id": handbook["id"], "markdown": "# Hi", "revision": 1 })
+    );
+    let (status, saved) = call(
+        Method::PUT,
+        content.clone(),
+        &editor,
+        Some(json!({ "markdown": "# Hello", "baseRevision": 1, "note": "Greeting" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["revision"], 2);
+    let (status, body) = call(
+        Method::PUT,
+        content.clone(),
+        &owner,
+        Some(json!({ "markdown": "# Lost", "baseRevision": 1 })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "revision_conflict");
+    let (status, body) = call(
+        Method::PUT,
+        content.clone(),
+        &reader,
+        Some(json!({ "markdown": "# Mine", "baseRevision": 2 })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(
+        Method::PUT,
+        content.clone(),
+        &editor,
+        Some(json!({ "markdown": "x", "baseRevision": 2, "note": "a\nb" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+
+    // History: newest first, in pages; restoring adds a revision.
+    let revisions = format!("{}/revisions", doc(&handbook["id"]));
+    let (status, page) = call(Method::GET, format!("{revisions}?limit=1"), &reader, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["items"][0]["revision"], 2);
+    assert_eq!(page["items"][0]["note"], "Greeting");
+    assert_eq!(page["items"][0]["authorId"], editor_id.to_string());
+    let cursor = page["nextCursor"].as_str().unwrap().to_owned();
+    let (_, page) = call(
+        Method::GET,
+        format!("{revisions}?limit=1&cursor={cursor}"),
+        &reader,
+        None,
+    )
+    .await;
+    assert_eq!(page["items"][0]["revision"], 1);
+    assert_eq!(page["nextCursor"], Value::Null);
+    let (status, first) = call(Method::GET, format!("{revisions}/1"), &reader, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["markdown"], "# Hi");
+    let (status, body) = call(Method::GET, format!("{revisions}/9"), &reader, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, body) = call(
+        Method::POST,
+        format!("{revisions}/1/restore"),
+        &reader,
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, restored) = call(
+        Method::POST,
+        format!("{revisions}/1/restore"),
+        &editor,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["revision"], 3);
+    assert_eq!(restored["markdown"], "# Hi");
+    let (_, page) = call(Method::GET, revisions.clone(), &reader, None).await;
+    assert_eq!(page["items"][0]["note"], "Restored revision 1");
+    assert_eq!(page["items"].as_array().unwrap().len(), 3);
+
+    // Moving: within the channel, never below itself.
+    let (status, body) = call(
+        Method::PATCH,
+        doc(&handbook["id"]),
+        &editor,
+        Some(json!({ "parentId": ops["id"] })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, body) = call(
+        Method::PATCH,
+        doc(&handbook["id"]),
+        &editor,
+        Some(json!({ "parentId": handbook["id"] })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, moved) = call(
+        Method::PATCH,
+        doc(&ops["id"]),
+        &editor,
+        Some(json!({ "parentId": null, "title": "Operations" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(moved["parentId"], Value::Null);
+    assert_eq!(moved["title"], "Operations");
+    let (status, kept) = call(
+        Method::PATCH,
+        doc(&ops["id"]),
+        &editor,
+        Some(json!({ "title": "Ops" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(kept["parentId"], Value::Null, "an absent parentId keeps it");
+    call(
+        Method::PATCH,
+        doc(&ops["id"]),
+        &editor,
+        Some(json!({ "parentId": handbook["id"] })),
+    )
+    .await;
+    let (status, body) = call(
+        Method::PATCH,
+        doc(&ops["id"]),
+        &editor,
+        Some(json!({ "status": "hidden" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, body) = call(
+        Method::PATCH,
+        doc(&ops["id"]),
+        &reader,
+        Some(json!({ "title": "Mine" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+
+    // Comments: with messages.send, on documents one can see.
+    let comments = format!("{}/comments", doc(&handbook["id"]));
+    let (status, note) = call(
+        Method::POST,
+        comments.clone(),
+        &reader,
+        Some(json!({ "anchor": "intro", "body": "Typo here" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{note}");
+    assert_eq!(note["anchor"], "intro");
+    let (status, reply) = call(
+        Method::POST,
+        comments.clone(),
+        &editor,
+        Some(json!({ "body": "Fixed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = call(
+        Method::POST,
+        comments.clone(),
+        &reader,
+        Some(json!({ "body": " " })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, body) = call(
+        Method::POST,
+        comments.clone(),
+        &outsider,
+        Some(json!({ "body": "hi" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (_, page) = call(Method::GET, comments.clone(), &reader, None).await;
+    assert_eq!(page["items"], json!([note, reply]));
+    let comment = |id: &Value| format!("/api/v1/document-comments/{}", id.as_str().unwrap());
+    let (status, edited) = call(
+        Method::PUT,
+        comment(&note["id"]),
+        &reader,
+        Some(json!({ "body": "Typo in the intro" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(edited["body"], "Typo in the intro");
+    let (status, body) = call(
+        Method::PUT,
+        comment(&note["id"]),
+        &editor,
+        Some(json!({ "body": "Mine now" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(Method::DELETE, comment(&reply["id"]), &reader, None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _) = call(Method::DELETE, comment(&note["id"]), &editor, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // Without messages.send, no commenting.
+    let everyone = role_id(&roles(&h, &owner, &unit).await, "everyone");
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{wiki}/overrides"),
+            Some(&owner),
+            Some(json!({ "roleId": everyone, "deny": ["messages.send"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(
+        Method::POST,
+        comments.clone(),
+        &reader,
+        Some(json!({ "body": "hi" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+
+    // Unpublishing hides it again.
+    call(
+        Method::PATCH,
+        doc(&ops["id"]),
+        &editor,
+        Some(json!({ "status": "draft" })),
+    )
+    .await;
+    let (status, body) = call(Method::GET, doc(&ops["id"]), &reader, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Archived channels take no changes.
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{wiki}"),
+            Some(&owner),
+            Some(json!({ "name": "wiki", "topic": "", "categoryId": null, "position": 0, "archived": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        Method::PUT,
+        content.clone(),
+        &editor,
+        Some(json!({ "markdown": "x", "baseRevision": 3 })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(
+        Method::POST,
+        docs(&wiki),
+        &editor,
+        Some(json!({ "title": "x" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    // Deleting takes the documents below it.
+    let (status, body) = call(Method::DELETE, doc(&handbook["id"]), &reader, None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _) = call(Method::DELETE, doc(&handbook["id"]), &editor, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(Method::GET, doc(&ops["id"]), &editor, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
 
     h.cleanup().await;
 }

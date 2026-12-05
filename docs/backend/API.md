@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "notifications"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "documents", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "notifications"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -480,7 +480,7 @@ for every community route, whether or not the community exists.
 description and `channelScoped`: `community.manage`, `roles.manage`,
 `members.invite`, `members.kick`, `members.ban`, `applications.review`,
 `audit.view`, `emotes.manage`, and the channel-scoped `channels.view`, `channels.manage`,
-`messages.send`, `messages.react` and `messages.manage`. Later increments
+`messages.send`, `messages.react`, `messages.manage` and `documents.edit`. Later increments
 add more. New communities give the default role `members.invite`,
 `channels.view`, `messages.send` and `messages.react` (migrations 0017 and
 0018 added the last two to existing default roles). The
@@ -943,6 +943,49 @@ Adding, renaming and deleting are recorded in the community audit log
 (`emote.create`, `emote.rename`, `emote.delete`). `emotes.manage` is a
 community permission, not in the default role.
 
+## Documents — Implemented (Backend 07)
+
+Wiki pages in `documents` channels, nested by `parentId`, in Markdown:
+
+```json
+{ "id": "…", "spaceId": "…", "parentId": null, "title": "Handbook",
+  "status": "published", "revision": 3, "updatedAt": "…" }
+```
+
+**Who.** `documents.edit` (a channel permission, not in the default role)
+creates, edits, moves, publishes, restores and deletes documents, and is
+the only way to see drafts. Readers (`channels.view`) see published
+documents; a published page whose parent is a draft shows at the top level
+(`parentId: null`) to them. Commenting needs `messages.send`; a comment's
+author edits it; its author or an editor deletes it. Archived channels take
+no changes (`409`). Other channel types answer `409`.
+
+- `GET /api/v1/channels/{id}/documents`: every document the caller may see,
+  by title, for building the tree (at most 1000 per channel).
+- `POST /api/v1/channels/{id}/documents` `{ title, parentId?, markdown? }`
+  → `201`, a draft at revision 1. `title` is 1–120 characters on one line;
+  `markdown` at most 100 000 characters; `parentId` a document of the same
+  channel.
+- `GET /api/v1/documents/{id}`; `PATCH` `{ title?, parentId?, status? }`
+  (`parentId: null` moves it to the top level; never below itself;
+  `status` is `draft` or `published`); `POST /api/v1/documents/{id}/publish`;
+  `DELETE` (deletes the documents below it too).
+- `GET /api/v1/documents/{id}/content` → `{ id, markdown, revision }`.
+- `PUT /api/v1/documents/{id}/content` `{ markdown, baseRevision, note? }`
+  → the new content. `baseRevision` must be the current revision, or the
+  save is refused with `409 revision_conflict`, so no edit is lost: fetch,
+  merge and save again. `note` is at most 200 characters.
+- `GET /api/v1/documents/{id}/revisions?cursor&limit`: newest first,
+  `{ revision, authorId, createdAt, note }`.
+  `GET …/revisions/{revision}` adds its `markdown`.
+- `POST …/revisions/{revision}/restore`: saves that revision's text as a new
+  revision (noted "Restored revision N"); history is never rewritten.
+- `GET`, `POST /api/v1/documents/{id}/comments` `{ anchor?, body }`: oldest
+  first; `anchor` (at most 200 characters) marks where in the text it
+  refers to, as the client chooses; `body` 1–2000 characters. 20 comments
+  per minute per account.
+- `PUT /api/v1/document-comments/{id}` `{ body }`, `DELETE …`.
+
 ## Notifications — Implemented (Backend 06)
 
 Each account's notifications, newest first. Only `mention` notifications
@@ -1036,6 +1079,9 @@ was created with: editing the message does not change it.
 | `POST /api/v1/channels/{id}/files`; `GET /api/v1/files/{id}` | may post (upload); can read the channel, or the uploader before sending (download) | Backend 07 |
 | `GET /api/v1/communities/{id}/storage` | member | Backend 07 |
 | `GET /api/v1/communities/{id}/emotes`; `GET /api/v1/emotes/{id}` | member | Backend 07 |
+| `GET /api/v1/channels/{id}/documents`; `GET /api/v1/documents/{id}`, `…/content`, `…/revisions`, `…/comments` | can view the channel (drafts: `documents.edit`) | Backend 07 |
+| `POST /api/v1/channels/{id}/documents`; `PATCH`, `DELETE /api/v1/documents/{id}`; `…/publish`; `PUT …/content`; `…/restore` | `documents.edit` | Backend 07 |
+| `POST /api/v1/documents/{id}/comments`; `PUT`, `DELETE /api/v1/document-comments/{id}` | `messages.send` (edit: author; delete: author or `documents.edit`) | Backend 07 |
 | `POST /api/v1/communities/{id}/emotes`; `PATCH`, `DELETE /api/v1/emotes/{id}` | `emotes.manage` | Backend 07 |
 | `GET`, `PUT /api/v1/admin/storage` | instance administrator | Backend 07 |
 | `PUT`, `DELETE /api/v1/messages/{id}/reactions/{emoji}` | member who can view (+ `messages.react` to add) | Backend 06 |
@@ -1054,4 +1100,5 @@ differ, for Codex to reconcile when wiring `createHttpServices`:
 | HTTP adapter throws `Error(message)` | Errors carry `code` and optional `fields`. | Keep `message` for display, branch on `code`, and map `fields` onto form fields. |
 | `User.handle`, `User.instanceHost` | Accounts have `username`; the host is the server the client connected to. | Map `handle = username` and take `instanceHost` from the connection, not from the payload. |
 | `Page<T>` | Same shape. | No change. |
+| `DocumentService` | `listTree`, `getContent`, `save` (with `baseRevision`), `publish`, `restoreRevision`, `addComment` map to the routes above; `listRevisions` and `listComments` are paginated `Page`s. | `DocumentNode` gains `revision`; creating, moving and deleting documents are new. |
 | `CollaborationService.getThread` returns `{ thread, posts }`; `ForumPost` | `GET /api/v1/threads/{id}` and paginated `GET …/posts`; posts are `Message`s with `threadId`. | `ForumPost`'s fields are a subset of `Message`. `createThread` maps to `POST …/threads`, `reply` to `POST …/posts`. |

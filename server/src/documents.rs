@@ -1,0 +1,897 @@
+//! Documents (Backend 07): wiki pages in `documents` channels, nested by
+//! `parentId`, written in Markdown, with every saved revision kept and
+//! comments.
+//!
+//! Who may do what (Weft decision "Documents: who edits, who sees drafts,
+//! who comments"): `documents.edit` in the channel creates, edits,
+//! publishes, restores and deletes documents, and is the only way to see
+//! drafts; readers (`channels.view`) see published documents; commenting
+//! needs `messages.send` in the channel.
+//!
+//! Saving is optimistic: a save names the revision it was based on and is
+//! refused (`409 revision_conflict`) if someone saved since, so no edit is
+//! silently lost.
+
+use std::{
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    routing::{get, post, put},
+};
+use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::{
+    AppState,
+    api::{ApiError, ApiResult, Json, Page, PageQuery},
+    auth::Authenticated,
+    metadata,
+    permissions::{self, Need, Permission, Scope},
+    rate_limit::FixedWindow,
+};
+
+const MAX_TITLE: usize = 120;
+/// Longest document, in characters.
+const MAX_MARKDOWN: usize = 100_000;
+const MAX_NOTE: usize = 200;
+const MAX_ANCHOR: usize = 200;
+const MAX_COMMENT: usize = 2000;
+/// Documents per channel.
+const MAX_DOCUMENTS: i64 = 1000;
+/// Comments one account may post per `COMMENT_WINDOW`.
+const COMMENT_LIMIT: u32 = 20;
+const COMMENT_WINDOW: Duration = Duration::from_secs(60);
+
+pub(crate) fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/channels/{id}/documents", get(list).post(create))
+        .route(
+            "/api/v1/documents/{id}",
+            get(show).patch(update).delete(remove),
+        )
+        .route("/api/v1/documents/{id}/publish", post(publish))
+        .route("/api/v1/documents/{id}/content", get(content).put(save))
+        .route("/api/v1/documents/{id}/revisions", get(revisions))
+        .route("/api/v1/documents/{id}/revisions/{revision}", get(revision))
+        .route(
+            "/api/v1/documents/{id}/revisions/{revision}/restore",
+            post(restore),
+        )
+        .route(
+            "/api/v1/documents/{id}/comments",
+            get(comments).post(comment),
+        )
+        .route(
+            "/api/v1/document-comments/{id}",
+            put(edit_comment).delete(delete_comment),
+        )
+}
+
+// ---- Access ----
+
+/// A documents channel, opened for one member.
+struct Space {
+    channel: Uuid,
+    membership: permissions::Membership,
+}
+
+impl Space {
+    /// Opens channel `channel` for `user` with a shared community lock:
+    /// `404` unless they can view it, `409` unless it holds documents.
+    async fn open(
+        conn: &mut PgConnection,
+        channel: Uuid,
+        user: Uuid,
+        need: Need,
+    ) -> ApiResult<Self> {
+        let (community, kind): (Option<Uuid>, String) =
+            sqlx::query_as("SELECT community_id, type FROM channels WHERE id = $1")
+                .bind(channel)
+                .fetch_optional(&mut *conn)
+                .await?
+                .ok_or_else(ApiError::not_found)?;
+        let community = community.ok_or_else(ApiError::not_found)?;
+        let membership =
+            permissions::check_in_shared(conn, community, user, Scope::Channel(channel), need)
+                .await?;
+        if kind != "documents" {
+            return Err(ApiError::conflict("This channel type has no documents"));
+        }
+        Ok(Self {
+            channel,
+            membership,
+        })
+    }
+
+    fn editor(&self) -> bool {
+        self.membership.has(Permission::DocumentsEdit)
+    }
+
+    /// `403` unless the member may edit documents here.
+    fn ensure_editor(&self) -> ApiResult<()> {
+        if self.editor() {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden())
+        }
+    }
+
+    /// `409` if the channel is archived; read under the community lock.
+    async fn ensure_open(&self, conn: &mut PgConnection) -> ApiResult<()> {
+        let archived: bool = sqlx::query_scalar("SELECT archived FROM channels WHERE id = $1")
+            .bind(self.channel)
+            .fetch_one(conn)
+            .await?;
+        if archived {
+            Err(ApiError::conflict("The channel is archived"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Opens the channel of document `id`; `404` if there is none, or if it is
+/// a draft and the member may not edit.
+async fn open_document(
+    conn: &mut PgConnection,
+    id: Uuid,
+    user: Uuid,
+    need: Need,
+) -> ApiResult<Space> {
+    let (channel, draft): (Uuid, bool) =
+        sqlx::query_as("SELECT channel_id, status = 'draft' FROM documents WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+    let space = Space::open(conn, channel, user, need).await?;
+    if draft && !space.editor() {
+        return Err(ApiError::not_found());
+    }
+    Ok(space)
+}
+
+/// Locks document `id` for a change and returns its current revision; `404`
+/// if it was deleted meanwhile. Lock order: community, then document.
+async fn lock(conn: &mut PgConnection, id: Uuid) -> ApiResult<i32> {
+    sqlx::query_scalar("SELECT revision FROM documents WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(ApiError::not_found)
+}
+
+// ---- Documents ----
+
+/// A document as clients see it (`DocumentNode` in
+/// `app/src/types/models.ts`).
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct Node {
+    id: Uuid,
+    /// The documents channel.
+    space_id: Uuid,
+    /// For readers, `null` when the parent is a draft they cannot see.
+    parent_id: Option<Uuid>,
+    title: String,
+    status: String,
+    revision: i32,
+    #[serde(with = "time::serde::rfc3339")]
+    updated_at: OffsetDateTime,
+}
+
+/// The columns of `Node` for documents `d`; `$2` is whether the viewer may
+/// see drafts.
+macro_rules! node_columns {
+    () => {
+        "d.id, d.channel_id AS space_id,
+         CASE WHEN $2 OR (SELECT p.status FROM documents p WHERE p.id = d.parent_id) = 'published'
+              THEN d.parent_id END AS parent_id,
+         d.title, d.status, d.revision, d.updated_at"
+    };
+}
+
+async fn load(conn: &mut PgConnection, id: Uuid, editor: bool) -> ApiResult<Node> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        node_columns!(),
+        " FROM documents d WHERE d.id = $1"
+    ))
+    .bind(id)
+    .bind(editor)
+    .fetch_optional(conn)
+    .await?
+    .ok_or_else(ApiError::not_found)
+}
+
+fn title_problem(title: &str) -> Option<&'static str> {
+    (!metadata::single_line_ok(title, MAX_TITLE))
+        .then_some("1 to 120 characters on one line, without control characters")
+}
+
+fn markdown_problem(markdown: &str) -> Option<&'static str> {
+    (!metadata::multi_line_ok(markdown, MAX_MARKDOWN))
+        .then_some("At most 100000 characters, without control characters")
+}
+
+/// `400` unless `parent` is another document of `channel` that `id` (when
+/// moving an existing document) is not an ancestor of.
+async fn check_parent(
+    conn: &mut PgConnection,
+    channel: Uuid,
+    parent: Uuid,
+    id: Option<Uuid>,
+) -> ApiResult<()> {
+    let ok: bool = sqlx::query_scalar(
+        "WITH RECURSIVE up(id, parent_id) AS (
+             SELECT id, parent_id FROM documents WHERE id = $1 AND channel_id = $2
+             UNION ALL
+             SELECT d.id, d.parent_id FROM documents d JOIN up ON d.id = up.parent_id
+         )
+         SELECT EXISTS (SELECT 1 FROM up)
+            AND NOT EXISTS (SELECT 1 FROM up WHERE id = $3)",
+    )
+    .bind(parent)
+    .bind(channel)
+    .bind(id)
+    .fetch_one(conn)
+    .await?;
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError::validation([(
+            "parentId",
+            "Must be a document of this channel, and not this one or below it",
+        )]))
+    }
+}
+
+/// `GET /api/v1/channels/{id}/documents`: every document the caller may
+/// see, by title, for clients to build the tree.
+async fn list(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Vec<Node>>> {
+    let mut tx = state.db.begin().await?;
+    let space = Space::open(&mut tx, id, session.user_id, Need::View).await?;
+    let nodes = sqlx::query_as(concat!(
+        "SELECT ",
+        node_columns!(),
+        " FROM documents d WHERE d.channel_id = $1 AND ($2 OR d.status = 'published')
+          ORDER BY lower(d.title), d.id"
+    ))
+    .bind(id)
+    .bind(space.editor())
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(nodes))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NewDocument {
+    title: String,
+    parent_id: Option<Uuid>,
+    #[serde(default)]
+    markdown: String,
+}
+
+/// `POST /api/v1/channels/{id}/documents`: a draft, at revision 1.
+async fn create(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<NewDocument>,
+) -> ApiResult<(StatusCode, Json<Node>)> {
+    let title = input.title.trim();
+    let mut problems = Vec::new();
+    if let Some(problem) = title_problem(title) {
+        problems.push(("title", problem));
+    }
+    if let Some(problem) = markdown_problem(&input.markdown) {
+        problems.push(("markdown", problem));
+    }
+    if !problems.is_empty() {
+        return Err(ApiError::validation(problems));
+    }
+    let mut tx = state.db.begin().await?;
+    let space = Space::open(&mut tx, id, session.user_id, Need::Active).await?;
+    space.ensure_editor()?;
+    space.ensure_open(&mut tx).await?;
+    if let Some(parent) = input.parent_id {
+        check_parent(&mut tx, id, parent, None).await?;
+    }
+    // Serializes creation in the channel, so the cap holds.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('documents:' || $1::text, 0))")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM documents WHERE channel_id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if count >= MAX_DOCUMENTS {
+        return Err(ApiError::conflict(
+            "This channel has the most documents it may have",
+        ));
+    }
+    let document = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO documents (id, channel_id, parent_id, title, markdown, author_id)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(document)
+    .bind(id)
+    .bind(input.parent_id)
+    .bind(title)
+    .bind(&input.markdown)
+    .bind(session.user_id)
+    .execute(&mut *tx)
+    .await?;
+    record_revision(&mut tx, document, 1, &input.markdown, session.user_id, "").await?;
+    let node = load(&mut tx, document, true).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(node)))
+}
+
+async fn record_revision(
+    conn: &mut PgConnection,
+    document: Uuid,
+    revision: i32,
+    markdown: &str,
+    author: Uuid,
+    note: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO document_revisions (document_id, revision, markdown, author_id, note)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(document)
+    .bind(revision)
+    .bind(markdown)
+    .bind(author)
+    .bind(note)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// `GET /api/v1/documents/{id}`.
+async fn show(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Node>> {
+    let mut tx = state.db.begin().await?;
+    let space = open_document(&mut tx, id, session.user_id, Need::View).await?;
+    let node = load(&mut tx, id, space.editor()).await?;
+    tx.commit().await?;
+    Ok(Json(node))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DocumentChange {
+    title: Option<String>,
+    /// `null` moves it to the top level.
+    #[serde(default, with = "double_option")]
+    parent_id: Option<Option<Uuid>>,
+    status: Option<String>,
+}
+
+/// Tells an absent field (`None`) from an explicit `null` (`Some(None)`).
+mod double_option {
+    use serde::{Deserialize, Deserializer};
+
+    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        Option::<T>::deserialize(deserializer).map(Some)
+    }
+}
+
+/// `PATCH /api/v1/documents/{id}` `{ title?, parentId?, status? }`: editors.
+/// `status` is `draft` or `published`.
+async fn update(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<DocumentChange>,
+) -> ApiResult<Json<Node>> {
+    let title = input.title.as_deref().map(str::trim);
+    let mut problems = Vec::new();
+    if let Some(problem) = title.and_then(title_problem) {
+        problems.push(("title", problem));
+    }
+    if input
+        .status
+        .as_deref()
+        .is_some_and(|status| !matches!(status, "draft" | "published"))
+    {
+        problems.push(("status", "Must be draft or published"));
+    }
+    if !problems.is_empty() {
+        return Err(ApiError::validation(problems));
+    }
+    let mut tx = state.db.begin().await?;
+    let space = open_document(&mut tx, id, session.user_id, Need::Active).await?;
+    space.ensure_editor()?;
+    space.ensure_open(&mut tx).await?;
+    lock(&mut tx, id).await?;
+    if let Some(Some(parent)) = input.parent_id {
+        check_parent(&mut tx, space.channel, parent, Some(id)).await?;
+    }
+    sqlx::query(
+        "UPDATE documents SET
+             title = coalesce($2, title),
+             parent_id = CASE WHEN $3 THEN $4 ELSE parent_id END,
+             status = coalesce($5, status),
+             updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(title)
+    .bind(input.parent_id.is_some())
+    .bind(input.parent_id.flatten())
+    .bind(input.status.as_deref())
+    .execute(&mut *tx)
+    .await?;
+    let node = load(&mut tx, id, true).await?;
+    tx.commit().await?;
+    Ok(Json(node))
+}
+
+/// `POST /api/v1/documents/{id}/publish`: editors.
+async fn publish(
+    state: State<AppState>,
+    session: Authenticated,
+    id: Path<Uuid>,
+) -> ApiResult<Json<Node>> {
+    let change = DocumentChange {
+        title: None,
+        parent_id: None,
+        status: Some("published".to_owned()),
+    };
+    update(state, session, id, Json(change)).await
+}
+
+/// `DELETE /api/v1/documents/{id}`: editors. Deletes the documents below it,
+/// and every revision and comment, too.
+async fn remove(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    let space = open_document(&mut tx, id, session.user_id, Need::Active).await?;
+    space.ensure_editor()?;
+    lock(&mut tx, id).await?;
+    sqlx::query("DELETE FROM documents WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- Content and revisions ----
+
+/// `DocumentContent` in `app/src/types/models.ts`.
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct Content {
+    id: Uuid,
+    markdown: String,
+    revision: i32,
+}
+
+async fn load_content(conn: &mut PgConnection, id: Uuid) -> ApiResult<Content> {
+    Ok(
+        sqlx::query_as("SELECT id, markdown, revision FROM documents WHERE id = $1")
+            .bind(id)
+            .fetch_one(conn)
+            .await?,
+    )
+}
+
+/// `GET /api/v1/documents/{id}/content`.
+async fn content(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Content>> {
+    let mut tx = state.db.begin().await?;
+    open_document(&mut tx, id, session.user_id, Need::View).await?;
+    let content = load_content(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(Json(content))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Save {
+    markdown: String,
+    base_revision: i32,
+    #[serde(default)]
+    note: String,
+}
+
+fn note_problem(note: &str) -> Option<&'static str> {
+    (!note.is_empty() && !metadata::single_line_ok(note, MAX_NOTE))
+        .then_some("At most 200 characters on one line")
+}
+
+fn revision_conflict(current: i32) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "revision_conflict",
+        format!("The document changed since; it is now at revision {current}"),
+    )
+}
+
+/// Sets the document's text as a new revision, under the document lock.
+async fn new_revision(
+    conn: &mut PgConnection,
+    id: Uuid,
+    current: i32,
+    markdown: &str,
+    author: Uuid,
+    note: &str,
+) -> ApiResult<Content> {
+    let revision = current + 1;
+    sqlx::query(
+        "UPDATE documents SET markdown = $2, revision = $3, updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(markdown)
+    .bind(revision)
+    .execute(&mut *conn)
+    .await?;
+    record_revision(conn, id, revision, markdown, author, note).await?;
+    load_content(conn, id).await
+}
+
+/// `PUT /api/v1/documents/{id}/content` `{ markdown, baseRevision, note? }`:
+/// editors. `409 revision_conflict` unless `baseRevision` is the current
+/// revision.
+async fn save(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<Save>,
+) -> ApiResult<Json<Content>> {
+    let mut problems = Vec::new();
+    if let Some(problem) = markdown_problem(&input.markdown) {
+        problems.push(("markdown", problem));
+    }
+    if let Some(problem) = note_problem(&input.note) {
+        problems.push(("note", problem));
+    }
+    if !problems.is_empty() {
+        return Err(ApiError::validation(problems));
+    }
+    let mut tx = state.db.begin().await?;
+    let space = open_document(&mut tx, id, session.user_id, Need::Active).await?;
+    space.ensure_editor()?;
+    space.ensure_open(&mut tx).await?;
+    let current = lock(&mut tx, id).await?;
+    if input.base_revision != current {
+        return Err(revision_conflict(current));
+    }
+    let content = new_revision(
+        &mut tx,
+        id,
+        current,
+        &input.markdown,
+        session.user_id,
+        &input.note,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(content))
+}
+
+/// `DocumentRevision` in `app/src/types/models.ts`.
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct Revision {
+    revision: i32,
+    author_id: Option<Uuid>,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    note: String,
+}
+
+/// `GET /api/v1/documents/{id}/revisions?cursor&limit`: newest first.
+async fn revisions(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Query(page): Query<PageQuery>,
+) -> ApiResult<Json<Page<Revision>>> {
+    let before = page
+        .cursor
+        .as_deref()
+        .map(|cursor| {
+            cursor
+                .parse::<i32>()
+                .map_err(|_| ApiError::validation([("cursor", "Invalid cursor")]))
+        })
+        .transpose()?;
+    let mut tx = state.db.begin().await?;
+    open_document(&mut tx, id, session.user_id, Need::View).await?;
+    let rows: Vec<Revision> = sqlx::query_as(
+        "SELECT revision, author_id, created_at, note FROM document_revisions
+         WHERE document_id = $1 AND ($2::int IS NULL OR revision < $2)
+         ORDER BY revision DESC LIMIT $3",
+    )
+    .bind(id)
+    .bind(before)
+    .bind(page.fetch_limit())
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(Page::from_rows(rows, &page, |revision| {
+        revision.revision.to_string()
+    })))
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct RevisionContent {
+    revision: i32,
+    markdown: String,
+    author_id: Option<Uuid>,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    note: String,
+}
+
+/// `GET /api/v1/documents/{id}/revisions/{revision}`: its text, for
+/// comparing.
+async fn revision(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path((id, revision)): Path<(Uuid, i32)>,
+) -> ApiResult<Json<RevisionContent>> {
+    let mut tx = state.db.begin().await?;
+    open_document(&mut tx, id, session.user_id, Need::View).await?;
+    let found = sqlx::query_as(
+        "SELECT revision, markdown, author_id, created_at, note FROM document_revisions
+         WHERE document_id = $1 AND revision = $2",
+    )
+    .bind(id)
+    .bind(revision)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    tx.commit().await?;
+    Ok(Json(found))
+}
+
+/// `POST /api/v1/documents/{id}/revisions/{revision}/restore`: editors.
+/// Saves that revision's text as a new revision; history is never
+/// rewritten.
+async fn restore(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path((id, revision)): Path<(Uuid, i32)>,
+) -> ApiResult<Json<Content>> {
+    let mut tx = state.db.begin().await?;
+    let space = open_document(&mut tx, id, session.user_id, Need::Active).await?;
+    space.ensure_editor()?;
+    space.ensure_open(&mut tx).await?;
+    let current = lock(&mut tx, id).await?;
+    let markdown: String = sqlx::query_scalar(
+        "SELECT markdown FROM document_revisions WHERE document_id = $1 AND revision = $2",
+    )
+    .bind(id)
+    .bind(revision)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    let note = format!("Restored revision {revision}");
+    let content = new_revision(&mut tx, id, current, &markdown, session.user_id, &note).await?;
+    tx.commit().await?;
+    Ok(Json(content))
+}
+
+// ---- Comments ----
+
+/// `DocumentComment` in `app/src/types/models.ts`.
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct Comment {
+    id: Uuid,
+    author_id: Option<Uuid>,
+    /// Where in the document it refers to, as the client chose to mark it.
+    anchor: String,
+    body: String,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+}
+
+/// The columns of `Comment`.
+macro_rules! comment_columns {
+    () => {
+        "id, author_id, anchor, body, created_at"
+    };
+}
+
+fn allow_comment(user: Uuid) -> bool {
+    static LIMITER: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
+    LIMITER
+        .get_or_init(|| Mutex::new(FixedWindow::new(COMMENT_LIMIT, COMMENT_WINDOW)))
+        .lock()
+        .is_ok_and(|mut limiter| limiter.hit(user))
+}
+
+/// `GET /api/v1/documents/{id}/comments?cursor&limit`: oldest first.
+async fn comments(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Query(page): Query<PageQuery>,
+) -> ApiResult<Json<Page<Comment>>> {
+    let after = page
+        .cursor
+        .as_deref()
+        .map(|cursor| {
+            cursor
+                .parse::<Uuid>()
+                .map_err(|_| ApiError::validation([("cursor", "Invalid cursor")]))
+        })
+        .transpose()?;
+    let mut tx = state.db.begin().await?;
+    open_document(&mut tx, id, session.user_id, Need::View).await?;
+    let rows: Vec<Comment> = sqlx::query_as(concat!(
+        "SELECT ",
+        comment_columns!(),
+        " FROM document_comments
+         WHERE document_id = $1 AND ($2::uuid IS NULL OR id > $2)
+         ORDER BY id LIMIT $3"
+    ))
+    .bind(id)
+    .bind(after)
+    .bind(page.fetch_limit())
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(Page::from_rows(rows, &page, |comment| {
+        comment.id.to_string()
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewComment {
+    #[serde(default)]
+    anchor: String,
+    body: String,
+}
+
+fn comment_problems(anchor: &str, body: &str) -> Vec<(&'static str, &'static str)> {
+    let mut problems = Vec::new();
+    if !anchor.is_empty() && !metadata::single_line_ok(anchor, MAX_ANCHOR) {
+        problems.push(("anchor", "At most 200 characters on one line"));
+    }
+    if body.trim().is_empty() || !metadata::multi_line_ok(body, MAX_COMMENT) {
+        problems.push(("body", "1 to 2000 characters, without control characters"));
+    }
+    problems
+}
+
+/// `POST /api/v1/documents/{id}/comments` `{ anchor?, body }`:
+/// `messages.send` in the channel.
+async fn comment(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<NewComment>,
+) -> ApiResult<(StatusCode, Json<Comment>)> {
+    let problems = comment_problems(&input.anchor, &input.body);
+    if !problems.is_empty() {
+        return Err(ApiError::validation(problems));
+    }
+    let mut tx = state.db.begin().await?;
+    let space = open_document(&mut tx, id, session.user_id, Need::Active).await?;
+    if !space.membership.has(Permission::MessagesSend) {
+        return Err(ApiError::forbidden());
+    }
+    space.ensure_open(&mut tx).await?;
+    if !allow_comment(session.user_id) {
+        return Err(ApiError::rate_limited());
+    }
+    let comment: Comment = sqlx::query_as(concat!(
+        "INSERT INTO document_comments (id, document_id, author_id, anchor, body)
+         VALUES ($1, $2, $3, $4, $5) RETURNING ",
+        comment_columns!()
+    ))
+    .bind(Uuid::now_v7())
+    .bind(id)
+    .bind(session.user_id)
+    .bind(&input.anchor)
+    .bind(&input.body)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(comment)))
+}
+
+/// Opens comment `id` for `user`, who must be its author or an editor;
+/// returns the space and whether they wrote it.
+async fn open_comment(conn: &mut PgConnection, id: Uuid, user: Uuid) -> ApiResult<(Space, bool)> {
+    let (document, author): (Uuid, Option<Uuid>) =
+        sqlx::query_as("SELECT document_id, author_id FROM document_comments WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+    let space = open_document(conn, document, user, Need::Active).await?;
+    Ok((space, author == Some(user)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommentChange {
+    body: String,
+}
+
+/// `PUT /api/v1/document-comments/{id}` `{ body }`: its author.
+async fn edit_comment(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<CommentChange>,
+) -> ApiResult<Json<Comment>> {
+    let problems = comment_problems("", &input.body);
+    if !problems.is_empty() {
+        return Err(ApiError::validation(problems));
+    }
+    let mut tx = state.db.begin().await?;
+    let (space, mine) = open_comment(&mut tx, id, session.user_id).await?;
+    if !mine {
+        return Err(ApiError::forbidden());
+    }
+    space.ensure_open(&mut tx).await?;
+    let comment: Comment = sqlx::query_as(concat!(
+        "UPDATE document_comments SET body = $2 WHERE id = $1 RETURNING ",
+        comment_columns!()
+    ))
+    .bind(id)
+    .bind(&input.body)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(comment))
+}
+
+/// `DELETE /api/v1/document-comments/{id}`: its author, or an editor.
+async fn delete_comment(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    let (space, mine) = open_comment(&mut tx, id, session.user_id).await?;
+    if !mine && !space.editor() {
+        return Err(ApiError::forbidden());
+    }
+    sqlx::query("DELETE FROM document_comments WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
