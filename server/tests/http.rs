@@ -12588,3 +12588,270 @@ async fn event_ics_export() {
 
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn availability_grid() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 81]).await;
+    let (_, owner) = h.account("av_owner", false).await;
+    let (ann_id, ann) = h.account("av_ann", false).await;
+    let (ben_id, ben) = h.account("av_ben", false).await;
+    let (_, outsider) = h.account("av_outsider", false).await;
+    let owner = h.login(&owner).await;
+    let ann = h.login(&ann).await;
+    let ben = h.login(&ben).await;
+    let outsider = h.login(&outsider).await;
+    let unit = community(&h, &owner, "Availability Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    for token in [&ann, &ben] {
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, _) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let channel = |kind: &'static str, name: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": kind, "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let plan = channel("scheduling", "plan").await;
+    let general = channel("text", "general").await;
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let path = |channel: &str| format!("/api/v1/channels/{channel}/availability");
+    let now = OffsetDateTime::now_utc();
+    let next = now
+        .replace_minute(0)
+        .unwrap()
+        .replace_second(0)
+        .unwrap()
+        .replace_nanosecond(0)
+        .unwrap()
+        + time::Duration::hours(1);
+    let hour = |n: i64| (next + time::Duration::hours(n)).format(&Rfc3339).unwrap();
+    let mark = |token: &str, hours: Vec<String>, available: bool| {
+        call(
+            Method::PUT,
+            path(&plan),
+            token,
+            Some(json!({ "hours": hours, "available": available })),
+        )
+    };
+    let window = format!(
+        "{}?from={}&to={}",
+        path(&plan),
+        hour(0),
+        (next + time::Duration::days(7)).format(&Rfc3339).unwrap()
+    );
+    let grid = |token: &str| {
+        let (call, window, token) = (&call, window.clone(), token.to_owned());
+        async move {
+            let (status, body) = call(Method::GET, window, &token, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+    let counts = |grid: &Value| -> Vec<(String, i64, bool)> {
+        grid["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|slot| {
+                (
+                    slot["hour"].as_str().unwrap().to_owned(),
+                    slot["availableCount"].as_i64().unwrap(),
+                    slot["mine"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let utc = |n: i64| {
+        (next + time::Duration::hours(n))
+            .to_offset(time::UtcOffset::UTC)
+            .format(&Rfc3339)
+            .unwrap()
+    };
+
+    // Members mark their free hours; everyone sees the counts.
+    let (status, body) = mark(&ann, vec![hour(0), hour(1), hour(2)], true).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _) = mark(&ben, vec![hour(1), hour(2), hour(1)], true).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = mark(&ann, vec![hour(0)], true).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let seen = grid(&ann).await;
+    assert_eq!(seen["memberCount"], 3);
+    assert_eq!(
+        counts(&seen),
+        [(utc(0), 1, true), (utc(1), 2, true), (utc(2), 2, true)]
+    );
+    assert_eq!(
+        counts(&grid(&owner).await),
+        [(utc(0), 1, false), (utc(1), 2, false), (utc(2), 2, false)]
+    );
+    // Unmarking removes only the caller's hours.
+    let (status, _) = mark(&ann, vec![hour(1)], false).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        counts(&grid(&ben).await),
+        [(utc(0), 1, false), (utc(1), 1, true), (utc(2), 2, true)]
+    );
+
+    // Hours are checked.
+    let many: Vec<String> = (0..169).map(hour).collect();
+    for hours in [
+        vec![],
+        many,
+        vec![
+            (next + time::Duration::minutes(30))
+                .format(&Rfc3339)
+                .unwrap(),
+        ],
+        vec![(next + time::Duration::days(91)).format(&Rfc3339).unwrap()],
+        vec![(next - time::Duration::days(2)).format(&Rfc3339).unwrap()],
+    ] {
+        let (status, body) = mark(&ann, hours, true).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    }
+    let (status, body) = call(
+        Method::PUT,
+        path(&plan),
+        &ann,
+        Some(json!({ "hours": ["tonight"], "available": true })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+    // Windows are bounded.
+    for (from, to) in [(hour(5), hour(5)), (hour(0), hour(24 * 32))] {
+        let (status, body) = call(
+            Method::GET,
+            format!("{}?from={from}&to={to}", path(&plan)),
+            &ann,
+            None,
+        )
+        .await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    }
+    // Scheduling channels only, and members only.
+    let (status, body) = call(
+        Method::PUT,
+        path(&general),
+        &ann,
+        Some(json!({ "hours": [hour(0)], "available": true })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = mark(&outsider, vec![hour(0)], true).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, body) = call(Method::GET, window.clone(), &outsider, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Members who can no longer see the channel are not counted.
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/channels/{plan}/overrides"),
+        &owner,
+        Some(json!({ "userId": ben_id, "deny": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let seen = grid(&ann).await;
+    assert_eq!(seen["memberCount"], 2);
+    assert_eq!(counts(&seen), [(utc(0), 1, true), (utc(2), 1, true)]);
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/channels/{plan}/overrides"),
+        &owner,
+        Some(json!({ "userId": ben_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(grid(&ann).await["memberCount"], 3);
+
+    // Archived channels keep their grid but take no changes.
+    sqlx::query("UPDATE channels SET archived = true WHERE id = $1")
+        .bind(plan.parse::<Uuid>().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, body) = mark(&ann, vec![hour(3)], true).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    assert_eq!(counts(&grid(&ann).await).len(), 3);
+    sqlx::query("UPDATE channels SET archived = false WHERE id = $1")
+        .bind(plan.parse::<Uuid>().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+    // Old marks go when their owner next changes theirs.
+    sqlx::query(
+        "INSERT INTO availability (channel_id, user_id, hour)
+         VALUES ($1, $2, date_trunc('hour', now() - interval '40 days', 'UTC')),
+                ($1, $2, date_trunc('hour', now() - interval '20 days', 'UTC'))",
+    )
+    .bind(plan.parse::<Uuid>().unwrap())
+    .bind(ann_id)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (status, _) = mark(&ann, vec![hour(4)], true).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let old: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM availability WHERE user_id = $1 AND hour < now()")
+            .bind(ann_id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(old, 1);
+    // A narrower window holds only its own hours.
+    let (status, narrow) = call(
+        Method::GET,
+        format!("{}?from={}&to={}", path(&plan), hour(3), hour(5)),
+        &ann,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(counts(&narrow), [(utc(4), 1, true)]);
+
+    // Leaving the community drops the member's marks.
+    let (status, _) = call(Method::POST, format!("{base}/leave"), &ben, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM availability WHERE user_id = $1")
+        .bind(ben_id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+
+    h.cleanup().await;
+}
