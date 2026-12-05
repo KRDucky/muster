@@ -10167,6 +10167,51 @@ async fn calendar_events() {
     .await;
     assert_eq!(starts(&page), Vec::<String>::new());
 
+    // Series far from their start, ended by `until`, are expanded from the
+    // rule: nothing before the window is skipped.
+    let (status, daily) = call(
+        Method::POST,
+        events_in(&ops),
+        &host,
+        Some(json!({
+            "title": "Standup", "start": "2024-01-01T09:00:00Z", "durationMinutes": 30, "timeZone": "UTC",
+            "recurrence": { "frequency": "daily", "until": "2026-03-02T09:00:00Z" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{daily}");
+    let (status, monthly) = call(
+        Method::POST,
+        events_in(&ops),
+        &host,
+        Some(json!({
+            "title": "Payday raid", "start": "2020-01-31T20:00:00Z", "durationMinutes": 60, "timeZone": "UTC",
+            "recurrence": { "frequency": "monthly" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{monthly}");
+    let (_, page) = list(
+        &planner,
+        "2026-02-28T00:00:00Z",
+        "2026-03-05T00:00:00Z",
+        Some(&ops),
+    )
+    .await;
+    assert_eq!(
+        starts(&page),
+        [
+            "2026-02-28T09:00:00Z",
+            "2026-02-28T20:00:00Z",
+            "2026-03-01T09:00:00Z",
+            "2026-03-02T09:00:00Z",
+        ]
+    );
+    for id in [&daily["id"], &monthly["id"]] {
+        let (status, _) = call(Method::DELETE, event(id), &host, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
     // Windows are bounded.
     for (from, to) in [
         ("2026-10-20T00:00:00Z", "2026-10-20T00:00:00Z"),
@@ -10301,6 +10346,26 @@ async fn calendar_events() {
     assert!(has(&page, &staff_event["id"]));
     let (status, body) = call(Method::GET, event(&staff_event["id"]), &planner, None).await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Creating needs messages.send in the calendar channel.
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/channels/{ops}/overrides"),
+        &owner,
+        Some(json!({ "roleId": default_role, "deny": ["messages.send"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = call(Method::POST, events_in(&ops), &host, Some(training.clone())).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/channels/{ops}/overrides"),
+        &owner,
+        Some(json!({ "roleId": default_role })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
     // The host edits their event; other members cannot.
     let (status, body) = call(
@@ -10448,6 +10513,33 @@ async fn calendar_events() {
             .await
             .unwrap();
     assert_eq!(audited, 0);
+    // At most 1000 personal events per account.
+    sqlx::query(
+        "INSERT INTO events (id, owner_id, host_id, title, starts_at, duration_minutes, time_zone)
+         SELECT gen_random_uuid(), $1, $1, 'Filler', now(), 30, 'UTC' FROM generate_series(1, 998)",
+    )
+    .bind(planner_id)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let personal = json!({ "title": "One more", "start": "2026-10-26T15:00:00Z", "durationMinutes": 60, "timeZone": "UTC" });
+    let (status, _) = call(
+        Method::POST,
+        "/api/v1/events".to_owned(),
+        &planner,
+        Some(personal.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = call(
+        Method::POST,
+        "/api/v1/events".to_owned(),
+        &planner,
+        Some(personal),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
     // The owner of a personal event changes and deletes it.
     let (status, _) = call(
         Method::PATCH,

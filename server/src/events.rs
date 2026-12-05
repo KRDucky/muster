@@ -678,11 +678,10 @@ async fn visible_calendars(conn: &mut PgConnection, user: Uuid) -> ApiResult<Vec
         .fetch_all(&mut *conn)
         .await?;
         visible.extend(channels.into_iter().filter_map(|(channel, group)| {
-            (membership.is_owner
-                || membership
-                    .in_channel(group, channel)
-                    .contains(&Permission::ChannelsView))
-            .then_some(channel)
+            membership
+                .in_channel(group, channel)
+                .contains(&Permission::ChannelsView)
+                .then_some(channel)
         }));
     }
     Ok(visible)
