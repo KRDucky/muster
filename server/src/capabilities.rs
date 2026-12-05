@@ -49,6 +49,7 @@ const FEATURES: &[&str] = &[
     "notifications",
     "pages",
     "polls",
+    "tasks",
 ];
 
 #[derive(Serialize)]

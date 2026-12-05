@@ -31,7 +31,7 @@ use crate::{
     communities,
     documents::Space,
     metadata, notifications,
-    permissions::{self, Need, Permission, Scope},
+    permissions::{self, Need, Permission},
 };
 
 /// Channel types that hold events.
@@ -681,45 +681,6 @@ struct OccurrenceRow {
     my_place: Option<i64>,
 }
 
-/// Calendar channels `user` can view in every community they belong to.
-/// Takes each community's shared lock, as `check_in_shared` does.
-async fn visible_calendars(conn: &mut PgConnection, user: Uuid) -> ApiResult<Vec<Uuid>> {
-    let communities: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT m.community_id FROM community_members m
-         JOIN channels ch ON ch.community_id = m.community_id AND ch.type = 'calendar'
-         WHERE m.user_id = $1
-         ORDER BY m.community_id",
-    )
-    .bind(user)
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut visible = Vec::new();
-    for community in communities {
-        let membership =
-            match permissions::check_in_shared(conn, community, user, Scope::Community, Need::View)
-                .await
-            {
-                Ok(membership) => membership,
-                // Left the community since the list was read.
-                Err(error) if error.code() == "not_found" => continue,
-                Err(error) => return Err(error),
-            };
-        let channels: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
-            "SELECT id, group_id FROM channels WHERE community_id = $1 AND type = 'calendar'",
-        )
-        .bind(community)
-        .fetch_all(&mut *conn)
-        .await?;
-        visible.extend(channels.into_iter().filter_map(|(channel, group)| {
-            membership
-                .in_channel(group, channel)
-                .contains(&Permission::ChannelsView)
-                .then_some(channel)
-        }));
-    }
-    Ok(visible)
-}
-
 /// `GET /api/v1/events?from&to[&channel]`: occurrences overlapping
 /// `[from, to)` (at most 100 days apart), in start order: from every
 /// calendar channel the caller can view and their personal events, or from
@@ -749,7 +710,7 @@ async fn list(
             (vec![channel], None)
         }
         None => (
-            visible_calendars(&mut tx, session.user_id).await?,
+            permissions::visible_channels(&mut tx, session.user_id, "calendar").await?,
             Some(session.user_id),
         ),
     };

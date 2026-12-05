@@ -11485,3 +11485,490 @@ async fn channel_polls() {
 
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn task_lists() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 78]).await;
+    let (_, owner) = h.account("tk_owner", false).await;
+    let (lead_id, lead) = h.account("tk_lead", false).await;
+    let (grunt_id, grunt) = h.account("tk_grunt", false).await;
+    let (outsider_id, outsider) = h.account("tk_outsider", false).await;
+    let owner = h.login(&owner).await;
+    let lead = h.login(&lead).await;
+    let grunt = h.login(&grunt).await;
+    let outsider = h.login(&outsider).await;
+    let unit = community(&h, &owner, "Task Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    for token in [&lead, &grunt] {
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, _) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let channel = |kind: &'static str, name: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": kind, "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let todo = channel("list", "todo").await;
+    let staff = channel("list", "staff").await;
+    let general = channel("text", "general").await;
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let tasks_in = |channel: &str| format!("/api/v1/channels/{channel}/tasks");
+    let task = |id: &Value| format!("/api/v1/tasks/{}", id.as_str().unwrap());
+    let titles = |page: &Value| -> Vec<String> {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["title"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let task_notes = |token: &str| {
+        let call = &call;
+        let token = token.to_owned();
+        async move {
+            let (_, notes) = call(Method::GET, "/api/v1/notifications".into(), &token, None).await;
+            notes["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|n| n["kind"] == "task")
+                .cloned()
+                .collect::<Vec<_>>()
+        }
+    };
+
+    // Members add tasks to list channels; assignees hear about it.
+    let (status, ammo) = call(
+        Method::POST,
+        tasks_in(&todo),
+        &lead,
+        Some(json!({ "title": " Restock ammo ", "assigneeId": grunt_id, "due": "2030-01-10", "priority": "medium" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ammo}");
+    assert_eq!(ammo["title"], "Restock ammo");
+    assert_eq!(ammo["assigneeId"], grunt_id.to_string());
+    assert_eq!(ammo["creatorId"], lead_id.to_string());
+    assert_eq!(ammo["due"], "2030-01-10");
+    assert_eq!(ammo["priority"], "medium");
+    assert_eq!(ammo["done"], false);
+    assert_eq!(ammo["doneAt"], Value::Null);
+    let notes = task_notes(&grunt).await;
+    assert_eq!(notes.len(), 1);
+    let title = notes[0]["title"].as_str().unwrap();
+    assert!(
+        title.starts_with("tk_lead") && title.ends_with(" assigned you a task in #todo"),
+        "{title}"
+    );
+    assert_eq!(notes[0]["body"], "Restock ammo");
+    assert_eq!(notes[0]["target"]["taskId"], ammo["id"]);
+    assert_eq!(notes[0]["target"]["channelId"], todo.as_str());
+    let (status, mine) = call(
+        Method::POST,
+        tasks_in(&todo),
+        &lead,
+        Some(json!({ "title": "Write briefing", "assigneeId": lead_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(mine["priority"], "medium");
+    assert!(task_notes(&lead).await.is_empty());
+    let (_, later) = call(
+        Method::POST,
+        tasks_in(&todo),
+        &grunt,
+        Some(json!({ "title": "Clean hangar", "due": "2030-02-01", "priority": "low" })),
+    )
+    .await;
+    let (_, soon) = call(
+        Method::POST,
+        tasks_in(&todo),
+        &grunt,
+        Some(json!({ "title": "Fuel run", "due": "2030-01-10", "priority": "high" })),
+    )
+    .await;
+    // Not elsewhere, not by outsiders, and fields are checked.
+    let (status, body) = call(
+        Method::POST,
+        tasks_in(&general),
+        &lead,
+        Some(json!({ "title": "x" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(
+        Method::POST,
+        tasks_in(&todo),
+        &outsider,
+        Some(json!({ "title": "x" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    for (input, field) in [
+        (json!({ "title": "  " }), "title"),
+        (json!({ "title": "x".repeat(201) }), "title"),
+        (json!({ "title": "x", "priority": "urgent" }), "priority"),
+        (
+            json!({ "title": "x", "assigneeId": outsider_id }),
+            "assigneeId",
+        ),
+    ] {
+        let (status, body) = call(Method::POST, tasks_in(&todo), &lead, Some(input)).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+        assert!(body["fields"][field].is_string(), "{field}: {body}");
+    }
+    let (status, body) = call(
+        Method::POST,
+        tasks_in(&todo),
+        &lead,
+        Some(json!({ "title": "x", "due": "tomorrow" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+
+    // The list: open first, then by due day (none last), priority, age.
+    let (status, page) = call(Method::GET, tasks_in(&todo), &grunt, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        titles(&page),
+        ["Fuel run", "Restock ammo", "Clean hangar", "Write briefing"]
+    );
+    let (status, body) = call(Method::GET, tasks_in(&todo), &outsider, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Anyone who may post edits, completes and reassigns.
+    let (status, done) = call(
+        Method::PATCH,
+        task(&soon["id"]),
+        &lead,
+        Some(json!({ "done": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["done"], true);
+    assert!(done["doneAt"].is_string());
+    assert_eq!(done["due"], "2030-01-10");
+    assert_eq!(done["assigneeId"], Value::Null);
+    let (_, again) = call(
+        Method::PATCH,
+        task(&soon["id"]),
+        &lead,
+        Some(json!({ "done": true })),
+    )
+    .await;
+    assert_eq!(again["doneAt"], done["doneAt"]);
+    let (_, page) = call(Method::GET, tasks_in(&todo), &grunt, None).await;
+    assert_eq!(titles(&page).last().unwrap(), "Fuel run");
+    let (_, reopened) = call(
+        Method::PATCH,
+        task(&soon["id"]),
+        &lead,
+        Some(json!({ "done": false })),
+    )
+    .await;
+    assert_eq!(reopened["done"], false);
+    assert_eq!(reopened["doneAt"], Value::Null);
+    let (status, changed) = call(
+        Method::PATCH,
+        task(&later["id"]),
+        &lead,
+        Some(json!({ "title": "Clean the hangar", "due": null, "priority": "high", "assigneeId": grunt_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["title"], "Clean the hangar");
+    assert_eq!(changed["due"], Value::Null);
+    assert_eq!(changed["priority"], "high");
+    assert_eq!(task_notes(&grunt).await.len(), 2);
+    // Re-assigning the same person, or other fields only, notifies nobody.
+    let (_, _) = call(
+        Method::PATCH,
+        task(&later["id"]),
+        &lead,
+        Some(json!({ "assigneeId": grunt_id })),
+    )
+    .await;
+    let (_, kept) = call(
+        Method::PATCH,
+        task(&later["id"]),
+        &lead,
+        Some(json!({ "priority": "low" })),
+    )
+    .await;
+    assert_eq!(kept["assigneeId"], grunt_id.to_string());
+    assert_eq!(kept["title"], "Clean the hangar");
+    assert_eq!(task_notes(&grunt).await.len(), 2);
+    let (_, unassigned) = call(
+        Method::PATCH,
+        task(&later["id"]),
+        &lead,
+        Some(json!({ "assigneeId": null })),
+    )
+    .await;
+    assert_eq!(unassigned["assigneeId"], Value::Null);
+    for (input, field) in [
+        (json!({ "title": "" }), "title"),
+        (json!({ "priority": "now" }), "priority"),
+        (json!({ "assigneeId": outsider_id }), "assigneeId"),
+    ] {
+        let (status, body) = call(Method::PATCH, task(&later["id"]), &lead, Some(input)).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+        assert!(body["fields"][field].is_string(), "{field}: {body}");
+    }
+    let (status, body) = call(
+        Method::PATCH,
+        task(&later["id"]),
+        &outsider,
+        Some(json!({ "done": true })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    // Without messages.send, a member may look but not change.
+    let default_role = {
+        let listed = roles(&h, &owner, &unit).await;
+        role_id(&listed, "everyone")
+    };
+    let overrides = format!("{base}/channels/{todo}/overrides");
+    let (status, _) = call(
+        Method::PUT,
+        overrides.clone(),
+        &owner,
+        Some(json!({ "roleId": default_role, "deny": ["messages.send"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(
+        Method::PATCH,
+        task(&later["id"]),
+        &grunt,
+        Some(json!({ "done": true })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(
+        Method::POST,
+        tasks_in(&todo),
+        &grunt,
+        Some(json!({ "title": "x" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _) = call(Method::GET, tasks_in(&todo), &grunt, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        Method::PUT,
+        overrides,
+        &owner,
+        Some(json!({ "roleId": default_role })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // My tasks: personal ones and those assigned to me where I can look.
+    let (status, personal) = call(
+        Method::POST,
+        "/api/v1/tasks".into(),
+        &grunt,
+        Some(json!({ "title": "Buy headset", "assigneeId": grunt_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{personal}");
+    assert_eq!(personal["channelId"], Value::Null);
+    let (status, body) = call(
+        Method::POST,
+        "/api/v1/tasks".into(),
+        &grunt,
+        Some(json!({ "title": "x", "assigneeId": lead_id })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (_, hidden) = call(
+        Method::POST,
+        tasks_in(&staff),
+        &owner,
+        Some(json!({ "title": "Staff only", "assigneeId": grunt_id })),
+    )
+    .await;
+    let (status, page) = call(Method::GET, "/api/v1/tasks".into(), &grunt, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(titles(&page), ["Restock ammo", "Buy headset", "Staff only"]);
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/channels/{staff}/overrides"),
+        &owner,
+        Some(json!({ "roleId": default_role, "deny": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (_, page) = call(Method::GET, "/api/v1/tasks".into(), &grunt, None).await;
+    assert_eq!(titles(&page), ["Restock ammo", "Buy headset"]);
+    let (_, _) = call(
+        Method::PATCH,
+        task(&ammo["id"]),
+        &grunt,
+        Some(json!({ "done": true })),
+    )
+    .await;
+    let (_, page) = call(Method::GET, "/api/v1/tasks?done=false".into(), &grunt, None).await;
+    assert_eq!(titles(&page), ["Buy headset"]);
+    let (_, page) = call(Method::GET, "/api/v1/tasks?done=true".into(), &grunt, None).await;
+    assert_eq!(titles(&page), ["Restock ammo"]);
+    let (_, page) = call(Method::GET, "/api/v1/tasks".into(), &lead, None).await;
+    assert_eq!(titles(&page), ["Write briefing"]);
+    // Personal tasks are their owner's alone.
+    for (method, body) in [
+        (Method::PATCH, Some(json!({ "done": true }))),
+        (Method::DELETE, None),
+    ] {
+        let (status, body) = call(method, task(&personal["id"]), &lead, body).await;
+        assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    }
+    let (status, body) = call(
+        Method::PATCH,
+        task(&personal["id"]),
+        &grunt,
+        Some(json!({ "assigneeId": lead_id })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, changed) = call(
+        Method::PATCH,
+        task(&personal["id"]),
+        &grunt,
+        Some(json!({ "assigneeId": null, "due": "2030-03-01" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(changed["due"], "2030-03-01");
+
+    // Archived lists are read-only.
+    sqlx::query("UPDATE channels SET archived = true WHERE id = $1")
+        .bind(todo.parse::<Uuid>().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, body) = call(
+        Method::POST,
+        tasks_in(&todo),
+        &lead,
+        Some(json!({ "title": "x" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(
+        Method::PATCH,
+        task(&ammo["id"]),
+        &lead,
+        Some(json!({ "done": false })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(Method::DELETE, task(&mine["id"]), &lead, None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    sqlx::query("UPDATE channels SET archived = false WHERE id = $1")
+        .bind(todo.parse::<Uuid>().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+    // The creator or messages.manage deletes; someone else's is audited.
+    let (status, body) = call(Method::DELETE, task(&ammo["id"]), &grunt, None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _) = call(Method::DELETE, task(&soon["id"]), &grunt, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(Method::DELETE, task(&ammo["id"]), &owner, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let audited: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM community_audit WHERE community_id = $1 AND action = 'task.delete'",
+    )
+    .bind(unit.parse::<Uuid>().unwrap())
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, ["task.delete"]);
+    let (status, _) = call(Method::DELETE, task(&personal["id"]), &grunt, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Leaving the community unassigns the member.
+    let (status, _) = call(
+        Method::PATCH,
+        task(&later["id"]),
+        &lead,
+        Some(json!({ "assigneeId": grunt_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(Method::POST, format!("{base}/leave"), &grunt, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, page) = call(Method::GET, tasks_in(&todo), &lead, None).await;
+    let cleaned = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == later["id"])
+        .unwrap()
+        .clone();
+    assert_eq!(cleaned["assigneeId"], Value::Null);
+    let _ = hidden;
+
+    // At most 1000 tasks per list.
+    sqlx::query(
+        "INSERT INTO tasks (id, channel_id, title) SELECT gen_random_uuid(), $1, 'Filler'
+         FROM generate_series(1, 1000 - (SELECT count(*) FROM tasks WHERE channel_id = $1)::int - 1)",
+    )
+    .bind(todo.parse::<Uuid>().unwrap())
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (status, _) = call(
+        Method::POST,
+        tasks_in(&todo),
+        &lead,
+        Some(json!({ "title": "Last" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = call(
+        Method::POST,
+        tasks_in(&todo),
+        &lead,
+        Some(json!({ "title": "One too many" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    h.cleanup().await;
+}
