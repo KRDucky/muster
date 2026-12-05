@@ -1,5 +1,5 @@
 //! Instance settings: the identity shown to clients and the opt-in public
-//! manifest that discovery indexers read (Backend 10).
+//! manifest that discovery indexers read (Backend 11).
 //!
 //! Settings live in the one-row `instance_settings` table. The registration
 //! policy shares that row but is managed by `registration`.

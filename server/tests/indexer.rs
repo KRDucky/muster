@@ -1,4 +1,4 @@
-//! HTTP integration tests for the discovery indexer (Backend 10), against
+//! HTTP integration tests for the discovery indexer (Backend 11), against
 //! real PostgreSQL. The indexer gets its own database, `muster_indexer_test`,
 //! next to `DATABASE_URL`, and fetches manifests over real TCP from either the
 //! real instance app or a scripted manifest server.
