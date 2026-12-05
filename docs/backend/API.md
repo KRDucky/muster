@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "notifications"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "notifications"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -479,7 +479,7 @@ for every community route, whether or not the community exists.
 **Permissions.** `GET /api/v1/permissions` lists every name with a
 description and `channelScoped`: `community.manage`, `roles.manage`,
 `members.invite`, `members.kick`, `members.ban`, `applications.review`,
-`audit.view`, and the channel-scoped `channels.view`, `channels.manage`,
+`audit.view`, `emotes.manage`, and the channel-scoped `channels.view`, `channels.manage`,
 `messages.send`, `messages.react` and `messages.manage`. Later increments
 add more. New communities give the default role `members.invite`,
 `channels.view`, `messages.send` and `messages.react` (migrations 0017 and
@@ -906,7 +906,7 @@ values only.
 - Per file: 25 MiB in community channels and 25 MiB in direct messages,
   separately adjustable. Bigger uploads are `413 file_too_large`, before
   reading the body when `Content-Length` says so.
-- Per community: its files share a storage budget (5 GiB by default; `0`
+- Per community: its files and emotes share a storage budget (5 GiB by default; `0`
   stops uploads). An upload that does not fit is `409 storage_full`. Direct
   message files count against no community.
 - 30 uploads per 10 minutes per account (`429`).
@@ -916,6 +916,32 @@ values only.
   `{ "maxUploadBytes": 26214400, "maxDirectUploadBytes": 26214400, "communityStorageBytes": 5368709120 }`.
   `PUT` replaces all three; per-file limits are 1 byte to 4 GiB. Lowering a
   limit keeps existing files.
+
+## Emotes — Implemented (Backend 07)
+
+A community's custom emotes, written `:name:` in messages:
+
+```json
+{ "id": "…", "communityId": "…", "name": "o7", "url": "/api/v1/emotes/…",
+  "animated": false, "createdAt": "…" }
+```
+
+- `GET /api/v1/communities/{id}/emotes` (members): every emote, by name.
+- `POST /api/v1/communities/{id}/emotes?name=` (`emotes.manage`) with the
+  image as the raw request body → `201` emote. Names are 2–32 letters,
+  digits or underscores, unique in the community ignoring case (`409`).
+  The image must be PNG, JPEG, GIF or WebP, detected from its bytes
+  (`400` otherwise); `animated` is true for GIFs. At most 256 KiB (or the
+  instance's per-file limit, if lower; `413`), at most 200 emotes per
+  community (`409`), and the bytes count against the community's storage
+  quota (`409 storage_full`). 30 uploads per 10 minutes per account.
+- `GET /api/v1/emotes/{id}` (members): the image, served like files.
+- `PATCH /api/v1/emotes/{id}` `{ name }`, `DELETE /api/v1/emotes/{id}`
+  (`emotes.manage`).
+
+Adding, renaming and deleting are recorded in the community audit log
+(`emote.create`, `emote.rename`, `emote.delete`). `emotes.manage` is a
+community permission, not in the default role.
 
 ## Notifications — Implemented (Backend 06)
 
@@ -1009,6 +1035,8 @@ was created with: editing the message does not change it.
 | `GET`, `POST /api/v1/channels/{id}/threads`; `GET`, `PATCH`, `DELETE /api/v1/threads/{id}`; `GET`, `POST /api/v1/threads/{id}/posts` | member who can view (+ `messages.send`; author or `messages.manage` to change) | Backend 06 |
 | `POST /api/v1/channels/{id}/files`; `GET /api/v1/files/{id}` | may post (upload); can read the channel, or the uploader before sending (download) | Backend 07 |
 | `GET /api/v1/communities/{id}/storage` | member | Backend 07 |
+| `GET /api/v1/communities/{id}/emotes`; `GET /api/v1/emotes/{id}` | member | Backend 07 |
+| `POST /api/v1/communities/{id}/emotes`; `PATCH`, `DELETE /api/v1/emotes/{id}` | `emotes.manage` | Backend 07 |
 | `GET`, `PUT /api/v1/admin/storage` | instance administrator | Backend 07 |
 | `PUT`, `DELETE /api/v1/messages/{id}/reactions/{emoji}` | member who can view (+ `messages.react` to add) | Backend 06 |
 | `PUT /api/v1/presence` | session | Backend 05 |

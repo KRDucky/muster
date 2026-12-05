@@ -2049,7 +2049,8 @@ async fn community_roles_hierarchy_and_membership() {
             "channels.manage",
             "messages.send",
             "messages.react",
-            "messages.manage"
+            "messages.manage",
+            "emotes.manage"
         ])
     );
     let id = created["id"].as_str().unwrap().to_owned();
@@ -2580,7 +2581,7 @@ async fn community_roles_hierarchy_and_membership() {
         .call(Method::GET, &base, Some(&moderator_token), None)
         .await;
     assert_eq!(now["isOwner"], true);
-    assert_eq!(now["permissions"].as_array().unwrap().len(), 12);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 13);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
         .await;
@@ -8571,5 +8572,272 @@ async fn message_attachments() {
 
     // Put the instance's limits back for the other tests.
     set(before).await;
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn community_emotes() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 69]).await;
+    let (_, owner) = h.account("em_owner", false).await;
+    let (_, member) = h.account("em_member", false).await;
+    let (_, outsider) = h.account("em_outsider", false).await;
+    let (_, admin) = h.account("em_admin", true).await;
+    let admin = h.login(&admin).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let outsider = h.login(&outsider).await;
+
+    let unit = community(&h, &owner, "Emote Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let add = |token: &str, name: &str, bytes: Vec<u8>| {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("{base}/emotes?name={}", percent_encoded(name)))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_LENGTH, bytes.len())
+            .body(Body::from(bytes))
+            .unwrap();
+        let h = &h;
+        async move {
+            let (status, _, body) = h.send(request).await;
+            (status, body)
+        }
+    };
+    let get = |token: &str, path: String| {
+        let request = Request::builder()
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        fetch(&h, request)
+    };
+    let png: Vec<u8> = [b"\x89PNG\r\n\x1a\n".as_slice(), &[1; 40]].concat();
+    let gif: Vec<u8> = [b"GIF89a".as_slice(), &[2; 20]].concat();
+
+    // Adding: emotes.manage only; images only.
+    let (status, o7) = add(&owner, "o7", png.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{o7}");
+    assert_eq!(o7["name"], "o7");
+    assert_eq!(o7["communityId"], unit.as_str());
+    assert_eq!(o7["animated"], false);
+    let o7_url = o7["url"].as_str().unwrap().to_owned();
+    assert_eq!(
+        o7_url,
+        format!("/api/v1/emotes/{}", o7["id"].as_str().unwrap())
+    );
+    let (status, gg) = add(&owner, "gg", gif.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(gg["animated"], true);
+    let (status, body) = add(&member, "mine", png.clone()).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = add(&outsider, "mine", png.clone()).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    for bad in ["x", "has space", "colon:", &"x".repeat(33)] {
+        let (status, body) = add(&owner, bad, png.clone()).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    }
+    let (status, body) = add(&owner, "O7", png.clone()).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    // Refused before reading the image.
+    let (status, body) = add(&owner, "O7", b"<svg/>".to_vec()).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = add(&owner, "logo", b"<svg/>".to_vec()).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let mut big = png.clone();
+    big.resize(256 * 1024 + 1, 0);
+    let (status, body) = add(&owner, "big", big).await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "file_too_large",
+    );
+
+    // Members list and download them; nobody else sees them.
+    let (status, _, list) = h
+        .call(Method::GET, &format!("{base}/emotes"), Some(&member), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list, json!([gg, o7]));
+    let (status, headers, bytes) = get(&member, o7_url.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, png);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    let (status, _, _) = get(&outsider, o7_url.clone()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, body) = h
+        .call(
+            Method::GET,
+            &format!("{base}/emotes"),
+            Some(&outsider),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    // They count against the community's storage.
+    let (_, _, storage) = h
+        .call(Method::GET, &format!("{base}/storage"), Some(&member), None)
+        .await;
+    assert_eq!(storage["usedBytes"], png.len() + gif.len());
+    let (_, _, limits) = h
+        .call(Method::GET, "/api/v1/admin/storage", Some(&admin), None)
+        .await;
+    let mut full = limits.clone();
+    full["communityStorageBytes"] = storage["usedBytes"].clone();
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            "/api/v1/admin/storage",
+            Some(&admin),
+            Some(full),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = add(&owner, "full", png.clone()).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "storage_full");
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            "/api/v1/admin/storage",
+            Some(&admin),
+            Some(limits),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Renaming.
+    let rename = |token: &str, id: &Value, name: &str| {
+        let (h, token, path, name) = (
+            &h,
+            token.to_owned(),
+            format!("/api/v1/emotes/{}", id.as_str().unwrap()),
+            name.to_owned(),
+        );
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::PATCH,
+                    &path,
+                    Some(&token),
+                    Some(json!({ "name": name })),
+                )
+                .await;
+            (status, body)
+        }
+    };
+    let (status, renamed) = rename(&owner, &o7["id"], "salute").await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["name"], "salute");
+    let (status, body) = rename(&owner, &o7["id"], "GG").await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = rename(&owner, &o7["id"], "no way").await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, body) = rename(&member, &o7["id"], "mine").await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, body) = h
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/emotes/{}", o7["id"].as_str().unwrap()),
+            Some(&member),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = rename(&outsider, &o7["id"], "mine").await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // emotes.manage can be granted like any community permission.
+    let (status, _, role) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&owner),
+            Some(json!({ "name": "Artists", "permissions": ["emotes.manage"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{role}");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!(
+                "{base}/members/{}/roles/{}",
+                h.users[1],
+                role["id"].as_str().unwrap()
+            ),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (status, mine) = add(&member, "mine", png.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{mine}");
+
+    // Deleting; the image goes with the file cleanup.
+    let delete = |token: &str, id: &Value| {
+        let (h, token, path) = (
+            &h,
+            token.to_owned(),
+            format!("/api/v1/emotes/{}", id.as_str().unwrap()),
+        );
+        async move { h.call(Method::DELETE, &path, Some(&token), None).await.0 }
+    };
+    assert_eq!(delete(&outsider, &gg["id"]).await, StatusCode::NOT_FOUND);
+    assert_eq!(delete(&member, &gg["id"]).await, StatusCode::NO_CONTENT);
+    let (status, _, _) = get(&owner, gg["url"].as_str().unwrap().to_owned()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let gg_key = format!("objects/{}", gg["id"].as_str().unwrap());
+    assert!(h.storage.exists(&gg_key).await.unwrap());
+    muster_server::files::purge(&h.pool, &h.storage)
+        .await
+        .unwrap();
+    assert!(!h.storage.exists(&gg_key).await.unwrap());
+
+    let (_, _, audit) = h
+        .call(
+            Method::GET,
+            &format!("{base}/audit?limit=100"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    let actions: Vec<&str> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["action"].as_str().unwrap())
+        .filter(|action| action.starts_with("emote."))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "emote.delete",
+            "emote.create",
+            "emote.rename",
+            "emote.create",
+            "emote.create"
+        ]
+    );
+
     h.cleanup().await;
 }

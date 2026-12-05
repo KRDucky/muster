@@ -89,6 +89,7 @@ permissions! {
     MessagesSend => "messages.send", true, "Send messages in text channels, and edit your own";
     MessagesReact => "messages.react", true, "Add reactions to messages";
     MessagesManage => "messages.manage", true, "Post in announcement channels, pin messages, and delete anyone's messages";
+    EmotesManage => "emotes.manage", false, "Add, rename and delete the community's custom emotes";
 }
 
 /// Permissions the default role starts with in a new community.

@@ -14,6 +14,7 @@ pub mod communities;
 pub mod config;
 pub mod db;
 pub mod discovery;
+mod emotes;
 pub mod files;
 mod health;
 pub mod instance;
@@ -120,6 +121,7 @@ pub fn app(state: AppState) -> Router {
         .merge(messages::router())
         .merge(notifications::router())
         .merge(files::router())
+        .merge(emotes::router())
         .merge(instance::router())
         .merge(communities::router())
         .merge(permissions::router())

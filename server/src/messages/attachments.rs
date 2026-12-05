@@ -184,10 +184,7 @@ async fn record(
         .await?
         .community();
     if let Some(community) = community {
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('files:' || $1::text, 0))")
-            .bind(community)
-            .execute(&mut *tx)
-            .await?;
+        files::lock_quota(&mut tx, community).await?;
     }
     admit(&mut tx, channel, uploader, stored.size).await?;
     sqlx::query(

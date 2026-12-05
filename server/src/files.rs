@@ -72,10 +72,12 @@ pub(crate) async fn limits(conn: &mut PgConnection) -> Result<Limits, sqlx::Erro
     .await
 }
 
-/// Bytes the community's files use.
+/// Bytes the community's files and emotes use.
 pub(crate) async fn used(conn: &mut PgConnection, community: Uuid) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT coalesce(sum(size_bytes), 0)::bigint FROM files WHERE community_id = $1",
+        "SELECT (coalesce((SELECT sum(size_bytes) FROM files WHERE community_id = $1), 0)
+               + coalesce((SELECT sum(size_bytes) FROM emotes WHERE community_id = $1), 0)
+                )::bigint",
     )
     .bind(community)
     .fetch_one(conn)
@@ -235,6 +237,20 @@ async fn copy(writer: &mut Writer, body: Body, max: i64) -> ApiResult<Stored> {
         content_type,
         kind,
     })
+}
+
+/// Serializes quota decisions for one community, so two uploads cannot both
+/// take its last free bytes. Call inside the transaction that records the
+/// upload, before `used`.
+pub(crate) async fn lock_quota(
+    conn: &mut PgConnection,
+    community: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('files:' || $1::text, 0))")
+        .bind(community)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// Removes the object of a file that was never recorded: queued first, so
