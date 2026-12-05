@@ -1122,6 +1122,25 @@ next in line, else `null`).
 
 Changing an event's schedule drops answers to occurrences it no longer has.
 
+### Export
+
+- `GET /api/v1/events.ics?ids=a,b` (signed in): up to 100 events the caller
+  can see as an iCalendar (RFC 5545) file, `text/calendar` with an
+  attachment disposition. `404` if any id is not an event the caller can
+  see, so an export cannot probe for hidden events; `400` for malformed or
+  more than 100 ids. Duplicates are ignored.
+- Each event is one `VEVENT` with `DTSTART;TZID=<zone>:<local time>`, a
+  `DURATION`, and its repetition as an `RRULE`, so calendar apps keep repeats
+  at the same local time across daylight saving. Monthly events on the
+  29th–31st use `BYMONTHDAY=28,…,<day>;BYSETPOS=-1`, the last day of shorter
+  months, as Muster expands them. Each zone used gets a `VTIMEZONE` with its
+  offset changes from a day before its first event, from PostgreSQL's
+  time-zone database. Where a zone's latest changes follow a yearly rule
+  (such as the 2nd Sunday of March at 02:00), that rule is written as a
+  repeating observance without end, so events repeating indefinitely keep
+  their local time; earlier, irregular changes are listed one by one. Lines
+  are folded at 75 octets.
+
 ## Polls — Implemented (Backend 08)
 
 Single-choice polls in `poll` channels (`Poll` in the client):
@@ -1374,6 +1393,7 @@ was created with: editing the message does not change it.
 | `GET`, `POST /api/v1/events`; `GET /api/v1/events/{id}` | signed in (community events: can view the calendar channel) | Backend 08 |
 | `POST /api/v1/channels/{id}/events` | `messages.send` in a calendar channel | Backend 08 |
 | `PATCH`, `DELETE /api/v1/events/{id}` | host, `events.manage`, or the personal event's owner | Backend 08 |
+| `GET /api/v1/events.ics?ids` | signed in (events the caller can see) | Backend 08 |
 | `PUT /api/v1/events/{id}/rsvp`; `GET /api/v1/events/{id}/rsvps` | can view the calendar channel | Backend 08 |
 | `GET`, `POST /api/v1/channels/{id}/polls`; `GET /api/v1/polls/{id}`; `PUT …/vote` | can view the poll channel (create: `messages.send`) | Backend 08 |
 | `POST /api/v1/polls/{id}/close`; `DELETE /api/v1/polls/{id}` | author or `messages.manage` | Backend 08 |
@@ -1402,6 +1422,7 @@ differ, for Codex to reconcile when wiring `createHttpServices`:
 | `listPolls(channelId)`, `vote(pollId, optionIndex)` with an index or `null` | `GET …/polls` is paginated (`{ items, nextCursor }`); `vote` returns the updated poll; polls add `authorId`, `totalVotes`, `createdAt`. | Read `items`; no change needed for voting. |
 | `listTasks(channelId or null)`; `updateTask(id, patch)` | `GET /api/v1/channels/{id}/tasks` for a list, `GET /api/v1/tasks` for "my tasks" (null); responses are `{ items }`; tasks add `creatorId`, `doneAt`, `createdAt`, `updatedAt`. | Map `null` to `GET /api/v1/tasks`. |
 | `getAvailability(groupId, weekStart)` returns `{ day, hour, availableCount, memberCount, mine }` per cell; `toggleMyAvailability(groupId, day, hour)` | Availability belongs to a scheduling channel: `GET …/availability?from&to` returns `memberCount` once and sparse `slots` keyed by UTC hour; `PUT` sets many hours at once (`{ hours, available }`). | Convert local day/hour cells to UTC hours; a toggle is a `PUT` of one hour with the opposite of `mine`. |
+| `exportIcs(eventIds)` returns the file text | `GET /api/v1/events.ics?ids=a,b` returns `text/calendar`. | Read the body as text and hand it to `saveFile`. |
 | `getForm(channelId)`; `submitForm(formId, answers)` | `formId` is the channel id (`POST /api/v1/channels/{id}/form/responses`); forms add `myStatus`, `updatedAt`; problems come back as `fields["answers.<id>"]`. | Map `answers.<id>` errors onto the form's fields. |
 | HTTP adapter throws `Error(message)` | Errors carry `code` and optional `fields`. | Keep `message` for display, branch on `code`, and map `fields` onto form fields. |
 | `User.handle`, `User.instanceHost` | Accounts have `username`; the host is the server the client connected to. | Map `handle = username` and take `instanceHost` from the connection, not from the payload. |
