@@ -9409,3 +9409,221 @@ async fn channel_documents() {
 
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn channel_pages() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 71]).await;
+    let (_, owner) = h.account("pg_owner", false).await;
+    let (member_id, member) = h.account("pg_member", false).await;
+    let (_, outsider) = h.account("pg_outsider", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let outsider = h.login(&outsider).await;
+
+    let unit = community(&h, &owner, "Pages Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let channel = |kind: &'static str, name: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": kind, "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let welcome = channel("welcome", "welcome").await;
+    let rules = channel("rules", "rules").await;
+    let general = channel("text", "general").await;
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let page = |channel: &str| format!("/api/v1/channels/{channel}/page");
+
+    // An unwritten page is empty, at revision 0.
+    let (status, empty) = call(Method::GET, page(&welcome), &member, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        empty,
+        json!({ "id": welcome, "markdown": "", "revision": 0, "updatedAt": null })
+    );
+    let (status, body) = call(Method::GET, page(&welcome), &outsider, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, body) = call(Method::GET, page(&general), &member, None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    // channels.manage writes it; saves name the revision they build on.
+    let (status, body) = call(
+        Method::PUT,
+        page(&welcome),
+        &member,
+        Some(json!({ "markdown": "Hi", "baseRevision": 0 })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, written) = call(
+        Method::PUT,
+        page(&welcome),
+        &owner,
+        Some(json!({ "markdown": "# Welcome aboard", "baseRevision": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{written}");
+    assert_eq!(written["revision"], 1);
+    assert_eq!(written["markdown"], "# Welcome aboard");
+    assert!(written["updatedAt"].is_string());
+    let (status, body) = call(
+        Method::PUT,
+        page(&welcome),
+        &owner,
+        Some(json!({ "markdown": "Lost", "baseRevision": 0 })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "revision_conflict");
+    let (status, body) = call(
+        Method::PUT,
+        page(&welcome),
+        &owner,
+        Some(json!({ "markdown": "bell\u{7}", "baseRevision": 1 })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (_, read) = call(Method::GET, page(&welcome), &member, None).await;
+    assert_eq!(read["markdown"], "# Welcome aboard");
+
+    // Rules: accepting is recorded per revision.
+    let (status, body) = call(
+        Method::POST,
+        format!("{}/accept", page(&rules)),
+        &member,
+        Some(json!({ "revision": 0 })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    call(
+        Method::PUT,
+        page(&rules),
+        &owner,
+        Some(json!({ "markdown": "1. Be decent", "baseRevision": 0 })),
+    )
+    .await;
+    let (_, unread) = call(Method::GET, page(&rules), &member, None).await;
+    assert_eq!(unread["acceptedRevision"], Value::Null);
+    assert!(unread.as_object().unwrap().contains_key("acceptedRevision"));
+    let (status, body) = call(
+        Method::POST,
+        format!("{}/accept", page(&rules)),
+        &member,
+        Some(json!({ "revision": 5 })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "revision_conflict");
+    let (status, accepted) = call(
+        Method::POST,
+        format!("{}/accept", page(&rules)),
+        &member,
+        Some(json!({ "revision": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    assert_eq!(accepted["acceptedRevision"], 1);
+    let (status, body) = call(
+        Method::POST,
+        format!("{}/accept", page(&welcome)),
+        &member,
+        Some(json!({ "revision": 1 })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    // New rules: the old acceptance shows, for the client to ask again.
+    call(
+        Method::PUT,
+        page(&rules),
+        &owner,
+        Some(json!({ "markdown": "1. Be decent\n2. No spam", "baseRevision": 1 })),
+    )
+    .await;
+    let (_, changed) = call(Method::GET, page(&rules), &member, None).await;
+    assert_eq!(changed["revision"], 2);
+    assert_eq!(changed["acceptedRevision"], 1);
+
+    // Moderators see current members' acceptances.
+    let acceptances = format!("{}/acceptances", page(&rules));
+    let (status, body) = call(Method::GET, acceptances.clone(), &member, None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, list) = call(Method::GET, acceptances.clone(), &owner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list["items"][0]["userId"], member_id.to_string());
+    assert_eq!(list["items"][0]["revision"], 1);
+    let (status, _) = call(Method::POST, format!("{base}/leave"), &member, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, list) = call(Method::GET, acceptances.clone(), &owner, None).await;
+    assert_eq!(list["items"], json!([]));
+
+    // Archived channels keep their page, and acceptances, as they are.
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{rules}"),
+            Some(&owner),
+            Some(json!({ "name": "rules", "topic": "", "categoryId": null, "position": 0, "archived": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        Method::POST,
+        format!("{}/accept", page(&rules)),
+        &owner,
+        Some(json!({ "revision": 2 })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{welcome}"),
+            Some(&owner),
+            Some(json!({ "name": "welcome", "topic": "", "categoryId": null, "position": 0, "archived": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        Method::PUT,
+        page(&welcome),
+        &owner,
+        Some(json!({ "markdown": "x", "baseRevision": 1 })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    h.cleanup().await;
+}

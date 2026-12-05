@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "documents", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "notifications"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "documents", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "notifications", "pages"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -988,6 +988,36 @@ unarchived. Other channel types answer `409`.
   per minute per account.
 - `PUT /api/v1/document-comments/{id}` `{ body }`, `DELETE …`.
 
+## Channel pages — Implemented (Backend 07)
+
+`welcome` and `rules` channels each show one Markdown page:
+
+```json
+{ "id": "<channel id>", "markdown": "# Welcome aboard", "revision": 1,
+  "updatedAt": "…", "acceptedRevision": null }
+```
+
+`acceptedRevision` appears in rules channels only: the revision the caller
+last accepted, or `null`.
+
+- `GET /api/v1/channels/{id}/page` (can view): a page never written is
+  `""` at revision `0`, `updatedAt: null`.
+- `PUT /api/v1/channels/{id}/page` `{ markdown, baseRevision }`
+  (`channels.manage`): at most 100 000 characters. `baseRevision` must be
+  the current revision (`0` before the first save), or the save is refused
+  with `409 revision_conflict`. Archived channels refuse it (`409`).
+- `POST /api/v1/channels/{id}/page/accept` `{ revision }` (rules channels,
+  members): records that the caller accepted the rules at `revision`, which
+  must be the current one (`409 revision_conflict` otherwise, so members
+  accept what they read). After the rules change, `acceptedRevision` is
+  older than `revision`, for clients to ask again. Acceptance is recorded
+  only; it blocks nothing. Archived channels refuse it (`409`).
+- `GET /api/v1/channels/{id}/page/acceptances?cursor&limit`
+  (`channels.manage`, rules channels): current members' latest acceptances,
+  `{ userId, revision, acceptedAt }`, by account id.
+
+Other channel types answer `409`.
+
 ## Notifications — Implemented (Backend 06)
 
 Each account's notifications, newest first. Only `mention` notifications
@@ -1081,6 +1111,8 @@ was created with: editing the message does not change it.
 | `POST /api/v1/channels/{id}/files`; `GET /api/v1/files/{id}` | may post (upload); can read the channel, or the uploader before sending (download) | Backend 07 |
 | `GET /api/v1/communities/{id}/storage` | member | Backend 07 |
 | `GET /api/v1/communities/{id}/emotes`; `GET /api/v1/emotes/{id}` | member | Backend 07 |
+| `GET /api/v1/channels/{id}/page`; `POST …/page/accept` | can view (accept: rules channels) | Backend 07 |
+| `PUT /api/v1/channels/{id}/page`; `GET …/page/acceptances` | `channels.manage` | Backend 07 |
 | `GET /api/v1/channels/{id}/documents`; `GET /api/v1/documents/{id}`, `…/content`, `…/revisions`, `…/comments` | can view the channel (drafts: `documents.edit`) | Backend 07 |
 | `POST /api/v1/channels/{id}/documents`; `PATCH`, `DELETE /api/v1/documents/{id}`; `…/publish`; `PUT …/content`; `…/restore` | `documents.edit` | Backend 07 |
 | `POST /api/v1/documents/{id}/comments`; `PUT`, `DELETE /api/v1/document-comments/{id}` | `messages.send` (edit: author; delete: author or `documents.edit`) | Backend 07 |
