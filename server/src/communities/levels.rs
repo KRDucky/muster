@@ -117,7 +117,7 @@ pub(crate) async fn award_attendance(
     award(conn, community, user, ATTENDANCE_XP, false).await
 }
 
-/// Takes back `amount` XP awarded earlier, never below zero. Rewards stay.
+/// Takes back `amount` XP awarded earlier. Rewards stay.
 pub(crate) async fn take_back(
     conn: &mut PgConnection,
     community: Uuid,
@@ -125,7 +125,7 @@ pub(crate) async fn take_back(
     amount: i64,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE member_xp SET xp = greatest(xp - $3, 0)
+        "UPDATE member_xp SET xp = xp - $3
          WHERE community_id = $1 AND user_id = $2",
     )
     .bind(community)
@@ -403,7 +403,7 @@ mod tests {
     #[test]
     fn levels_follow_the_square_curve() {
         assert_eq!(level(0), 0);
-        assert_eq!(level(-5), 0);
+        assert_eq!(level(-500), 0);
         assert_eq!(level(99), 0);
         assert_eq!(level(100), 1);
         assert_eq!(level(399), 1);

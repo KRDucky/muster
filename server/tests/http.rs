@@ -12546,6 +12546,14 @@ async fn levels_and_xp() {
             json!([{ "level": 1, "roleId": default_role }]),
             "rewards.0.roleId",
         ),
+        (
+            Value::Array(
+                (1..=51)
+                    .map(|level| json!({ "level": level, "roleId": veteran }))
+                    .collect(),
+            ),
+            "rewards",
+        ),
     ] {
         let (status, body) = call(
             Method::PUT,
@@ -12598,6 +12606,62 @@ async fn levels_and_xp() {
         Method::PUT,
         levels.clone(),
         &member,
+        Some(settings(rewards.clone(), true)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // A reward for a role below theirs still needs roles.manage...
+    let recruit = role("Recruit", json!([])).await;
+    let positions = roles(&h, &owner, &unit).await;
+    let position = |id: &str| positions.iter().find(|r| r.1 == id).unwrap().2;
+    assert!(position(&recruit) < position(&admin) && position(&admin) < position(&veteran));
+    let with_recruit = json!([
+        { "level": 1, "roleId": veteran },
+        { "level": 5, "roleId": sergeant },
+        { "level": 3, "roleId": recruit }
+    ]);
+    let (status, body) = call(
+        Method::PUT,
+        levels.clone(),
+        &member,
+        Some(settings(with_recruit.clone(), true)),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/roles/{admin}"),
+        &owner,
+        Some(json!({ "name": "Admin", "permissions": ["community.manage", "roles.manage"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        Method::PUT,
+        levels.clone(),
+        &member,
+        Some(settings(with_recruit.clone(), true)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // ...and one for a role above theirs is refused even with it.
+    let mut above = with_recruit.clone();
+    above
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "level": 2, "roleId": veteran }));
+    let (status, body) = call(
+        Method::PUT,
+        levels.clone(),
+        &member,
+        Some(settings(above, true)),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(
+        Method::PUT,
+        levels.clone(),
+        &owner,
         Some(settings(rewards.clone(), true)),
     )
     .await;
@@ -12709,6 +12773,10 @@ async fn levels_and_xp() {
     let (status, _) = mark(&owner, first, &member_id, true).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(xp(&member).await, 80);
+    // Attendance does not restart the activity minute.
+    let (status, _) = say(&member).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(xp(&member).await, 80);
     // Marking again earns nothing more.
     let (status, _) = mark(&owner, first, &member_id, true).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -12789,6 +12857,31 @@ async fn levels_and_xp() {
     .await;
     assert_error(status, &body, StatusCode::CONFLICT, "conflict");
 
+    // Members whose XP went back to nothing are left off the leaderboard.
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&outsider),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = mark(&owner, first, &outsider_id, true).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(xp(&outsider).await, 50);
+    let (status, _) = mark(&owner, first, &outsider_id, false).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(xp(&outsider).await, 0);
+
     // The leaderboard: most XP first, in pages.
     let (status, page) = call(Method::GET, format!("{board}?limit=1"), &member, None).await;
     assert_eq!(status, StatusCode::OK, "{page}");
@@ -12843,6 +12936,36 @@ async fn levels_and_xp() {
     let (status, _) = mark(&owner, second, &member_id, false).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(xp(&member).await, 90);
+
+    // Reaching level 2 does not grant level 1's reward again.
+    sqlx::query("UPDATE member_xp SET xp = 395 WHERE user_id = $1")
+        .bind(member_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    wait_a_minute(member_id).await;
+    let (status, _) = say(&member).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(xp(&member).await, 405);
+    assert_eq!(member_roles().await, json!([]));
+    let (_, page) = call(Method::GET, board.clone(), &member, None).await;
+    assert_eq!(page["items"][0]["level"], 2);
+    let audited: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT action, count(*) FROM community_audit
+         WHERE community_id = $1 AND action IN ('levels.update', 'member.level.reward')
+         GROUP BY action ORDER BY action",
+    )
+    .bind(Uuid::parse_str(&unit).unwrap())
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited,
+        [
+            ("levels.update".to_owned(), 6),
+            ("member.level.reward".to_owned(), 1)
+        ]
+    );
 
     // Deleting a role drops its rewards; leaving forgets XP and attendance.
     let (status, _) = call(
