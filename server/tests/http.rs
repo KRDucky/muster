@@ -12818,6 +12818,20 @@ async fn levels_and_xp() {
         json!({ "xp": 130, "level": 1, "levelXp": 100, "nextLevelXp": 400 })
     );
     assert_eq!(member_roles().await, json!([veteran]));
+    let rewarded = || {
+        let (pool, unit) = (h.pool.clone(), Uuid::parse_str(&unit).unwrap());
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM community_audit
+                 WHERE community_id = $1 AND action = 'member.level.reward'",
+            )
+            .bind(unit)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(rewarded().await, 1);
     // Unmarking takes the XP back; the reward stays.
     let (status, _) = mark(&owner, second, &member_id, false).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -12950,6 +12964,8 @@ async fn levels_and_xp() {
     assert_eq!(member_roles().await, json!([]));
     let (_, page) = call(Method::GET, board.clone(), &member, None).await;
     assert_eq!(page["items"][0]["level"], 2);
+    // Nothing was granted, so nothing more is audited.
+    assert_eq!(rewarded().await, 1);
     let audited: Vec<(String, i64)> = sqlx::query_as(
         "SELECT action, count(*) FROM community_audit
          WHERE community_id = $1 AND action IN ('levels.update', 'member.level.reward')
