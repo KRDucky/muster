@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "communities", "documents", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "blogs", "communities", "documents", "emotes", "files", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -957,11 +957,11 @@ community permission, not in the default role.
 
 ## Documents — Implemented (Backend 07)
 
-Wiki pages in `documents` channels, nested by `parentId`, in Markdown:
+Wiki pages in `documents` channels (and posts in `blog` channels, see Blogs), nested by `parentId`, in Markdown:
 
 ```json
 { "id": "…", "spaceId": "…", "parentId": null, "title": "Handbook",
-  "status": "published", "revision": 3, "updatedAt": "…" }
+  "status": "published", "revision": 3, "updatedAt": "…", "publishedAt": "…" }
 ```
 
 **Who.** `documents.edit` (a channel permission, not in the default role)
@@ -999,6 +999,18 @@ unarchived. Other channel types answer `409`.
   refers to, as the client chooses; `body` 1–2000 characters. 20 comments
   per minute per account.
 - `PUT /api/v1/document-comments/{id}` `{ body }`, `DELETE …`.
+
+## Blogs — Implemented (Backend 07)
+
+A `blog` channel's posts are documents (see Documents): written, edited,
+published and commented on the same way, with `documents.edit` to write
+them. Posts are not nested (`parentId` is `400`). Every document carries
+`publishedAt`: when it was first published, `null` before; publishing it
+again after making it a draft keeps that date.
+
+- `GET /api/v1/channels/{id}/posts?cursor&limit` (can view; blog channels):
+  published posts, newest first by `publishedAt`. Editors find drafts in
+  `GET /api/v1/channels/{id}/documents`. Other channel types answer `409`.
 
 ## Channel pages — Implemented (Backend 07)
 
@@ -1125,6 +1137,7 @@ was created with: editing the message does not change it.
 | `GET /api/v1/channels/{id}/media` | can view (media channels) | Backend 07 |
 | `GET /api/v1/communities/{id}/emotes`; `GET /api/v1/emotes/{id}` | member | Backend 07 |
 | `GET /api/v1/channels/{id}/page`; `POST …/page/accept` | can view (accept: rules channels) | Backend 07 |
+| `GET /api/v1/channels/{id}/posts` | can view (blog channels) | Backend 07 |
 | `PUT /api/v1/channels/{id}/page`; `GET …/page/acceptances` | `channels.manage` | Backend 07 |
 | `GET /api/v1/channels/{id}/documents`; `GET /api/v1/documents/{id}`, `…/content`, `…/revisions`, `…/comments` | can view the channel (drafts: `documents.edit`) | Backend 07 |
 | `POST /api/v1/channels/{id}/documents`; `PATCH`, `DELETE /api/v1/documents/{id}`; `…/publish`; `PUT …/content`; `…/restore` | `documents.edit` | Backend 07 |

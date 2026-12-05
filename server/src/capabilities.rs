@@ -28,6 +28,7 @@ const FEATURES: &[&str] = &[
     "auth.steam",
     "auth.totp",
     "admin.web",
+    "blogs",
     "communities",
     "documents",
     "emotes",

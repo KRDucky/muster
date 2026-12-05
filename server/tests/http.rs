@@ -9630,6 +9630,175 @@ async fn channel_pages() {
 
 #[tokio::test]
 #[ignore = "requires a dedicated PostgreSQL test database"]
+async fn blog_posts() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 72]).await;
+    let (_, owner) = h.account("bl_owner", false).await;
+    let (_, reader) = h.account("bl_reader", false).await;
+    let (_, outsider) = h.account("bl_outsider", false).await;
+    let owner = h.login(&owner).await;
+    let reader = h.login(&reader).await;
+    let outsider = h.login(&outsider).await;
+
+    let unit = community(&h, &owner, "Blog Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&reader),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let channel = |kind: &'static str, name: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": kind, "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let blog = channel("blog", "news").await;
+    let wiki = channel("documents", "wiki").await;
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let docs = format!("/api/v1/channels/{blog}/documents");
+    let posts = format!("/api/v1/channels/{blog}/posts");
+    let doc = |id: &Value| format!("/api/v1/documents/{}", id.as_str().unwrap());
+    let write = |title: &'static str| {
+        let (call, owner, docs) = (&call, &owner, docs.clone());
+        async move {
+            let (status, post) = call(
+                Method::POST,
+                docs,
+                owner,
+                Some(json!({ "title": title, "markdown": "Words" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{post}");
+            assert_eq!(post["publishedAt"], Value::Null);
+            post
+        }
+    };
+    let publish = |id: &Value| {
+        let (call, owner, path) = (&call, &owner, format!("{}/publish", doc(id)));
+        async move {
+            let (status, node) = call(Method::POST, path, owner, None).await;
+            assert_eq!(status, StatusCode::OK, "{node}");
+            node
+        }
+    };
+
+    // Posts: published ones, newest first; drafts stay out.
+    let first = write("Patch notes").await;
+    let first_published = publish(&first["id"]).await;
+    assert!(first_published["publishedAt"].is_string());
+    let second = write("Event recap").await;
+    publish(&second["id"]).await;
+    write("Draft").await;
+    let (status, page) = call(Method::GET, posts.clone(), &reader, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let titles: Vec<&str> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|post| post["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["Event recap", "Patch notes"]);
+    let (_, page) = call(Method::GET, format!("{posts}?limit=1"), &reader, None).await;
+    assert_eq!(page["items"][0]["id"], second["id"]);
+    let cursor = page["nextCursor"].as_str().unwrap().to_owned();
+    let (_, page) = call(
+        Method::GET,
+        format!("{posts}?limit=1&cursor={cursor}"),
+        &reader,
+        None,
+    )
+    .await;
+    assert_eq!(page["items"][0]["id"], first["id"]);
+    assert_eq!(page["nextCursor"], Value::Null);
+    let (status, body) = call(Method::GET, format!("{posts}?cursor=nope"), &reader, None).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+
+    // Unpublishing hides a post; publishing it again keeps its date.
+    call(
+        Method::PATCH,
+        doc(&first["id"]),
+        &owner,
+        Some(json!({ "status": "draft" })),
+    )
+    .await;
+    let (_, page) = call(Method::GET, posts.clone(), &reader, None).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    let again = publish(&first["id"]).await;
+    assert_eq!(again["publishedAt"], first_published["publishedAt"]);
+    let (_, page) = call(Method::GET, posts.clone(), &reader, None).await;
+    assert_eq!(page["items"][0]["id"], second["id"]);
+
+    // Posts are not nested.
+    let (status, body) = call(
+        Method::POST,
+        docs.clone(),
+        &owner,
+        Some(json!({ "title": "Child", "parentId": first["id"] })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, body) = call(
+        Method::PATCH,
+        doc(&second["id"]),
+        &owner,
+        Some(json!({ "parentId": first["id"] })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+
+    // Readers comment as on any document; posts only exist in blogs.
+    let (status, _) = call(
+        Method::POST,
+        format!("{}/comments", doc(&second["id"])),
+        &reader,
+        Some(json!({ "body": "Nice" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = call(
+        Method::GET,
+        format!("/api/v1/channels/{wiki}/posts"),
+        &reader,
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(Method::GET, posts.clone(), &outsider, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
 async fn media_gallery() {
     let _serial = serial().await;
     let mut h = Harness::new([127, 0, 1, 73]).await;
