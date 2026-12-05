@@ -14,7 +14,7 @@
 
 use axum::{
     Router,
-    extract::{Path, Query, State},
+    extract::State,
     http::StatusCode,
     routing::{get, post, put},
 };
@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    api::{ApiError, ApiResult, Json},
+    api::{ApiError, ApiResult, Json, Path, Query},
     auth::Authenticated,
     communities,
     documents::Space,
