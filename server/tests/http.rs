@@ -11069,3 +11069,419 @@ async fn malformed_paths_and_queries_use_the_error_shape() {
     }
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn channel_polls() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 77]).await;
+    let (_, owner) = h.account("pl_owner", false).await;
+    let (_, author) = h.account("pl_author", false).await;
+    let (voter_id, voter) = h.account("pl_voter", false).await;
+    let (_, outsider) = h.account("pl_outsider", false).await;
+    let owner = h.login(&owner).await;
+    let author = h.login(&author).await;
+    let voter = h.login(&voter).await;
+    let outsider = h.login(&outsider).await;
+    let unit = community(&h, &owner, "Poll Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    for token in [&author, &voter] {
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, _) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let channel = |kind: &'static str, name: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": kind, "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let votes = channel("poll", "votes").await;
+    let general = channel("text", "general").await;
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let polls_in = |channel: &str| format!("/api/v1/channels/{channel}/polls");
+    let poll = |id: &Value| format!("/api/v1/polls/{}", id.as_str().unwrap());
+    let counts = |poll: &Value| -> Vec<i64> {
+        poll["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["votes"].as_i64().unwrap())
+            .collect()
+    };
+
+    // Members create polls in poll channels only.
+    let (status, map) = call(
+        Method::POST,
+        polls_in(&votes),
+        &author,
+        Some(
+            json!({ "question": " Next op map? ", "options": [" Everon ", "Arland", "Kolguyev"] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{map}");
+    assert_eq!(map["question"], "Next op map?");
+    assert_eq!(map["options"][0], json!({ "label": "Everon", "votes": 0 }));
+    assert_eq!(map["myVote"], Value::Null);
+    assert_eq!(map["closed"], false);
+    assert_eq!(map["closesAt"], Value::Null);
+    assert_eq!(map["totalVotes"], 0);
+    let (status, body) = call(
+        Method::POST,
+        polls_in(&general),
+        &author,
+        Some(json!({ "question": "?", "options": ["a", "b"] })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = call(
+        Method::POST,
+        polls_in(&votes),
+        &outsider,
+        Some(json!({ "question": "?", "options": ["a", "b"] })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    for (input, field) in [
+        (json!({ "question": "", "options": ["a", "b"] }), "question"),
+        (
+            json!({ "question": "x".repeat(301), "options": ["a", "b"] }),
+            "question",
+        ),
+        (json!({ "question": "?", "options": ["only"] }), "options"),
+        (json!({ "question": "?", "options": ["a", "A"] }), "options"),
+        (json!({ "question": "?", "options": ["a", ""] }), "options"),
+        (
+            json!({ "question": "?", "options": ["a", "x".repeat(101)] }),
+            "options",
+        ),
+        (
+            json!({ "question": "?", "options": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"] }),
+            "options",
+        ),
+        (
+            json!({ "question": "?", "options": ["a", "b"], "closesAt": "2020-01-01T00:00:00Z" }),
+            "closesAt",
+        ),
+        (
+            json!({ "question": "?", "options": ["a", "b"], "closesAt": "2099-01-01T00:00:00Z" }),
+            "closesAt",
+        ),
+    ] {
+        let (status, body) = call(Method::POST, polls_in(&votes), &author, Some(input)).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+        assert!(body["fields"][field].is_string(), "{field}: {body}");
+    }
+
+    // Creating needs messages.send in the channel.
+    let default_role = {
+        let listed = roles(&h, &owner, &unit).await;
+        role_id(&listed, "everyone")
+    };
+    let overrides = format!("{base}/channels/{votes}/overrides");
+    let (status, body) = call(
+        Method::PUT,
+        overrides.clone(),
+        &owner,
+        Some(json!({ "roleId": default_role, "deny": ["messages.send"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = call(
+        Method::POST,
+        polls_in(&votes),
+        &author,
+        Some(json!({ "question": "?", "options": ["a", "b"] })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _) = call(
+        Method::PUT,
+        overrides,
+        &owner,
+        Some(json!({ "roleId": default_role })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Votes are counted; each member has one, which they can change or withdraw.
+    let vote = |token: &str, option: Value| {
+        call(
+            Method::PUT,
+            format!("{}/vote", poll(&map["id"])),
+            token,
+            Some(json!({ "option": option })),
+        )
+    };
+    let (status, body) = vote(&voter, json!(1)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(counts(&body), [0, 1, 0]);
+    assert_eq!(body["myVote"], 1);
+    let (_, body) = vote(&owner, json!(1)).await;
+    assert_eq!(counts(&body), [0, 2, 0]);
+    let (_, body) = vote(&voter, json!(2)).await;
+    assert_eq!(counts(&body), [0, 1, 1]);
+    assert_eq!(body["totalVotes"], 2);
+    let (_, body) = call(Method::GET, poll(&map["id"]), &author, None).await;
+    assert_eq!(counts(&body), [0, 1, 1]);
+    assert_eq!(body["myVote"], Value::Null);
+    // Leaving out the option is an error, not a withdrawal.
+    let (status, body) = call(
+        Method::PUT,
+        format!("{}/vote", poll(&map["id"])),
+        &owner,
+        Some(json!({})),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+    let (_, body) = call(Method::GET, poll(&map["id"]), &owner, None).await;
+    assert_eq!(body["myVote"], 1);
+    let (_, body) = vote(&owner, Value::Null).await;
+    assert_eq!(counts(&body), [0, 0, 1]);
+    assert_eq!(body["myVote"], Value::Null);
+    for bad in [json!(3), json!(-1)] {
+        let (status, body) = vote(&voter, bad).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    }
+    let (status, body) = vote(&outsider, json!(0)).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Listed newest first, with the caller's vote.
+    let (_, later) = call(
+        Method::POST,
+        polls_in(&votes),
+        &voter,
+        Some(json!({ "question": "Start time?", "options": ["19:00", "20:00"], "closesAt": "2099-01-01T00:00:00Z" })),
+    )
+    .await;
+    assert_eq!(later["code"], "validation_failed");
+    let closes = (time::OffsetDateTime::now_utc() + time::Duration::days(7))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let (status, later) = call(
+        Method::POST,
+        polls_in(&votes),
+        &voter,
+        Some(
+            json!({ "question": "Start time?", "options": ["19:00", "20:00"], "closesAt": closes }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{later}");
+    let (status, page) = call(
+        Method::GET,
+        format!("{}?limit=1", polls_in(&votes)),
+        &voter,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["items"][0]["id"], later["id"]);
+    let cursor = page["nextCursor"].as_str().unwrap().to_owned();
+    let (_, page) = call(
+        Method::GET,
+        format!("{}?cursor={cursor}", polls_in(&votes)),
+        &voter,
+        None,
+    )
+    .await;
+    assert_eq!(page["items"][0]["id"], map["id"]);
+    assert_eq!(page["items"][0]["myVote"], 2);
+    assert_eq!(page["nextCursor"], Value::Null);
+    let (status, body) = call(Method::GET, polls_in(&votes), &outsider, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Only the author or messages.manage closes or deletes.
+    let (status, body) = call(
+        Method::POST,
+        format!("{}/close", poll(&map["id"])),
+        &voter,
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(Method::DELETE, poll(&map["id"]), &voter, None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, closed) = call(
+        Method::POST,
+        format!("{}/close", poll(&map["id"])),
+        &author,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert_eq!(closed["closed"], true);
+    assert_eq!(counts(&closed), [0, 0, 1]);
+    let (status, body) = vote(&voter, json!(0)).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = vote(&voter, Value::Null).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, again) = call(
+        Method::POST,
+        format!("{}/close", poll(&map["id"])),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["closed"], true);
+    // Polls past closesAt are closed too.
+    sqlx::query("UPDATE polls SET closes_at = now() - interval '1 second' WHERE id = $1")
+        .bind(later["id"].as_str().unwrap().parse::<Uuid>().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, body) = call(
+        Method::PUT,
+        format!("{}/vote", poll(&later["id"])),
+        &author,
+        Some(json!({ "option": 0 })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (_, body) = call(Method::GET, poll(&later["id"]), &author, None).await;
+    assert_eq!(body["closed"], true);
+
+    // A vote waiting while a close commits sees the poll closed.
+    let (_, racing) = call(
+        Method::POST,
+        polls_in(&votes),
+        &author,
+        Some(json!({ "question": "Race?", "options": ["a", "b"] })),
+    )
+    .await;
+    let racing_id: Uuid = racing["id"].as_str().unwrap().parse().unwrap();
+    let mut closing = h.pool.begin().await.unwrap();
+    sqlx::query("UPDATE polls SET closed_at = now() WHERE id = $1")
+        .bind(racing_id)
+        .execute(&mut *closing)
+        .await
+        .unwrap();
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        closing.commit().await.unwrap();
+    };
+    let ((status, body), ()) = tokio::join!(
+        call(
+            Method::PUT,
+            format!("{}/vote", poll(&racing["id"])),
+            &voter,
+            Some(json!({ "option": 0 })),
+        ),
+        commit
+    );
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let counted: i64 = sqlx::query_scalar("SELECT count(*) FROM poll_votes WHERE poll_id = $1")
+        .bind(racing_id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(counted, 0);
+
+    // Archived channels are read-only.
+    sqlx::query("UPDATE channels SET archived = true WHERE id = $1")
+        .bind(votes.parse::<Uuid>().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    for (method, path) in [
+        (Method::POST, format!("{}/close", poll(&later["id"]))),
+        (Method::DELETE, poll(&later["id"])),
+    ] {
+        let (status, body) = call(method, path, &voter, None).await;
+        assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    }
+    let (status, body) = call(
+        Method::POST,
+        polls_in(&votes),
+        &author,
+        Some(json!({ "question": "?", "options": ["a", "b"] })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    sqlx::query("UPDATE channels SET archived = false WHERE id = $1")
+        .bind(votes.parse::<Uuid>().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (_, open_poll) = call(
+        Method::POST,
+        polls_in(&votes),
+        &author,
+        Some(json!({ "question": "Open?", "options": ["a", "b"] })),
+    )
+    .await;
+    sqlx::query("UPDATE channels SET archived = true WHERE id = $1")
+        .bind(votes.parse::<Uuid>().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, body) = call(
+        Method::PUT,
+        format!("{}/vote", poll(&open_poll["id"])),
+        &voter,
+        Some(json!({ "option": 0 })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    sqlx::query("UPDATE channels SET archived = false WHERE id = $1")
+        .bind(votes.parse::<Uuid>().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+    // The author deletes their own; messages.manage deletes anyone's, audited.
+    let (status, _) = call(Method::DELETE, poll(&later["id"]), &voter, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(Method::DELETE, poll(&map["id"]), &owner, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(Method::GET, poll(&map["id"]), &author, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let audited: Vec<(String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT action, target_id FROM community_audit WHERE action = 'poll.delete' AND community_id = $1",
+    )
+    .bind(unit.parse::<Uuid>().unwrap())
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited,
+        [(
+            "poll.delete".to_owned(),
+            Some(map["id"].as_str().unwrap().parse().unwrap())
+        )]
+    );
+    let _ = voter_id;
+
+    h.cleanup().await;
+}
