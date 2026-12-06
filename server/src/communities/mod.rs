@@ -3,7 +3,7 @@
 //! Every route authorizes through `permissions::check`.
 
 mod admin;
-mod bans;
+pub(crate) mod bans;
 mod channels;
 pub mod discord;
 mod groups;
@@ -183,8 +183,10 @@ pub(crate) async fn record(
     target: Option<Uuid>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO community_audit (id, community_id, actor_id, action, target_id)
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO community_audit (id, community_id, actor_id, action, target_id, actor_kind)
+         SELECT $1, $2, $3, $4, $5,
+                CASE WHEN EXISTS (SELECT 1 FROM users WHERE id = $3 AND bot_owner_id IS NOT NULL)
+                     THEN 'bot' ELSE 'user' END",
     )
     .bind(Uuid::now_v7())
     .bind(community)
@@ -300,6 +302,7 @@ async fn create(
     user: Authenticated,
     Json(input): Json<CommunityInput>,
 ) -> ApiResult<(StatusCode, Json<CommunityDetail>)> {
+    let user = user.person()?;
     let (name, tag, description) = validate(input)?;
     let mut tx = state.db.begin().await?;
     // Serializes this account's creations so the cap cannot be raced.
@@ -540,7 +543,8 @@ async fn transfer(
     }
     let eligible: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM community_members m JOIN users u ON u.id = m.user_id
-                        WHERE m.community_id = $1 AND m.user_id = $2 AND u.status = 'active')",
+                        WHERE m.community_id = $1 AND m.user_id = $2 AND u.status = 'active'
+                          AND u.bot_owner_id IS NULL)",
     )
     .bind(id)
     .bind(input.user_id)
@@ -549,7 +553,7 @@ async fn transfer(
     if !eligible {
         return Err(ApiError::validation([(
             "userId",
-            "Must be an active member of the community",
+            "Must be an active member of the community, not a bot",
         )]));
     }
     sqlx::query("UPDATE communities SET owner_id = $2, updated_at = now() WHERE id = $1")
@@ -574,6 +578,8 @@ async fn transfer(
 struct AuditEntry {
     id: Uuid,
     actor_id: Option<Uuid>,
+    /// `user` or `bot`; later `webhook` and `automation`.
+    actor_kind: String,
     action: String,
     target_id: Option<Uuid>,
     #[serde(with = "time::serde::rfc3339")]
@@ -602,7 +608,7 @@ async fn audit_log(
     )
     .await?;
     let entries: Vec<AuditEntry> = sqlx::query_as(
-        "SELECT id, actor_id, action, target_id, created_at FROM community_audit
+        "SELECT id, actor_id, actor_kind, action, target_id, created_at FROM community_audit
          WHERE community_id = $1
            AND ($2::uuid IS NULL OR (created_at, id) <
                 (SELECT created_at, id FROM community_audit WHERE id = $2 AND community_id = $1))

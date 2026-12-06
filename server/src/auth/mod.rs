@@ -6,7 +6,7 @@ mod password;
 mod sessions;
 mod two_factor;
 
-pub use extract::{Authenticated, BearerToken, InstanceAdmin};
+pub use extract::{Authenticated, BearerToken, InstanceAdmin, people_only};
 pub use password::{hash_password, password_problem, verify_password};
 pub use sessions::{
     MAX_ACTIVE_SESSIONS, Principal, SESSION_SECONDS, is_well_formed_token, issue_session,
@@ -16,7 +16,7 @@ pub use sessions::{
 
 pub(crate) use account::reauthenticate;
 pub(crate) use api::{
-    LoginResponse, account_usable, dummy_hash, router, second_factor, signed_in_tx,
+    LoginResponse, account_router, account_usable, dummy_hash, router, second_factor, signed_in_tx,
 };
 /// Takes one of the shared password-hashing slots. Exposed for tests that
 /// must show a request does not hash.

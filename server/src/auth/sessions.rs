@@ -89,6 +89,8 @@ pub struct Principal {
     pub user_id: Uuid,
     pub session_id: Uuid,
     pub is_instance_admin: bool,
+    /// A bot account (`bots`), which may not use account and identity routes.
+    pub is_bot: bool,
 }
 
 /// Session tokens are 32 random bytes, hex encoded.
@@ -97,7 +99,8 @@ pub fn is_well_formed_token(token: &str) -> bool {
 }
 
 /// Resolves a token to its account. Expired and revoked sessions, and every
-/// session of a suspended or disabled account, resolve to `None`.
+/// session of a suspended or disabled account, resolve to `None`; so do the
+/// tokens of bots whose owner is not active.
 pub async fn resolve_session(pool: &PgPool, token: &str) -> Result<Option<Principal>> {
     if !is_well_formed_token(token) {
         return Ok(None);
@@ -106,16 +109,20 @@ pub async fn resolve_session(pool: &PgPool, token: &str) -> Result<Option<Princi
     // requests do not each cost a write.
     let principal = sqlx::query_as(
         "WITH found AS (
-             SELECT s.id AS session_id, u.id AS user_id, u.is_instance_admin, s.last_used_at
+             SELECT s.id AS session_id, u.id AS user_id, u.is_instance_admin, s.last_used_at,
+                    u.bot_owner_id IS NOT NULL AS is_bot
              FROM user_sessions s JOIN users u ON u.id = s.user_id
              WHERE s.token_hash = $1 AND s.revoked_at IS NULL
              AND s.expires_at > now() AND u.status = 'active'
+             AND (u.bot_owner_id IS NULL
+                  OR EXISTS (SELECT 1 FROM users o
+                             WHERE o.id = u.bot_owner_id AND o.status = 'active'))
          ), touched AS (
              UPDATE user_sessions SET last_used_at = now()
              WHERE id IN (SELECT session_id FROM found
                           WHERE last_used_at < now() - interval '5 minutes')
          )
-         SELECT user_id, session_id, is_instance_admin FROM found",
+         SELECT user_id, session_id, is_instance_admin, is_bot FROM found",
     )
     .bind(token_hash(token))
     .fetch_optional(pool)

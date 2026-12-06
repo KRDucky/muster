@@ -10,6 +10,7 @@ pub mod audit;
 pub mod auth;
 mod availability;
 pub mod bootstrap;
+mod bots;
 mod capabilities;
 pub mod communities;
 pub mod config;
@@ -158,9 +159,20 @@ pub fn app(state: AppState) -> Router {
         .route("/health/ready", get(health::ready))
         .route("/api/capabilities", get(capabilities::capabilities))
         .merge(auth::router())
-        .merge(registration::router())
-        .merge(steam::router())
-        .merge(keys::router())
+        .merge(
+            // Account and identity routes refuse bot tokens.
+            Router::new()
+                .merge(auth::account_router())
+                .merge(registration::router())
+                .merge(steam::router())
+                .merge(keys::router())
+                .merge(bots::router())
+                .route_layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    auth::people_only,
+                )),
+        )
+        .merge(bots::community_router())
         .merge(interconnect::router())
         .merge(realtime::router())
         .merge(messages::router())

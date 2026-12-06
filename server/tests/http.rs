@@ -527,7 +527,7 @@ async fn login_session_and_logout() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         me,
-        json!({ "id": id, "username": username, "displayName": username, "isInstanceAdmin": false })
+        json!({ "id": id, "username": username, "displayName": username, "isInstanceAdmin": false, "bot": false })
     );
 
     let (status, _, body) = h
@@ -16548,5 +16548,430 @@ async fn outgoing_webhooks() {
         .execute(&h.pool)
         .await
         .unwrap();
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn bot_accounts() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 93]).await;
+    let (owner_id, owner) = h.account("bt_owner", false).await;
+    let (other_id, other) = h.account("bt_other", false).await;
+    let (_, admin) = h.account("bt_admin", true).await;
+    let admin = h.login(&admin).await;
+    let owner = h.login(&owner).await;
+    let other = h.login(&other).await;
+    let id = community(&h, &owner, "Bot Unit").await;
+    let base = format!("/api/v1/communities/{id}");
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let name = format!("bt_bot_{}", &Uuid::now_v7().simple().to_string()[24..]);
+
+    // People create bots; the token is shown once.
+    for (body, field) in [
+        (json!({ "username": "x", "displayName": "Bot" }), "username"),
+        (
+            json!({ "username": name, "displayName": " " }),
+            "displayName",
+        ),
+    ] {
+        let (status, error) = call(Method::POST, "/api/v1/bots".into(), &owner, Some(body)).await;
+        assert_error(status, &error, StatusCode::BAD_REQUEST, "validation_failed");
+        assert!(error["fields"][field].is_string(), "{field}: {error}");
+    }
+    let (status, created) = call(
+        Method::POST,
+        "/api/v1/bots".into(),
+        &owner,
+        Some(json!({ "username": name.to_uppercase(), "displayName": "Quartermaster" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["username"], name);
+    let bot_id = created["id"].as_str().unwrap().to_owned();
+    let bot = created["token"].as_str().unwrap().to_owned();
+    assert_eq!(bot.len(), 64);
+    let (status, error) = call(
+        Method::POST,
+        "/api/v1/bots".into(),
+        &other,
+        Some(json!({ "username": name, "displayName": "Copy" })),
+    )
+    .await;
+    assert_error(status, &error, StatusCode::BAD_REQUEST, "validation_failed");
+    let (_, mine) = call(Method::GET, "/api/v1/bots".into(), &owner, None).await;
+    assert_eq!(mine["items"].as_array().unwrap().len(), 1);
+    assert!(mine["items"][0].get("token").is_none());
+    let (_, theirs) = call(Method::GET, "/api/v1/bots".into(), &other, None).await;
+    assert!(theirs["items"].as_array().unwrap().is_empty());
+    let (status, me) = call(Method::GET, "/api/v1/auth/me".into(), &bot, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["bot"], true);
+    let (_, me) = call(Method::GET, "/api/v1/auth/me".into(), &owner, None).await;
+    assert_eq!(me["bot"], false);
+    // Nobody signs in as a bot.
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(json!({ "username": name, "password": PASSWORD })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Bots stay out of account and identity routes, and cannot create,
+    // join or apply to communities.
+    let (_, invite) = call(
+        Method::POST,
+        format!("{base}/invites"),
+        &owner,
+        Some(json!({ "maxUses": 2 })),
+    )
+    .await;
+    for (method, path, body) in [
+        (Method::GET, "/api/v1/auth/sessions".to_owned(), None),
+        (
+            Method::POST,
+            "/api/v1/auth/password".into(),
+            Some(json!({ "currentPassword": "x", "newPassword": "y" })),
+        ),
+        (Method::GET, "/api/v1/auth/2fa".into(), None),
+        (Method::GET, "/api/v1/account/keys".into(), None),
+        (Method::GET, "/api/v1/account/steam".into(), None),
+        (Method::GET, "/api/v1/bots".into(), None),
+        (
+            Method::POST,
+            "/api/v1/bots".into(),
+            Some(json!({ "username": "bt_child", "displayName": "Child" })),
+        ),
+        (Method::POST, format!("/api/v1/bots/{bot_id}/token"), None),
+        (
+            Method::POST,
+            "/api/v1/communities".into(),
+            Some(json!({ "name": "Bot Land", "tag": "BOT" })),
+        ),
+        (
+            Method::POST,
+            "/api/v1/communities/join".into(),
+            Some(json!({ "code": invite["code"] })),
+        ),
+        (
+            Method::POST,
+            format!("{base}/apply"),
+            Some(json!({ "answers": [] })),
+        ),
+        (
+            Method::POST,
+            format!("{base}/bots"),
+            Some(json!({ "botId": bot_id })),
+        ),
+    ] {
+        let (status, error) = call(method, path.clone(), &bot, body).await;
+        assert_error(status, &error, StatusCode::FORBIDDEN, "bot_not_allowed");
+    }
+
+    // The owner adds the bot where they hold community.manage; others
+    // cannot add it, nor can the owner where they do not manage.
+    let (status, _) = call(
+        Method::POST,
+        "/api/v1/communities/join".into(),
+        &other,
+        Some(json!({ "code": invite["code"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, error) = call(
+        Method::POST,
+        format!("{base}/bots"),
+        &other,
+        Some(json!({ "botId": bot_id })),
+    )
+    .await;
+    assert_error(status, &error, StatusCode::FORBIDDEN, "forbidden");
+    let elsewhere = community(&h, &other, "Elsewhere Unit").await;
+    let (_, invite2) = call(
+        Method::POST,
+        format!("/api/v1/communities/{elsewhere}/invites"),
+        &other,
+        Some(json!({ "maxUses": 1 })),
+    )
+    .await;
+    let (status, _) = call(
+        Method::POST,
+        "/api/v1/communities/join".into(),
+        &owner,
+        Some(json!({ "code": invite2["code"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, error) = call(
+        Method::POST,
+        format!("/api/v1/communities/{elsewhere}/bots"),
+        &owner,
+        Some(json!({ "botId": bot_id })),
+    )
+    .await;
+    assert_error(status, &error, StatusCode::FORBIDDEN, "forbidden");
+    let (status, error) = call(
+        Method::POST,
+        format!("/api/v1/communities/{elsewhere}/bots"),
+        &other,
+        Some(json!({ "botId": bot_id })),
+    )
+    .await;
+    assert_error(status, &error, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, hook) = call(
+        Method::POST,
+        format!("{base}/outgoing-webhooks"),
+        &owner,
+        Some(json!({ "url": "https://hooks.example.org/x", "events": ["member.joined"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{hook}");
+    let (status, body) = call(
+        Method::POST,
+        format!("{base}/bots"),
+        &owner,
+        Some(json!({ "botId": bot_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    // Outgoing webhooks hear that a bot joined.
+    let via: String = sqlx::query_scalar(
+        "SELECT envelope -> 'data' ->> 'via' FROM outbox_events
+         WHERE type = 'member.joined' AND community_id = $1 AND envelope -> 'resource' ->> 'id' = $2",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .bind(&bot_id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(via, "bot");
+    sqlx::query("DELETE FROM outgoing_webhooks WHERE id = $1")
+        .bind(Uuid::parse_str(hook["id"].as_str().unwrap()).unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, _) = call(
+        Method::POST,
+        format!("{base}/bots"),
+        &owner,
+        Some(json!({ "botId": bot_id })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "adding again changes nothing"
+    );
+    let (_, members) = call(Method::GET, format!("{base}/members"), &owner, None).await;
+    let listed: Vec<(String, bool)> = members["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["userId"].as_str().unwrap().to_owned(),
+                m["bot"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert!(listed.contains(&(bot_id.clone(), true)));
+    assert!(listed.contains(&(owner_id.to_string(), false)));
+
+    // A bot never owns a community.
+    let (status, error) = call(
+        Method::POST,
+        format!("{base}/owner"),
+        &owner,
+        Some(json!({ "userId": bot_id })),
+    )
+    .await;
+    assert_error(status, &error, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, error) = call(
+        Method::POST,
+        format!("/api/v1/admin/communities/{id}/owner"),
+        &admin,
+        Some(json!({ "userId": bot_id })),
+    )
+    .await;
+    assert_error(status, &error, StatusCode::BAD_REQUEST, "validation_failed");
+
+    // In the community a bot is a member like others: roles, messages, and
+    // the audit log says a bot acted.
+    let (status, role) = call(
+        Method::POST,
+        format!("{base}/roles"),
+        &owner,
+        Some(json!({ "name": "Automation", "permissions": ["roles.manage", "channels.view", "messages.send"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{role}");
+    let (status, _) = call(
+        Method::PUT,
+        format!(
+            "{base}/members/{bot_id}/roles/{}",
+            role["id"].as_str().unwrap()
+        ),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, made) = call(
+        Method::POST,
+        format!("{base}/roles"),
+        &bot,
+        Some(json!({ "name": "Recruit", "permissions": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let (_, channel) = call(
+        Method::POST,
+        format!("{base}/channels"),
+        &owner,
+        Some(json!({ "type": "text", "name": "ops" })),
+    )
+    .await;
+    let channel = channel["id"].as_str().unwrap().to_owned();
+    let (status, message) = call(
+        Method::POST,
+        format!("/api/v1/channels/{channel}/messages"),
+        &bot,
+        Some(json!({ "body": "Supply drop at 2100" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{message}");
+    assert_eq!(message["authorId"], bot_id);
+    let (_, audit) = call(Method::GET, format!("{base}/audit"), &owner, None).await;
+    let entries = audit["items"].as_array().unwrap();
+    let kind_of = |action: &str| {
+        entries
+            .iter()
+            .find(|e| e["action"] == action)
+            .unwrap_or_else(|| panic!("{action} in {audit}"))["actorKind"]
+            .clone()
+    };
+    assert_eq!(kind_of("bot.add"), "user");
+    assert_eq!(kind_of("role.create"), "bot");
+
+    // Bots use the realtime socket; a new token closes it and retires the
+    // old one. Others cannot touch the bot.
+    let address = serve_app(&h).await;
+    let (mut ws, ready) = signed_in_socket(address, &bot).await;
+    assert_eq!(ready["userId"], bot_id, "{ready}");
+    for (method, path) in [
+        (Method::PATCH, format!("/api/v1/bots/{bot_id}")),
+        (Method::DELETE, format!("/api/v1/bots/{bot_id}")),
+        (Method::POST, format!("/api/v1/bots/{bot_id}/token")),
+    ] {
+        let body = (method == Method::PATCH).then(|| json!({ "displayName": "Mine" }));
+        let (status, error) = call(method, path, &other, body).await;
+        assert_error(status, &error, StatusCode::NOT_FOUND, "not_found");
+    }
+    let (status, renamed) = call(
+        Method::PATCH,
+        format!("/api/v1/bots/{bot_id}"),
+        &owner,
+        Some(json!({ "displayName": "Logistics" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["displayName"], "Logistics");
+    let (status, renewed) = call(
+        Method::POST,
+        format!("/api/v1/bots/{bot_id}/token"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renewed}");
+    assert_eq!(close_code(&mut ws).await, 4001);
+    let (status, _) = call(Method::GET, "/api/v1/auth/me".into(), &bot, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let bot = renewed["token"].as_str().unwrap().to_owned();
+    let (status, _) = call(Method::GET, "/api/v1/auth/me".into(), &bot, None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // A bot stops working while its owner is suspended.
+    for (state, expected) in [
+        ("suspended", StatusCode::UNAUTHORIZED),
+        ("active", StatusCode::OK),
+    ] {
+        sqlx::query("UPDATE users SET status = $2 WHERE id = $1")
+            .bind(owner_id)
+            .bind(state)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        let (status, _) = call(Method::GET, "/api/v1/auth/me".into(), &bot, None).await;
+        assert_eq!(status, expected, "owner {state}");
+    }
+
+    // Banned bots cannot be added back.
+    let (status, _) = call(
+        Method::POST,
+        format!("{base}/bans"),
+        &owner,
+        Some(json!({ "userId": bot_id, "reason": "test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, error) = call(
+        Method::POST,
+        format!("{base}/bots"),
+        &owner,
+        Some(json!({ "botId": bot_id })),
+    )
+    .await;
+    assert_error(status, &error, StatusCode::FORBIDDEN, "banned");
+
+    // Deleting a bot ends its token; its messages stay without an author.
+    let (status, _) = call(
+        Method::DELETE,
+        format!("/api/v1/bots/{bot_id}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(Method::GET, "/api/v1/auth/me".into(), &bot, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (_, page) = call(
+        Method::GET,
+        format!("/api/v1/channels/{channel}/messages"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(page["items"][0]["authorId"], Value::Null);
+
+    // At most 10 bots each.
+    for n in 0..10 {
+        let (status, body) = call(
+            Method::POST,
+            "/api/v1/bots".into(),
+            &other,
+            Some(json!({ "username": format!("{name}_{n}"), "displayName": "Bot" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let (status, error) = call(
+        Method::POST,
+        "/api/v1/bots".into(),
+        &other,
+        Some(json!({ "username": format!("{name}_x"), "displayName": "Bot" })),
+    )
+    .await;
+    assert_error(status, &error, StatusCode::CONFLICT, "conflict");
+    let _ = other_id;
     h.cleanup().await;
 }

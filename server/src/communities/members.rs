@@ -27,6 +27,8 @@ pub(super) struct Member {
     user_id: Uuid,
     username: String,
     display_name: String,
+    /// A bot account (`bots`).
+    bot: bool,
     /// The member's name in this community, if they or a moderator set one.
     nickname: Option<String>,
     /// Assigned roles; the default role is implied.
@@ -97,7 +99,8 @@ pub(super) async fn list(
     let mut conn = state.db.acquire().await?;
     permissions::check(&mut conn, id, user.user_id, Need::View).await?;
     let members: Vec<Member> = sqlx::query_as(
-        "SELECT m.user_id, u.username, u.display_name, m.nickname, m.joined_at,
+        "SELECT m.user_id, u.username, u.display_name, u.bot_owner_id IS NOT NULL AS bot,
+                m.nickname, m.joined_at,
                 array(SELECT mr.role_id FROM community_member_roles mr
                       WHERE mr.community_id = m.community_id AND mr.user_id = m.user_id
                       ORDER BY mr.role_id) AS role_ids
