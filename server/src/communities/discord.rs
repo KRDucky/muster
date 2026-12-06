@@ -294,6 +294,55 @@ async fn fetch(templates: &Templates, endpoint: &Url, code: &str) -> ApiResult<V
     })
 }
 
+/// Where an imported overwrite lands: a category or a channel.
+struct Place {
+    category: Option<Uuid>,
+    channel: Option<Uuid>,
+}
+
+/// Stores a Discord category's or channel's role overwrites as Muster
+/// overrides there. Member overwrites name Discord users, who are not here.
+async fn overrides(
+    tx: &mut sqlx::PgConnection,
+    community: Uuid,
+    place: Place,
+    overwrites: &[Overwrite],
+    role_ids: &HashMap<String, Uuid>,
+) -> ApiResult<()> {
+    for overwrite in overwrites {
+        let Some(role) = (overwrite.kind == 0)
+            .then(|| key(&overwrite.id))
+            .flatten()
+            .and_then(|k| role_ids.get(&k).copied())
+        else {
+            continue;
+        };
+        let deny = scoped(bits(&overwrite.deny));
+        let allow: Vec<Permission> = scoped(bits(&overwrite.allow))
+            .into_iter()
+            .filter(|p| !deny.contains(p))
+            .collect();
+        if allow.is_empty() && deny.is_empty() {
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO permission_overrides
+                 (id, community_id, category_id, channel_id, role_id, allow, deny)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(community)
+        .bind(place.category)
+        .bind(place.channel)
+        .bind(role)
+        .bind(permissions::names(&allow))
+        .bind(permissions::names(&deny))
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(())
+}
+
 /// `POST /api/v1/communities/{id}/import/discord` `{ url }` or
 /// `{ template }`: adds the template's roles, categories, channels and role
 /// overrides to the community. Needs `roles.manage` and `channels.manage`,
@@ -374,7 +423,7 @@ pub(super) async fn import(
         .iter()
         .flat_map(|(_, granted)| granted.iter().copied())
         .collect();
-    for channel in &channels {
+    for channel in channels.iter().chain(&categories) {
         for overwrite in &channel.permission_overwrites {
             needed.extend(scoped(bits(&overwrite.allow)));
             needed.extend(scoped(bits(&overwrite.deny)));
@@ -437,6 +486,18 @@ pub(super) async fn import(
         if let Some(k) = key(&category.id) {
             category_ids.insert(k, created);
         }
+        let place = Place {
+            category: Some(created),
+            channel: None,
+        };
+        overrides(
+            &mut tx,
+            id,
+            place,
+            &category.permission_overwrites,
+            &role_ids,
+        )
+        .await?;
     }
 
     for channel in &channels {
@@ -454,36 +515,18 @@ pub(super) async fn import(
         .bind(position(channel.position))
         .execute(&mut *tx)
         .await?;
-        for overwrite in &channel.permission_overwrites {
-            // Member overwrites name Discord users, who are not here.
-            let Some(role) = (overwrite.kind == 0)
-                .then(|| key(&overwrite.id))
-                .flatten()
-                .and_then(|k| role_ids.get(&k).copied())
-            else {
-                continue;
-            };
-            let deny = scoped(bits(&overwrite.deny));
-            let allow: Vec<Permission> = scoped(bits(&overwrite.allow))
-                .into_iter()
-                .filter(|p| !deny.contains(p))
-                .collect();
-            if allow.is_empty() && deny.is_empty() {
-                continue;
-            }
-            sqlx::query(
-                "INSERT INTO permission_overrides (id, community_id, channel_id, role_id, allow, deny)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
-            )
-            .bind(Uuid::now_v7())
-            .bind(id)
-            .bind(created)
-            .bind(role)
-            .bind(permissions::names(&allow))
-            .bind(permissions::names(&deny))
-            .execute(&mut *tx)
-            .await?;
-        }
+        let place = Place {
+            category: None,
+            channel: Some(created),
+        };
+        overrides(
+            &mut tx,
+            id,
+            place,
+            &channel.permission_overwrites,
+            &role_ids,
+        )
+        .await?;
     }
     record(&mut tx, id, user.user_id, "community.import", None).await?;
     tx.commit().await?;
