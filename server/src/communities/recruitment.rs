@@ -144,7 +144,7 @@ pub(crate) async fn published(
          FROM communities c
          CROSS JOIN LATERAL (SELECT count(*) FROM community_members cm
                              WHERE cm.community_id = c.id) m
-         WHERE c.status = 'active' AND c.recruitment <> 'closed'
+         WHERE c.status = 'active' AND c.deleting_at IS NULL AND c.recruitment <> 'closed'
          ORDER BY CASE WHEN $2 THEN m.count END DESC, c.created_at, c.id
          LIMIT $1",
     )
@@ -209,7 +209,7 @@ pub(super) async fn discover(
         "SELECT ",
         listing_columns!(),
         " FROM communities c
-         WHERE c.recruitment <> 'closed' AND c.status = 'active'
+         WHERE c.recruitment <> 'closed' AND c.status = 'active' AND c.deleting_at IS NULL
            AND ($1::text IS NULL OR c.name ILIKE $1 OR c.description ILIKE $1)
            AND ($2::text IS NULL OR (lower(c.name), c.id) > ($2, $3::uuid))
          ORDER BY lower(c.name), c.id
@@ -236,7 +236,7 @@ pub(super) async fn discover_one(
         "SELECT ",
         listing_columns!(),
         " FROM communities c
-         WHERE c.id = $1 AND c.recruitment <> 'closed' AND c.status = 'active'"
+         WHERE c.id = $1 AND c.recruitment <> 'closed' AND c.status = 'active' AND c.deleting_at IS NULL"
     ))
     .bind(id)
     .fetch_optional(&state.db)
@@ -299,7 +299,7 @@ pub(super) async fn apply(
     let mut tx = state.db.begin().await?;
     let recruiting: Option<(String, Vec<String>)> = sqlx::query_as(
         "SELECT recruitment, application_questions FROM communities
-         WHERE id = $1 AND status = 'active' AND recruitment <> 'closed'
+         WHERE id = $1 AND status = 'active' AND deleting_at IS NULL AND recruitment <> 'closed'
          FOR UPDATE",
     )
     .bind(id)

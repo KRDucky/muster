@@ -424,6 +424,7 @@ never reveal their cause; it is logged server-side.
 | 401 | `invalid_second_factor` | The two-factor code was wrong or already used. |
 | 403 | `forbidden` | Signed in, but not allowed. |
 | 403 | `banned` | The account is banned from the community it tried to join. |
+| 409 | `community_deleting` | The owner deleted the community and its grace period is running; members may only view it and leave, and the owner may restore it. |
 | 403 | `community_suspended` | An instance administrator suspended the community; members may only view it and leave. |
 | 403 | `registration_closed` | The instance does not accept self-service registration. |
 | 403 | `account_pending` | Correct password, but the account awaits administrator approval. Only returned after the password is verified. |
@@ -469,7 +470,7 @@ returned as:
 ```json
 { "id": "…", "name": "Heresy Gaming", "tag": "HGN", "description": "",
   "ownerId": "…", "status": "active", "memberCount": 12,
-  "createdAt": "…", "isOwner": false, "permissions": ["members.invite"] }
+  "createdAt": "…", "deletesAt": null, "isOwner": false, "permissions": ["members.invite"] }
 ```
 
 `permissions` is the caller's effective set; `isOwner` and `permissions` are
@@ -515,6 +516,18 @@ from community-wide roles only.
 **Members.** `members.kick` removes a member you outrank; nobody outranks the
 owner. Anyone but the owner may leave (`POST …/leave`); the owner must first
 transfer ownership (`POST …/owner` with `{ "userId" }`) to an active member.
+
+**Deletion** (Weft decision "Backend 09: Discord import, deletion grace
+period, nicknames"). `DELETE /api/v1/communities/{id}` (owner) does not delete
+at once: it returns the community with `deletesAt`, seven days ahead, and
+audits `community.delete`. Until then members can still see it and leave,
+but every other change is `409 community_deleting`, invites and applications
+no longer let anyone in, and discovery leaves it out. `POST …/restore` (owner)
+cancels the deletion and returns the community (`deletesAt: null`, audited as
+`community.undelete`); `409` if no deletion is pending or the seven days have
+passed. The server purges
+communities whose grace has ended within the hour after. Instance
+administrators' `DELETE /api/v1/admin/communities/{id}` still deletes at once.
 
 **Bans.** `members.ban` bans an account with `POST …/bans` `{ "userId",
 "reason" }` (reason at most 200 characters; banning again replaces it). A
@@ -1416,6 +1429,7 @@ was created with: editing the message does not change it.
 | `GET /api/v1/permissions` | none | Backend 03 |
 | `GET`, `POST /api/v1/communities`; `POST /api/v1/communities/join` | session | Backend 03 |
 | `GET`, `PUT`, `DELETE /api/v1/communities/{id}`; `POST …/owner`, `POST …/leave`, `GET …/audit` | member (+ permission or owner) | Backend 03 |
+| `POST /api/v1/communities/{id}/restore` | owner | Backend 09 |
 | `GET`, `POST …/roles`; `PUT`, `DELETE …/roles/{roleId}` | member (+ `roles.manage`) | Backend 03 |
 | `GET …/members`; `DELETE …/members/{userId}`; `PUT`, `DELETE …/members/{userId}/roles/{roleId}` | member (+ `members.kick` / `roles.manage`) | Backend 03 |
 | `GET`, `POST …/invites`; `DELETE …/invites/{inviteId}` | member (+ `members.invite`) | Backend 03 |

@@ -2675,14 +2675,11 @@ async fn community_roles_hierarchy_and_membership() {
         )
         .await;
     assert_eq!(mine["items"][0]["id"], id.as_str());
-    let (status, _, _) = h
+    let (status, _, body) = h
         .call(Method::DELETE, &base, Some(&moderator_token), None)
         .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, _, _) = h
-        .call(Method::GET, &base, Some(&moderator_token), None)
-        .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["deletesAt"].is_string(), "{body}");
     h.cleanup().await;
 }
 
@@ -13553,5 +13550,236 @@ async fn levels_and_xp() {
     .unwrap();
     assert_eq!(left, (0, 0));
 
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn community_deletion_grace() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 83]).await;
+    let (_, owner) = h.account("del_owner", false).await;
+    let (_, member) = h.account("del_member", false).await;
+    let (_, outsider) = h.account("del_outsider", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let outsider = h.login(&outsider).await;
+    let id = community(&h, &owner, "Doomed Unit").await;
+    // The instance manifest lists recruiting communities too.
+    sqlx::query("UPDATE instance_settings SET public_listing = true")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let base = format!("/api/v1/communities/{id}");
+    let invite = |uses: i64| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/invites"),
+                    Some(owner),
+                    Some(json!({ "maxUses": uses })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["code"].as_str().unwrap().to_owned()
+        }
+    };
+    let code = invite(1).await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": code })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let late_code = invite(5).await;
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/recruitment"),
+            Some(&owner),
+            Some(json!({ "recruitment": "open", "applicationQuestions": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = |token: String| {
+        let h = &h;
+        let id = id.clone();
+        async move {
+            let (_, _, body) = h
+                .call(
+                    Method::GET,
+                    "/api/v1/communities/discover",
+                    Some(&token),
+                    None,
+                )
+                .await;
+            let (status, _, manifest) =
+                h.call(Method::GET, "/.well-known/muster", None, None).await;
+            assert_eq!(status, StatusCode::OK, "{manifest}");
+            let in_manifest = manifest["communities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["id"] == id.as_str());
+            let in_discovery = body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["id"] == id.as_str());
+            assert_eq!(in_manifest, in_discovery, "{manifest}");
+            in_discovery
+        }
+    };
+    assert!(listed(outsider.clone()).await);
+    let (_, _, shown) = h.call(Method::GET, &base, Some(&member), None).await;
+    assert_eq!(shown["deletesAt"], Value::Null);
+
+    // Only the owner deletes; it starts a seven-day grace period.
+    let (status, _, body) = h.call(Method::DELETE, &base, Some(&member), None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let before = OffsetDateTime::now_utc();
+    let (status, _, body) = h.call(Method::DELETE, &base, Some(&owner), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let deletes_at = OffsetDateTime::parse(body["deletesAt"].as_str().unwrap(), &Rfc3339).unwrap();
+    let grace = deletes_at - before;
+    assert!(
+        grace > time::Duration::days(7) - time::Duration::minutes(1)
+            && grace <= time::Duration::days(7) + time::Duration::minutes(1),
+        "{grace}"
+    );
+
+    // Meanwhile members still see it and can leave, but nothing changes,
+    // nobody joins, and discovery hides it.
+    let (status, _, shown) = h.call(Method::GET, &base, Some(&member), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shown["deletesAt"], body["deletesAt"]);
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("{base}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "text", "name": "last-words" })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "community_deleting");
+    let (status, _, body) = h.call(Method::DELETE, &base, Some(&owner), None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "community_deleting");
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&outsider),
+            Some(json!({ "code": late_code })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!listed(outsider.clone()).await);
+    let (status, _, _) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/communities/discover/{id}"),
+            Some(&outsider),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("{base}/apply"),
+            Some(&outsider),
+            Some(json!({ "answers": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The owner can restore it; nobody else can.
+    let restore = format!("{base}/restore");
+    let (status, _, body) = h.call(Method::POST, &restore, Some(&member), None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, body) = h.call(Method::POST, &restore, Some(&outsider), None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, _, body) = h.call(Method::POST, &restore, Some(&owner), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deletesAt"], Value::Null);
+    let (status, _, body) = h.call(Method::POST, &restore, Some(&owner), None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    assert!(listed(outsider.clone()).await);
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&outsider),
+            Some(json!({ "code": late_code })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, audit) = h
+        .call(Method::GET, &format!("{base}/audit"), Some(&owner), None)
+        .await;
+    let actions: Vec<_> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["action"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        actions.contains(&"community.delete".to_owned()),
+        "{actions:?}"
+    );
+    assert!(
+        actions.contains(&"community.undelete".to_owned()),
+        "{actions:?}"
+    );
+
+    // The purge removes only communities whose grace has ended.
+    let (status, _, _) = h.call(Method::DELETE, &base, Some(&owner), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let spared = community(&h, &owner, "Spared Unit").await;
+    assert_eq!(
+        muster_server::communities::purge_deleted(&h.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    sqlx::query(
+        "UPDATE communities SET deleting_at = deleting_at - interval '7 days 1 second'
+         WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    // Once the grace has ended the owner can no longer restore it, even
+    // before the purge runs.
+    let (status, _, body) = h.call(Method::POST, &restore, Some(&owner), None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    assert_eq!(
+        muster_server::communities::purge_deleted(&h.pool)
+            .await
+            .unwrap(),
+        1
+    );
+    let (status, _, _) = h.call(Method::GET, &base, Some(&owner), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/communities/{spared}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    sqlx::query("UPDATE instance_settings SET public_listing = false")
+        .execute(&h.pool)
+        .await
+        .unwrap();
     h.cleanup().await;
 }
