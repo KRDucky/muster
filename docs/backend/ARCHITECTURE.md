@@ -65,6 +65,7 @@ is in the library crate, so every route can be tested in-process
 | `realtime` | The WebSocket hub (`GET /api/v1/realtime`): first-frame authentication, bounded per-connection queues, closing sockets when sessions end (via a PostgreSQL `LISTEN` on a trigger), and presence | `api`, `auth`, `permissions` |
 | `messages` | Channel messages: send, list, edit, delete, pin, idempotent sends, incoming webhooks, and their realtime events | `api`, `auth`, `communities`, `invite_code`, `metadata`, `permissions`, `rate_limit`, `realtime` |
 | `discovery` | The `muster-indexer` application: directory API (instances and their recruiting communities), manifest fetching, refresh, blocklist. Not mounted by `app()` | `api`, `config`, `rate_limit`, `metadata`, `outbound` |
+| `webhooks` | Outgoing webhooks: their management API, the transactional outbox and event envelope, Standard Webhooks signatures, and the delivery task | `api`, `auth`, `communities`, `outbound`, `permissions` |
 | `outbound` | The HTTP client for addresses others chose (manifests, Discord templates, later webhooks), with the SSRF controls: public addresses only, checked when names resolve and for IP literals; no proxies or redirects; timeouts | — |
 
 Planned modules follow the same pattern, one module per feature area, each
