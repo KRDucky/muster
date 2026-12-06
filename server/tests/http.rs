@@ -14280,7 +14280,11 @@ fn discord_template() -> Value {
             ],
             "channels": [
                 { "id": 10, "type": 4, "name": "Operations", "position": 0, "parent_id": null,
-                  "permission_overwrites": [] },
+                  "permission_overwrites": [
+                      { "id": 1, "type": 0, "allow": "0", "deny": "1024" },
+                      { "id": 2, "type": 0, "allow": "64", "deny": "0" },
+                      { "id": 2, "type": 1, "allow": "1024", "deny": "0" }
+                  ] },
                 { "id": 11, "type": 0, "name": "briefing", "topic": "Orders\nfor tonight",
                   "position": 1, "parent_id": 10,
                   "permission_overwrites": [
@@ -14465,6 +14469,14 @@ async fn discord_template_import() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{renamed}");
+    // Category overwrites count too: the clerk cannot grant messages.manage.
+    let mut managing = plain.clone();
+    managing["serialized_source_guild"]["channels"] = json!([{
+        "id": 7, "type": 4, "name": "Staff",
+        "permission_overwrites": [{ "id": 5, "type": 0, "allow": "8192", "deny": "0" }]
+    }]);
+    let (status, body) = call(&member, json!({ "template": managing })).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
     let mut odd = plain.clone();
     odd["serialized_source_guild"]["channels"][0]["permission_overwrites"] =
         json!([{ "id": 5, "type": 0, "allow": "2080", "deny": "0" }]);
@@ -14585,6 +14597,26 @@ async fn discord_template_import() {
     ];
     expected.sort_by_key(|o| o["roleId"].to_string());
     assert_eq!(overrides_of(&channel("Command Net")).await, expected);
+    // A category's role overwrites become category overrides.
+    let (_, _, body) = h
+        .call(
+            Method::GET,
+            &format!(
+                "{base}/categories/{}/overrides",
+                operations.as_str().unwrap()
+            ),
+            Some(&owner),
+            None,
+        )
+        .await;
+    let mut listed = body["items"].as_array().unwrap().clone();
+    listed.sort_by_key(|o| o["roleId"].to_string());
+    let mut expected = vec![
+        json!({ "roleId": recruit["id"], "userId": null, "allow": [], "deny": ["channels.view"] }),
+        json!({ "roleId": officer["id"], "userId": null, "allow": ["messages.react"], "deny": [] }),
+    ];
+    expected.sort_by_key(|o| o["roleId"].to_string());
+    assert_eq!(listed, expected);
     // The default role keeps its own permissions.
     let (_, _, listed) = h
         .call(Method::GET, &format!("{base}/roles"), Some(&owner), None)

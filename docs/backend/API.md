@@ -719,8 +719,9 @@ Returns `{ "categories", "channels", "roles" }` counts; audited as
   announcement, forum and media channels become `text`, `voice`, `voice`,
   `announcement`, `forum` and `media` channels in them. Other channel types are
   skipped. Names, topics and positions are cut to Muster's limits.
-- A channel's role overwrites become overrides with the channel-scoped
-  permissions (deny wins over allow). Member overwrites are skipped.
+- A category's or channel's role overwrites become category or channel
+  overrides with the channel-scoped permissions (deny wins over allow). Member
+  overwrites are skipped.
 - Members, messages, emoji and settings are not imported. The whole import is
   refused (`409`) if it would pass 250 roles, 200 categories or 500 channels;
   nothing is created.
