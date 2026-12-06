@@ -102,6 +102,32 @@ pub const DEFAULT_ROLE_PERMISSIONS: &[Permission] = &[
     Permission::MessagesReact,
 ];
 
+/// Roles a new community starts with above the default role, highest
+/// first. They are ordinary roles: the owner can rename, change, reorder or
+/// delete them (Weft decision "Backend 09: preset editable roles").
+pub const PRESET_ROLES: &[(&str, &[Permission])] = &[
+    ("Admin", Permission::ALL),
+    (
+        "Moderator",
+        &[
+            Permission::MembersKick,
+            Permission::MembersBan,
+            Permission::ApplicationsReview,
+            Permission::AuditView,
+            Permission::MessagesManage,
+        ],
+    ),
+    (
+        "Officer",
+        &[
+            Permission::ApplicationsReview,
+            Permission::DocumentsEdit,
+            Permission::EventsManage,
+        ],
+    ),
+    ("Member", &[]),
+];
+
 /// Parses permission names; `Err` names the first unknown one. Duplicates
 /// are removed and the result is in catalog order.
 pub fn parse_all(names: &[String]) -> Result<Vec<Permission>, String> {
@@ -257,6 +283,8 @@ pub struct Membership {
     pub user_id: Uuid,
     pub is_owner: bool,
     pub suspended: bool,
+    /// The owner deleted the community; it is purged when the grace ends.
+    pub deleting: bool,
     /// Position of the member's highest community-wide role.
     highest: i32,
     /// Permissions in the scope that was checked.
@@ -301,7 +329,7 @@ impl Membership {
 /// What a route needs from the caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need {
-    /// Membership. Allowed while the community is suspended.
+    /// Membership. Allowed while the community is suspended or being deleted.
     View,
     /// Membership in an active community; the route checks permissions itself.
     Active,
@@ -309,6 +337,14 @@ pub enum Need {
     Permission(Permission),
     /// Ownership, in an active community.
     Owner,
+}
+
+pub fn community_deleting() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "community_deleting",
+        "This community is being deleted; its owner can still restore it",
+    )
 }
 
 pub fn community_suspended() -> ApiError {
@@ -381,12 +417,12 @@ async fn decide(
         Lock::Exclusive => concat!(community_row!(), " FOR UPDATE OF c"),
         Lock::Shared => concat!(community_row!(), " FOR SHARE OF c"),
     };
-    let row: Option<(Uuid, bool)> = sqlx::query_as(query)
+    let row: Option<(Uuid, bool, bool)> = sqlx::query_as(query)
         .bind(community)
         .bind(user)
         .fetch_optional(&mut *conn)
         .await?;
-    let Some((owner, suspended)) = row else {
+    let Some((owner, suspended, deleting)) = row else {
         return Err(ApiError::not_found());
     };
     let grants = load_grants(conn, community, user, owner == user).await?;
@@ -421,6 +457,7 @@ async fn decide(
         user_id: user,
         is_owner: owner == user,
         suspended,
+        deleting,
         highest: grants.highest(),
         granted: grants.resolve(group, channel),
         grants,
@@ -430,6 +467,9 @@ async fn decide(
     }
     if suspended && need != Need::View {
         return Err(community_suspended());
+    }
+    if deleting && need != Need::View {
+        return Err(community_deleting());
     }
     let allowed = match need {
         Need::View | Need::Active => true,
@@ -444,7 +484,7 @@ async fn decide(
 
 macro_rules! community_row {
     () => {
-        "SELECT c.owner_id, c.status = 'suspended'
+        "SELECT c.owner_id, c.status = 'suspended', c.deleting_at IS NOT NULL
          FROM communities c
          JOIN community_members m ON m.community_id = c.id AND m.user_id = $2
          WHERE c.id = $1"
@@ -905,6 +945,7 @@ mod tests {
             user_id: Uuid::nil(),
             is_owner,
             suspended: false,
+            deleting: false,
             highest,
             granted: set(granted),
             grants: grants(vec![], vec![]),
