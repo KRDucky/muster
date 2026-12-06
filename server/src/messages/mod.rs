@@ -542,39 +542,63 @@ async fn publish(
         };
     }
     let (message, mentions) = created(&mut tx, access, author, message_id, draft.body).await?;
-    if let Some(community) = access.community() {
-        // For automations; outgoing webhooks cannot subscribe to message
-        // bodies, so nothing is written unless an automation matches.
-        let username: Option<String> =
-            sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
-                .bind(author)
-                .fetch_optional(&mut *tx)
-                .await?;
-        crate::webhooks::outbox::emit(
-            &mut tx,
-            state.instance_id,
-            community,
-            "message.created",
-            crate::webhooks::outbox::Resource {
-                kind: "message",
-                id: message_id,
-            },
-            json!({
-                "messageId": message_id,
-                "channelId": channel,
-                "threadId": thread,
-                "authorId": author,
-                "username": username,
-                "body": draft.body,
-            }),
-            None,
-        )
-        .await?;
-    }
+    emit_created(
+        &mut tx,
+        state.instance_id,
+        access,
+        author,
+        message_id,
+        thread,
+        draft.body,
+    )
+    .await?;
     tx.commit().await?;
     broadcast_message(state, access, "message.created", &message).await;
     notifications::deliver(state, &mentions);
     Ok((StatusCode::CREATED, Json(message)))
+}
+
+/// Records `message.created` in the outbox for a post a person or bot made
+/// in a community channel (a chat message, a forum thread's opening post or
+/// a reply), for automations. Outgoing webhooks cannot subscribe to message
+/// bodies, so nothing is written unless an automation matches.
+async fn emit_created(
+    tx: &mut Transaction<'_, Postgres>,
+    instance_id: Uuid,
+    access: &Access,
+    author: Uuid,
+    message_id: Uuid,
+    thread: Option<Uuid>,
+    body: &str,
+) -> ApiResult<()> {
+    let Some(community) = access.community() else {
+        return Ok(());
+    };
+    let username: Option<String> = sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
+        .bind(author)
+        .fetch_optional(&mut **tx)
+        .await?;
+    crate::webhooks::outbox::emit(
+        tx,
+        instance_id,
+        community,
+        "message.created",
+        crate::webhooks::outbox::Resource {
+            kind: "message",
+            id: message_id,
+        },
+        json!({
+            "messageId": message_id,
+            "channelId": access.channel,
+            "threadId": thread,
+            "authorId": author,
+            "username": username,
+            "body": body,
+        }),
+        None,
+    )
+    .await?;
+    Ok(())
 }
 
 /// `400` unless `reply_to` is a message of the same channel and thread.

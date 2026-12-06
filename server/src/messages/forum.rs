@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::{
     Message, NewMessage, access::Access, allow_send, broadcast, broadcast_message, created, draft,
-    idempotency_key, insert, message_columns, publish, retried,
+    emit_created, idempotency_key, insert, message_columns, publish, retried,
 };
 use crate::{
     AppState,
@@ -337,6 +337,16 @@ async fn start(
     }
     let (message, mentions) =
         created(&mut tx, &access, session.user_id, thread_id, draft.body).await?;
+    emit_created(
+        &mut tx,
+        state.instance_id,
+        &access,
+        session.user_id,
+        thread_id,
+        Some(thread_id),
+        draft.body,
+    )
+    .await?;
     let thread = load_thread(&mut tx, thread_id).await?;
     tx.commit().await?;
     broadcast(

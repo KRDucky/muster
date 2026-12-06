@@ -17299,6 +17299,31 @@ async fn automations() {
     assert_eq!(deliver_due(&h.state).await.unwrap(), 1);
     receiver.take();
 
+    // Forum posts count too: the post that opens a thread, and replies.
+    let forum = channel("forum", "requests").await;
+    let (status, thread) = call(
+        Method::POST,
+        format!("/api/v1/channels/{forum}/threads"),
+        &member,
+        Some(json!({ "title": "Casualty", "body": "need a medic by the bridge" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    assert_eq!(run_due(&h.state).await.unwrap(), 1, "the opening post");
+    let (status, _) = call(
+        Method::POST,
+        format!("/api/v1/threads/{}/posts", thread["id"].as_str().unwrap()),
+        &member,
+        Some(json!({ "body": "still need a medic" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(run_due(&h.state).await.unwrap(), 1, "the reply");
+    assert_eq!(deliver_due(&h.state).await.unwrap(), 2);
+    let forwarded = receiver.take();
+    assert_eq!(forwarded[0].1["data"]["threadId"], thread["id"]);
+    assert_eq!(forwarded[0].1["data"]["channelId"], forum);
+
     // An automation never acts on what its creator cannot see: an event in
     // a hidden channel is skipped, and hidden channels cannot be chosen.
     let staff = channel("text", "staff").await;
