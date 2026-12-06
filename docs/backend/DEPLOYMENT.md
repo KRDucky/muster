@@ -125,6 +125,11 @@ protected even if their password is guessed.
 The database holds TOTP secrets in plain form (see `docs/backend/API.md`), so
 treat PostgreSQL dumps as secrets: encrypt them and restrict who can read them.
 
+The dump also holds the instance's identity (`instance_identity`, published as
+`instanceId`). Restoring it keeps the same identity, which is what you want when
+moving or recovering an instance. Do not restore one dump onto a second
+instance that will run at the same time: both would claim the same identity.
+
 ## Running a discovery indexer
 
 `muster-indexer` is optional and independent of any instance. Build it with the
