@@ -1,0 +1,593 @@
+//! Importing a Discord server template into a community (Weft decision
+//! "Backend 09: Discord import, deletion grace period, nicknames"): the
+//! server fetches a `discord.new` template from Discord, or an administrator
+//! pastes the template JSON instead. Operators can turn the fetch off with
+//! `MUSTER_DISCORD_TEMPLATES=off`.
+//!
+//! Roles, categories, channels and the channels' role overrides are
+//! converted; members, messages and anything Muster has no equivalent for are
+//! not. Discord permissions map onto Muster's where one exists.
+
+use axum::extract::State;
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeSet, HashMap};
+use std::time::Duration;
+use uuid::Uuid;
+
+use super::{groups::MAX_POSITION, record, roles};
+use crate::{
+    AppState,
+    api::{ApiError, ApiResult, Json, Path},
+    auth::Authenticated,
+    permissions::{self, Need, Permission},
+};
+
+/// Where templates are fetched from unless the operator configures otherwise.
+pub const DISCORD_TEMPLATES: &str = "https://discord.com/api/v10/guilds/templates/";
+/// Largest template accepted, fetched or pasted.
+pub(crate) const MAX_TEMPLATE_BYTES: usize = 1 << 20;
+const MAX_ROLES: i64 = 250;
+const MAX_CATEGORIES: i64 = 200;
+const MAX_CHANNELS: i64 = 500;
+
+/// The template endpoint and the client that fetches from it; `endpoint` is
+/// `None` when the operator turned fetching off.
+#[derive(Clone)]
+pub struct Templates {
+    client: reqwest::Client,
+    pub(crate) endpoint: Option<Url>,
+}
+
+impl Templates {
+    pub(crate) fn new(endpoint: Option<Url>) -> anyhow::Result<Self> {
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent(concat!("muster/", env!("CARGO_PKG_VERSION")))
+                .build()?,
+            endpoint,
+        })
+    }
+}
+
+/// Reads `MUSTER_DISCORD_TEMPLATES`: unset uses Discord, `off` disables
+/// fetching, anything else is the endpoint (ending in `/`).
+pub fn endpoint_from_env(value: Option<&str>) -> anyhow::Result<Option<Url>> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(Some(Url::parse(DISCORD_TEMPLATES)?)),
+        Some("off") => Ok(None),
+        Some(url) => {
+            let url = Url::parse(url)?;
+            anyhow::ensure!(
+                matches!(url.scheme(), "https" | "http") && url.path().ends_with('/'),
+                "MUSTER_DISCORD_TEMPLATES must be an http(s) URL ending in /, or off"
+            );
+            Ok(Some(url))
+        }
+    }
+}
+
+/// The template code in a template link: `https://discord.new/<code>` or
+/// `https://discord.com/template/<code>`.
+fn template_code(link: &str) -> Option<String> {
+    let url = Url::parse(link.trim()).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let code = match (url.host_str()?, segments.as_slice()) {
+        ("discord.new" | "www.discord.new", [code]) => *code,
+        ("discord.com" | "www.discord.com", ["template", code]) => *code,
+        _ => return None,
+    };
+    let valid = (2..=64).contains(&code.len()) && code.chars().all(|c| c.is_ascii_alphanumeric());
+    valid.then(|| code.to_owned())
+}
+
+#[derive(Deserialize)]
+struct Template {
+    serialized_source_guild: Guild,
+}
+
+#[derive(Deserialize)]
+struct Guild {
+    #[serde(default)]
+    roles: Vec<DiscordRole>,
+    #[serde(default)]
+    channels: Vec<DiscordChannel>,
+}
+
+#[derive(Deserialize)]
+struct DiscordRole {
+    id: Value,
+    name: String,
+    #[serde(default)]
+    color: u32,
+    #[serde(default)]
+    permissions: Value,
+}
+
+#[derive(Deserialize)]
+struct DiscordChannel {
+    id: Value,
+    #[serde(rename = "type")]
+    kind: u8,
+    name: String,
+    #[serde(default)]
+    topic: Option<String>,
+    #[serde(default)]
+    position: i64,
+    #[serde(default)]
+    parent_id: Value,
+    #[serde(default)]
+    permission_overwrites: Vec<Overwrite>,
+}
+
+#[derive(Deserialize)]
+struct Overwrite {
+    id: Value,
+    #[serde(rename = "type")]
+    kind: u8,
+    #[serde(default)]
+    allow: Value,
+    #[serde(default)]
+    deny: Value,
+}
+
+/// A Discord id, which templates write as numbers or strings.
+fn key(id: &Value) -> Option<String> {
+    match id {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// A Discord permission bit set, written as a decimal string or a number.
+fn bits(value: &Value) -> u64 {
+    match value {
+        Value::String(s) => s.parse().unwrap_or(0),
+        Value::Number(n) => n.as_u64().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+const ADMINISTRATOR: u64 = 1 << 3;
+
+/// Discord permission bits with a Muster equivalent.
+const PERMISSION_MAP: &[(u64, Permission)] = &[
+    (1 << 0, Permission::MembersInvite),
+    (1 << 1, Permission::MembersKick),
+    (1 << 2, Permission::MembersBan),
+    (1 << 4, Permission::ChannelsManage),
+    (1 << 5, Permission::CommunityManage),
+    (1 << 6, Permission::MessagesReact),
+    (1 << 7, Permission::AuditView),
+    (1 << 10, Permission::ChannelsView),
+    (1 << 11, Permission::MessagesSend),
+    (1 << 13, Permission::MessagesManage),
+    (1 << 28, Permission::RolesManage),
+    (1 << 30, Permission::EmotesManage),
+    (1 << 33, Permission::EventsManage),
+];
+
+/// Muster permissions for Discord `bits`, in catalog order.
+fn convert(bits: u64) -> Vec<Permission> {
+    if bits & ADMINISTRATOR != 0 {
+        return Permission::ALL.to_vec();
+    }
+    let set: BTreeSet<usize> = PERMISSION_MAP
+        .iter()
+        .filter(|(bit, _)| bits & bit != 0)
+        .map(|(_, permission)| index(*permission))
+        .collect();
+    set.into_iter().map(|i| Permission::ALL[i]).collect()
+}
+
+fn index(permission: Permission) -> usize {
+    Permission::ALL
+        .iter()
+        .position(|p| *p == permission)
+        .unwrap_or_default()
+}
+
+/// Muster's channel type for a Discord one; `None` for categories and types
+/// Muster has no equivalent for.
+fn channel_type(kind: u8) -> Option<&'static str> {
+    match kind {
+        0 => Some("text"),
+        2 | 13 => Some("voice"),
+        5 => Some("announcement"),
+        15 => Some("forum"),
+        16 => Some("media"),
+        _ => None,
+    }
+}
+
+const CATEGORY: u8 = 4;
+
+/// `text` on one line without control characters, cut to `max` characters;
+/// `fallback` if nothing is left.
+fn one_line(text: &str, max: usize, fallback: &str) -> String {
+    let cleaned: String = text.chars().filter(|c| !c.is_control()).take(max).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// A topic: line breaks and tabs kept, other control characters dropped.
+fn topic(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .take(1024)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn position(position: i64) -> i32 {
+    i32::try_from(position.clamp(0, i64::from(MAX_POSITION))).unwrap_or_default()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ImportInput {
+    url: Option<String>,
+    template: Option<Value>,
+}
+
+#[derive(Serialize)]
+pub(super) struct Imported {
+    categories: usize,
+    channels: usize,
+    roles: usize,
+}
+
+/// Fetches template `code`; `400` keyed `url` if Discord has none by that code.
+async fn fetch(templates: &Templates, endpoint: &Url, code: &str) -> ApiResult<Value> {
+    let url = endpoint
+        .join(code)
+        .map_err(|_| ApiError::validation([("url", "Not a Discord template link")]))?;
+    let unreachable =
+        |_| ApiError::unavailable("Discord did not answer; try again or paste the template");
+    let mut response = templates
+        .client
+        .get(url)
+        .send()
+        .await
+        .map_err(unreachable)?;
+    match response.status() {
+        reqwest::StatusCode::OK => {}
+        reqwest::StatusCode::NOT_FOUND => {
+            return Err(ApiError::validation([("url", "No such Discord template")]));
+        }
+        _ => {
+            return Err(ApiError::unavailable(
+                "Discord did not answer; try again or paste the template",
+            ));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_TEMPLATE_BYTES {
+            return Err(ApiError::validation([("url", "The template is too large")]));
+        }
+    }
+    serde_json::from_slice(&body).map_err(|_| {
+        ApiError::validation([("url", "Discord sent something that is not a template")])
+    })
+}
+
+/// `POST /api/v1/communities/{id}/import/discord` `{ url }` or
+/// `{ template }`: adds the template's roles, categories, channels and role
+/// overrides to the community. Needs `roles.manage` and `channels.manage`,
+/// and every permission the imported roles and overrides carry.
+pub(super) async fn import(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<ImportInput>,
+) -> ApiResult<Json<Imported>> {
+    let raw = match (input.url, input.template) {
+        (Some(url), None) => {
+            let code = template_code(&url)
+                .ok_or_else(|| ApiError::validation([("url", "Not a Discord template link")]))?;
+            let Some(endpoint) = state.discord.endpoint.clone() else {
+                return Err(ApiError::conflict(
+                    "This server does not fetch Discord templates; paste the template instead",
+                ));
+            };
+            // Only members who could import fetch anything.
+            let mut conn = state.db.acquire().await?;
+            permissions::check(
+                &mut conn,
+                id,
+                user.user_id,
+                Need::Permission(Permission::RolesManage),
+            )
+            .await?;
+            drop(conn);
+            fetch(&state.discord, &endpoint, &code).await?
+        }
+        (None, Some(template)) => template,
+        _ => {
+            return Err(ApiError::validation([(
+                "url",
+                "Give either a template link or the template",
+            )]));
+        }
+    };
+    let template: Template = serde_json::from_value(raw)
+        .map_err(|_| ApiError::validation([("template", "Not a Discord template")]))?;
+    let guild = template.serialized_source_guild;
+
+    let mut tx = state.db.begin().await?;
+    let me = permissions::check(
+        &mut tx,
+        id,
+        user.user_id,
+        Need::Permission(Permission::RolesManage),
+    )
+    .await?;
+    if !me.has(Permission::ChannelsManage) || !me.outranks(0) {
+        return Err(ApiError::forbidden());
+    }
+
+    // Roles, highest first so each lands below the last; @everyone (id 0)
+    // is the default role, which keeps its own permissions.
+    let everyone = "0".to_owned();
+    let mut imported_roles: Vec<(&DiscordRole, Vec<Permission>)> = guild
+        .roles
+        .iter()
+        .filter(|role| key(&role.id).is_some_and(|k| k != everyone))
+        .map(|role| (role, convert(bits(&role.permissions))))
+        .collect();
+    // Templates list roles lowest first.
+    imported_roles.reverse();
+    let channels: Vec<&DiscordChannel> = guild
+        .channels
+        .iter()
+        .filter(|c| channel_type(c.kind).is_some())
+        .collect();
+    let categories: Vec<&DiscordChannel> = guild
+        .channels
+        .iter()
+        .filter(|c| c.kind == CATEGORY)
+        .collect();
+    let mut needed: Vec<Permission> = imported_roles
+        .iter()
+        .flat_map(|(_, granted)| granted.iter().copied())
+        .collect();
+    for channel in &channels {
+        for overwrite in &channel.permission_overwrites {
+            needed.extend(convert(bits(&overwrite.allow) & !ADMINISTRATOR));
+            needed.extend(convert(bits(&overwrite.deny) & !ADMINISTRATOR));
+        }
+    }
+    if !me.may_grant(&needed) {
+        return Err(ApiError::forbidden());
+    }
+    let (roles_now, categories_now, channels_now): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM community_roles WHERE community_id = $1),
+                (SELECT count(*) FROM channel_categories WHERE community_id = $1),
+                (SELECT count(*) FROM channels WHERE community_id = $1)",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let too_many = |now: i64, adding: usize, max: i64| now + adding as i64 > max;
+    if too_many(roles_now, imported_roles.len(), MAX_ROLES)
+        || too_many(categories_now, categories.len(), MAX_CATEGORIES)
+        || too_many(channels_now, channels.len(), MAX_CHANNELS)
+    {
+        return Err(ApiError::conflict(
+            "The template would take the community past 250 roles, 200 categories or 500 channels",
+        ));
+    }
+
+    let default_role: Uuid =
+        sqlx::query_scalar("SELECT id FROM community_roles WHERE community_id = $1 AND is_default")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let mut role_ids: HashMap<String, Uuid> = HashMap::from([(everyone, default_role)]);
+    for (role, granted) in &imported_roles {
+        let color = (role.color != 0).then(|| format!("#{:06x}", role.color & 0x00ff_ffff));
+        let created = roles::insert_checked(
+            &mut tx,
+            id,
+            one_line(&role.name, 40, "Role"),
+            color,
+            granted.clone(),
+        )
+        .await?;
+        if let Some(k) = key(&role.id) {
+            role_ids.insert(k, created);
+        }
+    }
+
+    let mut category_ids: HashMap<String, Uuid> = HashMap::new();
+    for category in &categories {
+        let created = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO channel_categories (id, community_id, name, position)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(created)
+        .bind(id)
+        .bind(one_line(&category.name, 40, "Category"))
+        .bind(position(category.position))
+        .execute(&mut *tx)
+        .await?;
+        if let Some(k) = key(&category.id) {
+            category_ids.insert(k, created);
+        }
+    }
+
+    for channel in &channels {
+        let created = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO channels (id, community_id, category_id, type, name, topic, position)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(created)
+        .bind(id)
+        .bind(key(&channel.parent_id).and_then(|k| category_ids.get(&k).copied()))
+        .bind(channel_type(channel.kind))
+        .bind(one_line(&channel.name, 80, "channel"))
+        .bind(channel.topic.as_deref().map(topic).unwrap_or_default())
+        .bind(position(channel.position))
+        .execute(&mut *tx)
+        .await?;
+        for overwrite in &channel.permission_overwrites {
+            // Member overwrites name Discord users, who are not here.
+            let Some(role) = (overwrite.kind == 0)
+                .then(|| key(&overwrite.id))
+                .flatten()
+                .and_then(|k| role_ids.get(&k).copied())
+            else {
+                continue;
+            };
+            let scoped = |bits: u64| -> Vec<Permission> {
+                convert(bits & !ADMINISTRATOR)
+                    .into_iter()
+                    .filter(|p| p.channel_scoped())
+                    .collect()
+            };
+            let deny = scoped(bits(&overwrite.deny));
+            let allow: Vec<Permission> = scoped(bits(&overwrite.allow))
+                .into_iter()
+                .filter(|p| !deny.contains(p))
+                .collect();
+            if allow.is_empty() && deny.is_empty() {
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO permission_overrides (id, community_id, channel_id, role_id, allow, deny)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(id)
+            .bind(created)
+            .bind(role)
+            .bind(permissions::names(&allow))
+            .bind(permissions::names(&deny))
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    record(&mut tx, id, user.user_id, "community.import", None).await?;
+    tx.commit().await?;
+    Ok(Json(Imported {
+        categories: categories.len(),
+        channels: channels.len(),
+        roles: imported_roles.len(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_links() {
+        assert_eq!(
+            template_code("https://discord.new/AbC123xyz").as_deref(),
+            Some("AbC123xyz")
+        );
+        assert_eq!(
+            template_code(" https://www.discord.new/AbC123 ").as_deref(),
+            Some("AbC123")
+        );
+        assert_eq!(
+            template_code("https://discord.com/template/AbC123").as_deref(),
+            Some("AbC123")
+        );
+        for bad in [
+            "http://discord.new/AbC123",
+            "https://discord.new/",
+            "https://discord.new/a",
+            "https://discord.new/ab/cd",
+            "https://discord.new/ab-cd",
+            "https://evil.example/template/AbC123",
+            "https://discord.com/invite/AbC123",
+            "https://discord.new.evil.example/AbC123",
+            "not a link",
+        ] {
+            assert_eq!(template_code(bad), None, "{bad}");
+        }
+        let long = format!("https://discord.new/{}", "a".repeat(65));
+        assert_eq!(template_code(&long), None);
+    }
+
+    #[test]
+    fn permissions_convert() {
+        assert_eq!(convert(0), Vec::<Permission>::new());
+        assert_eq!(convert(ADMINISTRATOR | 1), Permission::ALL.to_vec());
+        assert_eq!(
+            convert((1 << 11) | (1 << 10) | (1 << 2) | (1 << 40)),
+            vec![
+                Permission::MembersBan,
+                Permission::ChannelsView,
+                Permission::MessagesSend
+            ]
+        );
+        let every: u64 = PERMISSION_MAP.iter().map(|(bit, _)| bit).sum();
+        assert_eq!(convert(every).len(), PERMISSION_MAP.len());
+        assert_eq!(bits(&Value::String("2048".into())), 2048);
+        assert_eq!(bits(&serde_json::json!(1024)), 1024);
+        assert_eq!(bits(&Value::String("nope".into())), 0);
+        assert_eq!(bits(&Value::Null), 0);
+    }
+
+    #[test]
+    fn channel_types_and_text() {
+        assert_eq!(channel_type(0), Some("text"));
+        assert_eq!(channel_type(2), Some("voice"));
+        assert_eq!(channel_type(13), Some("voice"));
+        assert_eq!(channel_type(5), Some("announcement"));
+        assert_eq!(channel_type(15), Some("forum"));
+        assert_eq!(channel_type(16), Some("media"));
+        assert_eq!(channel_type(CATEGORY), None);
+        assert_eq!(channel_type(14), None);
+        assert_eq!(one_line("  a\u{7}b\nc  ", 80, "x"), "abc");
+        assert_eq!(one_line("\u{7}\n ", 80, "fallback"), "fallback");
+        assert_eq!(one_line(&"é".repeat(50), 40, "x").chars().count(), 40);
+        assert_eq!(topic("line\nnext\u{7}\ttab"), "line\nnext\ttab");
+        assert_eq!(topic(&"x".repeat(2000)).len(), 1024);
+        assert_eq!(position(-5), 0);
+        assert_eq!(position(i64::MAX), MAX_POSITION);
+        assert_eq!(position(7), 7);
+    }
+
+    #[test]
+    fn endpoint_setting() {
+        assert_eq!(
+            endpoint_from_env(None).unwrap().unwrap().as_str(),
+            DISCORD_TEMPLATES
+        );
+        assert_eq!(
+            endpoint_from_env(Some(" ")).unwrap().unwrap().as_str(),
+            DISCORD_TEMPLATES
+        );
+        assert!(endpoint_from_env(Some("off")).unwrap().is_none());
+        assert_eq!(
+            endpoint_from_env(Some("http://127.0.0.1:9/t/"))
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:9/t/"
+        );
+        assert!(endpoint_from_env(Some("http://127.0.0.1:9/t")).is_err());
+        assert!(endpoint_from_env(Some("ftp://x/")).is_err());
+        assert!(endpoint_from_env(Some("nonsense")).is_err());
+    }
+}

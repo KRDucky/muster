@@ -5,6 +5,7 @@
 mod admin;
 mod bans;
 mod channels;
+pub mod discord;
 mod groups;
 mod invites;
 pub(crate) mod levels;
@@ -70,6 +71,12 @@ pub(crate) fn router() -> Router<AppState> {
             get(show).put(update).delete(remove),
         )
         .route("/api/v1/communities/{id}/owner", post(transfer))
+        .route(
+            "/api/v1/communities/{id}/import/discord",
+            post(discord::import).layer(axum::extract::DefaultBodyLimit::max(
+                discord::MAX_TEMPLATE_BYTES + 4096,
+            )),
+        )
         .route("/api/v1/communities/{id}/leave", post(members::leave))
         .route("/api/v1/communities/{id}/audit", get(audit_log))
         .route(

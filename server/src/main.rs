@@ -55,7 +55,8 @@ async fn main() -> Result<()> {
     ));
     let state = AppState::new(db, storage, instance_id, config.trusted_proxies.clone())
         .await?
-        .with_public_url(config.public_url.clone());
+        .with_public_url(config.public_url.clone())
+        .with_discord_templates(config.discord_templates.clone());
     let app = muster_server::app(state);
 
     let listener = tokio::net::TcpListener::bind(config.bind)
