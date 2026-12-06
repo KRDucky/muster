@@ -5,8 +5,9 @@
 //! only when an administrator turns Interconnect on. A scheduled rotation
 //! keeps the old key published for [`RETIRING_OVERLAP`] and has it sign
 //! [`continuity_message`] naming the new key, so peers can move their pin
-//! without an administrator. A rotation after a compromise revokes the old
-//! key at once and signs nothing; peers must then re-approve the instance.
+//! without an administrator. A rotation after a compromise revokes every key
+//! still valid at once and signs nothing; peers must then re-approve the
+//! instance.
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -142,8 +143,9 @@ pub(crate) async fn ensure_active(tx: &mut Transaction<'_, Postgres>) -> anyhow:
 
 /// Replaces the active key and returns the new key's id. A scheduled rotation
 /// (`compromised == false`) keeps the old key for [`RETIRING_OVERLAP`] and
-/// has it sign the hand-over; a compromised key is revoked at once and signs
-/// nothing. Fails if there is no active key.
+/// has it sign the hand-over. A compromised rotation revokes the active key
+/// and any retiring keys at once and signs nothing. Fails if there is no
+/// active key.
 pub(crate) async fn rotate(
     tx: &mut Transaction<'_, Postgres>,
     instance_id: Uuid,
@@ -155,10 +157,12 @@ pub(crate) async fn rotate(
     .fetch_one(&mut **tx)
     .await?;
     if compromised {
+        // A compromise usually means a leaked database dump, which holds
+        // every key, so retiring keys are revoked with the active one.
         sqlx::query(
-            "UPDATE instance_keys SET status = 'revoked', revoked_at = now() WHERE id = $1",
+            "UPDATE instance_keys SET status = 'revoked', revoked_at = now(), retires_at = NULL \
+             WHERE status IN ('active', 'retiring')",
         )
-        .bind(old_id)
         .execute(&mut **tx)
         .await?;
     } else {

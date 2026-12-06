@@ -14429,9 +14429,11 @@ async fn interconnect_rotate_scheduled_and_compromised() {
     let keys = after["keys"].as_array().unwrap();
     assert_eq!(keys[0]["status"], "active");
     assert_eq!(keys[0]["continuity"], Value::Null);
-    assert!(keys.iter().all(|key| key["id"] != new["id"]), "{after}");
-    assert_eq!(instance_key_count(&h.pool, "revoked").await, 1);
-    assert_eq!(instance_key_count(&h.pool, "retiring").await, 1);
+    // A compromise usually means a leaked database dump, which holds every
+    // key: the retiring key goes too, so only the new key is published.
+    assert_eq!(keys.len(), 1, "{after}");
+    assert_eq!(instance_key_count(&h.pool, "revoked").await, 2);
+    assert_eq!(instance_key_count(&h.pool, "retiring").await, 0);
 
     h.cleanup().await;
 }

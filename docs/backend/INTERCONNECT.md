@@ -223,7 +223,7 @@ Rules:
 - **Rotation — implemented (1.1):** a scheduled rotation keeps the old key
   published for 7 days and has it sign a plain-text continuity statement
   naming the new key; peers move their pin when they verify it. A rotation
-  marked compromised revokes the old key at once and signs nothing, so peers'
+  marked compromised revokes the active and any retiring keys at once and signs nothing, so peers'
   administrators must approve again.
 - **Address change:** same `instanceId`, valid signature from the pinned key,
   new origin → peers update the origin. A different key for a known

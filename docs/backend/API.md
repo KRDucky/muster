@@ -119,8 +119,8 @@ while the policy is `disabled`. Audited as `interconnect.key.rotate`.
   <new publicKey, unpadded base64url>
   ```
 
-- `compromised: true`: the old key is revoked at once and disappears from
-  `keys`; the new key has no `continuity`. Peers must approve the instance
+- `compromised: true`: the active key and any retiring keys are revoked at
+  once and disappear from `keys`; the new key has no `continuity`. Peers must approve the instance
   again.
 
 `GET /.well-known/muster-interconnect` is public. It returns `404` while the
