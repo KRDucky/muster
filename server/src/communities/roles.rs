@@ -202,10 +202,24 @@ pub(super) async fn create(
     if !me.outranks(0) || !me.may_grant(&role.permissions) {
         return Err(ApiError::forbidden());
     }
+    let role_id = insert(&mut tx, id, &role, input.group_id).await?;
+    record(&mut tx, id, user.user_id, "role.create", Some(role_id)).await?;
+    let created = load(&mut tx, id, role_id).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+/// Adds `role` at position 1, moving every other role but the default up.
+async fn insert(
+    conn: &mut PgConnection,
+    community: Uuid,
+    role: &ValidRole,
+    group: Option<Uuid>,
+) -> ApiResult<Uuid> {
     let count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM community_roles WHERE community_id = $1")
-            .bind(id)
-            .fetch_one(&mut *tx)
+            .bind(community)
+            .fetch_one(&mut *conn)
             .await?;
     if count >= MAX_ROLES {
         return Err(ApiError::conflict("A community can have at most 250 roles"));
@@ -213,8 +227,8 @@ pub(super) async fn create(
     sqlx::query(
         "UPDATE community_roles SET position = position + 1 WHERE community_id = $1 AND position >= 1",
     )
-    .bind(id)
-    .execute(&mut *tx)
+    .bind(community)
+    .execute(&mut *conn)
     .await?;
     let role_id = Uuid::now_v7();
     sqlx::query(
@@ -222,15 +236,85 @@ pub(super) async fn create(
          VALUES ($1, $2, $3, $4, 1, $5, $6)",
     )
     .bind(role_id)
-    .bind(id)
+    .bind(community)
     .bind(&role.name)
     .bind(&role.color)
     .bind(permissions::names(&role.permissions))
-    .bind(input.group_id)
+    .bind(group)
+    .execute(conn)
+    .await?;
+    Ok(role_id)
+}
+
+/// Optional new name for a copy.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct CloneInput {
+    pub(super) name: Option<String>,
+}
+
+/// The copy's name: `name` if given, else `<source> copy` cut to `max`
+/// characters.
+pub(super) fn copy_name(name: Option<&str>, source: &str, max: usize) -> String {
+    match name {
+        Some(name) => name.trim().to_owned(),
+        None => {
+            let base: String = source.chars().take(max.saturating_sub(5)).collect();
+            format!("{} copy", base.trim_end())
+        }
+    }
+}
+
+/// `POST /api/v1/communities/{id}/roles/{role_id}/clone` `{ name? }`: a new
+/// role at position 1 with the source's colour, permissions and group, and
+/// copies of its permission overrides. Needs what creating that role needs,
+/// and `channels.manage` too when there are overrides to copy.
+pub(super) async fn clone(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path((id, role_id)): Path<(Uuid, Uuid)>,
+    Json(input): Json<CloneInput>,
+) -> ApiResult<(StatusCode, Json<Role>)> {
+    let mut tx = state.db.begin().await?;
+    let me = permissions::check(
+        &mut tx,
+        id,
+        user.user_id,
+        Need::Permission(Permission::RolesManage),
+    )
+    .await?;
+    let source = load(&mut tx, id, role_id).await?;
+    let role = validate(&RoleInput {
+        group_id: source.group_id,
+        name: copy_name(input.name.as_deref(), &source.name, 40),
+        color: source.color.clone(),
+        permissions: source.permissions.clone(),
+        position: None,
+    })?;
+    if !me.outranks(0) || !me.may_grant(&role.permissions) {
+        return Err(ApiError::forbidden());
+    }
+    let overrides: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM permission_overrides WHERE role_id = $1")
+            .bind(role_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if overrides > 0 && !me.has(Permission::ChannelsManage) {
+        return Err(ApiError::forbidden());
+    }
+    let copy = insert(&mut tx, id, &role, source.group_id).await?;
+    sqlx::query(
+        "INSERT INTO permission_overrides
+             (id, community_id, group_id, channel_id, role_id, allow, deny)
+         SELECT gen_random_uuid(), community_id, group_id, channel_id, $2, allow, deny
+         FROM permission_overrides WHERE role_id = $1",
+    )
+    .bind(role_id)
+    .bind(copy)
     .execute(&mut *tx)
     .await?;
-    record(&mut tx, id, user.user_id, "role.create", Some(role_id)).await?;
-    let created = load(&mut tx, id, role_id).await?;
+    record(&mut tx, id, user.user_id, "role.clone", Some(copy)).await?;
+    let created = load(&mut tx, id, copy).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(created)))
 }

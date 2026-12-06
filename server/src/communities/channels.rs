@@ -458,6 +458,82 @@ pub(super) async fn create(
     Ok((StatusCode::CREATED, Json(channel)))
 }
 
+/// `POST /api/v1/communities/{id}/channels/{channel_id}/clone` `{ name? }`:
+/// a new, unarchived channel with the source's type, group, category, topic
+/// and position, and copies of its permission overrides; none of its
+/// content. Needs `channels.manage` where the source is.
+pub(super) async fn clone(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path((id, channel_id)): Path<(Uuid, Uuid)>,
+    Json(input): Json<super::roles::CloneInput>,
+) -> ApiResult<(StatusCode, Json<Channel>)> {
+    let mut tx = state.db.begin().await?;
+    permissions::check_in(
+        &mut tx,
+        id,
+        user.user_id,
+        Scope::Channel(channel_id),
+        Need::Permission(Permission::ChannelsManage),
+    )
+    .await?;
+    let source: Channel = sqlx::query_as(concat!(
+        "SELECT ",
+        channel_columns!(),
+        " FROM channels WHERE community_id = $1 AND id = $2"
+    ))
+    .bind(id)
+    .bind(channel_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut details = ChannelDetails {
+        name: super::roles::copy_name(input.name.as_deref(), &source.name, 80),
+        topic: source.topic.clone(),
+        category_id: source.category_id,
+        position: source.position,
+        archived: false,
+    };
+    validate_details(&mut tx, id, source.group_id, &mut details).await?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM channels WHERE community_id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if count >= MAX_CHANNELS {
+        return Err(ApiError::conflict(
+            "A community can have at most 500 channels",
+        ));
+    }
+    let channel: Channel = sqlx::query_as(concat!(
+        "INSERT INTO channels (id, community_id, group_id, category_id, type, name, topic,
+                               position, archived)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, false) RETURNING ",
+        channel_columns!()
+    ))
+    .bind(Uuid::now_v7())
+    .bind(id)
+    .bind(source.group_id)
+    .bind(details.category_id)
+    .bind(&source.kind)
+    .bind(&details.name)
+    .bind(&details.topic)
+    .bind(details.position)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO permission_overrides
+             (id, community_id, group_id, channel_id, role_id, user_id, allow, deny)
+         SELECT gen_random_uuid(), community_id, NULL, $2, role_id, user_id, allow, deny
+         FROM permission_overrides WHERE channel_id = $1",
+    )
+    .bind(channel_id)
+    .bind(channel.id)
+    .execute(&mut *tx)
+    .await?;
+    record(&mut tx, id, user.user_id, "channel.clone", Some(channel.id)).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(channel)))
+}
+
 /// `GET /api/v1/communities/{id}/channels/{channel_id}`.
 pub(super) async fn show(
     State(state): State<AppState>,
