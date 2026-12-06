@@ -44,7 +44,7 @@ pub(super) struct NicknameInput {
 
 /// `PUT /api/v1/communities/{id}/members/{user_id}/nickname`
 /// `{ "nickname": "…" | null }`: members set or clear their own; with
-/// `nicknames.manage`, those of members they outrank.
+/// `members.nick`, those of members they outrank.
 pub(super) async fn set_nickname(
     State(state): State<AppState>,
     user: Authenticated,
@@ -67,7 +67,7 @@ pub(super) async fn set_nickname(
     let mut tx = state.db.begin().await?;
     let me = permissions::check(&mut tx, id, user.user_id, Need::Active).await?;
     if target != user.user_id {
-        if !me.has(Permission::NicknamesManage) {
+        if !me.has(Permission::MembersNick) {
             return Err(ApiError::forbidden());
         }
         require_actionable(&mut tx, &me, target).await?;

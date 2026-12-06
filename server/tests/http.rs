@@ -2061,7 +2061,7 @@ async fn community_roles_hierarchy_and_membership() {
             "members.invite",
             "members.kick",
             "members.ban",
-            "nicknames.manage",
+            "members.nick",
             "applications.review",
             "audit.view",
             "channels.view",
@@ -2189,7 +2189,7 @@ async fn community_roles_hierarchy_and_membership() {
                 json!([
                     "members.kick",
                     "members.ban",
-                    "nicknames.manage",
+                    "members.nick",
                     "applications.review",
                     "audit.view",
                     "messages.manage"
@@ -13890,7 +13890,7 @@ async fn community_nicknames() {
     let (status, _) = set(&member, member_id, json!("Ghost")).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
-    // Others' nicknames need nicknames.manage and a higher rank.
+    // Others' nicknames need members.nick and a higher rank.
     let (status, body) = set(&member, mod_id, json!("Boss")).await;
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
     let (status, _, senior) = h
