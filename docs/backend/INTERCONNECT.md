@@ -109,6 +109,7 @@ not its size:
 4. **One SSRF-controlled outbound client**: move the resolver and address
    checks out of `discovery::fetch` into a shared module used by the indexer,
    webhooks, the Discord template fetch (Backend 09) and later Interconnect.
+   Done: `outbound` (Backend 10).
 5. **Extensible audit actor kind** (Backend 10 step 0): a text column with a
    `CHECK` list (`user`, `bot`, `webhook`, `automation`), so a later `peer`
    kind is one migration line.

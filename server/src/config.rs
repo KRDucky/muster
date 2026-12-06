@@ -15,6 +15,9 @@ pub struct Config {
     /// Where Discord templates are fetched from (`MUSTER_DISCORD_TEMPLATES`):
     /// Discord by default, `None` when set to `off`.
     pub discord_templates: Option<reqwest::Url>,
+    /// Lets requests to addresses others chose reach `http://` and private
+    /// addresses (`MUSTER_OUTBOUND_ALLOW_LOCAL`). Development only.
+    pub outbound_allow_local: bool,
 }
 
 impl Config {
@@ -38,7 +41,20 @@ impl Config {
                 env::var("MUSTER_DISCORD_TEMPLATES").ok().as_deref(),
             )
             .context("Invalid MUSTER_DISCORD_TEMPLATES")?,
+            outbound_allow_local: parse_flag(
+                "MUSTER_OUTBOUND_ALLOW_LOCAL",
+                env::var("MUSTER_OUTBOUND_ALLOW_LOCAL").ok().as_deref(),
+            )?,
         })
+    }
+}
+
+/// Parses a true/false setting; unset or empty is false.
+pub fn parse_flag(name: &str, value: Option<&str>) -> Result<bool> {
+    match value.map(str::trim) {
+        None | Some("" | "false" | "0") => Ok(false),
+        Some("true" | "1") => Ok(true),
+        Some(other) => bail!("{name} must be true or false, not {other}"),
     }
 }
 
