@@ -55,6 +55,7 @@ const FEATURES: &[&str] = &[
     "pages",
     "polls",
     "tasks",
+    "webhooks.outgoing",
 ];
 
 #[derive(Serialize)]

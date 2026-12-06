@@ -95,17 +95,19 @@ not its size:
    claims due rows (`FOR UPDATE SKIP LOCKED`), delivers, and retries with
    exponential backoff and jitter up to a limit, then marks the delivery
    failed. No broker. The same table and worker can later carry signed peer
-   notifications.
+   notifications. Done: `webhooks::outbox` and `webhooks::deliver`
+   (Backend 10).
 2. **One versioned event envelope** for everything that leaves the server:
    `{ id (UUIDv7), type, version, occurredAt, instanceId, communityId?, resource: { kind, id }, data }`.
    Receivers deduplicate on `id`. This is what webhooks emit now and what
-   Interconnect would emit later.
+   Interconnect would emit later. Done: `webhooks::outbox::Envelope`.
 3. **Webhook signatures per the Standard Webhooks specification**
    (HMAC-SHA256 over `id.timestamp.body`, headers `webhook-id`,
    `webhook-timestamp`, `webhook-signature`, a replay window). This is still
    the HMAC-SHA256 the card asks for, with a documented, widely supported
    header format instead of an ad-hoc one. Candidate crate: `standardwebhooks`
-   (MIT), or `hmac` with the existing `sha2`.
+   (MIT), or `hmac` with the existing `sha2`. Done: `webhooks::signing`, with
+   `hmac` (already in the tree through sqlx) and `sha2`.
 4. **One SSRF-controlled outbound client**: move the resolver and address
    checks out of `discovery::fetch` into a shared module used by the indexer,
    webhooks, the Discord template fetch (Backend 09) and later Interconnect.

@@ -327,6 +327,15 @@ pub(super) async fn apply(
             .execute(&mut *tx)
             .await?;
         record(&mut tx, id, user.user_id, "member.join", None).await?;
+        crate::webhooks::outbox::member(
+            &mut tx,
+            state.instance_id,
+            id,
+            user.user_id,
+            "member.joined",
+            ("via", "open"),
+        )
+        .await?;
         let membership = permissions::check(&mut tx, id, user.user_id, Need::View).await?;
         let community = detail(&mut tx, &membership).await?;
         tx.commit().await?;
@@ -530,14 +539,27 @@ async fn decide(
         if bans::is_banned(&mut tx, id, applicant).await? {
             return Err(ApiError::conflict("The applicant is banned"));
         }
-        sqlx::query(
+        let joined = sqlx::query(
             "INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)
              ON CONFLICT DO NOTHING",
         )
         .bind(id)
         .bind(applicant)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected()
+            > 0;
+        if joined {
+            crate::webhooks::outbox::member(
+                &mut tx,
+                state.instance_id,
+                id,
+                applicant,
+                "member.joined",
+                ("via", "application"),
+            )
+            .await?;
+        }
     }
     sqlx::query(
         "UPDATE community_applications SET status = $2, decided_at = now(), decided_by = $3

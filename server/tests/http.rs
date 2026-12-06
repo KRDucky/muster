@@ -36,6 +36,9 @@ async fn serial() -> MutexGuard<'static, ()> {
 
 struct Harness {
     app: Router,
+    /// The server state the app was built with, for background work that
+    /// tests run directly.
+    state: AppState,
     pool: PgPool,
     instance_id: Uuid,
     users: Vec<Uuid>,
@@ -103,9 +106,11 @@ impl Harness {
                 .with_public_url(Some(reqwest::Url::parse(STEAM_TEST_ORIGIN).unwrap()));
         }
         let state = configure(state);
-        let app = muster_server::app(state).layer(MockConnectInfo(SocketAddr::from((peer, 40000))));
+        let app = muster_server::app(state.clone())
+            .layer(MockConnectInfo(SocketAddr::from((peer, 40000))));
         Self {
             app,
+            state,
             pool,
             instance_id,
             users: Vec::new(),
@@ -15648,5 +15653,569 @@ async fn interconnect_document_follows_the_policy() {
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
     assert_eq!(instance_key_count(&h.pool, "active").await, 1);
 
+    h.cleanup().await;
+}
+
+/// A webhook receiver: records each request's headers and body, and answers
+/// with the status in `status`.
+#[derive(Clone, Default)]
+struct Receiver {
+    requests: Arc<std::sync::Mutex<Vec<(HeaderMap, String)>>>,
+    status: Arc<std::sync::atomic::AtomicU16>,
+}
+
+impl Receiver {
+    async fn start() -> (Self, String) {
+        let receiver = Receiver::default();
+        receiver.status.store(200, Ordering::SeqCst);
+        async fn hook(
+            axum::extract::State(receiver): axum::extract::State<Receiver>,
+            headers: HeaderMap,
+            body: String,
+        ) -> StatusCode {
+            receiver.requests.lock().unwrap().push((headers, body));
+            StatusCode::from_u16(receiver.status.load(Ordering::SeqCst)).unwrap()
+        }
+        let app = Router::new()
+            .route("/hook", axum::routing::post(hook))
+            .with_state(receiver.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (receiver, format!("http://{address}/hook"))
+    }
+
+    fn take(&self) -> Vec<(HeaderMap, Value, String)> {
+        self.requests
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|(headers, body)| {
+                let parsed = serde_json::from_str(&body).unwrap();
+                (headers, parsed, body)
+            })
+            .collect()
+    }
+}
+
+/// Whether `headers` carry a valid Standard Webhooks signature of `body`
+/// under `secret` (`whsec_…`).
+fn signed_by(headers: &HeaderMap, body: &str, secret: &str) -> bool {
+    use base64::Engine;
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(secret.strip_prefix("whsec_").unwrap())
+        .unwrap();
+    let header = |name: &str| headers.get(name).unwrap().to_str().unwrap().to_owned();
+    let timestamp: i64 = header("webhook-timestamp").parse().unwrap();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    (now - timestamp).abs() < 300
+        && header("webhook-signature")
+            == muster_server::webhooks::signing::signature(
+                &key,
+                &header("webhook-id"),
+                timestamp,
+                body.as_bytes(),
+            )
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn outgoing_webhooks() {
+    use muster_server::webhooks::deliver::{MAX_ATTEMPTS, deliver_due, purge};
+    let _serial = serial().await;
+    // Delivery is instance-wide: start without webhooks a failed run left.
+    let pool = PgPoolOptions::new()
+        .connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM outgoing_webhooks")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (receiver, hook_url) = Receiver::start().await;
+    let mut h = Harness::build_with([127, 0, 1, 91], "", None, |state| {
+        state.with_local_outbound().unwrap()
+    })
+    .await;
+    let (_, owner) = h.account("ow_owner", false).await;
+    let (member_id, member) = h.account("ow_member", false).await;
+    let (joiner_id, joiner) = h.account("ow_joiner", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let joiner = h.login(&joiner).await;
+    let id = community(&h, &owner, "Outgoing Unit").await;
+    let base = format!("/api/v1/communities/{id}");
+    let hooks = format!("{base}/outgoing-webhooks");
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let join = |token: &str| {
+        let token = token.to_owned();
+        let (h, base, owner) = (&h, base.clone(), owner.clone());
+        async move {
+            let (_, _, invite) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/invites"),
+                    Some(&owner),
+                    Some(json!({ "maxUses": 1 })),
+                )
+                .await;
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    "/api/v1/communities/join",
+                    Some(&token),
+                    Some(json!({ "code": invite["code"] })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    join(&member).await;
+    let (_, _, capabilities) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert!(
+        capabilities["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("webhooks.outgoing"))
+    );
+
+    // Managing needs community.manage; addresses and events are checked.
+    let (status, body) = call(Method::GET, hooks.clone(), &member, None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    for (body, field) in [
+        (
+            json!({ "url": "ftp://hooks.example.org/", "events": ["member.joined"] }),
+            "url",
+        ),
+        (
+            json!({ "url": "not a url", "events": ["member.joined"] }),
+            "url",
+        ),
+        (
+            json!({ "url": format!("https://h.example/{}", "x".repeat(500)), "events": ["member.joined"] }),
+            "url",
+        ),
+        (json!({ "url": hook_url, "events": [] }), "events"),
+        (
+            json!({ "url": hook_url, "events": ["message.created"] }),
+            "events",
+        ),
+        (
+            json!({ "url": hook_url, "events": ["webhook.test"] }),
+            "events",
+        ),
+        (json!({ "events": ["member.joined"] }), "url"),
+    ] {
+        let (status, error) = call(Method::POST, hooks.clone(), &owner, Some(body)).await;
+        assert_error(status, &error, StatusCode::BAD_REQUEST, "validation_failed");
+        assert!(error["fields"][field].is_string(), "{field}: {error}");
+    }
+    let (status, created) = call(
+        Method::POST,
+        hooks.clone(),
+        &owner,
+        Some(
+            json!({ "url": hook_url, "events": ["member.left", "member.joined", "member.joined"] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let webhook = created["id"].as_str().unwrap().to_owned();
+    let secret = created["secret"].as_str().unwrap().to_owned();
+    assert!(secret.starts_with("whsec_"));
+    assert_eq!(created["events"], json!(["member.joined", "member.left"]));
+    let (_, listed) = call(Method::GET, hooks.clone(), &owner, None).await;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    assert!(listed["items"][0].get("secret").is_none(), "{listed}");
+
+    // A join is delivered once, signed, as a versioned envelope.
+    join(&joiner).await;
+    assert_eq!(deliver_due(&h.state).await.unwrap(), 1);
+    let delivered = receiver.take();
+    assert_eq!(delivered.len(), 1);
+    let (headers, envelope, raw) = &delivered[0];
+    assert!(signed_by(headers, raw, &secret));
+    assert_eq!(headers["content-type"], "application/json");
+    assert_eq!(headers["webhook-id"], envelope["id"].as_str().unwrap());
+    assert_eq!(envelope["type"], "member.joined");
+    assert_eq!(envelope["version"], 1);
+    assert_eq!(envelope["instanceId"], h.instance_id.to_string());
+    assert_eq!(envelope["communityId"], id);
+    assert_eq!(
+        envelope["resource"],
+        json!({ "kind": "member", "id": joiner_id })
+    );
+    assert_eq!(envelope["data"]["userId"], joiner_id.to_string());
+    assert_eq!(envelope["data"]["via"], "invite");
+    assert!(
+        envelope["data"]["username"]
+            .as_str()
+            .unwrap()
+            .starts_with("ow_joiner_")
+    );
+    assert_eq!(deliver_due(&h.state).await.unwrap(), 0);
+    let log = format!("{hooks}/{webhook}/deliveries");
+    let (_, entries) = call(Method::GET, log.clone(), &owner, None).await;
+    assert_eq!(entries["items"][0]["status"], "delivered");
+    assert_eq!(entries["items"][0]["attempts"], 1);
+    assert_eq!(entries["items"][0]["lastStatus"], 200);
+    assert_eq!(entries["items"][0]["type"], "member.joined");
+
+    // A receiver that fails gets the same event, with the same id, until the
+    // attempts run out; retries back off.
+    receiver.status.store(500, Ordering::SeqCst);
+    let (status, _) = call(Method::POST, format!("{base}/leave"), &joiner, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let pool = h.pool.clone();
+    let community_id = Uuid::parse_str(&id).unwrap();
+    let due_in = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, f64>(
+                "SELECT extract(epoch FROM next_attempt_at - now())::float8
+                 FROM webhook_deliveries d JOIN outbox_events e ON e.id = d.event_id
+                 WHERE e.type = 'member.left' AND e.community_id = $1",
+            )
+            .bind(community_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let mut ids = Vec::new();
+    for attempt in 1..=MAX_ATTEMPTS {
+        assert_eq!(deliver_due(&h.state).await.unwrap(), 1, "attempt {attempt}");
+        let requests = receiver.take();
+        assert_eq!(requests.len(), 1);
+        assert!(signed_by(&requests[0].0, &requests[0].2, &secret));
+        assert_eq!(requests[0].1["data"]["reason"], "left");
+        ids.push(requests[0].0["webhook-id"].to_str().unwrap().to_owned());
+        if attempt == 1 {
+            let wait = due_in().await;
+            assert!((23.0..=37.0).contains(&wait), "first retry in {wait} s");
+        }
+        if attempt == 2 {
+            let wait = due_in().await;
+            assert!((47.0..=73.0).contains(&wait), "second retry in {wait} s");
+        }
+        assert_eq!(deliver_due(&h.state).await.unwrap(), 0, "not due yet");
+        sqlx::query("UPDATE webhook_deliveries SET next_attempt_at = now()")
+            .execute(&h.pool)
+            .await
+            .unwrap();
+    }
+    ids.dedup();
+    assert_eq!(ids.len(), 1, "every attempt carries the event's id");
+    assert_eq!(deliver_due(&h.state).await.unwrap(), 0, "failed for good");
+    let (_, entries) = call(Method::GET, log.clone(), &owner, None).await;
+    let failed = &entries["items"][0];
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["attempts"], MAX_ATTEMPTS);
+    assert_eq!(failed["lastStatus"], 500);
+    assert_eq!(failed["lastError"], "The receiver answered HTTP 500");
+
+    // Test pings go to the one webhook; a new secret signs what follows.
+    receiver.status.store(204, Ordering::SeqCst);
+    let (status, renewed) = call(
+        Method::POST,
+        format!("{hooks}/{webhook}/secret"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renewed}");
+    let new_secret = renewed["secret"].as_str().unwrap().to_owned();
+    assert_ne!(new_secret, secret);
+    let (status, bystander) = call(
+        Method::POST,
+        hooks.clone(),
+        &owner,
+        Some(json!({ "url": hook_url, "events": ["member.joined"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{bystander}");
+    let (status, _) = call(
+        Method::POST,
+        format!("{hooks}/{webhook}/test"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(
+        deliver_due(&h.state).await.unwrap(),
+        1,
+        "only the webhook asked"
+    );
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{hooks}/{}", bystander["id"].as_str().unwrap()),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let pinged = receiver.take();
+    assert_eq!(pinged[0].1["type"], "webhook.test");
+    assert_eq!(
+        pinged[0].1["resource"],
+        json!({ "kind": "webhook", "id": webhook })
+    );
+    assert!(signed_by(&pinged[0].0, &pinged[0].2, &new_secret));
+    assert!(!signed_by(&pinged[0].0, &pinged[0].2, &secret));
+
+    // Only subscribed events are queued.
+    let (status, updated) = call(
+        Method::PATCH,
+        format!("{hooks}/{webhook}"),
+        &owner,
+        Some(json!({ "events": ["member.left"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["url"], hook_url);
+    join(&joiner).await;
+    assert_eq!(deliver_due(&h.state).await.unwrap(), 0);
+    let (status, body) = call(
+        Method::PATCH,
+        format!("{hooks}/{webhook}"),
+        &owner,
+        Some(json!({ "url": "https://127.0.0.1:1/x" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "local addresses are allowed here: {body}"
+    );
+    let (status, body) = call(
+        Method::PATCH,
+        format!("{hooks}/{}", Uuid::now_v7()),
+        &owner,
+        Some(json!({ "events": ["member.left"] })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    // Another community's webhook is not found through this one.
+    let other = community(&h, &owner, "Other Unit").await;
+    let elsewhere = format!("/api/v1/communities/{other}/outgoing-webhooks/{webhook}");
+    for (method, path) in [
+        (Method::PATCH, elsewhere.clone()),
+        (Method::DELETE, elsewhere.clone()),
+        (Method::POST, format!("{elsewhere}/test")),
+        (Method::POST, format!("{elsewhere}/secret")),
+        (Method::GET, format!("{elsewhere}/deliveries")),
+    ] {
+        let body = (method == Method::PATCH).then(|| json!({ "events": ["member.left"] }));
+        let (status, error) = call(method, path, &owner, body).await;
+        assert_error(status, &error, StatusCode::NOT_FOUND, "not_found");
+    }
+
+    // Kicks and bans are departures too.
+    let (status, _) = call(
+        Method::PATCH,
+        format!("{hooks}/{webhook}"),
+        &owner,
+        Some(json!({ "url": hook_url })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        Method::POST,
+        format!("{base}/bans"),
+        &owner,
+        Some(json!({ "userId": joiner_id, "reason": "test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(deliver_due(&h.state).await.unwrap(), 1);
+    assert_eq!(receiver.take()[0].1["data"]["reason"], "banned");
+
+    // Old finished events are purged; pending ones stay.
+    let (status, _) = call(
+        Method::POST,
+        format!("{hooks}/{webhook}/test"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    sqlx::query(
+        "UPDATE outbox_events SET created_at = now() - interval '8 days' WHERE community_id = $1",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert!(purge(&h.state).await.unwrap() >= 4);
+    let (_, entries) = call(Method::GET, log.clone(), &owner, None).await;
+    let left = entries["items"].as_array().unwrap();
+    assert_eq!(left.len(), 1, "{entries}");
+    assert_eq!(left[0]["type"], "webhook.test");
+    assert_eq!(left[0]["status"], "pending");
+    assert_eq!(deliver_due(&h.state).await.unwrap(), 1);
+    receiver.take();
+
+    // At most 10 per community; deleting drops undelivered events.
+    for n in 1..10 {
+        let (status, _) = call(
+            Method::POST,
+            hooks.clone(),
+            &owner,
+            Some(json!({ "url": format!("{hook_url}?n={n}"), "events": ["member.left"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let (status, body) = call(
+        Method::POST,
+        hooks.clone(),
+        &owner,
+        Some(json!({ "url": hook_url, "events": ["member.left"] })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/members/{member_id}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let reason: String = sqlx::query_scalar(
+        "SELECT envelope -> 'data' ->> 'reason' FROM outbox_events
+         WHERE type = 'member.left' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(reason, "kicked");
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM webhook_deliveries WHERE status = 'pending'")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, 10);
+    let (status, _) = call(Method::DELETE, format!("{hooks}/{webhook}"), &owner, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM webhook_deliveries WHERE status = 'pending'")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, 9);
+    let (_, audit) = call(Method::GET, format!("{base}/audit"), &owner, None).await;
+    let actions: Vec<&str> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["action"].as_str())
+        .collect();
+    for action in [
+        "outgoing_webhook.create",
+        "outgoing_webhook.update",
+        "outgoing_webhook.secret",
+        "outgoing_webhook.delete",
+    ] {
+        assert!(actions.contains(&action), "{action} in {actions:?}");
+    }
+    sqlx::query("DELETE FROM outgoing_webhooks WHERE community_id = $1")
+        .bind(Uuid::parse_str(&id).unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    h.cleanup().await;
+
+    // Without local addresses allowed, private targets are refused when set,
+    // and names that resolve to them are refused when delivering.
+    let mut h = Harness::new([127, 0, 1, 92]).await;
+    let (_, owner) = h.account("ow_public", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Public Unit").await;
+    let hooks = format!("/api/v1/communities/{id}/outgoing-webhooks");
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &hooks,
+            Some(&owner),
+            Some(json!({ "url": "https://127.0.0.1/hook", "events": ["member.left"] })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, _, created) = h
+        .call(
+            Method::POST,
+            &hooks,
+            Some(&owner),
+            Some(json!({ "url": "https://localhost/hook", "events": ["member.left"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let webhook = created["id"].as_str().unwrap();
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("{hooks}/{webhook}/test"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(deliver_due(&h.state).await.unwrap(), 1);
+    let (_, _, entries) = h
+        .call(
+            Method::GET,
+            &format!("{hooks}/{webhook}/deliveries"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(entries["items"][0]["status"], "pending");
+    assert_eq!(entries["items"][0]["lastStatus"], Value::Null);
+    assert_eq!(
+        entries["items"][0]["lastError"],
+        "The address does not resolve to a public IP address"
+    );
+    assert!(receiver.take().is_empty());
+    // An IP literal stored while local addresses were allowed is refused
+    // when delivering: the client never resolves literals, so this check is
+    // the only one.
+    sqlx::query("UPDATE outgoing_webhooks SET url = $2 WHERE id = $1")
+        .bind(Uuid::parse_str(webhook).unwrap())
+        .bind(hook_url.replace("http://", "https://"))
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE webhook_deliveries SET next_attempt_at = now()")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(deliver_due(&h.state).await.unwrap(), 1);
+    let (_, _, entries) = h
+        .call(
+            Method::GET,
+            &format!("{hooks}/{webhook}/deliveries"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(
+        entries["items"][0]["lastError"],
+        "The address does not resolve to a public IP address"
+    );
+    assert_eq!(entries["items"][0]["attempts"], 2);
+    assert!(receiver.take().is_empty());
+    sqlx::query("DELETE FROM outgoing_webhooks WHERE community_id = $1")
+        .bind(Uuid::parse_str(&id).unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
     h.cleanup().await;
 }
