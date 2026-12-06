@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "availability", "blogs", "calendar", "communities", "documents", "emotes", "files", "forms", "levels", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "availability", "blogs", "calendar", "communities", "documents", "emotes", "files", "forms", "import.discord", "levels", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -691,6 +691,40 @@ the channel for a channel. Deleting a category keeps its channels; deleting a
 group deletes its categories and channels and is refused (`409`) while it
 still has roles. Limits: 50 groups, 200 categories, 500 channels.
 
+**Importing a Discord template** (Backend 09; Weft decision "Backend 09:
+Discord import, deletion grace period, nicknames"). `POST …/import/discord`
+with `{ "url": "https://discord.new/<code>" }` (or a
+`https://discord.com/template/<code>` link) has the server fetch the template
+from Discord; `{ "template": {…} }` takes the template JSON as Discord serves
+it instead (up to 1 MiB), for instances that do not fetch. Exactly one of the
+two (`400` keyed `url` otherwise). Operators set where templates come from with
+`MUSTER_DISCORD_TEMPLATES`: unset means Discord's API, `off` refuses links
+(`409`; pasting still works), and any other `http(s)` URL ending in `/` is used
+as the endpoint. Unknown templates and bad links are `400` keyed `url`; a
+template that does not parse is `400` keyed `template`; Discord not answering
+is `503`.
+
+Needs `roles.manage` and community-wide `channels.manage`, a role above the
+default, and every permission the imported roles and overrides carry (`403`).
+Returns `{ "categories", "channels", "roles" }` counts; audited as
+`community.import`. What is converted:
+
+- Roles (not `@everyone`, whose permissions stay the default role's) are added
+  at the bottom of the hierarchy in the template's order, with their colour.
+  Discord permissions map to `members.invite`, `members.kick`, `members.ban`,
+  `channels.manage`, `community.manage`, `messages.react`, `audit.view`,
+  `channels.view`, `messages.send`, `messages.manage`, `roles.manage`,
+  `emotes.manage` and `events.manage`; Administrator becomes every permission.
+- Categories become community-wide categories; text, voice, stage,
+  announcement, forum and media channels become `text`, `voice`, `voice`,
+  `announcement`, `forum` and `media` channels in them. Other channel types are
+  skipped. Names, topics and positions are cut to Muster's limits.
+- A channel's role overwrites become overrides with the channel-scoped
+  permissions (deny wins over allow). Member overwrites are skipped.
+- Members, messages, emoji and settings are not imported. The whole import is
+  refused (`409`) if it would pass 250 roles, 200 categories or 500 channels;
+  nothing is created.
+
 **Copying a channel** (Backend 09). `POST …/channels/{channelId}/clone`
 `{ "name"? }` creates a channel with the source's type, group, category,
 topic and position, unarchived, with copies of its overrides. Its content
@@ -701,10 +735,15 @@ the copier could set (a role below theirs or a member they outrank, and every
 permission it touches; `403` otherwise); a channel you cannot see is `404`.
 `201` with the channel; audited as `channel.clone`.
 
-**Overrides.** `GET`, `PUT …/groups/{groupId}/overrides` and
-`…/channels/{channelId}/overrides` with `{ "roleId" | "userId", "allow": [],
-"deny": [] }` set (or, with both lists empty, remove) one role's or one
-member's override there. Needs `channels.manage` in that group or channel; the
+**Overrides.** `GET`, `PUT …/groups/{groupId}/overrides`,
+`…/categories/{categoryId}/overrides` and `…/channels/{channelId}/overrides`
+with `{ "roleId" | "userId", "allow": [], "deny": [] }` set (or, with both
+lists empty, remove) one role's or one member's override there. A category's
+overrides (Backend 09) apply to every channel in it: after the group's and
+before the channel's own, so a channel can still re-allow or deny what its
+category set, and moving a channel to another category changes which apply.
+Deleting a category deletes its overrides. Needs `channels.manage` in that
+group, category or channel; the
 subject must be a role below you or a member you outrank (or yourself); only
 channel-scoped permissions may appear, never in both lists; and every
 permission the change adds or removes must be one you hold there.
@@ -1517,6 +1556,7 @@ was created with: editing the message does not change it.
 | `GET`, `POST …/roles`; `PUT`, `DELETE …/roles/{roleId}` | member (+ `roles.manage`) | Backend 03 |
 | `POST …/roles/{roleId}/clone` | `roles.manage` (+ `channels.manage` for overrides) | Backend 09 |
 | `POST …/channels/{channelId}/clone` | `channels.manage` | Backend 09 |
+| `POST …/import/discord` | `roles.manage` + `channels.manage` | Backend 09 |
 | `GET …/members`; `DELETE …/members/{userId}`; `PUT`, `DELETE …/members/{userId}/roles/{roleId}` | member (+ `members.kick` / `roles.manage`) | Backend 03 |
 | `PUT …/members/{userId}/nickname` | self, or `members.nick` | Backend 09 |
 | `GET`, `POST …/invites`; `DELETE …/invites/{inviteId}` | member (+ `members.invite`) | Backend 03 |
@@ -1527,6 +1567,7 @@ was created with: editing the message does not change it.
 | `GET`, `POST …/groups`; `PUT`, `DELETE …/groups/{groupId}`; `GET`, `PUT …/groups/{groupId}/overrides` | member (+ `channels.manage`) | Backend 03 |
 | `GET`, `POST …/categories`; `PUT`, `DELETE …/categories/{categoryId}` | member (+ `channels.manage`) | Backend 03 |
 | `GET`, `POST …/channels`; `GET`, `PUT`, `DELETE …/channels/{channelId}`; `GET`, `PUT …/channels/{channelId}/overrides` | member who can view (+ `channels.manage`) | Backend 03 |
+| `GET`, `PUT …/categories/{categoryId}/overrides` | `channels.manage` there | Backend 09 |
 | `GET /api/v1/admin/communities`; `DELETE …/{id}`; `POST …/{id}/suspend`, `…/restore`, `…/owner` | instance admin | Backend 03 |
 | `GET /api/v1/admin/audit` (paginated, newest first) | instance admin | foundation, paginated in Backend 01 |
 | `GET /api/v1/realtime` (WebSocket; `auth` frame) | session | Backend 05 |

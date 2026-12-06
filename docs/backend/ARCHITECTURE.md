@@ -121,7 +121,8 @@ This is the contract Backend 03 implements. It matches the frontend's
      implicit everyone role.
   3. Add the member's roles in the channel's game group, if any. Group roles
      apply only inside their group and hold only channel-scoped permissions.
-  4. Apply group overrides, then channel overrides. Each level has three
+  4. Apply group overrides, then category overrides (for a channel in a
+     category; Backend 09), then channel overrides. Each level has three
      steps, each applying its allows and then its denies: the default role's
      override; then the overrides of the member's other roles active here
      (between two of them, deny beats allow); then the member's own override.

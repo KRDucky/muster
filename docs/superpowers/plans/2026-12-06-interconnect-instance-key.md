@@ -14,7 +14,7 @@
 
 - No new crates; no custom cryptography (keys from 32 `getrandom` bytes via `SigningKey::from_bytes`; verification with `verify_strict`).
 - Licence policy unchanged (`cargo deny check licenses`).
-- Migration `0038_interconnect_keys.sql` (0037 is taken by open PR #62).
+- Migration `0039_interconnect_keys.sql` (0037 and 0038 were taken by #62 and #65).
 - Default policy `disabled`. With `disabled`, no key is created and `/.well-known/muster-interconnect` answers `404`.
 - Policies accepted in this card: `disabled`, `approved` (approved peers only, D10). Card 1.3 adds `restricted` and `public`.
 - Enabling requires `MUSTER_PUBLIC_URL`; otherwise `409 public_url_required` and nothing changes.
@@ -38,7 +38,7 @@
 ### Task 1: Key storage and continuity statements
 
 **Files:**
-- Create: `server/migrations/0038_interconnect_keys.sql`
+- Create: `server/migrations/0039_interconnect_keys.sql`
 - Create: `server/src/interconnect/mod.rs` (module doc, `router()`, re-exports)
 - Create: `server/src/interconnect/keys.rs`
 - Modify: `server/src/lib.rs` (declare `pub mod interconnect;`)

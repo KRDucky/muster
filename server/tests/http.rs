@@ -14,6 +14,10 @@ use muster_server::{AppState, auth::hash_password, config::Config, db, storage};
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::net::SocketAddr;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{Mutex, MutexGuard};
 use tower::ServiceExt;
@@ -52,19 +56,23 @@ impl Harness {
 
     /// As `new`, with `MUSTER_PUBLIC_URL` set to `STEAM_TEST_ORIGIN`.
     async fn with_origin(peer: [u8; 4]) -> Self {
-        Self::build_with(peer, "", None, true).await
+        Self::build_with(peer, "", None, |state| {
+            state.with_public_url(Some(reqwest::Url::parse(STEAM_TEST_ORIGIN).unwrap()))
+        })
+        .await
     }
 
     /// As `behind`, with Steam sign-in pointed at a stand-in OpenID provider.
     async fn build(peer: [u8; 4], proxies: &str, steam: Option<reqwest::Url>) -> Self {
-        Self::build_with(peer, proxies, steam, false).await
+        Self::build_with(peer, proxies, steam, |state| state).await
     }
 
+    /// As `build`, with `configure` applied to the server state.
     async fn build_with(
         peer: [u8; 4],
         proxies: &str,
         steam: Option<reqwest::Url>,
-        origin: bool,
+        configure: impl FnOnce(AppState) -> AppState,
     ) -> Self {
         let pool = PgPoolOptions::new()
             .max_connections(4)
@@ -80,6 +88,7 @@ impl Harness {
             storage_root: root.to_string_lossy().into_owned(),
             trusted_proxies: Vec::new(),
             public_url: None,
+            discord_templates: None,
         })
         .await
         .expect("storage");
@@ -91,9 +100,8 @@ impl Harness {
             state = state
                 .with_steam_endpoint(endpoint)
                 .with_public_url(Some(reqwest::Url::parse(STEAM_TEST_ORIGIN).unwrap()));
-        } else if origin {
-            state = state.with_public_url(Some(reqwest::Url::parse(STEAM_TEST_ORIGIN).unwrap()));
         }
+        let state = configure(state);
         let app = muster_server::app(state).layer(MockConnectInfo(SocketAddr::from((peer, 40000))));
         Self {
             app,
@@ -14253,6 +14261,745 @@ async fn role_and_channel_cloning() {
         "{actions:?}"
     );
 
+    h.cleanup().await;
+}
+
+/// A Discord server template like the ones Discord serves: @everyone is
+/// role 0, roles lowest first, categories as type-4 channels.
+fn discord_template() -> Value {
+    json!({
+        "code": "AbC123",
+        "name": "Milsim",
+        "serialized_source_guild": {
+            "name": "Milsim",
+            "roles": [
+                { "id": 0, "name": "@everyone", "color": 0, "permissions": "1024" },
+                { "id": 1, "name": "Recruit", "color": 0, "permissions": "3072" },
+                { "id": 2, "name": "Officer", "color": 3_447_003, "permissions": 2_048 },
+                { "id": 3, "name": "Command\u{7}Staff", "color": 15_158_332, "permissions": "8" }
+            ],
+            "channels": [
+                { "id": 10, "type": 4, "name": "Operations", "position": 0, "parent_id": null,
+                  "permission_overwrites": [] },
+                { "id": 11, "type": 0, "name": "briefing", "topic": "Orders\nfor tonight",
+                  "position": 1, "parent_id": 10,
+                  "permission_overwrites": [
+                      { "id": 0, "type": 0, "allow": "0", "deny": "2048" },
+                      { "id": 2, "type": 0, "allow": "2048", "deny": "0" },
+                      { "id": 1, "type": 1, "allow": "2048", "deny": "0" }
+                  ] },
+                { "id": 12, "type": 2, "name": "Command Net", "position": 2, "parent_id": 10,
+                  "permission_overwrites": [
+                      { "id": 0, "type": 0, "allow": "0", "deny": "1024" },
+                      { "id": 3, "type": 0, "allow": "1024", "deny": "0" },
+                      { "id": 1, "type": 0, "allow": "2080", "deny": "2048" }
+                  ] },
+                { "id": 13, "type": 15, "name": "after-action", "position": 3, "parent_id": null },
+                { "id": 14, "type": 14, "name": "directory", "position": 4, "parent_id": null }
+            ]
+        }
+    })
+}
+
+/// A stand-in for Discord's template API: `AbC123` exists, anything else is
+/// unknown, `Broken` answers with an error.
+async fn fake_discord() -> (reqwest::Url, Arc<AtomicUsize>) {
+    static FETCHES: std::sync::OnceLock<Arc<AtomicUsize>> = std::sync::OnceLock::new();
+    let fetches = FETCHES.get_or_init(Arc::default).clone();
+    async fn template(request: axum::extract::Request) -> axum::response::Response {
+        FETCHES.get().unwrap().fetch_add(1, Ordering::SeqCst);
+        use axum::response::IntoResponse;
+        let code = request
+            .uri()
+            .path()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        match code.as_str() {
+            "AbC123" => axum::Json(discord_template()).into_response(),
+            "Broken" => StatusCode::BAD_GATEWAY.into_response(),
+            "Garbage" => "not json".into_response(),
+            "Huge" => {
+                let mut huge = discord_template();
+                huge["description"] = json!("x".repeat(1 << 20));
+                axum::Json(huge).into_response()
+            }
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+    let app = Router::new().route("/templates/{code}", axum::routing::get(template));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (
+        reqwest::Url::parse(&format!("http://{address}/templates/")).unwrap(),
+        fetches,
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn discord_template_import() {
+    let _serial = serial().await;
+    let (endpoint, fetches) = fake_discord().await;
+    let mut h = Harness::build_with([127, 0, 1, 85], "", None, |state| {
+        state.with_discord_templates(Some(endpoint))
+    })
+    .await;
+    let (_, owner) = h.account("dt_owner", false).await;
+    let (member_id, member) = h.account("dt_member", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let id = community(&h, &owner, "Import Unit").await;
+    // The template brings its own roles, some named like the presets.
+    clear_presets(&h, &owner, &id).await;
+    let base = format!("/api/v1/communities/{id}");
+    let import = format!("{base}/import/discord");
+    let call = |token: &str, body: Value| {
+        let (h, token, import) = (&h, token.to_owned(), import.clone());
+        async move {
+            let (status, _, body) = h
+                .call(Method::POST, &import, Some(&token), Some(body))
+                .await;
+            (status, body)
+        }
+    };
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Bad input.
+    for (body, field) in [
+        (json!({}), "url"),
+        (
+            json!({ "url": "https://discord.new/AbC123", "template": {} }),
+            "url",
+        ),
+        (
+            json!({ "url": "https://evil.example/template/AbC123" }),
+            "url",
+        ),
+        (json!({ "url": "https://discord.new/Missing" }), "url"),
+        (json!({ "url": "https://discord.new/Garbage" }), "url"),
+        (json!({ "url": "https://discord.new/Huge" }), "url"),
+        (json!({ "template": { "name": "no guild" } }), "template"),
+    ] {
+        let (status, body) = call(&owner, body).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+        assert!(body["fields"][field].is_string(), "{field}: {body}");
+    }
+    let (status, body) = call(&owner, json!({ "url": "https://discord.new/Broken" })).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    // Members without roles.manage and channels.manage cannot import, and
+    // do not make the server fetch anything.
+    let fetched = fetches.load(Ordering::SeqCst);
+    let (status, body) = call(&member, json!({ "url": "https://discord.new/AbC123" })).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    assert_eq!(fetches.load(Ordering::SeqCst), fetched);
+    let (status, body) = call(&member, json!({ "template": discord_template() })).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, roles_only) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&owner),
+            Some(json!({ "name": "Clerk", "permissions": ["roles.manage", "channels.manage", "messages.send", "channels.view"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{roles_only}");
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!(
+                "{base}/members/{member_id}/roles/{}",
+                roles_only["id"].as_str().unwrap()
+            ),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // The template carries administrator, which the clerk does not hold.
+    let (status, body) = call(&member, json!({ "template": discord_template() })).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    // roles.manage alone is not enough, even for a template without
+    // permissions.
+    let plain = json!({ "serialized_source_guild": {
+        "roles": [{ "id": 5, "name": "Guest", "permissions": "0" }],
+        "channels": [{ "id": 6, "type": 0, "name": "hello" }]
+    } });
+    let (status, _, renamed) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/roles/{}", roles_only["id"].as_str().unwrap()),
+            Some(&owner),
+            Some(json!({ "name": "Clerk", "permissions": ["roles.manage", "messages.send", "channels.view"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    let (status, body) = call(&member, json!({ "template": plain.clone() })).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    // With channels.manage back, an overwrite holding permissions no override
+    // can (Manage Server) does not stop the import; they are dropped.
+    let (status, _, renamed) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/roles/{}", roles_only["id"].as_str().unwrap()),
+            Some(&owner),
+            Some(json!({ "name": "Clerk", "permissions": ["roles.manage", "channels.manage", "messages.send", "channels.view"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    let mut odd = plain.clone();
+    odd["serialized_source_guild"]["channels"][0]["permission_overwrites"] =
+        json!([{ "id": 5, "type": 0, "allow": "2080", "deny": "0" }]);
+    let (status, body) = call(&member, json!({ "template": odd })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "categories": 0, "channels": 1, "roles": 1 }));
+    async fn role_count(h: &Harness, owner: &str, id: &str) -> usize {
+        roles(h, owner, id).await.len()
+    }
+    let before = role_count(&h, &owner, &id).await;
+
+    // A fetched template is converted.
+    let (status, body) = call(&owner, json!({ "url": "https://discord.new/AbC123" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "categories": 1, "channels": 3, "roles": 3 }));
+    assert_eq!(role_count(&h, &owner, &id).await, before + 3);
+    let (_, _, listed) = h
+        .call(Method::GET, &format!("{base}/roles"), Some(&owner), None)
+        .await;
+    let items = listed["items"].as_array().unwrap();
+    let by_name = |name: &str| {
+        items
+            .iter()
+            .find(|r| r["name"] == name)
+            .unwrap_or_else(|| panic!("{name} in {listed}"))
+            .clone()
+    };
+    let command = by_name("CommandStaff");
+    let officer = by_name("Officer");
+    let recruit = by_name("Recruit");
+    let (_, _, catalog) = h
+        .call(Method::GET, "/api/v1/permissions", Some(&owner), None)
+        .await;
+    assert_eq!(
+        command["permissions"].as_array().unwrap().len(),
+        catalog.as_array().unwrap().len(),
+        "Administrator becomes every permission"
+    );
+    assert_eq!(command["color"], "#e74c3c");
+    assert_eq!(officer["permissions"], json!(["messages.send"]));
+    assert_eq!(officer["color"], "#3498db");
+    assert_eq!(
+        recruit["permissions"],
+        json!(["channels.view", "messages.send"])
+    );
+    assert_eq!(recruit["color"], Value::Null);
+    let rank = |role: &Value| role["position"].as_i64().unwrap();
+    assert!(rank(&command) > rank(&officer) && rank(&officer) > rank(&recruit));
+    assert_eq!(rank(&recruit), 1);
+    let (_, _, categories) = h
+        .call(
+            Method::GET,
+            &format!("{base}/categories"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    let operations = categories["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Operations")
+        .unwrap()["id"]
+        .clone();
+    let (_, _, channels) = h
+        .call(Method::GET, &format!("{base}/channels"), Some(&owner), None)
+        .await;
+    let channel = |name: &str| {
+        channels["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("{name} in {channels}"))
+            .clone()
+    };
+    let briefing = channel("briefing");
+    assert_eq!(briefing["type"], "text");
+    assert_eq!(briefing["topic"], "Orders\nfor tonight");
+    assert_eq!(briefing["categoryId"], operations);
+    assert_eq!(channel("Command Net")["type"], "voice");
+    assert_eq!(channel("after-action")["type"], "forum");
+    assert_eq!(channel("after-action")["categoryId"], Value::Null);
+    assert!(
+        !channels["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "directory")
+    );
+    // Role overwrites become overrides; member overwrites and permissions
+    // that are not channel-scoped are dropped.
+    let overrides_of = |channel: &Value| {
+        let path = format!(
+            "{base}/channels/{}/overrides",
+            channel["id"].as_str().unwrap()
+        );
+        let (h, owner) = (&h, owner.clone());
+        async move {
+            let (_, _, body) = h.call(Method::GET, &path, Some(&owner), None).await;
+            let mut items = body["items"].as_array().unwrap().clone();
+            items.sort_by_key(|o| o["roleId"].to_string());
+            items
+        }
+    };
+    let everyone = role_id(&roles(&h, &owner, &id).await, "everyone");
+    let mut expected = vec![
+        json!({ "roleId": everyone, "userId": null, "allow": [], "deny": ["messages.send"] }),
+        json!({ "roleId": officer["id"], "userId": null, "allow": ["messages.send"], "deny": [] }),
+    ];
+    expected.sort_by_key(|o| o["roleId"].to_string());
+    assert_eq!(overrides_of(&briefing).await, expected);
+    let mut expected = vec![
+        json!({ "roleId": everyone, "userId": null, "allow": [], "deny": ["channels.view"] }),
+        json!({ "roleId": command["id"], "userId": null, "allow": ["channels.view"], "deny": [] }),
+        // Deny wins; Manage Server is not a channel permission.
+        json!({ "roleId": recruit["id"], "userId": null, "allow": [], "deny": ["messages.send"] }),
+    ];
+    expected.sort_by_key(|o| o["roleId"].to_string());
+    assert_eq!(overrides_of(&channel("Command Net")).await, expected);
+    // The default role keeps its own permissions.
+    let (_, _, listed) = h
+        .call(Method::GET, &format!("{base}/roles"), Some(&owner), None)
+        .await;
+    let default_role = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["isDefault"] == true)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        default_role["permissions"],
+        json!([
+            "members.invite",
+            "channels.view",
+            "messages.send",
+            "messages.react"
+        ])
+    );
+
+    // A pasted template works the same way; large ones are accepted.
+    let mut big = discord_template();
+    big["description"] = json!("x".repeat(20_000));
+    let (status, body) = call(&owner, json!({ "template": big })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["roles"], 3);
+    let (_, _, audit) = h
+        .call(Method::GET, &format!("{base}/audit"), Some(&owner), None)
+        .await;
+    let imports = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["action"] == "community.import")
+        .count();
+    assert_eq!(imports, 3);
+
+    // Past a limit, nothing is created.
+    let before = role_count(&h, &owner, &id).await;
+    for (list, entry) in [
+        ("roles", json!({ "name": "R", "permissions": "0" })),
+        ("channels", json!({ "type": 4, "name": "C" })),
+        ("channels", json!({ "type": 0, "name": "c" })),
+    ] {
+        let mut huge = discord_template();
+        let many: Vec<Value> = (0..510)
+            .map(|n| {
+                let mut item = entry.clone();
+                item["id"] = json!(n + 100);
+                item
+            })
+            .collect();
+        huge["serialized_source_guild"][list] = json!(many);
+        let (status, body) = call(&owner, json!({ "template": huge })).await;
+        assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+        assert_eq!(role_count(&h, &owner, &id).await, before);
+    }
+    h.cleanup().await;
+
+    // With fetching turned off, links are refused and pasting still works.
+    let mut h = Harness::build_with([127, 0, 1, 86], "", None, |state| {
+        state.with_discord_templates(None)
+    })
+    .await;
+    let (_, owner) = h.account("dt_offline", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Offline Unit").await;
+    let import = format!("/api/v1/communities/{id}/import/discord");
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &import,
+            Some(&owner),
+            Some(json!({ "url": "https://discord.new/AbC123" })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &import,
+            Some(&owner),
+            Some(json!({ "template": discord_template() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn category_overrides() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 88]).await;
+    let (_, owner) = h.account("cat_owner", false).await;
+    let (member_id, member) = h.account("cat_member", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let id = community(&h, &owner, "Category Unit").await;
+    clear_presets(&h, &owner, &id).await;
+    let base = format!("/api/v1/communities/{id}");
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let (_, invite) = call(
+        Method::POST,
+        format!("{base}/invites"),
+        &owner,
+        Some(json!({ "maxUses": 1 })),
+    )
+    .await;
+    let (status, _) = call(
+        Method::POST,
+        "/api/v1/communities/join".into(),
+        &member,
+        Some(json!({ "code": invite["code"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, command) = call(
+        Method::POST,
+        format!("{base}/categories"),
+        &owner,
+        Some(json!({ "name": "Command" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{command}");
+    let command = command["id"].as_str().unwrap().to_owned();
+    let channel = |name: &'static str, category: Option<&str>| {
+        let body = json!({ "type": "text", "name": name, "categoryId": category });
+        let fetch = call(Method::POST, format!("{base}/channels"), &owner, Some(body));
+        async move {
+            let (status, body) = fetch.await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let orders = channel("orders", Some(&command)).await;
+    let briefing = channel("briefing", Some(&command)).await;
+    let lobby = channel("lobby", None).await;
+    let (status, duties) = call(
+        Method::POST,
+        format!("{base}/channels"),
+        &owner,
+        Some(json!({ "type": "list", "name": "duties", "categoryId": command })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{duties}");
+    let (status, task) = call(
+        Method::POST,
+        format!("/api/v1/channels/{}/tasks", duties["id"].as_str().unwrap()),
+        &owner,
+        Some(json!({ "title": "Guard duty", "assigneeId": member_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{task}");
+    let my_tasks = |h: &Harness| {
+        let fetch = call(Method::GET, "/api/v1/tasks".into(), &member, None);
+        let _ = h;
+        async move {
+            let (_, body) = fetch.await;
+            body["items"].as_array().unwrap().len()
+        }
+    };
+    assert_eq!(my_tasks(&h).await, 1);
+    let visible = |token: &str| {
+        let fetch = call(Method::GET, format!("{base}/channels"), token, None);
+        async move {
+            let (_, body) = fetch.await;
+            let mut names: Vec<String> = body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["name"].as_str().unwrap().to_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    };
+    assert_eq!(
+        visible(&member).await,
+        ["briefing", "duties", "lobby", "orders"]
+    );
+    let overrides = format!("{base}/categories/{command}/overrides");
+    let username: String = sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
+        .bind(member_id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    let everyone = role_id(&roles(&h, &owner, &id).await, "everyone");
+
+    // Only channel managers set them, and only with channel permissions.
+    let (status, body) = call(
+        Method::PUT,
+        overrides.clone(),
+        &member,
+        Some(json!({ "roleId": everyone, "deny": ["channels.view"] })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(
+        Method::PUT,
+        overrides.clone(),
+        &owner,
+        Some(json!({ "roleId": everyone, "deny": ["community.manage"] })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, body) = call(
+        Method::GET,
+        format!("{base}/categories/{}/overrides", Uuid::now_v7()),
+        &owner,
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Hidden in the category: its channels disappear for the member, others stay.
+    let (status, _) = call(
+        Method::PUT,
+        overrides.clone(),
+        &owner,
+        Some(json!({ "roleId": everyone, "deny": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, listed) = call(Method::GET, overrides.clone(), &owner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        listed["items"],
+        json!([{ "roleId": everyone, "userId": null, "allow": [], "deny": ["channels.view"] }])
+    );
+    assert_eq!(visible(&member).await, ["lobby"]);
+    // Lists across channels leave out the category's channels too.
+    assert_eq!(my_tasks(&h).await, 0);
+    let (status, body) = call(
+        Method::GET,
+        format!("{base}/channels/{orders}"),
+        &member,
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    // Mentions there reach only members who can see it.
+    let (status, _) = call(
+        Method::POST,
+        format!("/api/v1/channels/{orders}/messages"),
+        &owner,
+        Some(json!({ "body": format!("@{username} hold") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mentions = |h: &Harness| {
+        let pool = h.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM notifications WHERE user_id = $1 AND kind = 'mention'",
+            )
+            .bind(member_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(mentions(&h).await, 0);
+
+    // A channel override re-allows one channel; a role override in the
+    // category re-allows its channels for that role.
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/channels/{briefing}/overrides"),
+        &owner,
+        Some(json!({ "roleId": everyone, "allow": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(visible(&member).await, ["briefing", "lobby"]);
+    assert_eq!(my_tasks(&h).await, 0);
+    let (status, staff) = call(
+        Method::POST,
+        format!("{base}/roles"),
+        &owner,
+        Some(json!({ "name": "Staff" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let staff = staff["id"].as_str().unwrap().to_owned();
+    let (status, _) = call(
+        Method::PUT,
+        overrides.clone(),
+        &owner,
+        Some(json!({ "roleId": staff, "allow": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/members/{member_id}/roles/{staff}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        visible(&member).await,
+        ["briefing", "duties", "lobby", "orders"]
+    );
+    assert_eq!(my_tasks(&h).await, 1);
+    let (status, _) = call(
+        Method::POST,
+        format!("/api/v1/channels/{orders}/messages"),
+        &owner,
+        Some(json!({ "body": format!("@{username} now") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(mentions(&h).await, 1);
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/members/{member_id}/roles/{staff}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Copying a role with a category override needs channels.manage in
+    // that category.
+    let (status, deputy) = call(
+        Method::POST,
+        format!("{base}/roles"),
+        &owner,
+        Some(json!({ "name": "Deputy", "permissions": ["roles.manage"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let deputy = deputy["id"].as_str().unwrap().to_owned();
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/members/{member_id}/roles/{deputy}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(
+        Method::POST,
+        format!("{base}/roles/{staff}/clone"),
+        &member,
+        Some(json!({})),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/members/{member_id}/roles/{deputy}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Copying a role copies its category overrides.
+    let (status, copy) = call(
+        Method::POST,
+        format!("{base}/roles/{staff}/clone"),
+        &owner,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{copy}");
+    let (_, listed) = call(Method::GET, overrides.clone(), &owner, None).await;
+    assert!(
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["roleId"] == copy["id"] && o["allow"] == json!(["channels.view"])),
+        "{listed}"
+    );
+
+    // Moving a channel out of the category takes it out of reach of the
+    // category's overrides.
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/channels/{orders}"),
+        &owner,
+        Some(json!({ "name": "orders", "categoryId": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(visible(&member).await, ["briefing", "lobby", "orders"]);
+
+    // Deleting the category drops its overrides.
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/categories/{command}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM permission_overrides WHERE category_id IS NOT NULL",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+    let _ = lobby;
     h.cleanup().await;
 }
 
