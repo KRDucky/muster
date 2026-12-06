@@ -13487,6 +13487,11 @@ async fn community_deletion_grace() {
     let member = h.login(&member).await;
     let outsider = h.login(&outsider).await;
     let id = community(&h, &owner, "Doomed Unit").await;
+    // The instance manifest lists recruiting communities too.
+    sqlx::query("UPDATE instance_settings SET public_listing = true")
+        .execute(&h.pool)
+        .await
+        .unwrap();
     let base = format!("/api/v1/communities/{id}");
     let invite = |uses: i64| {
         let (h, owner, base) = (&h, &owner, &base);
@@ -13535,11 +13540,21 @@ async fn community_deletion_grace() {
                     None,
                 )
                 .await;
-            body["items"]
+            let (status, _, manifest) =
+                h.call(Method::GET, "/.well-known/muster", None, None).await;
+            assert_eq!(status, StatusCode::OK, "{manifest}");
+            let in_manifest = manifest["communities"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|c| c["id"] == id.as_str())
+                .any(|c| c["id"] == id.as_str());
+            let in_discovery = body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["id"] == id.as_str());
+            assert_eq!(in_manifest, in_discovery, "{manifest}");
+            in_discovery
         }
     };
     assert!(listed(outsider.clone()).await);
@@ -13671,5 +13686,9 @@ async fn community_deletion_grace() {
         .await;
     assert_eq!(status, StatusCode::OK);
 
+    sqlx::query("UPDATE instance_settings SET public_listing = false")
+        .execute(&h.pool)
+        .await
+        .unwrap();
     h.cleanup().await;
 }
