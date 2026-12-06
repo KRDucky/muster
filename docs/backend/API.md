@@ -634,7 +634,8 @@ Returns `{ "categories", "channels", "roles" }` counts; audited as
 - A channel's role overwrites become overrides with the channel-scoped
   permissions (deny wins over allow). Member overwrites are skipped.
 - Members, messages, emoji and settings are not imported. The whole import is
-  refused (`409`) if it would pass 250 roles, 200 categories or 500 channels.
+  refused (`409`) if it would pass 250 roles, 200 categories or 500 channels;
+  nothing is created.
 
 **Copying a channel** (Backend 09). `POST …/channels/{channelId}/clone`
 `{ "name"? }` creates a channel with the source's type, group, category,

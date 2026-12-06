@@ -28,7 +28,6 @@ use crate::{
 pub const DISCORD_TEMPLATES: &str = "https://discord.com/api/v10/guilds/templates/";
 /// Largest template accepted, fetched or pasted.
 pub(crate) const MAX_TEMPLATE_BYTES: usize = 1 << 20;
-const MAX_ROLES: i64 = 250;
 const MAX_CATEGORIES: i64 = 200;
 const MAX_CHANNELS: i64 = 500;
 
@@ -375,21 +374,20 @@ pub(super) async fn import(
     if !me.may_grant(&needed) {
         return Err(ApiError::forbidden());
     }
-    let (roles_now, categories_now, channels_now): (i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM community_roles WHERE community_id = $1),
-                (SELECT count(*) FROM channel_categories WHERE community_id = $1),
+    // Adding roles checks their limit itself.
+    let (categories_now, channels_now): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM channel_categories WHERE community_id = $1),
                 (SELECT count(*) FROM channels WHERE community_id = $1)",
     )
     .bind(id)
     .fetch_one(&mut *tx)
     .await?;
     let too_many = |now: i64, adding: usize, max: i64| now + adding as i64 > max;
-    if too_many(roles_now, imported_roles.len(), MAX_ROLES)
-        || too_many(categories_now, categories.len(), MAX_CATEGORIES)
+    if too_many(categories_now, categories.len(), MAX_CATEGORIES)
         || too_many(channels_now, channels.len(), MAX_CHANNELS)
     {
         return Err(ApiError::conflict(
-            "The template would take the community past 250 roles, 200 categories or 500 channels",
+            "The template would take the community past 200 categories or 500 channels",
         ));
     }
 

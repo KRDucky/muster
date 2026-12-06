@@ -14,6 +14,10 @@ use muster_server::{AppState, auth::hash_password, config::Config, db, storage};
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::net::SocketAddr;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{Mutex, MutexGuard};
 use tower::ServiceExt;
@@ -13836,13 +13840,13 @@ fn discord_template() -> Value {
                   "permission_overwrites": [
                       { "id": 0, "type": 0, "allow": "0", "deny": "2048" },
                       { "id": 2, "type": 0, "allow": "2048", "deny": "0" },
-                      { "id": 99, "type": 1, "allow": "2048", "deny": "0" }
+                      { "id": 1, "type": 1, "allow": "2048", "deny": "0" }
                   ] },
                 { "id": 12, "type": 2, "name": "Command Net", "position": 2, "parent_id": 10,
                   "permission_overwrites": [
                       { "id": 0, "type": 0, "allow": "0", "deny": "1024" },
                       { "id": 3, "type": 0, "allow": "1024", "deny": "0" },
-                      { "id": 1, "type": 0, "allow": "32", "deny": "0" }
+                      { "id": 1, "type": 0, "allow": "2080", "deny": "2048" }
                   ] },
                 { "id": 13, "type": 15, "name": "after-action", "position": 3, "parent_id": null },
                 { "id": 14, "type": 14, "name": "directory", "position": 4, "parent_id": null }
@@ -13853,8 +13857,11 @@ fn discord_template() -> Value {
 
 /// A stand-in for Discord's template API: `AbC123` exists, anything else is
 /// unknown, `Broken` answers with an error.
-async fn fake_discord() -> reqwest::Url {
+async fn fake_discord() -> (reqwest::Url, Arc<AtomicUsize>) {
+    static FETCHES: std::sync::OnceLock<Arc<AtomicUsize>> = std::sync::OnceLock::new();
+    let fetches = FETCHES.get_or_init(Arc::default).clone();
     async fn template(request: axum::extract::Request) -> axum::response::Response {
+        FETCHES.get().unwrap().fetch_add(1, Ordering::SeqCst);
         use axum::response::IntoResponse;
         let code = request
             .uri()
@@ -13867,7 +13874,11 @@ async fn fake_discord() -> reqwest::Url {
             "AbC123" => axum::Json(discord_template()).into_response(),
             "Broken" => StatusCode::BAD_GATEWAY.into_response(),
             "Garbage" => "not json".into_response(),
-            "Huge" => "x".repeat((1 << 20) + 1).into_response(),
+            "Huge" => {
+                let mut huge = discord_template();
+                huge["description"] = json!("x".repeat(1 << 20));
+                axum::Json(huge).into_response()
+            }
             _ => StatusCode::NOT_FOUND.into_response(),
         }
     }
@@ -13875,14 +13886,17 @@ async fn fake_discord() -> reqwest::Url {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    reqwest::Url::parse(&format!("http://{address}/templates/")).unwrap()
+    (
+        reqwest::Url::parse(&format!("http://{address}/templates/")).unwrap(),
+        fetches,
+    )
 }
 
 #[tokio::test]
 #[ignore = "requires a dedicated PostgreSQL test database"]
 async fn discord_template_import() {
     let _serial = serial().await;
-    let endpoint = fake_discord().await;
+    let (endpoint, fetches) = fake_discord().await;
     let mut h = Harness::build_with([127, 0, 1, 85], "", None, |state| {
         state.with_discord_templates(Some(endpoint))
     })
@@ -13943,9 +13957,12 @@ async fn discord_template_import() {
     }
     let (status, body) = call(&owner, json!({ "url": "https://discord.new/Broken" })).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    // Members without roles.manage and channels.manage cannot import.
+    // Members without roles.manage and channels.manage cannot import, and
+    // do not make the server fetch anything.
+    let fetched = fetches.load(Ordering::SeqCst);
     let (status, body) = call(&member, json!({ "url": "https://discord.new/AbC123" })).await;
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    assert_eq!(fetches.load(Ordering::SeqCst), fetched);
     let (status, body) = call(&member, json!({ "template": discord_template() })).await;
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
     let (status, _, roles_only) = h
@@ -13971,6 +13988,23 @@ async fn discord_template_import() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     // The template carries administrator, which the clerk does not hold.
     let (status, body) = call(&member, json!({ "template": discord_template() })).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    // roles.manage alone is not enough, even for a template without
+    // permissions.
+    let plain = json!({ "serialized_source_guild": {
+        "roles": [{ "id": 5, "name": "Guest", "permissions": "0" }],
+        "channels": [{ "id": 6, "type": 0, "name": "hello" }]
+    } });
+    let (status, _, renamed) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/roles/{}", roles_only["id"].as_str().unwrap()),
+            Some(&owner),
+            Some(json!({ "name": "Clerk", "permissions": ["roles.manage", "messages.send", "channels.view"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    let (status, body) = call(&member, json!({ "template": plain.clone() })).await;
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
     async fn role_count(h: &Harness, owner: &str, id: &str) -> usize {
         roles(h, owner, id).await.len()
@@ -14074,6 +14108,8 @@ async fn discord_template_import() {
     let mut expected = vec![
         json!({ "roleId": everyone, "userId": null, "allow": [], "deny": ["channels.view"] }),
         json!({ "roleId": command["id"], "userId": null, "allow": ["channels.view"], "deny": [] }),
+        // Deny wins; Manage Server is not a channel permission.
+        json!({ "roleId": recruit["id"], "userId": null, "allow": [], "deny": ["messages.send"] }),
     ];
     expected.sort_by_key(|o| o["roleId"].to_string());
     assert_eq!(overrides_of(&channel("Command Net")).await, expected);
@@ -14115,16 +14151,26 @@ async fn discord_template_import() {
         .count();
     assert_eq!(imports, 2);
 
-    // Limits are checked before anything is created.
-    let mut huge = discord_template();
-    let many: Vec<Value> = (0..260)
-        .map(|n| json!({ "id": n + 100, "name": format!("R{n}"), "permissions": "0" }))
-        .collect();
-    huge["serialized_source_guild"]["roles"] = json!(many);
+    // Past a limit, nothing is created.
     let before = role_count(&h, &owner, &id).await;
-    let (status, body) = call(&owner, json!({ "template": huge })).await;
-    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
-    assert_eq!(role_count(&h, &owner, &id).await, before);
+    for (list, entry) in [
+        ("roles", json!({ "name": "R", "permissions": "0" })),
+        ("channels", json!({ "type": 4, "name": "C" })),
+        ("channels", json!({ "type": 0, "name": "c" })),
+    ] {
+        let mut huge = discord_template();
+        let many: Vec<Value> = (0..510)
+            .map(|n| {
+                let mut item = entry.clone();
+                item["id"] = json!(n + 100);
+                item
+            })
+            .collect();
+        huge["serialized_source_guild"][list] = json!(many);
+        let (status, body) = call(&owner, json!({ "template": huge })).await;
+        assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+        assert_eq!(role_count(&h, &owner, &id).await, before);
+    }
     h.cleanup().await;
 
     // With fetching turned off, links are refused and pasting still works.
