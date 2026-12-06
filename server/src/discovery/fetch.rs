@@ -3,89 +3,26 @@
 //! (server-side request forgery):
 //!
 //! - Only `https://` origins without credentials, path, query or fragment.
-//! - Host names are resolved by `PublicResolver`, which drops every address in
-//!   a private, loopback, link-local, multicast, documentation or otherwise
-//!   reserved range. The HTTP client connects only to the addresses it
-//!   returns, so a name cannot switch to an internal address between the check
-//!   and the connection. IP-literal hosts are checked the same way.
-//! - No proxies, no redirects, a 5 s connect and 10 s total timeout, and at
-//!   most 256 KiB of body.
+//! - Requests go through the shared `outbound` client, which connects only to
+//!   public addresses, uses no proxies, follows no redirects and times out.
+//!   IP-literal hosts are refused here already, before any request.
+//! - At most 256 KiB of body.
 //! - Error messages are written here; nothing the remote server sends is
 //!   echoed back to the person who submitted the address.
 //!
 //! `allow_local` lifts the scheme and address rules for development and tests.
 
-use ipnet::IpNet;
-use reqwest::{
-    Client, StatusCode, Url,
-    dns::{Addrs, Name, Resolve, Resolving},
-    header::ACCEPT,
-    redirect,
-};
+use reqwest::{Client, StatusCode, Url, header::ACCEPT};
 use serde::Deserialize;
-use std::{
-    error::Error,
-    fmt,
-    net::{IpAddr, SocketAddr},
-    sync::LazyLock,
-    time::Duration,
-};
 use uuid::Uuid;
 
-use crate::metadata;
+use crate::{metadata, outbound};
 
 pub const MANIFEST_PATH: &str = "/.well-known/muster";
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 /// Recruiting communities accepted per manifest, as instances publish.
 const MAX_COMMUNITIES: usize = 50;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_URL_LENGTH: usize = 255;
-
-/// Ranges that are not globally reachable unicast space (IANA special-purpose
-/// registries), plus transition ranges that embed other addresses.
-static NON_PUBLIC: LazyLock<Vec<IpNet>> = LazyLock::new(|| {
-    [
-        "0.0.0.0/8",
-        "10.0.0.0/8",
-        "100.64.0.0/10",
-        "127.0.0.0/8",
-        "169.254.0.0/16",
-        "172.16.0.0/12",
-        "192.0.0.0/24",
-        "192.0.2.0/24",
-        "192.88.99.0/24",
-        "192.168.0.0/16",
-        "198.18.0.0/15",
-        "198.51.100.0/24",
-        "203.0.113.0/24",
-        "224.0.0.0/4",
-        "240.0.0.0/4",
-        "::/96",
-        "64:ff9b::/96",
-        "64:ff9b:1::/48",
-        "100::/64",
-        "2001::/23",
-        "2001:db8::/32",
-        "2002::/16",
-        "3fff::/20",
-        "5f00::/16",
-        "fc00::/7",
-        "fe80::/10",
-        "fec0::/10",
-        "ff00::/8",
-    ]
-    .iter()
-    .map(|net| net.parse().expect("valid range"))
-    .collect()
-});
-
-/// Whether `ip` is a globally reachable unicast address. IPv4-mapped IPv6
-/// addresses are judged as the IPv4 address they carry.
-pub fn is_public(ip: IpAddr) -> bool {
-    let ip = ip.to_canonical();
-    !NON_PUBLIC.iter().any(|net| net.contains(&ip))
-}
 
 /// A normalized instance address: scheme, host and optional port.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,31 +41,15 @@ impl Origin {
         }
         let url =
             Url::parse(input).map_err(|_| "Must be an address like https://muster.example.org")?;
-        match url.scheme() {
-            "https" => {}
-            "http" if allow_local => {}
-            _ => return Err("Must start with https://"),
-        }
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err("Must not contain a user name or password");
-        }
+        // Scheme, credentials and IP-literal hosts. The parser has already
+        // rewritten numeric IPv4 forms (`2130706433`, `0x7f.1`) as dotted quads.
+        outbound::check(&url, allow_local)?;
         if url.query().is_some() || url.fragment().is_some() || !matches!(url.path(), "" | "/") {
             return Err("Must be the instance address only, without a path");
         }
         let host = url.host_str().ok_or("Must name a host")?;
-        // The parser has already rewritten numeric IPv4 forms (`2130706433`,
-        // `0x7f.1`) as dotted quads and bracketed IPv6 literals.
-        let literal = host
-            .strip_prefix('[')
-            .and_then(|host| host.strip_suffix(']'))
-            .unwrap_or(host)
-            .parse::<IpAddr>()
-            .ok();
-        if literal.is_none() && host.ends_with('.') {
+        if host.ends_with('.') {
             return Err("Must not end with a dot");
-        }
-        if !allow_local && literal.is_some_and(|ip| !is_public(ip)) {
-            return Err("Must not point to a private or reserved address");
         }
         Ok(Self {
             origin: url.origin().ascii_serialization(),
@@ -143,53 +64,6 @@ impl Origin {
     pub fn host(&self) -> &str {
         &self.host
     }
-}
-
-#[derive(Debug)]
-struct NotPublic;
-
-impl fmt::Display for NotPublic {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("host has no public address")
-    }
-}
-
-impl Error for NotPublic {}
-
-/// Resolves names and keeps only public addresses (all addresses when
-/// `allow_local`). Fails when none remain.
-struct PublicResolver {
-    allow_local: bool,
-}
-
-impl Resolve for PublicResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let allow_local = self.allow_local;
-        let host = name.as_str().to_owned();
-        Box::pin(async move {
-            let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await?
-                .filter(|address| allow_local || is_public(address.ip()))
-                .collect();
-            if addresses.is_empty() {
-                return Err(Box::new(NotPublic) as Box<dyn Error + Send + Sync>);
-            }
-            Ok(Box::new(addresses.into_iter()) as Addrs)
-        })
-    }
-}
-
-/// The HTTP client every manifest fetch uses.
-pub fn client(allow_local: bool) -> reqwest::Result<Client> {
-    Client::builder()
-        .no_proxy()
-        .redirect(redirect::Policy::none())
-        .https_only(!allow_local)
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(TOTAL_TIMEOUT)
-        .user_agent(concat!("muster-indexer/", env!("CARGO_PKG_VERSION")))
-        .dns_resolver(PublicResolver { allow_local })
-        .build()
 }
 
 /// What an instance publishes, after validation.
@@ -326,12 +200,8 @@ fn failed(message: impl Into<String>) -> FetchError {
 }
 
 fn describe(error: &reqwest::Error) -> FetchError {
-    let mut source = error.source();
-    while let Some(cause) = source {
-        if cause.is::<NotPublic>() {
-            return failed("The address does not resolve to a public IP address");
-        }
-        source = cause.source();
+    if outbound::refused(error) {
+        return failed("The address does not resolve to a public IP address");
     }
     if error.is_timeout() {
         failed("The instance did not answer within 10 seconds")
@@ -340,6 +210,14 @@ fn describe(error: &reqwest::Error) -> FetchError {
     } else {
         failed("The request to the instance failed")
     }
+}
+
+/// The HTTP client every manifest fetch uses.
+pub fn client(allow_local: bool) -> reqwest::Result<Client> {
+    outbound::client(
+        concat!("muster-indexer/", env!("CARGO_PKG_VERSION")),
+        allow_local,
+    )
 }
 
 /// Fetches and validates `origin`'s manifest.
@@ -389,47 +267,6 @@ pub async fn fetch(client: &Client, origin: &Origin) -> Result<Manifest, FetchEr
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn ip(value: &str) -> IpAddr {
-        value.parse().unwrap()
-    }
-
-    #[test]
-    fn address_classification() {
-        for public in [
-            "1.1.1.1",
-            "93.184.216.34",
-            "2606:4700::1111",
-            "::ffff:8.8.8.8",
-        ] {
-            assert!(is_public(ip(public)), "{public} is public");
-        }
-        for private in [
-            "0.0.0.0",
-            "10.1.2.3",
-            "100.64.0.1",
-            "127.0.0.1",
-            "169.254.169.254",
-            "172.16.0.1",
-            "192.168.1.1",
-            "198.18.0.1",
-            "203.0.113.5",
-            "224.0.0.1",
-            "255.255.255.255",
-            "::",
-            "::1",
-            "::ffff:127.0.0.1",
-            "::ffff:10.0.0.1",
-            "64:ff9b::a00:1",
-            "2001:db8::1",
-            "2002:a00:1::1",
-            "fd00::1",
-            "fe80::1",
-            "ff02::1",
-        ] {
-            assert!(!is_public(ip(private)), "{private} is not public");
-        }
-    }
 
     #[test]
     fn origin_normalization() {
@@ -544,17 +381,5 @@ mod tests {
             break_it(&mut manifest);
             assert_eq!(manifest.validate().unwrap_err(), field);
         }
-    }
-
-    #[tokio::test]
-    async fn resolver_refuses_names_without_public_addresses() {
-        let resolver = PublicResolver { allow_local: false };
-        let error = match resolver.resolve("localhost".parse().unwrap()).await {
-            Ok(_) => panic!("localhost must not resolve"),
-            Err(error) => error,
-        };
-        assert!(error.is::<NotPublic>());
-        let local = PublicResolver { allow_local: true };
-        assert!(local.resolve("localhost".parse().unwrap()).await.is_ok());
     }
 }

@@ -13,7 +13,6 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
-use std::time::Duration;
 use uuid::Uuid;
 
 use super::{groups::MAX_POSITION, record, roles};
@@ -21,6 +20,7 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Path},
     auth::Authenticated,
+    outbound,
     permissions::{self, Need, Permission},
 };
 
@@ -32,23 +32,22 @@ const MAX_CATEGORIES: i64 = 200;
 const MAX_CHANNELS: i64 = 500;
 
 /// The template endpoint and the client that fetches from it; `endpoint` is
-/// `None` when the operator turned fetching off.
+/// `None` when the operator turned fetching off. Fetches go through the
+/// shared `outbound` client, so an endpoint on a private address is refused
+/// unless `allow_local`.
 #[derive(Clone)]
 pub struct Templates {
     client: reqwest::Client,
     pub(crate) endpoint: Option<Url>,
+    allow_local: bool,
 }
 
 impl Templates {
-    pub(crate) fn new(endpoint: Option<Url>) -> anyhow::Result<Self> {
+    pub(crate) fn new(endpoint: Option<Url>, allow_local: bool) -> anyhow::Result<Self> {
         Ok(Self {
-            client: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(10))
-                .redirect(reqwest::redirect::Policy::none())
-                .user_agent(concat!("muster/", env!("CARGO_PKG_VERSION")))
-                .build()?,
+            client: outbound::client(concat!("muster/", env!("CARGO_PKG_VERSION")), allow_local)?,
             endpoint,
+            allow_local,
         })
     }
 }
@@ -263,14 +262,19 @@ async fn fetch(templates: &Templates, endpoint: &Url, code: &str) -> ApiResult<V
     let url = endpoint
         .join(code)
         .map_err(|_| ApiError::validation([("url", "Not a Discord template link")]))?;
+    // The operator chose the endpoint, so a refusal is theirs to fix.
+    let refused =
+        || ApiError::unavailable("This server cannot fetch templates; paste the template");
+    outbound::check(&url, templates.allow_local).map_err(|_| refused())?;
     let unreachable =
         |_| ApiError::unavailable("Discord did not answer; try again or paste the template");
-    let mut response = templates
-        .client
-        .get(url)
-        .send()
-        .await
-        .map_err(unreachable)?;
+    let mut response = templates.client.get(url).send().await.map_err(|error| {
+        if outbound::refused(&error) {
+            refused()
+        } else {
+            unreachable(error)
+        }
+    })?;
     match response.status() {
         reqwest::StatusCode::OK => {}
         reqwest::StatusCode::NOT_FOUND => {

@@ -185,6 +185,7 @@ async fn instance() -> (String, PgPool) {
         trusted_proxies: Vec::new(),
         public_url: None,
         discord_templates: None,
+        outbound_allow_local: false,
     })
     .await
     .unwrap();

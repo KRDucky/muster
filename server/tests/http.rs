@@ -89,6 +89,7 @@ impl Harness {
             trusted_proxies: Vec::new(),
             public_url: None,
             discord_templates: None,
+            outbound_allow_local: false,
         })
         .await
         .expect("storage");
@@ -14347,8 +14348,12 @@ async fn fake_discord() -> (reqwest::Url, Arc<AtomicUsize>) {
 async fn discord_template_import() {
     let _serial = serial().await;
     let (endpoint, fetches) = fake_discord().await;
+    let private_endpoint = endpoint.clone();
     let mut h = Harness::build_with([127, 0, 1, 85], "", None, |state| {
-        state.with_discord_templates(Some(endpoint))
+        state
+            .with_discord_templates(Some(endpoint))
+            .with_local_outbound()
+            .unwrap()
     })
     .await;
     let (_, owner) = h.account("dt_owner", false).await;
@@ -14704,6 +14709,33 @@ async fn discord_template_import() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    h.cleanup().await;
+
+    // Fetches go through the shared outbound client: an endpoint on a private
+    // address is not contacted unless local addresses are allowed.
+    let mut h = Harness::build_with([127, 0, 1, 89], "", None, |state| {
+        state.with_discord_templates(Some(private_endpoint))
+    })
+    .await;
+    let (_, owner) = h.account("dt_private", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Private Unit").await;
+    let fetched = fetches.load(Ordering::SeqCst);
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/communities/{id}/import/discord"),
+            Some(&owner),
+            Some(json!({ "url": "https://discord.new/AbC123" })),
+        )
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), fetched);
     h.cleanup().await;
 }
 

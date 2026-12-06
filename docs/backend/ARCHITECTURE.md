@@ -60,11 +60,12 @@ is in the library crate, so every route can be tested in-process
 | `rate_limit` | The in-memory fixed-window limiter and client address bucketing | — |
 | `metadata` | Rules for public instance and community metadata (name, tag, description, language, tags, registration policy, recruitment), shared by `instance`, `communities` and `discovery` | — |
 | `permissions` | The community permission catalog and `check`, the only community authorization path | `api`, `auth` |
-| `communities` | Communities, roles (including group roles), membership, community invites, bans, recruitment and applications, game groups, channel categories, channels, permission overrides, the community audit log, and the instance-admin community actions | `api`, `auth`, `audit`, `metadata`, `invite_code`, `permissions` |
+| `communities` | Communities, roles (including group roles), membership, community invites, bans, recruitment and applications, game groups, channel categories, channels, permission overrides, the community audit log, and the instance-admin community actions | `api`, `auth`, `audit`, `metadata`, `invite_code`, `outbound`, `permissions` |
 | `invite_code` | Random invite codes and their stored hashes, for instance and community invites | `api` |
 | `realtime` | The WebSocket hub (`GET /api/v1/realtime`): first-frame authentication, bounded per-connection queues, closing sockets when sessions end (via a PostgreSQL `LISTEN` on a trigger), and presence | `api`, `auth`, `permissions` |
 | `messages` | Channel messages: send, list, edit, delete, pin, idempotent sends, incoming webhooks, and their realtime events | `api`, `auth`, `communities`, `invite_code`, `metadata`, `permissions`, `rate_limit`, `realtime` |
-| `discovery` | The `muster-indexer` application: directory API (instances and their recruiting communities), manifest fetching with SSRF controls, refresh, blocklist. Not mounted by `app()` | `api`, `config`, `rate_limit`, `metadata` |
+| `discovery` | The `muster-indexer` application: directory API (instances and their recruiting communities), manifest fetching, refresh, blocklist. Not mounted by `app()` | `api`, `config`, `rate_limit`, `metadata`, `outbound` |
+| `outbound` | The HTTP client for addresses others chose (manifests, Discord templates, later webhooks), with the SSRF controls: public addresses only, checked when names resolve and for IP literals; no proxies or redirects; timeouts | — |
 
 Planned modules follow the same pattern, one module per feature area, each
 exposing a `router()` that `app()` merges:
