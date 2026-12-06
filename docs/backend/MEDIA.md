@@ -1,0 +1,187 @@
+# Media: plan for Backends 12 and 13
+
+Status: **draft for review**. Nothing here is built yet. Decisions marked
+**M1–M5** are Ian's to make; the rest follows from them and from the media
+boundary in `ARCHITECTURE.md`.
+
+## 1. What has to work
+
+From the Weft cards (Backend 12, Backend 13) and the client's `MediaService`
+(`app/src/services/media.ts`):
+
+- **Plain rooms**: voice channels people join, leave and switch between, with
+  push-to-talk or voice activation, mute, deafen, per-person volume.
+- **Tactical voice**, decided and enforced by the server, never by the client:
+  - whisper to a person, a room, a group of rooms or a role, on a held key
+    (`beginTransmit(target)` / `endTransmit()`);
+  - commander broadcast to every room of a channel group;
+  - command staff sitting in a Command room and talking into squad rooms
+    without leaving it, and squads hearing them;
+  - **radio nets** for ArmA, Star Citizen and other milsim games: named nets
+    that members monitor and transmit on, independent of the room they sit in.
+  - The proof of concept must show the core of this: *a listener in one room
+    hears targeted transmissions from another room without joining it.*
+- **Video and screen share** in rooms; private calls peer-to-peer with TURN
+  fallback; optional OBS ingest (MediaMTX).
+- **Streaming modes**: peer-to-peer/LiveKit by default; an instance owner with
+  the hardware and bandwidth can turn on server-based streaming, setting up
+  the services it needs (coturn and so on) themselves.
+- Opus profiles from 24 to 256 kbps (the server caps the maximum), 48 kHz.
+
+## 2. Boundary (already decided)
+
+The Muster server never touches audio or video packets. It is the control
+plane: it decides who may join, speak, whisper or broadcast (through
+`permissions`), issues short-lived scoped tokens, **drives the media server's
+server-side subscriptions so restricted audio only reaches authorized
+listeners**, and hands the client a descriptor `{ provider, url, token,
+expiresAt, turn }`. Client-side selective subscription is never authorization.
+
+## 3. Candidates
+
+| | LiveKit (primary) | Mumble (comparison) |
+| --- | --- | --- |
+| License | Apache-2.0 server | BSD-3-Clause |
+| Transport | WebRTC SFU; UDP, TCP and built-in TURN | Own protocol: TLS control, UDP voice (OCB-AES), TCP fallback |
+| Video, screen share | Yes, simulcast | No (voice only) |
+| Whisper and broadcast | Not built in; built from server-driven subscriptions (below) | Built in: client-registered voice targets (users, channels, groups), shouts, channel links |
+| Listening without joining | Server subscribes a participant to tracks of others | Built in: channel listeners (1.4+) |
+| Server control | Room service API: tokens with `canSubscribe`, `UpdateSubscriptions` (an admin can subscribe a participant even without `canSubscribe`), `UpdateParticipant` | ICE/gRPC admin interfaces; ACLs and groups mirrored from Muster |
+| Client | Browser and Rust SDKs fit the Tauri client | Needs a Mumble protocol stack in the client, separate from video |
+
+Sources: LiveKit room service API and token grants
+(docs.livekit.io/reference/other/roomservice-api,
+docs.livekit.io/frontends/authentication/tokens), LiveKit server README
+(Apache-2.0), Mumble protocol voice targets
+(mumble-protocol.readthedocs.io/en/latest/voice_data.html), Mumble 1.4
+channel listeners (mumble.info blog).
+
+**Reading:** Mumble has tactical voice natively but no video, so choosing it
+means running two media systems. LiveKit covers voice, video and screen share
+in one system, and its server API is enough to build tactical voice *if*
+switching who hears a speaker is fast enough on a held key. That is the
+question the proof of concept must answer with numbers.
+
+## 4. Proposed design on LiveKit
+
+### Rooms
+
+**M1. One LiveKit room per community (proposed), or per Muster voice channel.**
+
+- *Per community:* every connected member is one participant in the
+  community's LiveKit room. Muster voice channels, nets and whispers are all
+  *routing*: who is subscribed to whose audio. Moving between voice channels
+  is a server-side subscription change with no reconnect, and listening across
+  channels (command into squads, nets) is the same mechanism. Large
+  communities need sharding by channel group later.
+- *Per voice channel:* simplest mapping, but hearing another channel means
+  joining a second room (a second connection per extra channel), which makes
+  nets and whispers awkward and slow.
+
+### Server-enforced routing
+
+- Tokens grant `canPublish` (sources the member may use) and
+  **`canSubscribe: false`**, so a client cannot subscribe to anything itself.
+- Muster holds `roomAdmin` credentials and calls `UpdateSubscriptions` to
+  subscribe each participant to exactly the tracks they may hear: everyone in
+  their voice channel, the nets they monitor, and whisper and broadcast
+  transmissions aimed at them.
+- Each speaker publishes **one microphone track**. Talking in the room, a
+  whisper and a net transmission differ only in who Muster subscribes to it
+  while the key is held, so `beginTransmit(target)` is one API call to
+  Muster, which checks `voice.speak` / `voice.whisper` / `voice.broadcast` /
+  net permissions and updates subscriptions; `endTransmit()` restores them.
+- Whisper privacy: while whispering, the speaker's own room is unsubscribed
+  from them, so a whisper is not also heard in the room.
+- **M2. Fallback if switching is too slow:** publish one track per active
+  target class (room, whisper, broadcast, net) and keep subscriptions
+  standing, muting and unmuting tracks instead of resubscribing. More tracks,
+  no subscription churn on the key press.
+
+### Permissions (new, channel-scoped)
+
+`voice.connect`, `voice.speak`, `voice.whisper`, `voice.broadcast`,
+`voice.video`, `voice.share`, `voice.moderate` (server-mute, move, kick from
+voice), and per net: `net.monitor`, `net.transmit`. Admin presets gain them.
+
+### Radio nets
+
+**M3. Nets as a new channel type (proposed) or as tags on voice channels.**
+A net channel has no members "in" it; people monitor it (hear it) and
+transmit on it (with a key), from wherever they sit. Being a channel gives
+nets the existing permission overrides, categories and groups for free.
+
+### Streaming and screen share
+
+**M4. What "server-based streaming" means.** Proposed tiers:
+
+1. *Default:* room video and screen share go through LiveKit (it is already a
+   server-forwarding SFU); private 1:1 calls are peer-to-peer with TURN
+   fallback.
+2. *Server-based streaming (opt-in by the instance owner):* large-audience
+   streams (one sharer to many viewers) via LiveKit egress/ingress or
+   MediaMTX (also the OBS ingest path), which the owner deploys and sizes
+   themselves, with their own coturn for restrictive networks.
+
+If you meant something else by "P2P/LiveKit is default", this tier list is
+the place to correct it.
+
+### Endpoints (sketch)
+
+- `POST /api/v1/voice/connect` `{ communityId }` → descriptor.
+- `POST /api/v1/voice/channels/{id}/join`, `/leave`.
+- `POST /api/v1/voice/transmit` `{ target }`, `DELETE …/transmit`.
+- `PUT /api/v1/voice/nets/{id}/monitor`.
+- Voice state over the realtime socket: who is where, who is speaking where.
+- LiveKit webhooks (signed) to Muster to keep presence honest when a client
+  drops.
+
+## 5. Proof of concept (Backend 12)
+
+Built against a real `livekit-server` (single binary, Apache-2.0), with
+headless test clients driven from the Rust test suite.
+
+Measured, with the method recorded:
+
+1. **Routing switch latency:** time from `beginTransmit` to the first audio
+   frame at the target, and from `endTransmit` to silence. Target: well under
+   the ~150 ms where push-to-talk starts to clip words. Both M2 variants.
+2. **Leak test:** a listener without permission never receives a whisper,
+   broadcast or net frame, including during switches and reconnects.
+3. Opus fidelity at each profile, end-to-end latency, behaviour under 1–10 %
+   packet loss, and CPU and memory per 10/50/100 participants.
+4. **Mumble comparison:** the same whisper scenario on Murmur with voice
+   targets, same measurements.
+5. **TeamSpeak 6 benchmark:** needs you, since TS6 is closed and the useful
+   comparison is how it *sounds and feels*. I'll prepare a scripted test you
+   can run with friends on both.
+
+What this sandbox cannot do honestly: real-network latency and loss across
+the internet (only loopback and simulated loss here) and subjective audio
+quality. Those numbers come from a run on your hardware.
+
+## 6. Increments
+
+Each a small PR, in order:
+
+1. `media` module skeleton: config (`MUSTER_LIVEKIT_URL`, key, secret),
+   descriptor endpoint, capability, health probe. No routing yet.
+2. Voice permissions and presets; voice channel join/leave; voice state
+   events; LiveKit webhooks.
+3. Server-driven subscriptions for plain rooms (`canSubscribe: false`).
+4. Whisper and broadcast via `transmit`, with the leak test.
+5. Nets (M3).
+6. PoC measurements and the Mumble comparison; write-up and decision
+   (Backend 12 done).
+7. Backend 13: moderation, video and screen share limits, private calls,
+   MediaMTX ingest, server-based streaming tier (M4).
+
+## 7. Decisions needed
+
+| # | Question | Proposed |
+| --- | --- | --- |
+| M1 | LiveKit room per community or per voice channel | Per community |
+| M2 | Routing by resubscribing one track, or standing tracks per target class | Measure both; choose by latency |
+| M3 | Radio nets as a channel type or as tags | Channel type |
+| M4 | Meaning of server-based streaming | Tiers in §4 |
+| M5 | Go ahead with LiveKit as primary and Mumble only as the measured comparison | Yes, unless the PoC shows LiveKit cannot meet the switch latency |
