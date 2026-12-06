@@ -14290,6 +14290,31 @@ async fn category_overrides() {
     let orders = channel("orders", Some(&command)).await;
     let briefing = channel("briefing", Some(&command)).await;
     let lobby = channel("lobby", None).await;
+    let (status, duties) = call(
+        Method::POST,
+        format!("{base}/channels"),
+        &owner,
+        Some(json!({ "type": "list", "name": "duties", "categoryId": command })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{duties}");
+    let (status, task) = call(
+        Method::POST,
+        format!("/api/v1/channels/{}/tasks", duties["id"].as_str().unwrap()),
+        &owner,
+        Some(json!({ "title": "Guard duty", "assigneeId": member_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{task}");
+    let my_tasks = |h: &Harness| {
+        let fetch = call(Method::GET, "/api/v1/tasks".into(), &member, None);
+        let _ = h;
+        async move {
+            let (_, body) = fetch.await;
+            body["items"].as_array().unwrap().len()
+        }
+    };
+    assert_eq!(my_tasks(&h).await, 1);
     let visible = |token: &str| {
         let fetch = call(Method::GET, format!("{base}/channels"), token, None);
         async move {
@@ -14304,7 +14329,10 @@ async fn category_overrides() {
             names
         }
     };
-    assert_eq!(visible(&member).await, ["briefing", "lobby", "orders"]);
+    assert_eq!(
+        visible(&member).await,
+        ["briefing", "duties", "lobby", "orders"]
+    );
     let overrides = format!("{base}/categories/{command}/overrides");
     let username: String = sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
         .bind(member_id)
@@ -14355,6 +14383,8 @@ async fn category_overrides() {
         json!([{ "roleId": everyone, "userId": null, "allow": [], "deny": ["channels.view"] }])
     );
     assert_eq!(visible(&member).await, ["lobby"]);
+    // Lists across channels leave out the category's channels too.
+    assert_eq!(my_tasks(&h).await, 0);
     let (status, body) = call(
         Method::GET,
         format!("{base}/channels/{orders}"),
@@ -14375,11 +14405,13 @@ async fn category_overrides() {
     let mentions = |h: &Harness| {
         let pool = h.pool.clone();
         async move {
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM notifications WHERE user_id = $1")
-                .bind(member_id)
-                .fetch_one(&pool)
-                .await
-                .unwrap()
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM notifications WHERE user_id = $1 AND kind = 'mention'",
+            )
+            .bind(member_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
         }
     };
     assert_eq!(mentions(&h).await, 0);
@@ -14395,6 +14427,7 @@ async fn category_overrides() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(visible(&member).await, ["briefing", "lobby"]);
+    assert_eq!(my_tasks(&h).await, 0);
     let (status, staff) = call(
         Method::POST,
         format!("{base}/roles"),
@@ -14420,7 +14453,11 @@ async fn category_overrides() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(visible(&member).await, ["briefing", "lobby", "orders"]);
+    assert_eq!(
+        visible(&member).await,
+        ["briefing", "duties", "lobby", "orders"]
+    );
+    assert_eq!(my_tasks(&h).await, 1);
     let (status, _) = call(
         Method::POST,
         format!("/api/v1/channels/{orders}/messages"),
@@ -14433,6 +14470,42 @@ async fn category_overrides() {
     let (status, _) = call(
         Method::DELETE,
         format!("{base}/members/{member_id}/roles/{staff}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Copying a role with a category override needs channels.manage in
+    // that category.
+    let (status, deputy) = call(
+        Method::POST,
+        format!("{base}/roles"),
+        &owner,
+        Some(json!({ "name": "Deputy", "permissions": ["roles.manage"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let deputy = deputy["id"].as_str().unwrap().to_owned();
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/members/{member_id}/roles/{deputy}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(
+        Method::POST,
+        format!("{base}/roles/{staff}/clone"),
+        &member,
+        Some(json!({})),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/members/{member_id}/roles/{deputy}"),
         &owner,
         None,
     )
