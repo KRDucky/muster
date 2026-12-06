@@ -69,6 +69,8 @@ pub struct AppState {
     public_origin: Option<Arc<str>>,
     /// Open realtime connections and their event queues.
     realtime: Arc<realtime::Hub>,
+    /// Where Discord templates are fetched from, if anywhere.
+    discord: communities::discord::Templates,
 }
 
 impl AppState {
@@ -90,12 +92,22 @@ impl AppState {
             steam: steam::Verifier::new()?,
             public_origin: None,
             realtime,
+            discord: communities::discord::Templates::new(Some(reqwest::Url::parse(
+                communities::discord::DISCORD_TEMPLATES,
+            )?))?,
         })
     }
 
     /// Sets the origin clients reach this server at (`MUSTER_PUBLIC_URL`).
     pub fn with_public_url(mut self, url: Option<reqwest::Url>) -> Self {
         self.public_origin = url.map(|url| url.origin().ascii_serialization().into());
+        self
+    }
+
+    /// Sets where Discord templates are fetched from (`MUSTER_DISCORD_TEMPLATES`);
+    /// `None` turns fetching off.
+    pub fn with_discord_templates(mut self, endpoint: Option<reqwest::Url>) -> Self {
+        self.discord.endpoint = endpoint;
         self
     }
 
