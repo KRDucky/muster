@@ -387,7 +387,7 @@ pub(super) async fn list(
         .filter(|channel| {
             me.is_owner
                 || me
-                    .in_channel(channel.group_id, channel.id)
+                    .in_channel(channel.group_id, channel.category_id, channel.id)
                     .contains(&Permission::ChannelsView)
         })
         .collect();

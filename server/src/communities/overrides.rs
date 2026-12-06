@@ -1,4 +1,4 @@
-//! Permission overrides for a group or a channel: allow and deny lists for
+//! Permission overrides for a group, a category or a channel: allow and deny lists for
 //! one role or one member. Resolution is in `permissions::Grants::resolve`.
 //!
 //! Setting one needs `channels.manage` in that group or channel and follows
@@ -71,12 +71,15 @@ pub(super) struct OverrideInput {
     deny: Vec<String>,
 }
 
-/// The group and channel columns for a scope.
-fn columns(scope: Scope) -> (Option<Uuid>, Option<Uuid>) {
+/// The group, category and channel columns for a scope.
+fn columns(scope: Scope) -> (Option<Uuid>, Option<Uuid>, Option<Uuid>) {
     match scope {
-        Scope::Group(group) => (Some(group), None),
-        Scope::Channel(channel) => (None, Some(channel)),
-        Scope::Community => unreachable!("overrides exist only in groups and channels"),
+        Scope::Group(group) => (Some(group), None, None),
+        Scope::Category(category) => (None, Some(category), None),
+        Scope::Channel(channel) => (None, None, Some(channel)),
+        Scope::Community => {
+            unreachable!("overrides exist only in groups, categories and channels")
+        }
     }
 }
 
@@ -95,15 +98,16 @@ async fn list(
         Need::Permission(Permission::ChannelsManage),
     )
     .await?;
-    let (group, channel) = columns(scope);
+    let (group, category, channel) = columns(scope);
     let items = sqlx::query_as(
         "SELECT role_id, user_id, allow, deny FROM permission_overrides
          WHERE community_id = $1 AND group_id IS NOT DISTINCT FROM $2
-           AND channel_id IS NOT DISTINCT FROM $3
+           AND category_id IS NOT DISTINCT FROM $3 AND channel_id IS NOT DISTINCT FROM $4
          ORDER BY role_id NULLS LAST, user_id",
     )
     .bind(id)
     .bind(group)
+    .bind(category)
     .bind(channel)
     .fetch_all(&mut *conn)
     .await?;
@@ -150,7 +154,7 @@ async fn set(
         Need::Permission(Permission::ChannelsManage),
     )
     .await?;
-    let (group, channel) = columns(scope);
+    let (group, category, channel) = columns(scope);
     if input.role_id.is_some() == input.user_id.is_some() {
         return Err(ApiError::validation([(
             "roleId",
@@ -160,12 +164,13 @@ async fn set(
     let current: Option<(Vec<String>, Vec<String>)> = sqlx::query_as(
         "SELECT allow, deny FROM permission_overrides
          WHERE community_id = $1 AND group_id IS NOT DISTINCT FROM $2
-           AND channel_id IS NOT DISTINCT FROM $3
-           AND role_id IS NOT DISTINCT FROM $4 AND user_id IS NOT DISTINCT FROM $5
+           AND category_id IS NOT DISTINCT FROM $3 AND channel_id IS NOT DISTINCT FROM $4
+           AND role_id IS NOT DISTINCT FROM $5 AND user_id IS NOT DISTINCT FROM $6
          FOR UPDATE",
     )
     .bind(id)
     .bind(group)
+    .bind(category)
     .bind(channel)
     .bind(input.role_id)
     .bind(input.user_id)
@@ -182,11 +187,12 @@ async fn set(
     sqlx::query(
         "DELETE FROM permission_overrides
          WHERE community_id = $1 AND group_id IS NOT DISTINCT FROM $2
-           AND channel_id IS NOT DISTINCT FROM $3
-           AND role_id IS NOT DISTINCT FROM $4 AND user_id IS NOT DISTINCT FROM $5",
+           AND category_id IS NOT DISTINCT FROM $3 AND channel_id IS NOT DISTINCT FROM $4
+           AND role_id IS NOT DISTINCT FROM $5 AND user_id IS NOT DISTINCT FROM $6",
     )
     .bind(id)
     .bind(group)
+    .bind(category)
     .bind(channel)
     .bind(input.role_id)
     .bind(input.user_id)
@@ -202,12 +208,13 @@ async fn set(
         };
         sqlx::query(
             "INSERT INTO permission_overrides
-                 (id, community_id, group_id, channel_id, role_id, user_id, allow, deny)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                 (id, community_id, group_id, category_id, channel_id, role_id, user_id, allow, deny)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(Uuid::now_v7())
         .bind(id)
         .bind(group)
+        .bind(category)
         .bind(channel)
         .bind(input.role_id)
         .bind(input.user_id)
@@ -216,7 +223,14 @@ async fn set(
         .execute(&mut *tx)
         .await?;
     }
-    record(&mut tx, id, user.user_id, "override.set", group.or(channel)).await?;
+    record(
+        &mut tx,
+        id,
+        user.user_id,
+        "override.set",
+        group.or(category).or(channel),
+    )
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -238,6 +252,25 @@ pub(super) async fn set_group(
     Json(input): Json<OverrideInput>,
 ) -> ApiResult<StatusCode> {
     set(state, user, id, Scope::Group(group), input).await
+}
+
+/// `GET /api/v1/communities/{id}/categories/{category_id}/overrides`.
+pub(super) async fn list_category(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path((id, category)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<Page<Override>>> {
+    list(state, user, id, Scope::Category(category)).await
+}
+
+/// `PUT /api/v1/communities/{id}/categories/{category_id}/overrides`.
+pub(super) async fn set_category(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path((id, category)): Path<(Uuid, Uuid)>,
+    Json(input): Json<OverrideInput>,
+) -> ApiResult<StatusCode> {
+    set(state, user, id, Scope::Category(category), input).await
 }
 
 /// `GET /api/v1/communities/{id}/channels/{channel_id}/overrides`.

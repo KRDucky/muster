@@ -680,10 +680,15 @@ the copier could set (a role below theirs or a member they outrank, and every
 permission it touches; `403` otherwise); a channel you cannot see is `404`.
 `201` with the channel; audited as `channel.clone`.
 
-**Overrides.** `GET`, `PUT …/groups/{groupId}/overrides` and
-`…/channels/{channelId}/overrides` with `{ "roleId" | "userId", "allow": [],
-"deny": [] }` set (or, with both lists empty, remove) one role's or one
-member's override there. Needs `channels.manage` in that group or channel; the
+**Overrides.** `GET`, `PUT …/groups/{groupId}/overrides`,
+`…/categories/{categoryId}/overrides` and `…/channels/{channelId}/overrides`
+with `{ "roleId" | "userId", "allow": [], "deny": [] }` set (or, with both
+lists empty, remove) one role's or one member's override there. A category's
+overrides (Backend 09) apply to every channel in it: after the group's and
+before the channel's own, so a channel can still re-allow or deny what its
+category set, and moving a channel to another category changes which apply.
+Deleting a category deletes its overrides. Needs `channels.manage` in that
+group, category or channel; the
 subject must be a role below you or a member you outrank (or yourself); only
 channel-scoped permissions may appear, never in both lists; and every
 permission the change adds or removes must be one you hold there.
@@ -1507,6 +1512,7 @@ was created with: editing the message does not change it.
 | `GET`, `POST …/groups`; `PUT`, `DELETE …/groups/{groupId}`; `GET`, `PUT …/groups/{groupId}/overrides` | member (+ `channels.manage`) | Backend 03 |
 | `GET`, `POST …/categories`; `PUT`, `DELETE …/categories/{categoryId}` | member (+ `channels.manage`) | Backend 03 |
 | `GET`, `POST …/channels`; `GET`, `PUT`, `DELETE …/channels/{channelId}`; `GET`, `PUT …/channels/{channelId}/overrides` | member who can view (+ `channels.manage`) | Backend 03 |
+| `GET`, `PUT …/categories/{categoryId}/overrides` | `channels.manage` there | Backend 09 |
 | `GET /api/v1/admin/communities`; `DELETE …/{id}`; `POST …/{id}/suspend`, `…/restore`, `…/owner` | instance admin | Backend 03 |
 | `GET /api/v1/admin/audit` (paginated, newest first) | instance admin | foundation, paginated in Backend 01 |
 | `GET /api/v1/realtime` (WebSocket; `auth` frame) | session | Backend 05 |

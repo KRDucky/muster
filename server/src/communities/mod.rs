@@ -142,6 +142,10 @@ pub(crate) fn router() -> Router<AppState> {
             get(overrides::list_group).put(overrides::set_group),
         )
         .route(
+            "/api/v1/communities/{id}/categories/{category_id}/overrides",
+            get(overrides::list_category).put(overrides::set_category),
+        )
+        .route(
             "/api/v1/communities/{id}/categories",
             get(channels::list_categories).post(channels::create_category),
         )
