@@ -479,7 +479,7 @@ for every community route, whether or not the community exists.
 
 **Permissions.** `GET /api/v1/permissions` lists every name with a
 description and `channelScoped`: `community.manage`, `roles.manage`,
-`members.invite`, `members.kick`, `members.ban`, `applications.review`,
+`members.invite`, `members.kick`, `members.ban`, `members.nick`, `applications.review`,
 `audit.view`, `emotes.manage`, and the channel-scoped `channels.view`, `channels.manage`,
 `messages.send`, `messages.react`, `messages.manage`, `documents.edit` and `events.manage`. Later increments
 add more. New communities give the default role `members.invite`,
@@ -493,8 +493,8 @@ adjusted by group and channel overrides.
 the default role (Weft decision "Backend 09: preset editable roles"), which
 nobody holds until assigned and which the owner can rename, change, move or
 delete like any other: `Admin` (position 4, every permission), `Moderator` (3:
-`members.kick`, `members.ban`, `applications.review`, `audit.view`,
-`messages.manage`), `Officer` (2: `applications.review`, `documents.edit`,
+`members.kick`, `members.ban`, `members.nick`, `applications.review`,
+`audit.view`, `messages.manage`), `Officer` (2: `applications.review`, `documents.edit`,
 `events.manage`) and `Member` (1, no permissions beyond the default role's).
 Existing communities are not changed.
 
@@ -522,6 +522,15 @@ audited as `role.clone`.
 inside that game group; it may hold only channel-scoped permissions, and its
 group is fixed. Roles carry `groupId` (`null` when community-wide). Rank comes
 from community-wide roles only.
+
+**Nicknames** (Backend 09; Weft decision "Backend 09: Discord import,
+deletion grace period, nicknames"). A member's `nickname` is their name in
+this community (`null` when unset; members lists include it). `PUT
+…/members/{userId}/nickname` `{ "nickname": "…" | null }` sets or clears it:
+anyone for themselves, and with `members.nick` for members they outrank
+(`403` otherwise; `404` for non-members). Up to 32 characters on one line,
+trimmed; blank clears it. `204`; audited as `member.nickname`. Leaving the
+community forgets it.
 
 **Members.** `members.kick` removes a member you outrank; nobody outranks the
 owner. Anyone but the owner may leave (`POST …/leave`); the owner must first
@@ -1454,6 +1463,7 @@ was created with: editing the message does not change it.
 | `POST …/roles/{roleId}/clone` | `roles.manage` (+ `channels.manage` for overrides) | Backend 09 |
 | `POST …/channels/{channelId}/clone` | `channels.manage` | Backend 09 |
 | `GET …/members`; `DELETE …/members/{userId}`; `PUT`, `DELETE …/members/{userId}/roles/{roleId}` | member (+ `members.kick` / `roles.manage`) | Backend 03 |
+| `PUT …/members/{userId}/nickname` | self, or `members.nick` | Backend 09 |
 | `GET`, `POST …/invites`; `DELETE …/invites/{inviteId}` | member (+ `members.invite`) | Backend 03 |
 | `GET`, `POST …/bans`; `DELETE …/bans/{userId}` | member (+ `members.ban`) | Backend 03 |
 | `GET /api/v1/communities/discover`, `…/discover/{id}`; `POST …/{id}/apply`; `GET /api/v1/applications`; `DELETE /api/v1/applications/{id}` | session | Backend 03 |

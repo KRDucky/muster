@@ -82,6 +82,7 @@ permissions! {
     MembersInvite => "members.invite", false, "Create community invites and revoke your own";
     MembersKick => "members.kick", false, "Remove members whose highest role is below yours";
     MembersBan => "members.ban", false, "Ban and unban accounts whose highest role is below yours";
+    MembersNick => "members.nick", false, "Change or clear the nicknames of members whose highest role is below yours";
     ApplicationsReview => "applications.review", false, "Read membership applications and approve or deny them";
     AuditView => "audit.view", false, "Read the community audit log";
     ChannelsView => "channels.view", true, "See a channel; without it the channel does not exist for you";
@@ -112,6 +113,7 @@ pub const PRESET_ROLES: &[(&str, &[Permission])] = &[
         &[
             Permission::MembersKick,
             Permission::MembersBan,
+            Permission::MembersNick,
             Permission::ApplicationsReview,
             Permission::AuditView,
             Permission::MessagesManage,
@@ -744,6 +746,27 @@ async fn catalog() -> Json<Vec<CatalogEntry>> {
 mod tests {
     use super::Permission::*;
     use super::*;
+
+    /// The desktop client's role editor offers these names (its static
+    /// catalogue in `AdministrationPanel.tsx`); the server must accept each,
+    /// or saving a role with it fails. Its `voice.*` names arrive with the
+    /// voice backends.
+    #[test]
+    fn client_role_editor_names_exist() {
+        for name in [
+            "channels.view",
+            "community.manage",
+            "roles.manage",
+            "channels.manage",
+            "emotes.manage",
+            "members.kick",
+            "members.ban",
+            "members.nick",
+            "applications.review",
+        ] {
+            assert!(Permission::parse(name).is_some(), "{name}");
+        }
+    }
 
     fn set(permissions: &[Permission]) -> HashSet<Permission> {
         permissions.iter().copied().collect()
