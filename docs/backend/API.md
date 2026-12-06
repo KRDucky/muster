@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "availability", "blogs", "calendar", "communities", "documents", "emotes", "files", "forms", "import.discord", "levels", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks", "webhooks.incoming", "bots"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "availability", "blogs", "calendar", "communities", "documents", "emotes", "files", "forms", "import.discord", "levels", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks", "webhooks.incoming", "webhooks.outgoing", "bots"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -1016,6 +1016,68 @@ suspended one `403 community_suspended`. At most 30 posts a minute per
 webhook (`429`). Webhook posts have no author: nobody can edit them (people
 with `messages.manage` can delete them), and they notify nobody of mentions.
 
+## Outgoing webhooks — Implemented (Backend 10)
+
+Community events delivered to addresses the community's managers chose, so
+self-hosters can connect n8n, Node-RED or their own scripts. Managing them
+needs `community.manage` (`403` otherwise). At most 10 per community.
+
+- `GET /api/v1/communities/{id}/outgoing-webhooks`: `{ items: [{ id, url,
+  events, createdBy, createdAt }] }`.
+- `POST /api/v1/communities/{id}/outgoing-webhooks` `{ url, events }`: `201`
+  with the webhook plus `secret` (`whsec_…`), shown only here and when it is
+  replaced. `url` is an `https://` address of at most 500 characters on the
+  public internet (`400` keyed `url` otherwise; see `MUSTER_OUTBOUND_ALLOW_LOCAL`
+  in the deployment guide). `events` lists one or more of `member.joined`
+  and `member.left`.
+- `PATCH …/outgoing-webhooks/{webhookId}` `{ url?, events? }`. Deliveries not
+  yet made go to the new address.
+- `POST …/outgoing-webhooks/{webhookId}/secret`: a new secret; every later
+  attempt, retries included, is signed with it.
+- `DELETE …/outgoing-webhooks/{webhookId}`: `204`; undelivered events are
+  dropped.
+- `POST …/outgoing-webhooks/{webhookId}/test`: `202`; queues a `webhook.test`
+  event for this webhook only.
+- `GET …/outgoing-webhooks/{webhookId}/deliveries`: the latest 50 deliveries,
+  newest event first: `{ eventId, type, status, attempts, lastStatus,
+  lastError, nextAttemptAt, updatedAt }`, with `status` `pending`,
+  `delivered` or `failed`. Kept a week after they finish.
+
+A webhook of another community is `404` through this one. Changes are
+recorded in the community audit log (`outgoing_webhook.create`, `.update`,
+`.secret`, `.delete`).
+
+**Events.** Each event is a `POST` of this envelope as JSON:
+
+```json
+{ "id": "…", "type": "member.joined", "version": 1, "occurredAt": "…",
+  "instanceId": "…", "communityId": "…",
+  "resource": { "kind": "member", "id": "…" },
+  "data": { "userId": "…", "username": "kestrel", "via": "invite" } }
+```
+
+- `member.joined`: `data.via` is `invite`, `open` (open recruitment),
+  `application` or `bot` (its owner added it).
+- `member.left`: `data.reason` is `left`, `kicked` or `banned`.
+- `webhook.test`: `resource` is the webhook; `data.requestedBy` the manager.
+
+The event is written in the transaction that made the change, so it exists
+exactly when the change does. Receivers deduplicate on `id`, which is the
+same on every attempt.
+
+**Signatures** follow the Standard Webhooks specification: headers
+`webhook-id` (the envelope's `id`), `webhook-timestamp` (Unix seconds) and
+`webhook-signature: v1,<base64 HMAC-SHA256 over "{id}.{timestamp}.{body}">`,
+keyed with the base64 part of the secret after `whsec_`. Any Standard
+Webhooks library verifies them; reject timestamps more than a few minutes
+old.
+
+**Delivery.** A `2xx` answer within 10 seconds is a success; redirects are
+not followed. Anything else is retried after 30 s, doubling each time (at
+most six hours, ±20%), for 8 attempts in all, and then marked `failed`.
+Addresses are checked again at each attempt: one that resolves to a private
+or reserved address is refused and retried like a failure.
+
 ## Direct messages — Implemented (Backend 06)
 
 One-to-one conversations without a community. A direct channel is a
@@ -1695,6 +1757,8 @@ was created with: editing the message does not change it.
 | `GET`, `POST /api/v1/channels/{id}/webhooks` | `channels.manage` there | Backend 10 |
 | `PATCH`, `DELETE /api/v1/webhooks/{id}`; `POST /api/v1/webhooks/{id}/token` | `channels.manage` in its channel | Backend 10 |
 | `POST /api/v1/webhooks/{id}/{token}` | the webhook's token | Backend 10 |
+| `GET`, `POST /api/v1/communities/{id}/outgoing-webhooks` | `community.manage` | Backend 10 |
+| `PATCH`, `DELETE …/outgoing-webhooks/{webhookId}`; `POST …/secret`, `POST …/test`; `GET …/deliveries` | `community.manage` | Backend 10 |
 | `PUT /api/v1/presence` | session | Backend 05 |
 | `GET /api/v1/communities/{id}/presence` | member | Backend 05 |
 

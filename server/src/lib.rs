@@ -41,6 +41,7 @@ pub mod steam;
 pub mod storage;
 mod tasks;
 pub mod users;
+pub mod webhooks;
 
 use axum::{Router, extract::DefaultBodyLimit, routing::get};
 use ipnet::IpNet;
@@ -49,6 +50,9 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
+
+/// How this server names itself in requests it makes.
+const USER_AGENT: &str = concat!("muster/", env!("CARGO_PKG_VERSION"));
 
 /// Largest JSON request body accepted by the API. Upload routes will set their
 /// own limits when they exist.
@@ -74,6 +78,10 @@ pub struct AppState {
     realtime: Arc<realtime::Hub>,
     /// Where Discord templates are fetched from, if anywhere.
     discord: communities::discord::Templates,
+    /// The client for addresses others chose (`outbound`), and whether it
+    /// may reach local addresses (`MUSTER_OUTBOUND_ALLOW_LOCAL`).
+    outbound: reqwest::Client,
+    outbound_allow_local: bool,
 }
 
 impl AppState {
@@ -101,6 +109,8 @@ impl AppState {
                 )?),
                 false,
             )?,
+            outbound: outbound::client(USER_AGENT, false)?,
+            outbound_allow_local: false,
         })
     }
 
@@ -121,6 +131,8 @@ impl AppState {
     /// addresses (`MUSTER_OUTBOUND_ALLOW_LOCAL`). Development and tests only.
     pub fn with_local_outbound(mut self) -> anyhow::Result<Self> {
         self.discord = communities::discord::Templates::new(self.discord.endpoint.clone(), true)?;
+        self.outbound = outbound::client(USER_AGENT, true)?;
+        self.outbound_allow_local = true;
         Ok(self)
     }
 
@@ -176,6 +188,7 @@ pub fn app(state: AppState) -> Router {
         .merge(events::router())
         .merge(instance::router())
         .merge(communities::router())
+        .merge(webhooks::router())
         .merge(permissions::router())
         .merge(admin_web::router())
         .fallback(api::not_found)

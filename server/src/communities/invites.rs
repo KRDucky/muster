@@ -238,6 +238,15 @@ pub(super) async fn join(
     .rows_affected()
         > 0;
     if joined {
+        crate::webhooks::outbox::member(
+            &mut tx,
+            state.instance_id,
+            community,
+            user.user_id,
+            "member.joined",
+            ("via", "invite"),
+        )
+        .await?;
         sqlx::query("UPDATE community_invites SET uses = uses + 1 WHERE id = $1")
             .bind(invite_id)
             .execute(&mut *tx)

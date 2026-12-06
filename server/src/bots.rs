@@ -31,6 +31,7 @@ use crate::{
     communities::{self, record},
     permissions::{self, Need, Permission},
     users::validate,
+    webhooks::outbox,
 };
 
 /// Bots one person may own.
@@ -301,6 +302,15 @@ async fn add_to_community(
         > 0;
     if joined {
         record(&mut tx, id, session.user_id, "bot.add", Some(input.bot_id)).await?;
+        outbox::member(
+            &mut tx,
+            state.instance_id,
+            id,
+            input.bot_id,
+            "member.joined",
+            ("via", "bot"),
+        )
+        .await?;
     }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)

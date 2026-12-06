@@ -147,12 +147,26 @@ pub(super) async fn create(
     .bind(&reason)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM community_members WHERE community_id = $1 AND user_id = $2")
-        .bind(id)
-        .bind(input.user_id)
-        .execute(&mut *tx)
-        .await?;
+    let removed =
+        sqlx::query("DELETE FROM community_members WHERE community_id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(input.user_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
     record(&mut tx, id, user.user_id, "member.ban", Some(input.user_id)).await?;
+    if removed {
+        crate::webhooks::outbox::member(
+            &mut tx,
+            state.instance_id,
+            id,
+            input.user_id,
+            "member.left",
+            ("reason", "banned"),
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

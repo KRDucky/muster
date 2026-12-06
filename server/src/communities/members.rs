@@ -246,6 +246,15 @@ pub(super) async fn kick(
         .execute(&mut *tx)
         .await?;
     record(&mut tx, id, user.user_id, "member.kick", Some(target)).await?;
+    crate::webhooks::outbox::member(
+        &mut tx,
+        state.instance_id,
+        id,
+        target,
+        "member.left",
+        ("reason", "kicked"),
+    )
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -270,6 +279,15 @@ pub(super) async fn leave(
         .execute(&mut *tx)
         .await?;
     record(&mut tx, id, user.user_id, "member.leave", None).await?;
+    crate::webhooks::outbox::member(
+        &mut tx,
+        state.instance_id,
+        id,
+        user.user_id,
+        "member.left",
+        ("reason", "left"),
+    )
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
