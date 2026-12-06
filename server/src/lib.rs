@@ -8,6 +8,7 @@ mod admin_web;
 pub mod api;
 pub mod audit;
 pub mod auth;
+pub mod automations;
 mod availability;
 pub mod bootstrap;
 mod bots;
@@ -173,6 +174,7 @@ pub fn app(state: AppState) -> Router {
                 )),
         )
         .merge(bots::community_router())
+        .merge(automations::router())
         .merge(interconnect::router())
         .merge(realtime::router())
         .merge(messages::router())

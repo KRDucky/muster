@@ -9,7 +9,7 @@ pub mod discord;
 mod groups;
 mod invites;
 pub(crate) mod levels;
-mod members;
+pub(crate) mod members;
 mod overrides;
 mod recruitment;
 pub(crate) use recruitment::{Published, published};
@@ -174,7 +174,8 @@ pub(crate) fn router() -> Router<AppState> {
         .merge(admin::router())
 }
 
-/// Records `action` in the community's audit log.
+/// Records `action` in the community's audit log, by `actor`: a person or a
+/// bot.
 pub(crate) async fn record(
     conn: &mut PgConnection,
     community: Uuid,
@@ -182,17 +183,42 @@ pub(crate) async fn record(
     action: &str,
     target: Option<Uuid>,
 ) -> Result<(), sqlx::Error> {
+    record_kind(conn, community, actor, None, action, target).await
+}
+
+/// Records `action` taken by an automation on its creator's authority:
+/// `actor` is the creator, the kind `automation`.
+pub(crate) async fn record_automation(
+    conn: &mut PgConnection,
+    community: Uuid,
+    creator: Uuid,
+    action: &str,
+    target: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    record_kind(conn, community, creator, Some("automation"), action, target).await
+}
+
+async fn record_kind(
+    conn: &mut PgConnection,
+    community: Uuid,
+    actor: Uuid,
+    kind: Option<&str>,
+    action: &str,
+    target: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO community_audit (id, community_id, actor_id, action, target_id, actor_kind)
          SELECT $1, $2, $3, $4, $5,
-                CASE WHEN EXISTS (SELECT 1 FROM users WHERE id = $3 AND bot_owner_id IS NOT NULL)
-                     THEN 'bot' ELSE 'user' END",
+                coalesce($6, CASE WHEN EXISTS (SELECT 1 FROM users
+                                               WHERE id = $3 AND bot_owner_id IS NOT NULL)
+                                  THEN 'bot' ELSE 'user' END)",
     )
     .bind(Uuid::now_v7())
     .bind(community)
     .bind(actor)
     .bind(action)
     .bind(target)
+    .bind(kind)
     .execute(conn)
     .await?;
     Ok(())

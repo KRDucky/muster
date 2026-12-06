@@ -164,7 +164,31 @@ async fn change_role(
         Need::Permission(Permission::RolesManage),
     )
     .await?;
-    let (position, is_default, granted) = locate(&mut tx, id, role_id).await?;
+    let action = if add {
+        "member.role.add"
+    } else {
+        "member.role.remove"
+    };
+    if set_role(&mut tx, &me, target, role_id, add).await? {
+        record(&mut tx, id, user.user_id, action, Some(target)).await?;
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Gives (`add`) or takes `role_id` to or from `target` on behalf of `me`,
+/// who already holds `roles.manage`: the actor must outrank the role and
+/// the member and hold every permission the role carries. Returns whether
+/// anything changed. Shared by the role routes and automations.
+pub(crate) async fn set_role(
+    conn: &mut PgConnection,
+    me: &Membership,
+    target: Uuid,
+    role_id: Uuid,
+    add: bool,
+) -> ApiResult<bool> {
+    let id = me.community_id;
+    let (position, is_default, granted) = locate(conn, id, role_id).await?;
     if is_default {
         return Err(ApiError::conflict("Every member has the default role"));
     }
@@ -173,32 +197,22 @@ async fn change_role(
     if !me.outranks(position) || !me.may_grant(&granted) {
         return Err(ApiError::forbidden());
     }
-    require_actionable(&mut tx, &me, target).await?;
-    let (query, action) = if add {
-        (
-            "INSERT INTO community_member_roles (community_id, user_id, role_id)
-             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-            "member.role.add",
-        )
+    require_actionable(conn, me, target).await?;
+    let query = if add {
+        "INSERT INTO community_member_roles (community_id, user_id, role_id)
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"
     } else {
-        (
-            "DELETE FROM community_member_roles
-             WHERE community_id = $1 AND user_id = $2 AND role_id = $3",
-            "member.role.remove",
-        )
+        "DELETE FROM community_member_roles
+         WHERE community_id = $1 AND user_id = $2 AND role_id = $3"
     };
     let changed = sqlx::query(query)
         .bind(id)
         .bind(target)
         .bind(role_id)
-        .execute(&mut *tx)
+        .execute(conn)
         .await?
         .rows_affected();
-    if changed > 0 {
-        record(&mut tx, id, user.user_id, action, Some(target)).await?;
-    }
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(changed > 0)
 }
 
 /// `PUT /api/v1/communities/{id}/members/{user_id}/roles/{role_id}`.

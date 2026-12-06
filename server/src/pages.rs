@@ -214,6 +214,28 @@ async fn accept(
     .bind(current)
     .execute(&mut *tx)
     .await?;
+    let username: Option<String> = sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
+        .bind(session.user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    crate::webhooks::outbox::emit(
+        &mut tx,
+        state.instance_id,
+        space.membership.community_id,
+        "rules.accepted",
+        crate::webhooks::outbox::Resource {
+            kind: "member",
+            id: session.user_id,
+        },
+        serde_json::json!({
+            "userId": session.user_id,
+            "username": username,
+            "channelId": id,
+            "revision": current,
+        }),
+        None,
+    )
+    .await?;
     let content = load(&mut tx, &space, session.user_id).await?;
     tx.commit().await?;
     Ok(Json(content))

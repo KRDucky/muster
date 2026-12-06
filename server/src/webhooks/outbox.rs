@@ -1,8 +1,9 @@
 //! The transactional outbox. A change that others should hear about calls
 //! `emit` inside its own transaction, so the event exists exactly when the
-//! change does. `emit` writes the event as the envelope receivers get and one
-//! pending delivery per webhook that subscribed to its type; `deliver` sends
-//! them after commit.
+//! change does. `emit` writes the event as the envelope receivers get, one
+//! pending delivery per webhook that subscribed to its type, and one pending
+//! run per automation it triggers; `deliver` and `automations` act on them
+//! after commit.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -14,7 +15,13 @@ use uuid::Uuid;
 pub const VERSION: u32 = 1;
 
 /// Event types a webhook can subscribe to.
-pub const TYPES: &[&str] = &["member.joined", "member.left", "webhook.test"];
+pub const TYPES: &[&str] = &[
+    "member.joined",
+    "member.left",
+    "message.created",
+    "rules.accepted",
+    "webhook.test",
+];
 
 /// What an event is about.
 #[derive(Serialize)]
@@ -41,8 +48,9 @@ pub struct Envelope {
 }
 
 /// Records event `kind` about `resource` in `community`, for the webhooks
-/// subscribed to it; `only` limits it to one webhook (test pings). Does
-/// nothing when nobody subscribed. Call it in the transaction that made the
+/// subscribed to it and the automations it triggers; `only` limits it to one
+/// webhook (test pings, which trigger no automations). Does nothing when
+/// nothing would act on it. Call it in the transaction that made the
 /// change.
 pub(crate) async fn emit(
     conn: &mut PgConnection,
@@ -64,7 +72,11 @@ pub(crate) async fn emit(
     .bind(only)
     .fetch_all(&mut *conn)
     .await?;
-    if subscribers.is_empty() {
+    let runs = match only {
+        None => crate::automations::triggered(conn, community, kind, &data).await?,
+        Some(_) => Vec::new(),
+    };
+    if subscribers.is_empty() && runs.is_empty() {
         return Ok(());
     }
     let envelope = Envelope {
@@ -91,6 +103,13 @@ pub(crate) async fn emit(
          SELECT unnest($1::uuid[]), $2",
     )
     .bind(&subscribers)
+    .bind(envelope.id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO automation_runs (automation_id, event_id) SELECT unnest($1::uuid[]), $2",
+    )
+    .bind(&runs)
     .bind(envelope.id)
     .execute(&mut *conn)
     .await?;

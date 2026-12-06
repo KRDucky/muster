@@ -35,6 +35,15 @@ impl ApiError {
         self.body.code
     }
 
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// The message shown to the person; safe to record.
+    pub fn message(&self) -> &str {
+        &self.body.message
+    }
+
     pub fn new(
         status: StatusCode,
         code: &'static str,
