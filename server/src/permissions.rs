@@ -102,6 +102,32 @@ pub const DEFAULT_ROLE_PERMISSIONS: &[Permission] = &[
     Permission::MessagesReact,
 ];
 
+/// Roles a new community starts with above the default role, highest
+/// first. They are ordinary roles: the owner can rename, change, reorder or
+/// delete them (Weft decision "Backend 09: preset editable roles").
+pub const PRESET_ROLES: &[(&str, &[Permission])] = &[
+    ("Admin", Permission::ALL),
+    (
+        "Moderator",
+        &[
+            Permission::MembersKick,
+            Permission::MembersBan,
+            Permission::ApplicationsReview,
+            Permission::AuditView,
+            Permission::MessagesManage,
+        ],
+    ),
+    (
+        "Officer",
+        &[
+            Permission::ApplicationsReview,
+            Permission::DocumentsEdit,
+            Permission::EventsManage,
+        ],
+    ),
+    ("Member", &[]),
+];
+
 /// Parses permission names; `Err` names the first unknown one. Duplicates
 /// are removed and the result is in catalog order.
 pub fn parse_all(names: &[String]) -> Result<Vec<Permission>, String> {

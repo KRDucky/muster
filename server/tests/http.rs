@@ -1986,6 +1986,24 @@ async fn roles(h: &Harness, token: &str, community: &str) -> Vec<(String, String
         .collect()
 }
 
+/// Deletes a new community's preset roles, for tests that build their own.
+async fn clear_presets(h: &Harness, token: &str, community: &str) {
+    for (name, id, _) in roles(h, token, community).await {
+        if name == "everyone" {
+            continue;
+        }
+        let (status, _, body) = h
+            .call(
+                Method::DELETE,
+                &format!("/api/v1/communities/{community}/roles/{id}"),
+                Some(token),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+}
+
 fn role_id(roles: &[(String, String, i64)], name: &str) -> String {
     roles
         .iter()
@@ -2137,6 +2155,65 @@ async fn community_roles_hierarchy_and_membership() {
         invites["items"][0].get("code").is_none(),
         "codes are shown once"
     );
+
+    // A new community starts with editable preset roles above the default.
+    let (_, _, presets) = h
+        .call(Method::GET, &format!("{base}/roles"), Some(&owner), None)
+        .await;
+    let presets: Vec<_> = presets["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|role| {
+            (
+                role["name"].as_str().unwrap().to_owned(),
+                role["position"].as_i64().unwrap(),
+                role["permissions"].clone(),
+                role["id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let all: Vec<_> = presets[0].2.as_array().unwrap().clone();
+    assert_eq!(all.len(), 15, "Admin holds every permission");
+    assert_eq!(
+        presets
+            .iter()
+            .skip(1)
+            .map(|(name, position, permissions, _)| (name.as_str(), *position, permissions.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "Moderator",
+                3,
+                json!([
+                    "members.kick",
+                    "members.ban",
+                    "applications.review",
+                    "audit.view",
+                    "messages.manage"
+                ])
+            ),
+            (
+                "Officer",
+                2,
+                json!(["applications.review", "documents.edit", "events.manage"])
+            ),
+            ("Member", 1, json!([])),
+            (
+                "everyone",
+                0,
+                json!([
+                    "members.invite",
+                    "channels.view",
+                    "messages.send",
+                    "messages.react"
+                ])
+            ),
+        ]
+    );
+    assert_eq!((presets[0].0.as_str(), presets[0].1), ("Admin", 4));
+    // They are ordinary roles: this test builds its own, so it removes them.
+    clear_presets(&h, &owner, &id).await;
 
     // Roles: unknown permissions are refused; new roles start at position 1.
     let (status, _, body) = h
@@ -2937,6 +3014,7 @@ async fn groups_channels_and_overrides() {
     let member_token = h.login(&member_name).await;
     let id = community(&h, &owner, "Groups").await;
     let base = format!("/api/v1/communities/{id}");
+    clear_presets(&h, &owner, &id).await;
 
     let (_, _, invite) = h
         .call(

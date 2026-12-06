@@ -313,6 +313,20 @@ async fn create(
     .bind(permissions::names(DEFAULT_ROLE_PERMISSIONS))
     .execute(&mut *tx)
     .await?;
+    for (rank, (name, granted)) in permissions::PRESET_ROLES.iter().enumerate() {
+        let position = i32::try_from(permissions::PRESET_ROLES.len() - rank).unwrap_or(i32::MAX);
+        sqlx::query(
+            "INSERT INTO community_roles (id, community_id, name, position, permissions)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(id)
+        .bind(name)
+        .bind(position)
+        .bind(permissions::names(granted))
+        .execute(&mut *tx)
+        .await?;
+    }
     record(&mut tx, id, user.user_id, "community.create", None).await?;
     let membership = permissions::check(&mut tx, id, user.user_id, Need::View).await?;
     let detail = detail(&mut tx, &membership).await?;
