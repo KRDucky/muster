@@ -20,6 +20,7 @@
 //! connecting answers `503`.
 
 mod rooms;
+mod states;
 
 use std::time::Duration;
 
@@ -241,7 +242,7 @@ pub(crate) async fn probe(state: &AppState) -> &'static str {
     }
 }
 
-pub use rooms::{reconcile, run};
+pub use rooms::{reconcile, reconcile_with, run};
 
 /// Asks for participants who may no longer connect to be removed now rather
 /// than at the next regular pass. Call after committing such a change.
@@ -252,7 +253,9 @@ pub(crate) fn nudge(state: &AppState) {
 }
 
 pub(crate) fn router() -> Router<AppState> {
-    Router::new().route("/api/v1/voice/connect", post(connect))
+    Router::new()
+        .route("/api/v1/voice/connect", post(connect))
+        .merge(states::router())
 }
 
 #[derive(Deserialize)]
@@ -274,7 +277,7 @@ struct Descriptor {
     expires_at: OffsetDateTime,
 }
 
-fn voice_unavailable() -> ApiError {
+pub(crate) fn voice_unavailable() -> ApiError {
     ApiError::new(
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
         "voice_unavailable",

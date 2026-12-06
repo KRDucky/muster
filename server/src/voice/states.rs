@@ -1,0 +1,260 @@
+//! Voice channels: who is in which. A member joins a voice channel after
+//! connecting to the community's voice room (`POST /voice/connect`); joining
+//! another channel, in any community, moves them. Members who can view a
+//! channel see who joins and leaves it, over the realtime socket.
+//!
+//! The rows are kept honest by `rooms::reconcile`: anyone no longer in their
+//! community's voice room is taken out of their channel, a short grace
+//! after joining so a client can finish connecting.
+
+use std::{
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+};
+use serde::Serialize;
+use serde_json::json;
+use sqlx::PgConnection;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::{
+    AppState,
+    api::{ApiError, ApiResult, Json, Path},
+    auth::Authenticated,
+    permissions::{self, Need, Permission, Scope},
+    rate_limit::FixedWindow,
+};
+
+/// Joins and leaves one account may make per `WINDOW`.
+const LIMIT: u32 = 20;
+const WINDOW: Duration = Duration::from_secs(60);
+
+pub(super) fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/voice/channels/{id}/join", post(join))
+        .route("/api/v1/voice/leave", post(leave))
+        .route("/api/v1/voice/communities/{id}/states", get(list))
+}
+
+/// One account in one voice channel.
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct VoiceState {
+    user_id: Uuid,
+    community_id: Uuid,
+    channel_id: Uuid,
+    #[serde(with = "time::serde::rfc3339")]
+    joined_at: OffsetDateTime,
+}
+
+fn limited(user: Uuid) -> ApiResult<()> {
+    static CALLS: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
+    let allowed = CALLS
+        .get_or_init(|| Mutex::new(FixedWindow::new(LIMIT, WINDOW)))
+        .lock()
+        .is_ok_and(|mut calls| calls.hit(user));
+    if allowed {
+        Ok(())
+    } else {
+        Err(ApiError::rate_limited())
+    }
+}
+
+/// `POST /api/v1/voice/channels/{id}/join`: puts the caller in a voice
+/// channel they can view, leaving any other. Needs `voice.connect`.
+async fn join(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<VoiceState>> {
+    if state.voice.is_none() {
+        return Err(super::voice_unavailable());
+    }
+    limited(session.user_id)?;
+    let mut tx = state.db.begin().await?;
+    let channel: Option<(Uuid, String, bool)> =
+        sqlx::query_as("SELECT community_id, type, archived FROM channels WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((community, kind, archived)) = channel else {
+        return Err(ApiError::not_found());
+    };
+    // Unviewable channels are 404 here, before their type is revealed.
+    permissions::check_in_shared(
+        &mut tx,
+        community,
+        session.user_id,
+        Scope::Channel(id),
+        Need::Permission(Permission::VoiceConnect),
+    )
+    .await?;
+    if kind != "voice" {
+        return Err(ApiError::invalid_request(
+            "Only voice channels can be joined",
+        ));
+    }
+    if archived {
+        return Err(ApiError::conflict("This channel is archived"));
+    }
+    let previous = remove(&mut tx, session.user_id).await?;
+    let joined: VoiceState = sqlx::query_as(
+        "INSERT INTO voice_states (user_id, community_id, channel_id) VALUES ($1, $2, $3)
+         RETURNING user_id, community_id, channel_id, joined_at",
+    )
+    .bind(session.user_id)
+    .bind(community)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if let Some(previous) = previous {
+        announce(&state, "voice.left", &previous).await;
+    }
+    announce(&state, "voice.joined", &joined).await;
+    Ok(Json(joined))
+}
+
+/// `POST /api/v1/voice/leave`: takes the caller out of their voice channel.
+/// `204` whether or not they were in one.
+async fn leave(State(state): State<AppState>, session: Authenticated) -> ApiResult<StatusCode> {
+    limited(session.user_id)?;
+    let mut conn = state.db.acquire().await?;
+    if let Some(previous) = remove(&mut conn, session.user_id).await? {
+        announce(&state, "voice.left", &previous).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/v1/voice/communities/{id}/states`: who is in the voice
+/// channels of a community that the caller can view.
+async fn list(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let mut conn = state.db.acquire().await?;
+    let member =
+        permissions::check_in_shared(&mut conn, id, session.user_id, Scope::Community, Need::View)
+            .await?;
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        user_id: Uuid,
+        channel_id: Uuid,
+        joined_at: OffsetDateTime,
+        group_id: Option<Uuid>,
+        category_id: Option<Uuid>,
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT v.user_id, v.channel_id, v.joined_at, ch.group_id, ch.category_id
+         FROM voice_states v JOIN channels ch ON ch.id = v.channel_id
+         WHERE v.community_id = $1 ORDER BY v.joined_at, v.user_id",
+    )
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let items: Vec<VoiceState> = rows
+        .into_iter()
+        .filter(|row| {
+            member
+                .in_channel(row.group_id, row.category_id, row.channel_id)
+                .contains(&Permission::ChannelsView)
+        })
+        .map(|row| VoiceState {
+            user_id: row.user_id,
+            community_id: id,
+            channel_id: row.channel_id,
+            joined_at: row.joined_at,
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+/// Deletes `user`'s voice state, returning it if there was one.
+async fn remove(conn: &mut PgConnection, user: Uuid) -> sqlx::Result<Option<VoiceState>> {
+    sqlx::query_as(
+        "DELETE FROM voice_states WHERE user_id = $1
+         RETURNING user_id, community_id, channel_id, joined_at",
+    )
+    .bind(user)
+    .fetch_optional(conn)
+    .await
+}
+
+/// Takes out of their channel everyone in a voice channel for longer than
+/// `grace` who is not in `present` (community, user), and tells the
+/// channels' viewers. Returns how many were taken out.
+pub(super) async fn prune(
+    state: &AppState,
+    present: &std::collections::HashSet<(Uuid, Uuid)>,
+    grace: Duration,
+) -> sqlx::Result<usize> {
+    let candidates: Vec<VoiceState> = sqlx::query_as(
+        "SELECT user_id, community_id, channel_id, joined_at FROM voice_states
+         WHERE joined_at < now() - make_interval(secs => $1)",
+    )
+    .bind(grace.as_secs_f64())
+    .fetch_all(&state.db)
+    .await?;
+    let mut pruned = 0;
+    for candidate in candidates {
+        if present.contains(&(candidate.community_id, candidate.user_id)) {
+            continue;
+        }
+        // Only the row seen: a join in the meantime is newer and stays.
+        let gone: Option<VoiceState> = sqlx::query_as(
+            "DELETE FROM voice_states WHERE user_id = $1 AND channel_id = $2 AND joined_at = $3
+             RETURNING user_id, community_id, channel_id, joined_at",
+        )
+        .bind(candidate.user_id)
+        .bind(candidate.channel_id)
+        .bind(candidate.joined_at)
+        .fetch_optional(&state.db)
+        .await?;
+        if let Some(gone) = gone {
+            announce(state, "voice.left", &gone).await;
+            pruned += 1;
+        }
+    }
+    Ok(pruned)
+}
+
+/// Sends `kind` about `voice` to the connected members who can view its
+/// channel.
+async fn announce(state: &AppState, kind: &str, voice: &VoiceState) {
+    let connected = state.realtime.connected_users();
+    if connected.is_empty() {
+        return;
+    }
+    let viewers = match state.db.acquire().await {
+        Ok(mut conn) => {
+            permissions::channel_viewers(
+                &mut conn,
+                voice.community_id,
+                voice.channel_id,
+                &connected,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    match viewers {
+        Ok(viewers) => state.realtime.send(
+            &viewers,
+            &json!({
+                "type": kind,
+                "communityId": voice.community_id,
+                "channelId": voice.channel_id,
+                "userId": voice.user_id,
+            }),
+        ),
+        Err(error) => tracing::warn!(%error, "voice event delivery failed"),
+    }
+}

@@ -905,7 +905,8 @@ client itself, not sent by the server. Implemented so far:
 - `forum.thread.created` `{ thread }`, `forum.thread.updated` `{ thread }`,
   `forum.thread.deleted` `{ threadId, channelId }` (see Forums).
 
-`voice.room.updated` arrives with Backends 11–12.
+- `voice.joined`, `voice.left` `{ communityId, channelId, userId }`, to members
+  who can view the channel (see Voice).
 
 **Delivery** goes only to users allowed to see the event's subject, decided
 when it is sent. Each connection has a bounded queue: a client that cannot
@@ -1180,6 +1181,20 @@ returns what a client needs to join:
 - The token never lets a client subscribe to anything itself: who hears whom
   is decided by the server. Until audio routing arrives in later increments,
   a connection is presence only, with no publishing and no data messages.
+**Voice channels.** After connecting, a member joins a voice channel with
+`POST /api/v1/voice/channels/{id}/join` (needs `voice.connect` and a channel
+they can view; `404` otherwise, `400` for a channel that is not `voice`,
+`409` when archived, `503` without a voice server). It returns
+`{ userId, communityId, channelId, joinedAt }`. An account is in one voice
+channel at a time: joining another, in any community, moves it.
+`POST /api/v1/voice/leave` leaves (`204`, also when not in one).
+`GET /api/v1/voice/communities/{id}/states` lists `{ items: [...] }` in the
+same shape for the channels the caller can view. Joins and leaves are sent as
+`voice.joined` and `voice.left` events; at most 20 per account per minute.
+Someone in a voice channel but not connected to the community's voice room
+is taken out of it, 30 seconds after joining at the earliest, so clients may
+connect and join in either order.
+
 - Anyone who may no longer connect (kicked, banned, left, lost
   `voice.connect`, community suspended or being deleted, account gone) is
   disconnected from the voice server: at once after a kick, ban, leave,
@@ -1780,6 +1795,9 @@ was created with: editing the message does not change it.
 | Indexer: `GET`, `POST /api/v1/directory/instances` | none | Backend 11 |
 | `POST /api/v1/auth/login` | none | foundation |
 | `POST /api/v1/voice/connect` | `voice.connect` | Backend 12 |
+| `POST /api/v1/voice/channels/{id}/join` | `voice.connect`, can view the channel | Backend 12 |
+| `POST /api/v1/voice/leave` | signed in | Backend 12 |
+| `GET /api/v1/voice/communities/{id}/states` | member (lists viewable channels) | Backend 12 |
 | `POST /api/v1/auth/logout` | session | foundation |
 | `GET /api/v1/auth/me` | session | foundation |
 | `GET`, `POST /api/v1/bots`; `PATCH`, `DELETE /api/v1/bots/{id}`; `POST …/token` | person (not a bot); own bots | Backend 10 |
