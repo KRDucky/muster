@@ -515,7 +515,8 @@ audits `community.delete`. Until then members can still see it and leave,
 but every other change is `409 community_deleting`, invites and applications
 no longer let anyone in, and discovery leaves it out. `POST …/restore` (owner)
 cancels the deletion and returns the community (`deletesAt: null`, audited as
-`community.undelete`); `409` if no deletion is pending. The server purges
+`community.undelete`); `409` if no deletion is pending or the seven days have
+passed. The server purges
 communities whose grace has ended within the hour after. Instance
 administrators' `DELETE /api/v1/admin/communities/{id}` still deletes at once.
 

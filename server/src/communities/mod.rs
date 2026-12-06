@@ -423,7 +423,7 @@ async fn remove(
 }
 
 /// `POST /api/v1/communities/{id}/restore`: the owner cancels a pending
-/// deletion. `409` when none is pending.
+/// deletion. `409` when none is pending or the grace period has ended.
 async fn restore(
     State(state): State<AppState>,
     user: Authenticated,
@@ -437,10 +437,19 @@ async fn restore(
     if !membership.deleting {
         return Err(ApiError::conflict("This community is not being deleted"));
     }
-    sqlx::query("UPDATE communities SET deleting_at = NULL, updated_at = now() WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    let restored = sqlx::query(
+        "UPDATE communities SET deleting_at = NULL, updated_at = now()
+         WHERE id = $1 AND deleting_at > now() - make_interval(days => $2)",
+    )
+    .bind(id)
+    .bind(DELETION_GRACE_DAYS)
+    .execute(&mut *tx)
+    .await?;
+    if restored.rows_affected() == 0 {
+        return Err(ApiError::conflict(
+            "The grace period has ended; the community is being deleted",
+        ));
+    }
     record(&mut tx, id, user.user_id, "community.undelete", None).await?;
     let membership = permissions::check(&mut tx, id, user.user_id, Need::View).await?;
     let detail = detail(&mut tx, &membership).await?;

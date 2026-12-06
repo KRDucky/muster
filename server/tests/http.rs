@@ -13677,6 +13677,10 @@ async fn community_deletion_grace() {
     .execute(&h.pool)
     .await
     .unwrap();
+    // Once the grace has ended the owner can no longer restore it, even
+    // before the purge runs.
+    let (status, _, body) = h.call(Method::POST, &restore, Some(&owner), None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
     assert_eq!(
         muster_server::communities::purge_deleted(&h.pool)
             .await
