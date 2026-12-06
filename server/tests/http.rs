@@ -2061,6 +2061,7 @@ async fn community_roles_hierarchy_and_membership() {
             "members.invite",
             "members.kick",
             "members.ban",
+            "nicknames.manage",
             "applications.review",
             "audit.view",
             "channels.view",
@@ -2174,7 +2175,7 @@ async fn community_roles_hierarchy_and_membership() {
         })
         .collect();
     let all: Vec<_> = presets[0].2.as_array().unwrap().clone();
-    assert_eq!(all.len(), 15, "Admin holds every permission");
+    assert_eq!(all.len(), 16, "Admin holds every permission");
     assert_eq!(
         presets
             .iter()
@@ -2188,6 +2189,7 @@ async fn community_roles_hierarchy_and_membership() {
                 json!([
                     "members.kick",
                     "members.ban",
+                    "nicknames.manage",
                     "applications.review",
                     "audit.view",
                     "messages.manage"
@@ -2660,7 +2662,7 @@ async fn community_roles_hierarchy_and_membership() {
         .call(Method::GET, &base, Some(&moderator_token), None)
         .await;
     assert_eq!(now["isOwner"], true);
-    assert_eq!(now["permissions"].as_array().unwrap().len(), 15);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 16);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
         .await;
@@ -13552,6 +13554,163 @@ async fn levels_and_xp() {
     .await
     .unwrap();
     assert_eq!(left, (0, 0));
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn community_nicknames() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 87]).await;
+    let (owner_id, owner) = h.account("nick_owner", false).await;
+    let (mod_id, moderator) = h.account("nick_mod", false).await;
+    let (member_id, member) = h.account("nick_member", false).await;
+    let (outsider_id, outsider) = h.account("nick_out", false).await;
+    let owner = h.login(&owner).await;
+    let moderator = h.login(&moderator).await;
+    let member = h.login(&member).await;
+    let outsider = h.login(&outsider).await;
+    let id = community(&h, &owner, "Nick Unit").await;
+    let base = format!("/api/v1/communities/{id}");
+    for token in [&moderator, &member] {
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, _) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let moderator_role = role_id(&roles(&h, &owner, &id).await, "Moderator");
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/members/{mod_id}/roles/{moderator_role}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let set = |token: &str, user: Uuid, nickname: Value| {
+        let (h, token) = (&h, token.to_owned());
+        let path = format!("{base}/members/{user}/nickname");
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::PUT,
+                    &path,
+                    Some(&token),
+                    Some(json!({ "nickname": nickname })),
+                )
+                .await;
+            (status, body)
+        }
+    };
+    let nickname_of = |user: Uuid| {
+        let (h, owner, base) = (&h, owner.clone(), base.clone());
+        async move {
+            let (_, _, body) = h
+                .call(Method::GET, &format!("{base}/members"), Some(&owner), None)
+                .await;
+            body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["userId"] == user.to_string())
+                .unwrap()["nickname"]
+                .clone()
+        }
+    };
+    assert_eq!(nickname_of(member_id).await, Value::Null);
+
+    // Members name themselves; blank clears.
+    let (status, _) = set(&member, member_id, json!("  Ghost 1-1  ")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(nickname_of(member_id).await, "Ghost 1-1");
+    for bad in [json!("x".repeat(33)), json!("a\nb")] {
+        let (status, body) = set(&member, member_id, bad).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+        assert!(body["fields"]["nickname"].is_string(), "{body}");
+    }
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/members/{member_id}/nickname"),
+            Some(&member),
+            Some(json!({})),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+    let (status, _) = set(&member, member_id, json!("x".repeat(32))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = set(&member, member_id, json!("   ")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(nickname_of(member_id).await, Value::Null);
+    let (status, _) = set(&member, member_id, json!("Ghost")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Others' nicknames need nicknames.manage and a higher rank.
+    let (status, body) = set(&member, mod_id, json!("Boss")).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _) = set(&moderator, member_id, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(nickname_of(member_id).await, Value::Null);
+    let (status, body) = set(&moderator, owner_id, json!("Chief")).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _) = set(&owner, mod_id, json!("Top")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(nickname_of(mod_id).await, "Top");
+    let (status, body) = set(&owner, outsider_id, json!("Who")).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, body) = set(&outsider, outsider_id, json!("Me")).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (_, _, audit) = h
+        .call(Method::GET, &format!("{base}/audit"), Some(&owner), None)
+        .await;
+    let nicknamed = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["action"] == "member.nickname")
+        .count();
+    assert_eq!(nicknamed, 6);
+
+    // Leaving forgets it.
+    let (status, _) = set(&member, member_id, json!("Ghost")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = h
+        .call(Method::POST, &format!("{base}/leave"), Some(&member), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(nickname_of(member_id).await, Value::Null);
 
     h.cleanup().await;
 }

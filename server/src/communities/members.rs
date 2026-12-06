@@ -1,4 +1,5 @@
-//! Membership: the member list, role assignment, kicking and leaving.
+//! Membership: the member list, nicknames, role assignment, kicking and
+//! leaving.
 //!
 //! Acting on another member (assigning or removing their roles, kicking
 //! them) needs a higher rank than theirs; nobody outranks the owner.
@@ -6,7 +7,7 @@
 //! role carries.
 
 use axum::{extract::State, http::StatusCode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -16,6 +17,7 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query},
     auth::Authenticated,
+    metadata,
     permissions::{self, Membership, Need, Permission},
 };
 
@@ -25,10 +27,65 @@ pub(super) struct Member {
     user_id: Uuid,
     username: String,
     display_name: String,
+    /// The member's name in this community, if they or a moderator set one.
+    nickname: Option<String>,
     /// Assigned roles; the default role is implied.
     role_ids: Vec<Uuid>,
     #[serde(with = "time::serde::rfc3339")]
     joined_at: OffsetDateTime,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct NicknameInput {
+    #[serde(deserialize_with = "crate::api::nullable")]
+    nickname: Option<String>,
+}
+
+/// `PUT /api/v1/communities/{id}/members/{user_id}/nickname`
+/// `{ "nickname": "…" | null }`: members set or clear their own; with
+/// `nicknames.manage`, those of members they outrank.
+pub(super) async fn set_nickname(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path((id, target)): Path<(Uuid, Uuid)>,
+    Json(input): Json<NicknameInput>,
+) -> ApiResult<StatusCode> {
+    let nickname = input
+        .nickname
+        .map(|nickname| nickname.trim().to_owned())
+        .filter(|nickname| !nickname.is_empty());
+    if nickname
+        .as_deref()
+        .is_some_and(|nickname| !metadata::single_line_ok(nickname, 32))
+    {
+        return Err(ApiError::validation([(
+            "nickname",
+            "Must be at most 32 characters without control characters",
+        )]));
+    }
+    let mut tx = state.db.begin().await?;
+    let me = permissions::check(&mut tx, id, user.user_id, Need::Active).await?;
+    if target != user.user_id {
+        if !me.has(Permission::NicknamesManage) {
+            return Err(ApiError::forbidden());
+        }
+        require_actionable(&mut tx, &me, target).await?;
+    }
+    let changed = sqlx::query(
+        "UPDATE community_members SET nickname = $3 WHERE community_id = $1 AND user_id = $2",
+    )
+    .bind(id)
+    .bind(target)
+    .bind(&nickname)
+    .execute(&mut *tx)
+    .await?;
+    if changed.rows_affected() == 0 {
+        return Err(ApiError::not_found());
+    }
+    record(&mut tx, id, user.user_id, "member.nickname", Some(target)).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /api/v1/communities/{id}/members`: by username.
@@ -41,7 +98,7 @@ pub(super) async fn list(
     let mut conn = state.db.acquire().await?;
     permissions::check(&mut conn, id, user.user_id, Need::View).await?;
     let members: Vec<Member> = sqlx::query_as(
-        "SELECT m.user_id, u.username, u.display_name, m.joined_at,
+        "SELECT m.user_id, u.username, u.display_name, m.nickname, m.joined_at,
                 array(SELECT mr.role_id FROM community_member_roles mr
                       WHERE mr.community_id = m.community_id AND mr.user_id = m.user_id
                       ORDER BY mr.role_id) AS role_ids

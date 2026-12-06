@@ -94,6 +94,10 @@ pub(crate) fn router() -> Router<AppState> {
             delete(members::kick),
         )
         .route(
+            "/api/v1/communities/{id}/members/{user_id}/nickname",
+            put(members::set_nickname),
+        )
+        .route(
             "/api/v1/communities/{id}/members/{user_id}/roles/{role_id}",
             put(members::add_role).delete(members::remove_role),
         )
