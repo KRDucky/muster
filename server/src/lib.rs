@@ -23,6 +23,7 @@ mod forms;
 mod health;
 mod ics;
 pub mod instance;
+pub mod interconnect;
 mod invite_code;
 pub mod keys;
 pub mod messages;
