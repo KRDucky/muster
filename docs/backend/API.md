@@ -1180,6 +1180,11 @@ returns what a client needs to join:
 - The token never lets a client subscribe to anything itself: who hears whom
   is decided by the server. Until audio routing arrives in later increments,
   a connection is presence only, with no publishing and no data messages.
+- Anyone who may no longer connect (kicked, banned, left, lost
+  `voice.connect`, community suspended or being deleted, account gone) is
+  disconnected from the voice server: at once after a kick, ban, leave,
+  suspension or deletion, and otherwise within 15 seconds, when the server
+  next checks every room's participants.
 - `503 voice_unavailable` when the server has no voice server configured (the
   `voice.connect` feature is then absent from `/api/capabilities`); `404` for
   non-members and unknown communities; `403` without `voice.connect`.
