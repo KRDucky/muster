@@ -63,7 +63,7 @@ is in the library crate, so every route can be tested in-process
 | `communities` | Communities, roles (including group roles), membership, community invites, bans, recruitment and applications, game groups, channel categories, channels, permission overrides, the community audit log, and the instance-admin community actions | `api`, `auth`, `audit`, `metadata`, `invite_code`, `permissions` |
 | `invite_code` | Random invite codes and their stored hashes, for instance and community invites | `api` |
 | `realtime` | The WebSocket hub (`GET /api/v1/realtime`): first-frame authentication, bounded per-connection queues, closing sockets when sessions end (via a PostgreSQL `LISTEN` on a trigger), and presence | `api`, `auth`, `permissions` |
-| `messages` | Channel messages: send, list, edit, delete, pin, idempotent sends, and their realtime events | `api`, `auth`, `metadata`, `permissions`, `rate_limit`, `realtime` |
+| `messages` | Channel messages: send, list, edit, delete, pin, idempotent sends, incoming webhooks, and their realtime events | `api`, `auth`, `communities`, `invite_code`, `metadata`, `permissions`, `rate_limit`, `realtime` |
 | `discovery` | The `muster-indexer` application: directory API (instances and their recruiting communities), manifest fetching with SSRF controls, refresh, blocklist. Not mounted by `app()` | `api`, `config`, `rate_limit`, `metadata` |
 
 Planned modules follow the same pattern, one module per feature area, each

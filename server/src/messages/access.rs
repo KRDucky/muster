@@ -26,7 +26,8 @@ pub(super) struct Access {
 enum Place {
     Community {
         community: Uuid,
-        membership: Membership,
+        /// `None` for a webhook, which may only post (`webhook`).
+        membership: Option<Membership>,
     },
     Direct {
         participants: [Uuid; 2],
@@ -102,14 +103,16 @@ impl Access {
         let place = match community {
             Some(community) => Place::Community {
                 community,
-                membership: permissions::check_in_shared(
-                    conn,
-                    community,
-                    user,
-                    Scope::Channel(channel),
-                    need,
-                )
-                .await?,
+                membership: Some(
+                    permissions::check_in_shared(
+                        conn,
+                        community,
+                        user,
+                        Scope::Channel(channel),
+                        need,
+                    )
+                    .await?,
+                ),
             },
             None => {
                 let (low, high): (Uuid, Uuid) = sqlx::query_as(
@@ -140,6 +143,42 @@ impl Access {
         })
     }
 
+    /// Opens community `channel` for one of its webhooks, under the
+    /// community's shared lock as for members. A webhook stands for nobody:
+    /// it may post (its manager allowed that) and nothing else. `404` if the
+    /// channel is gone; refused while the community is suspended or being
+    /// deleted, as for members.
+    pub(super) async fn webhook(conn: &mut PgConnection, channel: Uuid) -> ApiResult<Self> {
+        let (community, kind, suspended, deleting): (Uuid, String, bool, bool) = sqlx::query_as(
+            "SELECT c.community_id, c.type, co.status = 'suspended', co.deleting_at IS NOT NULL
+             FROM channels c JOIN communities co ON co.id = c.community_id
+             WHERE c.id = $1 FOR SHARE OF co",
+        )
+        .bind(channel)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+        if suspended {
+            return Err(permissions::community_suspended());
+        }
+        if deleting {
+            return Err(permissions::community_deleting());
+        }
+        Ok(Self {
+            channel,
+            kind,
+            place: Place::Community {
+                community,
+                membership: None,
+            },
+        })
+    }
+
+    /// A chat channel a webhook may post in: text or announcement.
+    pub(super) fn takes_webhooks(&self) -> bool {
+        matches!(self.kind.as_str(), "text" | "announcement")
+    }
+
     /// A forum channel: its posts are in threads.
     pub(super) fn is_forum(&self) -> bool {
         self.kind == "forum"
@@ -165,7 +204,8 @@ impl Access {
     pub(super) fn may_post(&self) -> ApiResult<bool> {
         match &self.place {
             Place::Community { membership, .. } => {
-                Ok(membership.has(posting_permission(&self.kind)?))
+                let needed = posting_permission(&self.kind)?;
+                Ok(membership.as_ref().is_some_and(|m| m.has(needed)))
             }
             Place::Direct { may_write, .. } => Ok(*may_write),
         }
@@ -173,7 +213,9 @@ impl Access {
 
     pub(super) fn may_react(&self) -> bool {
         match &self.place {
-            Place::Community { membership, .. } => membership.has(Permission::MessagesReact),
+            Place::Community { membership, .. } => membership
+                .as_ref()
+                .is_some_and(|m| m.has(Permission::MessagesReact)),
             Place::Direct { may_write, .. } => *may_write,
         }
     }
@@ -181,7 +223,9 @@ impl Access {
     /// May pin, and delete others' messages; nobody in direct channels.
     pub(super) fn may_manage(&self) -> bool {
         match &self.place {
-            Place::Community { membership, .. } => membership.has(Permission::MessagesManage),
+            Place::Community { membership, .. } => membership
+                .as_ref()
+                .is_some_and(|m| m.has(Permission::MessagesManage)),
             Place::Direct { .. } => false,
         }
     }

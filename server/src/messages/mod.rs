@@ -16,6 +16,7 @@ mod emoji;
 mod forum;
 mod typing;
 mod unread;
+mod webhooks;
 
 pub(crate) use unread::unread_counts;
 
@@ -77,6 +78,7 @@ pub(crate) fn router() -> Router<AppState> {
         .merge(direct::router())
         .merge(forum::router())
         .merge(attachments::router())
+        .merge(webhooks::router())
 }
 
 /// A message as clients see it (`Message` in `app/src/types/models.ts`),
@@ -86,8 +88,12 @@ pub(crate) fn router() -> Router<AppState> {
 struct Message {
     id: Uuid,
     channel_id: Uuid,
-    /// `null` once the author's account is deleted.
+    /// `null` once the author's account is deleted, and for webhook posts.
     author_id: Option<Uuid>,
+    /// The webhook that posted this message, and the name it posted under;
+    /// `null` for messages people wrote.
+    #[sqlx(json(nullable))]
+    webhook: Option<WebhookAuthor>,
     body: String,
     markup: String,
     #[serde(with = "time::serde::rfc3339")]
@@ -111,6 +117,13 @@ struct Message {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+struct WebhookAuthor {
+    /// `null` once the webhook is deleted.
+    id: Option<Uuid>,
+    name: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Reaction {
     emoji: String,
@@ -123,7 +136,11 @@ struct Reaction {
 macro_rules! message_columns {
     ($viewer:literal) => {
         concat!(
-            "m.id, m.channel_id, m.author_id, m.body, m.markup, m.created_at, m.edited_at,
+            "m.id, m.channel_id, m.author_id,
+             CASE WHEN m.webhook_name IS NOT NULL
+                  THEN jsonb_build_object('id', m.webhook_id, 'name', m.webhook_name)
+             END AS webhook,
+             m.body, m.markup, m.created_at, m.edited_at,
              m.reply_to_id, m.thread_id,
              (SELECT count(*) FROM messages r WHERE r.reply_to_id = m.id) AS thread_reply_count,
              m.pinned_at IS NOT NULL AS pinned,
