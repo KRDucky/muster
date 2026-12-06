@@ -14,12 +14,13 @@ pub async fn live() -> Json<Value> {
 }
 
 pub async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
-    let (database, storage) = tokio::join!(
+    let (database, storage, voice) = tokio::join!(
         timeout(
             Duration::from_secs(3),
             sqlx::query("SELECT 1").execute(&state.db)
         ),
-        timeout(Duration::from_secs(3), state.storage.check())
+        timeout(Duration::from_secs(3), state.storage.check()),
+        crate::voice::probe(&state)
     );
 
     let database_ok = matches!(database, Ok(Ok(_)));
@@ -38,7 +39,9 @@ pub async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
         Json(json!({
             "status": if ready { "ready" } else { "unavailable" },
             "database": if database_ok { "ok" } else { "unavailable" },
-            "storage": if storage_ok { "ok" } else { "unavailable" }
+            "storage": if storage_ok { "ok" } else { "unavailable" },
+            // Optional: reported, but never makes the server unready.
+            "voice": voice
         })),
     )
 }

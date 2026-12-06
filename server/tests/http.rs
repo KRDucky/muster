@@ -93,6 +93,7 @@ impl Harness {
             public_url: None,
             discord_templates: None,
             outbound_allow_local: false,
+            voice: None,
         })
         .await
         .expect("storage");
@@ -2106,7 +2107,8 @@ async fn community_roles_hierarchy_and_membership() {
             "messages.manage",
             "emotes.manage",
             "documents.edit",
-            "events.manage"
+            "events.manage",
+            "voice.connect"
         ])
     );
     let id = created["id"].as_str().unwrap().to_owned();
@@ -2162,7 +2164,8 @@ async fn community_roles_hierarchy_and_membership() {
                 "members.invite",
                 "channels.view",
                 "messages.send",
-                "messages.react"
+                "messages.react",
+                "voice.connect"
             ])
         );
     }
@@ -2210,7 +2213,7 @@ async fn community_roles_hierarchy_and_membership() {
         })
         .collect();
     let all: Vec<_> = presets[0].2.as_array().unwrap().clone();
-    assert_eq!(all.len(), 16, "Admin holds every permission");
+    assert_eq!(all.len(), 17, "Admin holds every permission");
     assert_eq!(
         presets
             .iter()
@@ -2243,7 +2246,8 @@ async fn community_roles_hierarchy_and_membership() {
                     "members.invite",
                     "channels.view",
                     "messages.send",
-                    "messages.react"
+                    "messages.react",
+                    "voice.connect"
                 ])
             ),
         ]
@@ -2697,7 +2701,7 @@ async fn community_roles_hierarchy_and_membership() {
         .call(Method::GET, &base, Some(&moderator_token), None)
         .await;
     assert_eq!(now["isOwner"], true);
-    assert_eq!(now["permissions"].as_array().unwrap().len(), 16);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 17);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
         .await;
@@ -2889,7 +2893,8 @@ async fn instance_admin_community_powers_are_minimal() {
             "members.invite",
             "channels.view",
             "messages.send",
-            "messages.react"
+            "messages.react",
+            "voice.connect"
         ])
     );
 
@@ -14644,7 +14649,8 @@ async fn discord_template_import() {
             "members.invite",
             "channels.view",
             "messages.send",
-            "messages.react"
+            "messages.react",
+            "voice.connect"
         ])
     );
 
@@ -17812,5 +17818,199 @@ async fn automation_runs_lock_the_community_first() {
         .execute(&h.pool)
         .await
         .unwrap();
+    h.cleanup().await;
+}
+
+/// A stand-in LiveKit server: `GET /` answers with `status`.
+async fn fake_livekit(status: Arc<std::sync::atomic::AtomicU16>) -> String {
+    async fn root(
+        axum::extract::State(status): axum::extract::State<Arc<std::sync::atomic::AtomicU16>>,
+    ) -> StatusCode {
+        StatusCode::from_u16(status.load(Ordering::SeqCst)).unwrap()
+    }
+    let app = Router::new()
+        .route("/", axum::routing::get(root))
+        .with_state(status);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("ws://{address}")
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_connect() {
+    use muster_server::voice::Settings;
+    const KEY: &str = "muster-test";
+    const SECRET: &str = "voice-test-secret-0123456789abcdef";
+    let _serial = serial().await;
+
+    // Without a voice server: not advertised, not connectable, not required.
+    let mut off = Harness::new([127, 0, 1, 96]).await;
+    let (_, owner) = off.account("vc_off_owner", false).await;
+    let owner = off.login(&owner).await;
+    let id = community(&off, &owner, "Voice Off").await;
+    let (_, _, caps) = off.call(Method::GET, "/api/capabilities", None, None).await;
+    assert!(
+        !caps["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("voice.connect"))
+    );
+    let (status, _, ready) = off.call(Method::GET, "/health/ready", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert_eq!(ready["voice"], "off");
+    let (status, _, body) = off
+        .call(
+            Method::POST,
+            "/api/v1/voice/connect",
+            Some(&owner),
+            Some(json!({ "communityId": id })),
+        )
+        .await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "voice_unavailable",
+    );
+    off.cleanup().await;
+
+    let up = Arc::new(std::sync::atomic::AtomicU16::new(200));
+    let url = fake_livekit(up.clone()).await;
+    let settings = Settings::new(&url, KEY, SECRET).unwrap();
+    let mut h = Harness::build_with([127, 0, 1, 96], "", None, move |state| {
+        state.with_voice(Some(settings)).unwrap()
+    })
+    .await;
+    let (owner_id, owner) = h.account("vc_owner", false).await;
+    let (member_id, member) = h.account("vc_member", false).await;
+    let (_, stranger) = h.account("vc_stranger", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let stranger = h.login(&stranger).await;
+    let id = community(&h, &owner, "Voice Unit").await;
+    let base = format!("/api/v1/communities/{id}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let connect = |token: &str, body: Value| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    "/api/v1/voice/connect",
+                    Some(&token),
+                    Some(body),
+                )
+                .await;
+            (status, body)
+        }
+    };
+
+    // Advertised, and probed without deciding readiness.
+    let (_, _, caps) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert!(
+        caps["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("voice.connect"))
+    );
+    let (status, _, ready) = h.call(Method::GET, "/health/ready", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert_eq!(ready["voice"], "ok");
+    up.store(503, Ordering::SeqCst);
+    let (status, _, ready) = h.call(Method::GET, "/health/ready", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(ready["voice"], "unavailable");
+    up.store(200, Ordering::SeqCst);
+
+    // Members get a token for their community's room that cannot subscribe,
+    // publish or send data; the server decides who hears whom.
+    for (token, user) in [(&owner, &owner_id), (&member, &member_id)] {
+        let (status, descriptor) = connect(token, json!({ "communityId": id })).await;
+        assert_eq!(status, StatusCode::OK, "{descriptor}");
+        assert_eq!(descriptor["provider"], "livekit");
+        assert_eq!(descriptor["url"], format!("{url}/"));
+        assert_eq!(descriptor["room"], id);
+        assert_eq!(descriptor["identity"], user.to_string());
+        let expires =
+            OffsetDateTime::parse(descriptor["expiresAt"].as_str().unwrap(), &Rfc3339).unwrap();
+        let left = expires - OffsetDateTime::now_utc();
+        assert!(left > time::Duration::minutes(4) && left <= time::Duration::minutes(5));
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+        validation.set_issuer(&[KEY]);
+        let claims = jsonwebtoken::decode::<Value>(
+            descriptor["token"].as_str().unwrap(),
+            &jsonwebtoken::DecodingKey::from_secret(SECRET.as_bytes()).unwrap(),
+            &validation,
+        )
+        .unwrap()
+        .claims;
+        assert_eq!(claims["sub"], user.to_string());
+        assert_eq!(
+            claims["video"],
+            json!({
+                "roomJoin": true,
+                "room": id,
+                "canSubscribe": false,
+                "canPublish": false,
+                "canPublishData": false,
+                "canUpdateOwnMetadata": false,
+            })
+        );
+    }
+
+    // Strangers and unknown communities look the same; bad bodies are refused.
+    for community in [id.clone(), Uuid::now_v7().to_string()] {
+        let (status, body) = connect(&stranger, json!({ "communityId": community })).await;
+        assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    }
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/voice/connect",
+            None,
+            Some(json!({ "communityId": id })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::UNAUTHORIZED, "unauthorized");
+    let (status, _) = connect(&member, json!({ "communityId": id, "room": "other" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Without voice.connect, members cannot connect; the owner still can.
+    let everyone = role_id(&roles(&h, &owner, &id).await, "everyone");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/roles/{everyone}"),
+            Some(&owner),
+            Some(json!({
+                "name": "everyone",
+                "permissions": ["members.invite", "channels.view", "messages.send"]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = connect(&member, json!({ "communityId": id })).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = connect(&owner, json!({ "communityId": id })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     h.cleanup().await;
 }

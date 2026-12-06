@@ -20,6 +20,9 @@ use crate::{
 /// API versions this build serves under `/api/<version>/`.
 const API_VERSIONS: &[&str] = &["v1"];
 
+/// Features present only when the administrator configured what they need.
+const VOICE_FEATURES: &[&str] = &["voice.connect"];
+
 /// Features with routes mounted in this build. A module adds its entry in the
 /// same change that mounts its routes, and never before. Names are
 /// `area.capability`, lowercase, and are never reused with a new meaning.
@@ -68,7 +71,7 @@ pub struct Capabilities {
     version: &'static str,
     instance_id: Uuid,
     api_versions: &'static [&'static str],
-    features: &'static [&'static str],
+    features: Vec<&'static str>,
     /// Name, description and accent colour, for branding before sign-in.
     instance: instance::Identity,
     /// `open`, `invite`, `application` or `closed`; see `POST /api/v1/auth/register`.
@@ -77,13 +80,23 @@ pub struct Capabilities {
     sign_in: steam::Methods,
 }
 
+/// `FEATURES`, with the voice ones when a voice server is configured.
+fn features(voice: bool) -> Vec<&'static str> {
+    let mut features = FEATURES.to_vec();
+    if voice {
+        features.extend_from_slice(VOICE_FEATURES);
+        features.sort_unstable();
+    }
+    features
+}
+
 pub(crate) async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Capabilities>> {
     Ok(Json(Capabilities {
         software: "muster",
         version: env!("CARGO_PKG_VERSION"),
         instance_id: state.instance_id,
         api_versions: API_VERSIONS,
-        features: FEATURES,
+        features: features(state.voice.is_some()),
         instance: instance::identity(&state.db).await?,
         registration: registration::policy(&state.db).await?,
         sign_in: steam::methods(&state).await?,

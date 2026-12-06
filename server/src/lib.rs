@@ -42,6 +42,7 @@ pub mod steam;
 pub mod storage;
 mod tasks;
 pub mod users;
+pub mod voice;
 pub mod webhooks;
 
 use axum::{Router, extract::DefaultBodyLimit, routing::get};
@@ -83,6 +84,8 @@ pub struct AppState {
     /// may reach local addresses (`MUSTER_OUTBOUND_ALLOW_LOCAL`).
     outbound: reqwest::Client,
     outbound_allow_local: bool,
+    /// The media server, when one is configured (`MUSTER_LIVEKIT_*`).
+    voice: Option<Arc<voice::Server>>,
 }
 
 impl AppState {
@@ -112,6 +115,7 @@ impl AppState {
             )?,
             outbound: outbound::client(USER_AGENT, false)?,
             outbound_allow_local: false,
+            voice: None,
         })
     }
 
@@ -134,6 +138,15 @@ impl AppState {
         self.discord = communities::discord::Templates::new(self.discord.endpoint.clone(), true)?;
         self.outbound = outbound::client(USER_AGENT, true)?;
         self.outbound_allow_local = true;
+        Ok(self)
+    }
+
+    /// Sets the media server (`MUSTER_LIVEKIT_*`); `None` leaves voice off.
+    pub fn with_voice(mut self, settings: Option<voice::Settings>) -> anyhow::Result<Self> {
+        self.voice = match settings {
+            Some(settings) => Some(Arc::new(voice::Server::new(settings, USER_AGENT)?)),
+            None => None,
+        };
         Ok(self)
     }
 
@@ -175,6 +188,7 @@ pub fn app(state: AppState) -> Router {
         )
         .merge(bots::community_router())
         .merge(automations::router())
+        .merge(voice::router())
         .merge(interconnect::router())
         .merge(realtime::router())
         .merge(messages::router())

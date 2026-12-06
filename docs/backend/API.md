@@ -32,6 +32,8 @@ implements them, through a recorded Weft decision.
 - `instance` carries the name, description and optional accent colour an
   administrator set, for branding the sign-in screen. Clients must treat them
   as untrusted text (escape them, never render them as HTML).
+- Some features appear only when the administrator configured what they
+  need: `voice.connect` is listed only when a voice server is set up.
 - Feature names are `area.capability`, lowercase, and never reused with a
   different meaning. Backend 04 extends this document with instance metadata,
   registration policy, enabled modules and limits; fields are only ever added.
@@ -536,10 +538,11 @@ for every community route, whether or not the community exists.
 description and `channelScoped`: `community.manage`, `roles.manage`,
 `members.invite`, `members.kick`, `members.ban`, `members.nick`, `applications.review`,
 `audit.view`, `emotes.manage`, and the channel-scoped `channels.view`, `channels.manage`,
-`messages.send`, `messages.react`, `messages.manage`, `documents.edit` and `events.manage`. Later increments
-add more. New communities give the default role `members.invite`,
-`channels.view`, `messages.send` and `messages.react` (migrations 0017 and
-0018 added the last two to existing default roles). The
+`messages.send`, `messages.react`, `messages.manage`, `documents.edit` and `events.manage`, and
+`voice.connect` (community-wide). Later increments add more. New communities
+give the default role `members.invite`, `channels.view`, `messages.send`,
+`messages.react` and `voice.connect` (migrations 0017, 0018 and 0044 added the
+last three to existing default roles). The
 owner holds everything everywhere; for everyone else, see "Permission model"
 in ARCHITECTURE.md: community-wide roles, plus group roles inside their group,
 adjusted by group and channel overrides.
@@ -1152,6 +1155,37 @@ with `actorKind: "automation"` and the creator as `actorId`.
 Changes are recorded as `automation.create`, `automation.update` and
 `automation.delete`.
 
+## Voice — In progress (Backend 12)
+
+Design and decisions: `docs/backend/MEDIA.md`. Muster is the control plane
+for a LiveKit server; it never carries audio or video. Each community has one
+LiveKit room, named by the community id.
+
+`POST /api/v1/voice/connect` `{ communityId }` needs `voice.connect` and
+returns what a client needs to join:
+
+```json
+{
+  "provider": "livekit",
+  "url": "wss://voice.example.org/",
+  "room": "01a23631-…",
+  "identity": "01a23632-…",
+  "token": "eyJhbGciOiJIUzI1NiJ9…",
+  "expiresAt": "2026-12-06T21:05:00Z"
+}
+```
+
+- The token is valid for five minutes, long enough to join; LiveKit refreshes
+  it for a connected participant. `identity` is the caller's user id.
+- The token never lets a client subscribe to anything itself: who hears whom
+  is decided by the server. Until audio routing arrives in later increments,
+  a connection is presence only, with no publishing and no data messages.
+- `503 voice_unavailable` when the server has no voice server configured (the
+  `voice.connect` feature is then absent from `/api/capabilities`); `404` for
+  non-members and unknown communities; `403` without `voice.connect`.
+- `GET /health/ready` reports `"voice": "ok"`, `"unavailable"` or `"off"`.
+  Voice is optional, so it never makes the server unready.
+
 ## Direct messages — Implemented (Backend 06)
 
 One-to-one conversations without a community. A direct channel is a
@@ -1740,6 +1774,7 @@ was created with: editing the message does not change it.
 | `GET /.well-known/muster` (only when listing is on) | none | Backend 04 |
 | Indexer: `GET`, `POST /api/v1/directory/instances` | none | Backend 11 |
 | `POST /api/v1/auth/login` | none | foundation |
+| `POST /api/v1/voice/connect` | `voice.connect` | Backend 12 |
 | `POST /api/v1/auth/logout` | session | foundation |
 | `GET /api/v1/auth/me` | session | foundation |
 | `GET`, `POST /api/v1/bots`; `PATCH`, `DELETE /api/v1/bots/{id}`; `POST …/token` | person (not a bot); own bots | Backend 10 |
