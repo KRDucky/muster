@@ -522,7 +522,7 @@ async fn login_session_and_logout() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         me,
-        json!({ "id": id, "username": username, "displayName": username, "isInstanceAdmin": false })
+        json!({ "id": id, "username": username, "displayName": username, "isInstanceAdmin": false, "bot": false })
     );
 
     let (status, _, body) = h
