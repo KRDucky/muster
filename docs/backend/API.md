@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "availability", "blogs", "calendar", "communities", "documents", "emotes", "files", "forms", "import.discord", "levels", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks", "webhooks.incoming", "webhooks.outgoing", "bots"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "availability", "blogs", "calendar", "communities", "documents", "emotes", "files", "forms", "import.discord", "levels", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks", "webhooks.incoming", "webhooks.outgoing", "bots", "automations"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -652,7 +652,8 @@ they hold `members.invite`; `community.manage` revokes any.
 
 **Audit log.** `GET …/audit` (needs `audit.view`), newest first: `{ id,
 actorId, actorKind, action, targetId, createdAt }`. `actorKind` is `user` or
-`bot` (Backend 10; `webhook` and `automation` are reserved). Actions: `community.create`,
+`bot` (Backend 10), or `automation` for what an automation did on its
+creator's authority (`actorId` is the creator; `webhook` is reserved). Actions: `community.create`,
 `community.update`, `owner.transfer`, `group.create`, `group.update`,
 `group.delete`, `category.create`, `category.update`, `category.delete`,
 `channel.create`, `channel.update`, `channel.delete`, `override.set`,
@@ -766,7 +767,7 @@ Chat in `text` and `announcement` channels, in direct channels (see
 Direct messages), and posts in forum threads (see Forums). A message is:
 
 ```json
-{ "id": "…", "channelId": "…", "authorId": "…", "webhook": null,
+{ "id": "…", "channelId": "…", "authorId": "…", "webhook": null, "automation": null,
   "body": "Hello **unit**",
   "markup": "markdown", "createdAt": "…", "editedAt": null, "replyToId": null,
   "threadId": null, "threadReplyCount": 0, "pinned": false,
@@ -777,7 +778,8 @@ Direct messages), and posts in forum threads (see Forums). A message is:
 `authorId` is `null` once the author's account is deleted, and for webhook
 posts. `webhook` is `{ id, name }` for a message an incoming webhook posted
 (see Incoming webhooks): show `name` as its author; `id` is `null` once the
-webhook is deleted. It is `null` for messages people wrote. `threadId` is the
+webhook is deleted. It is `null` for messages people wrote. `automation` is
+the same for a message an automation posted (see Automations). `threadId` is the
 forum thread of a forum post, `null` otherwise. `reactions` lists
 each emoji in the order it was first added; `byMe` is whether the account
 reading it reacted with it. `attachments` lists the files sent with it
@@ -1077,6 +1079,72 @@ not followed. Anything else is retried after 30 s, doubling each time (at
 most six hours, ±20%), for 8 attempts in all, and then marked `failed`.
 Addresses are checked again at each attempt: one that resolves to a private
 or reserved address is refused and retried like a failure.
+
+## Automations — Implemented (Backend 10)
+
+"When this happens, do that", set up by a community's managers
+(`community.manage`; at most 20 per community). Each automation has one
+trigger and one action (Weft decision "Backend 10: automations").
+
+```json
+{ "name": "Greeter",
+  "trigger": { "type": "member.joined" },
+  "action": { "type": "message.post", "channelId": "…", "body": "Welcome {member}!" } }
+```
+
+Triggers:
+
+- `{ "type": "member.joined" }`: someone joins, however they join (bots included).
+- `{ "type": "rules.accepted", "channelId"? }`: a member accepts the rules,
+  in that rules channel if given.
+- `{ "type": "message.created", "words": [...], "channelId"? }`: someone (a
+  person or a bot) posts a message containing any of 1–20 words or phrases,
+  matched as whole words and ignoring case and punctuation ("supply drop"
+  matches "Supply-drop!" but not "resupply dropped"); in that chat channel if
+  given. Webhook and automation posts never trigger anything.
+
+Actions:
+
+- `{ "type": "role.assign", "roleId" }`: gives a community-wide role to the
+  member the event is about (who joined, accepted the rules or posted).
+- `{ "type": "message.post", "channelId", "body" }`: posts in a text or
+  announcement channel. `{member}` in `body` (1–2000 characters) becomes
+  `@username`. The post has no author: `automation: { id, name }` names it,
+  like `webhook` on webhook posts, and it notifies nobody of mentions.
+- `{ "type": "webhook.send", "webhookId" }`: sends the triggering event's
+  envelope (see Outgoing webhooks) to one of the community's outgoing
+  webhooks, whatever that webhook subscribes to. This is how a manager
+  forwards `message.created` or `rules.accepted`, which webhooks cannot
+  subscribe to directly.
+
+**Authority.** An automation acts with its creator's authority: saving it
+checks that they may take the action now (assign that role, post there), and
+every run checks again. If the check fails (they lost the permission or the
+rank, left, or the role, channel or webhook was deleted), the automation
+pauses: `enabled: false` with a `pausedReason`, and the run is `skipped`.
+Turning it back on checks the action against the manager who does it, who
+becomes the creator it acts for. A run that fails for this event only (the
+member left meanwhile) is `failed` and the automation keeps running.
+
+Runs happen shortly after the event, in the background, on the same event
+stream as outgoing webhooks; role changes they make are in the audit log
+with `actorKind: "automation"` and the creator as `actorId`.
+
+- `GET /api/v1/communities/{id}/automations`: `{ items: [{ id, name,
+  trigger, action, createdBy, enabled, pausedReason, createdAt }] }`.
+- `POST /api/v1/communities/{id}/automations` `{ name, trigger, action }`:
+  `201`. Bad fields are `400` keyed `name`, `trigger.words`,
+  `trigger.channelId`, `action.roleId`, `action.channelId`, `action.body` or
+  `action.webhookId`; an action the caller may not take is `403`.
+- `PATCH …/automations/{automationId}` `{ name?, enabled? }`.
+- `DELETE …/automations/{automationId}`: its posts stay, under its name,
+  with `automation.id` `null`.
+- `GET …/automations/{automationId}/runs`: the latest 50 runs, newest first:
+  `{ eventId, type, status, error, updatedAt }`, with `status` `pending`,
+  `done`, `skipped` or `failed`.
+
+Changes are recorded as `automation.create`, `automation.update` and
+`automation.delete`.
 
 ## Direct messages — Implemented (Backend 06)
 
@@ -1670,6 +1738,7 @@ was created with: editing the message does not change it.
 | `GET /api/v1/auth/me` | session | foundation |
 | `GET`, `POST /api/v1/bots`; `PATCH`, `DELETE /api/v1/bots/{id}`; `POST …/token` | person (not a bot); own bots | Backend 10 |
 | `POST /api/v1/communities/{id}/bots` | the bot's owner, with `community.manage` | Backend 10 |
+| `GET`, `POST /api/v1/communities/{id}/automations`; `PATCH`, `DELETE …/automations/{automationId}`; `GET …/runs` | `community.manage` | Backend 10 |
 | `GET /api/v1/auth/sessions` | session | Backend 02 |
 | `DELETE /api/v1/auth/sessions/{id}` | session | Backend 02 |
 | `POST /api/v1/auth/sessions/revoke-others` | session | Backend 02 |

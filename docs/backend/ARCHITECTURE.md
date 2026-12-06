@@ -66,6 +66,7 @@ is in the library crate, so every route can be tested in-process
 | `messages` | Channel messages: send, list, edit, delete, pin, idempotent sends, incoming webhooks, and their realtime events | `api`, `auth`, `communities`, `invite_code`, `metadata`, `permissions`, `rate_limit`, `realtime` |
 | `discovery` | The `muster-indexer` application: directory API (instances and their recruiting communities), manifest fetching, refresh, blocklist. Not mounted by `app()` | `api`, `config`, `rate_limit`, `metadata`, `outbound` |
 | `bots` | Bot accounts: their management API, tokens, and adding them to communities | `api`, `auth`, `communities`, `permissions`, `users` |
+| `automations` | Automations: their management API, trigger matching for the outbox, and running them on their creator's authority | `api`, `auth`, `communities`, `messages`, `permissions`, `webhooks` |
 | `webhooks` | Outgoing webhooks: their management API, the transactional outbox and event envelope, Standard Webhooks signatures, and the delivery task | `api`, `auth`, `communities`, `outbound`, `permissions` |
 | `outbound` | The HTTP client for addresses others chose (manifests, Discord templates, later webhooks), with the SSRF controls: public addresses only, checked when names resolve and for IP literals; no proxies or redirects; timeouts | — |
 

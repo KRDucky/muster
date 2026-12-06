@@ -11,6 +11,7 @@
 
 mod access;
 mod attachments;
+pub(crate) mod automated;
 mod direct;
 mod emoji;
 mod forum;
@@ -94,6 +95,10 @@ struct Message {
     /// `null` for messages people wrote.
     #[sqlx(json(nullable))]
     webhook: Option<WebhookAuthor>,
+    /// The automation that posted this message, and its name then; `null`
+    /// otherwise. Same shape as `webhook`.
+    #[sqlx(json(nullable))]
+    automation: Option<WebhookAuthor>,
     body: String,
     markup: String,
     #[serde(with = "time::serde::rfc3339")]
@@ -140,6 +145,9 @@ macro_rules! message_columns {
              CASE WHEN m.webhook_name IS NOT NULL
                   THEN jsonb_build_object('id', m.webhook_id, 'name', m.webhook_name)
              END AS webhook,
+             CASE WHEN m.automation_name IS NOT NULL
+                  THEN jsonb_build_object('id', m.automation_id, 'name', m.automation_name)
+             END AS automation,
              m.body, m.markup, m.created_at, m.edited_at,
              m.reply_to_id, m.thread_id,
              (SELECT count(*) FROM messages r WHERE r.reply_to_id = m.id) AS thread_reply_count,
@@ -534,6 +542,35 @@ async fn publish(
         };
     }
     let (message, mentions) = created(&mut tx, access, author, message_id, draft.body).await?;
+    if let Some(community) = access.community() {
+        // For automations; outgoing webhooks cannot subscribe to message
+        // bodies, so nothing is written unless an automation matches.
+        let username: Option<String> =
+            sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
+                .bind(author)
+                .fetch_optional(&mut *tx)
+                .await?;
+        crate::webhooks::outbox::emit(
+            &mut tx,
+            state.instance_id,
+            community,
+            "message.created",
+            crate::webhooks::outbox::Resource {
+                kind: "message",
+                id: message_id,
+            },
+            json!({
+                "messageId": message_id,
+                "channelId": channel,
+                "threadId": thread,
+                "authorId": author,
+                "username": username,
+                "body": draft.body,
+            }),
+            None,
+        )
+        .await?;
+    }
     tx.commit().await?;
     broadcast_message(state, access, "message.created", &message).await;
     notifications::deliver(state, &mentions);

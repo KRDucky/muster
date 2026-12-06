@@ -183,7 +183,9 @@ pub async fn purge(state: &AppState) -> Result<u64, sqlx::Error> {
         "DELETE FROM outbox_events e
          WHERE e.created_at < now() - make_interval(days => $1)
            AND NOT EXISTS (SELECT 1 FROM webhook_deliveries d
-                           WHERE d.event_id = e.id AND d.status = 'pending')",
+                           WHERE d.event_id = e.id AND d.status = 'pending')
+           AND NOT EXISTS (SELECT 1 FROM automation_runs r
+                           WHERE r.event_id = e.id AND r.status = 'pending')",
     )
     .bind(KEEP_DAYS)
     .execute(&state.db)
@@ -191,17 +193,25 @@ pub async fn purge(state: &AppState) -> Result<u64, sqlx::Error> {
     .rows_affected())
 }
 
-/// The delivery task: sends due deliveries, and purges old events hourly.
+/// The event task: runs triggered automations, sends due deliveries
+/// (including those automations queued), and purges old events hourly.
 pub async fn run(state: AppState) {
     let mut last_purge = tokio::time::Instant::now();
     loop {
+        let automated = match crate::automations::run_due(&state).await {
+            Ok(ran) => ran as i64 == crate::automations::BATCH,
+            Err(error) => {
+                tracing::warn!(%error, "automation run failed");
+                false
+            }
+        };
         let busy = match deliver_due(&state).await {
             Ok(claimed) => claimed as i64 == BATCH,
             Err(error) => {
                 tracing::warn!(%error, "webhook delivery failed");
                 false
             }
-        };
+        } || automated;
         if last_purge.elapsed() > Duration::from_secs(60 * 60) {
             last_purge = tokio::time::Instant::now();
             if let Err(error) = purge(&state).await {

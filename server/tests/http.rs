@@ -16975,3 +16975,614 @@ async fn bot_accounts() {
     let _ = other_id;
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn automations() {
+    use muster_server::{automations::run_due, webhooks::deliver::deliver_due};
+    let _serial = serial().await;
+    let (receiver, hook_url) = Receiver::start().await;
+    let mut h = Harness::build_with([127, 0, 1, 94], "", None, |state| {
+        state.with_local_outbound().unwrap()
+    })
+    .await;
+    // Runs are instance-wide: start without what a failed run left.
+    for query in ["DELETE FROM automations", "DELETE FROM outgoing_webhooks"] {
+        sqlx::query(query).execute(&h.pool).await.unwrap();
+    }
+    let (_, owner) = h.account("au_owner", false).await;
+    let (officer_id, officer) = h.account("au_officer", false).await;
+    let (member_id, member) = h.account("au_member", false).await;
+    let (late_id, late) = h.account("au_late", false).await;
+    let owner = h.login(&owner).await;
+    let officer = h.login(&officer).await;
+    let member = h.login(&member).await;
+    let late = h.login(&late).await;
+    let id = community(&h, &owner, "Automation Unit").await;
+    clear_presets(&h, &owner, &id).await;
+    let base = format!("/api/v1/communities/{id}");
+    let autos = format!("{base}/automations");
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let join = |token: &str| {
+        let (h, base, owner, token) = (&h, base.clone(), owner.clone(), token.to_owned());
+        async move {
+            let (_, _, invite) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/invites"),
+                    Some(&owner),
+                    Some(json!({ "maxUses": 1 })),
+                )
+                .await;
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    "/api/v1/communities/join",
+                    Some(&token),
+                    Some(json!({ "code": invite["code"] })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    let make = |path: String, body: Value| {
+        let call = &call;
+        let owner = owner.clone();
+        async move {
+            let (status, made) = call(Method::POST, path, &owner, Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{made}");
+            made["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let role = |name: &'static str, permissions: Value| {
+        make(
+            format!("{base}/roles"),
+            json!({ "name": name, "permissions": permissions }),
+        )
+    };
+    let channel = |kind: &'static str, name: &'static str| {
+        make(
+            format!("{base}/channels"),
+            json!({ "type": kind, "name": name }),
+        )
+    };
+    let roles_of = |user: Uuid| {
+        let pool = h.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT role_id FROM community_member_roles WHERE user_id = $1",
+            )
+            .bind(user)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    // New roles start at the bottom, so the officers' role, made first,
+    // outranks the others.
+    let officers = role(
+        "Officers",
+        json!([
+            "community.manage",
+            "roles.manage",
+            "channels.view",
+            "messages.send"
+        ]),
+    )
+    .await;
+    let recruit = role("Recruit", json!(["channels.view"])).await;
+    let verified = role("Verified", json!(["channels.view"])).await;
+    let squad = role("Squad", json!(["channels.view"])).await;
+    let welcome = channel("text", "welcome").await;
+    let ops = channel("text", "ops").await;
+    let news = channel("announcement", "news").await;
+    let radio = channel("voice", "radio").await;
+    let rules = channel("rules", "rules").await;
+    let hook = make(
+        format!("{base}/outgoing-webhooks"),
+        json!({ "url": hook_url, "events": ["member.left"] }),
+    )
+    .await;
+    join(&officer).await;
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/members/{officer_id}/roles/{officers}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Managing needs community.manage; triggers and actions are checked,
+    // and so is the creator's own authority over the action.
+    join(&member).await;
+    let (status, body) = call(Method::GET, autos.clone(), &member, None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (_, others) = ((), community(&h, &owner, "Other Automation Unit").await);
+    let (_, other_rules) = call(
+        Method::POST,
+        format!("/api/v1/communities/{others}/channels"),
+        &owner,
+        Some(json!({ "type": "rules", "name": "rules" })),
+    )
+    .await;
+    let default_role = role_id(&roles(&h, &owner, &id).await, "everyone");
+    let joined = json!({ "type": "member.joined" });
+    for (body, field) in [
+        (
+            json!({ "name": " ", "trigger": joined, "action": { "type": "role.assign", "roleId": recruit } }),
+            "name",
+        ),
+        (
+            json!({ "name": "x", "trigger": { "type": "message.created", "words": [] }, "action": { "type": "role.assign", "roleId": recruit } }),
+            "trigger.words",
+        ),
+        (
+            json!({ "name": "x", "trigger": { "type": "message.created", "words": ["!!"] }, "action": { "type": "role.assign", "roleId": recruit } }),
+            "trigger.words",
+        ),
+        (
+            json!({ "name": "x", "trigger": { "type": "message.created", "words": ["a"], "channelId": radio }, "action": { "type": "role.assign", "roleId": recruit } }),
+            "trigger.channelId",
+        ),
+        (
+            json!({ "name": "x", "trigger": { "type": "rules.accepted", "channelId": welcome }, "action": { "type": "role.assign", "roleId": recruit } }),
+            "trigger.channelId",
+        ),
+        (
+            json!({ "name": "x", "trigger": { "type": "rules.accepted", "channelId": other_rules["id"] }, "action": { "type": "role.assign", "roleId": recruit } }),
+            "trigger.channelId",
+        ),
+        (
+            json!({ "name": "x", "trigger": joined, "action": { "type": "role.assign", "roleId": default_role } }),
+            "action.roleId",
+        ),
+        (
+            json!({ "name": "x", "trigger": joined, "action": { "type": "role.assign", "roleId": Uuid::now_v7() } }),
+            "action.roleId",
+        ),
+        (
+            json!({ "name": "x", "trigger": joined, "action": { "type": "message.post", "channelId": radio, "body": "hi" } }),
+            "action.channelId",
+        ),
+        (
+            json!({ "name": "x", "trigger": joined, "action": { "type": "message.post", "channelId": welcome, "body": " " } }),
+            "action.body",
+        ),
+        (
+            json!({ "name": "x", "trigger": joined, "action": { "type": "webhook.send", "webhookId": Uuid::now_v7() } }),
+            "action.webhookId",
+        ),
+    ] {
+        let (status, error) = call(Method::POST, autos.clone(), &owner, Some(body)).await;
+        assert_error(status, &error, StatusCode::BAD_REQUEST, "validation_failed");
+        assert!(error["fields"][field].is_string(), "{field}: {error}");
+    }
+    // The officer cannot hand out a role at or above their own.
+    let (status, error) = call(
+        Method::POST,
+        autos.clone(),
+        &officer,
+        Some(json!({ "name": "Promote", "trigger": joined, "action": { "type": "role.assign", "roleId": officers } })),
+    )
+    .await;
+    assert_error(status, &error, StatusCode::FORBIDDEN, "forbidden");
+    // Nor post where they may not post themselves.
+    let (status, error) = call(
+        Method::POST,
+        autos.clone(),
+        &officer,
+        Some(json!({ "name": "News", "trigger": joined,
+                     "action": { "type": "message.post", "channelId": news, "body": "hi" } })),
+    )
+    .await;
+    assert_error(status, &error, StatusCode::FORBIDDEN, "forbidden");
+
+    // Joining assigns a role and posts a welcome under the automation's
+    // name; a message with the words goes to the webhook. Automation posts
+    // trigger nothing.
+    let assign = make(
+        autos.clone(),
+        json!({ "name": "Recruits", "trigger": joined, "action": { "type": "role.assign", "roleId": recruit } }),
+    )
+    .await;
+    let greet = make(
+        autos.clone(),
+        json!({ "name": "Greeter", "trigger": joined,
+                "action": { "type": "message.post", "channelId": welcome, "body": "Welcome {member}!" } }),
+    )
+    .await;
+    let medic = make(
+        autos.clone(),
+        json!({ "name": "Medic", "trigger": { "type": "message.created", "words": ["need a medic", "welcome"] },
+                "action": { "type": "webhook.send", "webhookId": hook } }),
+    )
+    .await;
+    let (_, listed) = call(Method::GET, autos.clone(), &owner, None).await;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        listed["items"][2]["trigger"],
+        json!({ "type": "message.created", "channelId": null, "words": ["need a medic", "welcome"] })
+    );
+    assert_eq!(listed["items"][0]["enabled"], true);
+    join(&late).await;
+    assert!(
+        roles_of(late_id).await.is_empty(),
+        "runs happen after commit"
+    );
+    assert_eq!(run_due(&h.state).await.unwrap(), 2);
+    assert_eq!(
+        roles_of(late_id).await,
+        vec![Uuid::parse_str(&recruit).unwrap()]
+    );
+    let (_, page) = call(
+        Method::GET,
+        format!("/api/v1/channels/{welcome}/messages"),
+        &member,
+        None,
+    )
+    .await;
+    let post = &page["items"][0];
+    let late_name: String = sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
+        .bind(late_id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(post["body"], format!("Welcome @{late_name}!"));
+    assert_eq!(post["authorId"], Value::Null);
+    assert_eq!(
+        post["automation"],
+        json!({ "id": greet, "name": "Greeter" })
+    );
+    assert_eq!(post["webhook"], Value::Null);
+    assert_eq!(
+        run_due(&h.state).await.unwrap(),
+        0,
+        "the welcome triggered nothing"
+    );
+    let (_, audit) = call(Method::GET, format!("{base}/audit"), &owner, None).await;
+    let by_automation = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["action"] == "member.role.add" && e["targetId"] == late_id.to_string())
+        .unwrap()
+        .clone();
+    assert_eq!(by_automation["actorKind"], "automation");
+    let (_, runs) = call(Method::GET, format!("{autos}/{assign}/runs"), &owner, None).await;
+    assert_eq!(runs["items"][0]["status"], "done");
+    assert_eq!(runs["items"][0]["type"], "member.joined");
+
+    for (text, expected) in [("Need a MEDIC at grid 042!", 1), ("medical supplies", 0)] {
+        let (status, _) = call(
+            Method::POST,
+            format!("/api/v1/channels/{welcome}/messages"),
+            &member,
+            Some(json!({ "body": text })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(run_due(&h.state).await.unwrap(), expected, "{text}");
+    }
+    assert_eq!(deliver_due(&h.state).await.unwrap(), 1);
+    let sent = receiver.take();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1["type"], "message.created");
+    assert_eq!(sent[0].1["data"]["body"], "Need a MEDIC at grid 042!");
+    assert_eq!(sent[0].1["data"]["authorId"], member_id.to_string());
+    let _ = medic;
+    // A trigger limited to one channel ignores the others.
+    make(
+        autos.clone(),
+        json!({ "name": "Ops contact", "trigger": { "type": "message.created", "words": ["contact"], "channelId": ops },
+                "action": { "type": "webhook.send", "webhookId": hook } }),
+    )
+    .await;
+    for (place, expected) in [(&welcome, 0), (&ops, 1)] {
+        let (status, _) = call(
+            Method::POST,
+            format!("/api/v1/channels/{place}/messages"),
+            &member,
+            Some(json!({ "body": "contact front" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(run_due(&h.state).await.unwrap(), expected);
+    }
+    assert_eq!(deliver_due(&h.state).await.unwrap(), 1);
+    receiver.take();
+
+    // Old events are purged, but not while a run is pending.
+    let (status, _) = call(
+        Method::POST,
+        format!("/api/v1/channels/{ops}/messages"),
+        &member,
+        Some(json!({ "body": "contact again" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    sqlx::query(
+        "UPDATE outbox_events SET created_at = now() - interval '8 days' WHERE community_id = $1",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    muster_server::webhooks::deliver::purge(&h.state)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_due(&h.state).await.unwrap(),
+        1,
+        "the pending run survived"
+    );
+    assert_eq!(deliver_due(&h.state).await.unwrap(), 1);
+    receiver.take();
+
+    // Accepting the rules can trigger too.
+    let (status, saved) = call(
+        Method::PUT,
+        format!("/api/v1/channels/{rules}/page"),
+        &owner,
+        Some(json!({ "markdown": "Be excellent", "baseRevision": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    make(
+        autos.clone(),
+        json!({ "name": "Verify", "trigger": { "type": "rules.accepted", "channelId": rules },
+                "action": { "type": "role.assign", "roleId": verified } }),
+    )
+    .await;
+    let (status, _) = call(
+        Method::POST,
+        format!("/api/v1/channels/{rules}/page/accept"),
+        &member,
+        Some(json!({ "revision": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(run_due(&h.state).await.unwrap(), 1);
+    assert!(
+        roles_of(member_id)
+            .await
+            .contains(&Uuid::parse_str(&verified).unwrap())
+    );
+
+    // An automation acts on its creator's authority: when they lose it, it
+    // pauses and says why; a manager can turn it back on as their own.
+    let squads = {
+        let (status, made) = call(
+            Method::POST,
+            autos.clone(),
+            &officer,
+            Some(json!({ "name": "Squads", "trigger": joined, "action": { "type": "role.assign", "roleId": squad } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        assert_eq!(made["createdBy"], officer_id.to_string());
+        made["id"].as_str().unwrap().to_owned()
+    };
+    let (status, alerts) = call(
+        Method::POST,
+        autos.clone(),
+        &officer,
+        Some(json!({ "name": "Alerts", "trigger": joined, "action": { "type": "webhook.send", "webhookId": hook } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{alerts}");
+    let alerts = alerts["id"].as_str().unwrap().to_owned();
+    for automation in [&assign, &greet] {
+        let (status, _) = call(
+            Method::PATCH,
+            format!("{autos}/{automation}"),
+            &owner,
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let show = |automation: String| {
+        let (call, autos, owner) = (&call, autos.clone(), owner.clone());
+        async move {
+            let (_, shown) = call(Method::GET, autos, &owner, None).await;
+            shown["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["id"] == automation)
+                .unwrap()
+                .clone()
+        }
+    };
+    // A role the creator could not hand out any more pauses it.
+    let squad_with = |permissions: Value| {
+        call(
+            Method::PUT,
+            format!("{base}/roles/{squad}"),
+            &owner,
+            Some(json!({ "name": "Squad", "permissions": permissions })),
+        )
+    };
+    let (status, body) = squad_with(json!(["channels.view", "members.ban"])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = call(Method::POST, format!("{base}/leave"), &late, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    receiver.take();
+    join(&late).await;
+    assert_eq!(
+        run_due(&h.state).await.unwrap(),
+        2,
+        "turned-off automations are not queued"
+    );
+    assert!(
+        !roles_of(late_id)
+            .await
+            .contains(&Uuid::parse_str(&squad).unwrap())
+    );
+    assert_eq!(
+        show(squads.clone()).await["pausedReason"],
+        "Its creator can no longer assign this role"
+    );
+    assert_eq!(
+        deliver_due(&h.state).await.unwrap(),
+        2,
+        "the departure and the alert"
+    );
+    receiver.take();
+    let (status, body) = squad_with(json!(["channels.view"])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        Method::PATCH,
+        format!("{autos}/{squads}"),
+        &officer,
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Losing their role pauses everything the officer made.
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/members/{officer_id}/roles/{officers}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(Method::POST, format!("{base}/leave"), &late, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    receiver.take();
+    join(&late).await;
+    assert_eq!(run_due(&h.state).await.unwrap(), 2);
+    assert_eq!(
+        show(alerts.clone()).await["pausedReason"],
+        "Its creator can no longer manage this community's webhooks"
+    );
+    assert_eq!(
+        deliver_due(&h.state).await.unwrap(),
+        1,
+        "the departure, but no alert"
+    );
+    assert!(
+        !roles_of(late_id)
+            .await
+            .contains(&Uuid::parse_str(&squad).unwrap())
+    );
+    let (_, shown) = call(Method::GET, autos.clone(), &owner, None).await;
+    let squads_now = shown["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == squads)
+        .unwrap()
+        .clone();
+    assert_eq!(squads_now["enabled"], false);
+    assert_eq!(
+        squads_now["pausedReason"],
+        "Its creator can no longer assign roles here"
+    );
+    let (_, runs) = call(Method::GET, format!("{autos}/{squads}/runs"), &owner, None).await;
+    assert_eq!(runs["items"][0]["status"], "skipped");
+    let (status, resumed) = call(
+        Method::PATCH,
+        format!("{autos}/{squads}"),
+        &owner,
+        Some(json!({ "enabled": true, "name": "Squad assignment" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["enabled"], true);
+    assert_eq!(resumed["pausedReason"], Value::Null);
+    assert_eq!(resumed["name"], "Squad assignment");
+    assert!(resumed["createdBy"] != officer_id.to_string());
+    let (status, _) = call(Method::POST, format!("{base}/leave"), &late, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    join(&late).await;
+    assert_eq!(run_due(&h.state).await.unwrap(), 1);
+    assert!(
+        roles_of(late_id)
+            .await
+            .contains(&Uuid::parse_str(&squad).unwrap())
+    );
+
+    // A deleted role pauses its automation at the next run.
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/roles/{squad}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(Method::POST, format!("{base}/leave"), &late, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    join(&late).await;
+    assert_eq!(run_due(&h.state).await.unwrap(), 1);
+    let (_, shown) = call(Method::GET, autos.clone(), &owner, None).await;
+    let squads_now = shown["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == squads)
+        .unwrap()
+        .clone();
+    assert_eq!(squads_now["pausedReason"], "Its role was deleted");
+
+    // Another community's automation is not found here; deleting keeps the
+    // automation's posts under its name.
+    let elsewhere = format!("/api/v1/communities/{others}/automations/{greet}");
+    for (method, path) in [
+        (Method::PATCH, elsewhere.clone()),
+        (Method::DELETE, elsewhere.clone()),
+        (Method::GET, format!("{elsewhere}/runs")),
+    ] {
+        let body = (method == Method::PATCH).then(|| json!({ "enabled": true }));
+        let (status, error) = call(method, path, &owner, body).await;
+        assert_error(status, &error, StatusCode::NOT_FOUND, "not_found");
+    }
+    let (status, _) = call(Method::DELETE, format!("{autos}/{greet}"), &owner, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, page) = call(
+        Method::GET,
+        format!("/api/v1/channels/{welcome}/messages?limit=100"),
+        &member,
+        None,
+    )
+    .await;
+    let oldest = page["items"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        oldest["automation"],
+        json!({ "id": null, "name": "Greeter" })
+    );
+    let (_, audit) = call(Method::GET, format!("{base}/audit"), &owner, None).await;
+    let actions: Vec<&str> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["action"].as_str())
+        .collect();
+    for action in [
+        "automation.create",
+        "automation.update",
+        "automation.delete",
+    ] {
+        assert!(actions.contains(&action), "{action} in {actions:?}");
+    }
+    let (_, _, capabilities) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert!(
+        capabilities["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("automations"))
+    );
+    for query in ["DELETE FROM automations", "DELETE FROM outgoing_webhooks"] {
+        sqlx::query(query).execute(&h.pool).await.unwrap();
+    }
+    h.cleanup().await;
+}
