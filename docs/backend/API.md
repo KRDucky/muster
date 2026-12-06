@@ -508,6 +508,16 @@ role gives or takes its permissions, so it also needs every permission the
 role carries: nobody can raise their own permissions by assigning themselves a
 lower role. Breaking these rules is `403`.
 
+**Copying a role** (Backend 09). `POST …/roles/{roleId}/clone` `{ "name"? }`
+creates a role at position 1 with the source's colour, permissions and group,
+and copies of the source's group and channel overrides; nobody holds it.
+`name` defaults to `<source name> copy`, shortened to fit 40 characters. It
+needs what creating that role needs (`roles.manage`, a role above the default,
+every permission it carries). Each override copied must be one the copier
+could set there: `channels.manage` in that group or channel and every
+permission it allows or denies (`403` otherwise). `201` with the role;
+audited as `role.clone`.
+
 **Group roles.** `POST …/roles` with `groupId` creates a role that applies only
 inside that game group; it may hold only channel-scoped permissions, and its
 group is fixed. Roles carry `groupId` (`null` when community-wide). Rank comes
@@ -625,6 +635,16 @@ object lives: in the group for group objects, community-wide otherwise, and in
 the channel for a channel. Deleting a category keeps its channels; deleting a
 group deletes its categories and channels and is refused (`409`) while it
 still has roles. Limits: 50 groups, 200 categories, 500 channels.
+
+**Copying a channel** (Backend 09). `POST …/channels/{channelId}/clone`
+`{ "name"? }` creates a channel with the source's type, group, category,
+topic and position, unarchived, with copies of its overrides. Its content
+(messages, events, documents, forms and the rest) is not copied. `name`
+defaults to `<source name> copy`, shortened to fit 80 characters. Needs
+`channels.manage` where the source is, and each copied override must be one
+the copier could set (a role below theirs or a member they outrank, and every
+permission it touches; `403` otherwise); a channel you cannot see is `404`.
+`201` with the channel; audited as `channel.clone`.
 
 **Overrides.** `GET`, `PUT …/groups/{groupId}/overrides` and
 `…/channels/{channelId}/overrides` with `{ "roleId" | "userId", "allow": [],
@@ -1440,6 +1460,8 @@ was created with: editing the message does not change it.
 | `GET`, `PUT`, `DELETE /api/v1/communities/{id}`; `POST …/owner`, `POST …/leave`, `GET …/audit` | member (+ permission or owner) | Backend 03 |
 | `POST /api/v1/communities/{id}/restore` | owner | Backend 09 |
 | `GET`, `POST …/roles`; `PUT`, `DELETE …/roles/{roleId}` | member (+ `roles.manage`) | Backend 03 |
+| `POST …/roles/{roleId}/clone` | `roles.manage` (+ `channels.manage` for overrides) | Backend 09 |
+| `POST …/channels/{channelId}/clone` | `channels.manage` | Backend 09 |
 | `GET …/members`; `DELETE …/members/{userId}`; `PUT`, `DELETE …/members/{userId}/roles/{roleId}` | member (+ `members.kick` / `roles.manage`) | Backend 03 |
 | `PUT …/members/{userId}/nickname` | self, or `members.nick` | Backend 09 |
 | `GET`, `POST …/invites`; `DELETE …/invites/{inviteId}` | member (+ `members.invite`) | Backend 03 |

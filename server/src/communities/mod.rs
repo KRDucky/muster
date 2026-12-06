@@ -82,6 +82,10 @@ pub(crate) fn router() -> Router<AppState> {
             put(roles::update).delete(roles::remove),
         )
         .route(
+            "/api/v1/communities/{id}/roles/{role_id}/clone",
+            post(roles::clone),
+        )
+        .route(
             "/api/v1/communities/{id}/levels",
             get(levels::show).put(levels::update),
         )
@@ -147,6 +151,10 @@ pub(crate) fn router() -> Router<AppState> {
             get(channels::show)
                 .put(channels::update)
                 .delete(channels::remove),
+        )
+        .route(
+            "/api/v1/communities/{id}/channels/{channel_id}/clone",
+            post(channels::clone),
         )
         .route(
             "/api/v1/communities/{id}/channels/{channel_id}/overrides",
