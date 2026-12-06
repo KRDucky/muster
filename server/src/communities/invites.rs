@@ -193,6 +193,7 @@ pub(super) async fn join(
     user: Authenticated,
     Json(input): Json<Join>,
 ) -> ApiResult<Json<CommunityDetail>> {
+    let user = user.person()?;
     let hash = invite_code::hash(&input.code).ok_or_else(ApiError::not_found)?;
     let mut tx = state.db.begin().await?;
     // Locks are taken community first, then invite: the order every other

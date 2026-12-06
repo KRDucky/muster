@@ -186,7 +186,7 @@ pub(super) async fn remove(
 }
 
 /// Whether `user` is banned from `community`.
-pub(super) async fn is_banned(
+pub(crate) async fn is_banned(
     conn: &mut sqlx::PgConnection,
     community: Uuid,
     user: Uuid,
@@ -200,7 +200,7 @@ pub(super) async fn is_banned(
     .await
 }
 
-pub(super) fn banned() -> ApiError {
+pub(crate) fn banned() -> ApiError {
     ApiError::new(
         StatusCode::FORBIDDEN,
         "banned",

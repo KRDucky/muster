@@ -36,6 +36,7 @@ fn principal(session: &Authenticated) -> Principal {
         user_id: session.user_id,
         session_id: session.session_id,
         is_instance_admin: session.is_instance_admin,
+        is_bot: session.is_bot,
     }
 }
 

@@ -296,6 +296,7 @@ pub(super) async fn apply(
     Path(id): Path<Uuid>,
     Json(input): Json<Apply>,
 ) -> ApiResult<(StatusCode, Json<Applied>)> {
+    let user = user.person()?;
     let mut tx = state.db.begin().await?;
     let recruiting: Option<(String, Vec<String>)> = sqlx::query_as(
         "SELECT recruitment, application_questions FROM communities

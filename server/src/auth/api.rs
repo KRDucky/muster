@@ -26,6 +26,12 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/me", get(me))
+}
+
+/// Account routes only people may use (`people_only`): sessions, password
+/// and two-factor.
+pub(crate) fn account_router() -> Router<AppState> {
+    Router::new()
         .merge(account::router())
         .merge(two_factor::router())
 }
@@ -61,6 +67,8 @@ struct CurrentUser {
     username: String,
     display_name: String,
     is_instance_admin: bool,
+    /// A bot account (`bots`).
+    bot: bool,
 }
 
 fn invalid_credentials() -> ApiError {
@@ -223,7 +231,7 @@ async fn logout(
 
 async fn me(State(state): State<AppState>, session: Authenticated) -> ApiResult<Json<CurrentUser>> {
     let user = sqlx::query_as::<_, CurrentUser>(
-        "SELECT id, username, display_name, is_instance_admin
+        "SELECT id, username, display_name, is_instance_admin, bot_owner_id IS NOT NULL AS bot
          FROM users WHERE id = $1 AND status = 'active'",
     )
     .bind(session.user_id)

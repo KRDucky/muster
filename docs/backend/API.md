@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "availability", "blogs", "calendar", "communities", "documents", "emotes", "files", "forms", "import.discord", "levels", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks", "webhooks.incoming"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "availability", "blogs", "calendar", "communities", "documents", "emotes", "files", "forms", "import.discord", "levels", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks", "webhooks.incoming", "bots"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -651,13 +651,14 @@ returns it without using the invite. Creators revoke their own invites while
 they hold `members.invite`; `community.manage` revokes any.
 
 **Audit log.** `GET …/audit` (needs `audit.view`), newest first: `{ id,
-actorId, action, targetId, createdAt }`. Actions: `community.create`,
+actorId, actorKind, action, targetId, createdAt }`. `actorKind` is `user` or
+`bot` (Backend 10; `webhook` and `automation` are reserved). Actions: `community.create`,
 `community.update`, `owner.transfer`, `group.create`, `group.update`,
 `group.delete`, `category.create`, `category.update`, `category.delete`,
 `channel.create`, `channel.update`, `channel.delete`, `override.set`,
 `role.create`, `role.update`,
 `role.delete`, `member.role.add`, `member.role.remove`, `member.join`,
-`member.leave`, `member.kick`, `member.ban`, `member.unban`,
+`member.leave`, `member.kick`, `member.ban`, `member.unban`, `bot.add`,
 `recruitment.update`, `application.approve`, `application.deny`,
 `invite.create`,
 `invite.revoke`, and the
@@ -940,6 +941,41 @@ invisible; the user always sees their own choice.
 - `GET /api/v1/communities/{id}/presence` (members only, `404` otherwise)
   returns `{ "items": [{ userId, presence }] }`: the members who do not appear
   offline, for a client's initial view; events keep it current.
+
+## Bot accounts — Implemented (Backend 10)
+
+A bot is an account a person owns and runs as a program (Weft decision
+"Backend 10: bot accounts"). It sends its token as `Authorization: Bearer`
+and uses the same REST API and realtime socket as people, with the same
+permission checks and rate limits. It has no password, key or Steam
+identity, so nobody signs in as it.
+
+- `GET /api/v1/bots`: the caller's bots, `{ items: [{ id, username,
+  displayName, createdAt }] }`.
+- `POST /api/v1/bots` `{ username, displayName }`: `201` with the bot plus
+  `token`, shown only here and when it is replaced. Usernames share the
+  people's namespace and rules. At most 10 bots per person (`409`).
+- `PATCH /api/v1/bots/{id}` `{ displayName }`.
+- `POST /api/v1/bots/{id}/token`: a new token; earlier ones stop working at
+  once and the bot's sockets close (`4001`).
+- `DELETE /api/v1/bots/{id}`: deletes the account; its messages stay without
+  an author. Another person's bot is `404` on all three.
+- `POST /api/v1/communities/{id}/bots` `{ botId }`: the bot's owner adds it to
+  a community where they hold `community.manage` (`403` otherwise; `400`
+  keyed `botId` for someone else's bot; `403 banned` for a banned bot). `204`,
+  also when it is already a member. It joins with the default role; give it
+  roles like anyone. Kicking or banning removes it.
+
+A bot's token never expires. It stops working while the owner's account is
+not active, and the bot is deleted with its owner.
+
+**What bots cannot do** (`403 bot_not_allowed`): account and identity routes
+(`/api/v1/auth/sessions…`, `/password`, `/2fa…`, `/api/v1/account/…`,
+key and Steam sign-in, registration and instance invites), managing bots,
+creating, joining or applying to communities, and adding bots. A bot never
+owns a community: transferring ownership to one is `400`. `GET
+/api/v1/auth/me` and the member list show `bot: true` for bots, and the
+community audit log records `actorKind: "bot"` for what bots do.
 
 ## Incoming webhooks — Implemented (Backend 10)
 
@@ -1570,6 +1606,8 @@ was created with: editing the message does not change it.
 | `POST /api/v1/auth/login` | none | foundation |
 | `POST /api/v1/auth/logout` | session | foundation |
 | `GET /api/v1/auth/me` | session | foundation |
+| `GET`, `POST /api/v1/bots`; `PATCH`, `DELETE /api/v1/bots/{id}`; `POST …/token` | person (not a bot); own bots | Backend 10 |
+| `POST /api/v1/communities/{id}/bots` | the bot's owner, with `community.manage` | Backend 10 |
 | `GET /api/v1/auth/sessions` | session | Backend 02 |
 | `DELETE /api/v1/auth/sessions/{id}` | session | Backend 02 |
 | `POST /api/v1/auth/sessions/revoke-others` | session | Backend 02 |

@@ -162,7 +162,8 @@ async fn transfer(
             .await?;
     exists.ok_or_else(ApiError::not_found)?;
     let active: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND status = 'active')",
+        "SELECT EXISTS (SELECT 1 FROM users
+                        WHERE id = $1 AND status = 'active' AND bot_owner_id IS NULL)",
     )
     .bind(input.user_id)
     .fetch_one(&mut *tx)
@@ -170,7 +171,7 @@ async fn transfer(
     if !active {
         return Err(ApiError::validation([(
             "userId",
-            "Must be an active account",
+            "Must be an active account, not a bot",
         )]));
     }
     if bans::is_banned(&mut tx, id, input.user_id).await? {

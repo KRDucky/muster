@@ -3,8 +3,10 @@
 //! the check and reviewers can see access rules in function signatures.
 
 use axum::{
-    extract::FromRequestParts,
-    http::{HeaderMap, header, request::Parts},
+    extract::{FromRequestParts, Request, State},
+    http::{HeaderMap, StatusCode, header, request::Parts},
+    middleware::Next,
+    response::Response,
 };
 use uuid::Uuid;
 
@@ -39,6 +41,47 @@ pub struct Authenticated {
     pub user_id: Uuid,
     pub session_id: Uuid,
     pub is_instance_admin: bool,
+    /// A bot account; see `people_only` for what bots may not use.
+    pub is_bot: bool,
+}
+
+impl Authenticated {
+    /// `403` for bot accounts: for routes only people may use.
+    pub fn person(self) -> Result<Self, ApiError> {
+        if self.is_bot {
+            Err(bot_refused())
+        } else {
+            Ok(self)
+        }
+    }
+}
+
+fn bot_refused() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "bot_not_allowed",
+        "Bot accounts cannot do this",
+    )
+}
+
+/// Refuses bot tokens on a router of account and identity routes (sign-in
+/// methods, password, keys, Steam, two-factor, registration, bot
+/// management): bots act in communities, never on accounts. Requests
+/// without a bot token pass through to the route's own checks.
+pub async fn people_only(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if let Some(BearerToken(token)) = BearerToken::parse(request.headers())
+        && resolve_session(&state.db, &token)
+            .await
+            .map_err(ApiError::internal)?
+            .is_some_and(|principal| principal.is_bot)
+    {
+        return Err(bot_refused());
+    }
+    Ok(next.run(request).await)
 }
 
 impl FromRequestParts<AppState> for Authenticated {
@@ -57,6 +100,7 @@ impl FromRequestParts<AppState> for Authenticated {
             user_id: principal.user_id,
             session_id: principal.session_id,
             is_instance_admin: principal.is_instance_admin,
+            is_bot: principal.is_bot,
         })
     }
 }

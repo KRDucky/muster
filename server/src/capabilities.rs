@@ -34,6 +34,7 @@ const FEATURES: &[&str] = &[
     "admin.web",
     "availability",
     "blogs",
+    "bots",
     "calendar",
     "communities",
     "documents",
