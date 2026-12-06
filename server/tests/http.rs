@@ -13603,6 +13603,15 @@ async fn community_deletion_grace() {
     assert!(!listed(outsider.clone()).await);
     let (status, _, _) = h
         .call(
+            Method::GET,
+            &format!("/api/v1/communities/discover/{id}"),
+            Some(&outsider),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = h
+        .call(
             Method::POST,
             &format!("{base}/apply"),
             Some(&outsider),
