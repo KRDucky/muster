@@ -205,7 +205,8 @@ pub(super) async fn join(
             .await?;
     let community = community.ok_or_else(ApiError::not_found)?;
     let active: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM communities WHERE id = $1 AND status = 'active' FOR UPDATE",
+        "SELECT id FROM communities WHERE id = $1 AND status = 'active' AND deleting_at IS NULL
+         FOR UPDATE",
     )
     .bind(community)
     .fetch_optional(&mut *tx)

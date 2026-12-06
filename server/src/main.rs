@@ -44,6 +44,7 @@ async fn main() -> Result<()> {
     tokio::spawn(muster_server::steam::run_cleanup(db.clone()));
     tokio::spawn(muster_server::keys::run_cleanup(db.clone()));
     tokio::spawn(muster_server::notifications::run_cleanup(db.clone()));
+    tokio::spawn(muster_server::communities::run_deletion_purge(db.clone()));
     if config.trusted_proxies.is_empty() {
         tracing::info!("No trusted proxies; client addresses are TCP peers");
     } else {

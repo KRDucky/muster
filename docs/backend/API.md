@@ -424,6 +424,7 @@ never reveal their cause; it is logged server-side.
 | 401 | `invalid_second_factor` | The two-factor code was wrong or already used. |
 | 403 | `forbidden` | Signed in, but not allowed. |
 | 403 | `banned` | The account is banned from the community it tried to join. |
+| 409 | `community_deleting` | The owner deleted the community and its grace period is running; members may only view it and leave, and the owner may restore it. |
 | 403 | `community_suspended` | An instance administrator suspended the community; members may only view it and leave. |
 | 403 | `registration_closed` | The instance does not accept self-service registration. |
 | 403 | `account_pending` | Correct password, but the account awaits administrator approval. Only returned after the password is verified. |
@@ -469,7 +470,7 @@ returned as:
 ```json
 { "id": "…", "name": "Heresy Gaming", "tag": "HGN", "description": "",
   "ownerId": "…", "status": "active", "memberCount": 12,
-  "createdAt": "…", "isOwner": false, "permissions": ["members.invite"] }
+  "createdAt": "…", "deletesAt": null, "isOwner": false, "permissions": ["members.invite"] }
 ```
 
 `permissions` is the caller's effective set; `isOwner` and `permissions` are
@@ -480,13 +481,22 @@ for every community route, whether or not the community exists.
 description and `channelScoped`: `community.manage`, `roles.manage`,
 `members.invite`, `members.kick`, `members.ban`, `applications.review`,
 `audit.view`, `emotes.manage`, and the channel-scoped `channels.view`, `channels.manage`,
-`messages.send`, `messages.react`, `messages.manage` and `documents.edit`. Later increments
+`messages.send`, `messages.react`, `messages.manage`, `documents.edit` and `events.manage`. Later increments
 add more. New communities give the default role `members.invite`,
 `channels.view`, `messages.send` and `messages.react` (migrations 0017 and
 0018 added the last two to existing default roles). The
 owner holds everything everywhere; for everyone else, see "Permission model"
 in ARCHITECTURE.md: community-wide roles, plus group roles inside their group,
 adjusted by group and channel overrides.
+
+**Preset roles.** A new community also starts with four ordinary roles above
+the default role (Weft decision "Backend 09: preset editable roles"), which
+nobody holds until assigned and which the owner can rename, change, move or
+delete like any other: `Admin` (position 4, every permission), `Moderator` (3:
+`members.kick`, `members.ban`, `applications.review`, `audit.view`,
+`messages.manage`), `Officer` (2: `applications.review`, `documents.edit`,
+`events.manage`) and `Member` (1, no permissions beyond the default role's).
+Existing communities are not changed.
 
 **Roles.** Ordered by `position`; 0 is the default role (`isDefault`), held by
 every member, which can be edited but not moved, assigned or deleted. A new
@@ -516,6 +526,18 @@ from community-wide roles only.
 **Members.** `members.kick` removes a member you outrank; nobody outranks the
 owner. Anyone but the owner may leave (`POST …/leave`); the owner must first
 transfer ownership (`POST …/owner` with `{ "userId" }`) to an active member.
+
+**Deletion** (Weft decision "Backend 09: Discord import, deletion grace
+period, nicknames"). `DELETE /api/v1/communities/{id}` (owner) does not delete
+at once: it returns the community with `deletesAt`, seven days ahead, and
+audits `community.delete`. Until then members can still see it and leave,
+but every other change is `409 community_deleting`, invites and applications
+no longer let anyone in, and discovery leaves it out. `POST …/restore` (owner)
+cancels the deletion and returns the community (`deletesAt: null`, audited as
+`community.undelete`); `409` if no deletion is pending or the seven days have
+passed. The server purges
+communities whose grace has ended within the hour after. Instance
+administrators' `DELETE /api/v1/admin/communities/{id}` still deletes at once.
 
 **Bans.** `members.ban` bans an account with `POST …/bans` `{ "userId",
 "reason" }` (reason at most 200 characters; banning again replaces it). A
@@ -1461,6 +1483,7 @@ was created with: editing the message does not change it.
 | `GET /api/v1/permissions` | none | Backend 03 |
 | `GET`, `POST /api/v1/communities`; `POST /api/v1/communities/join` | session | Backend 03 |
 | `GET`, `PUT`, `DELETE /api/v1/communities/{id}`; `POST …/owner`, `POST …/leave`, `GET …/audit` | member (+ permission or owner) | Backend 03 |
+| `POST /api/v1/communities/{id}/restore` | owner | Backend 09 |
 | `GET`, `POST …/roles`; `PUT`, `DELETE …/roles/{roleId}` | member (+ `roles.manage`) | Backend 03 |
 | `POST …/roles/{roleId}/clone` | `roles.manage` (+ `channels.manage` for overrides) | Backend 09 |
 | `POST …/channels/{channelId}/clone` | `channels.manage` | Backend 09 |
