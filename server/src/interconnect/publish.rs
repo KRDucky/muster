@@ -4,7 +4,6 @@
 
 use axum::{
     extract::State,
-    http::{HeaderValue, header},
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -42,7 +41,9 @@ pub(super) async fn document(State(state): State<AppState>) -> ApiResult<Respons
     if policy == "disabled" {
         return Err(ApiError::not_found());
     }
-    let mut response = Json(Document {
+    // No cache header: the API default (`no-store`) applies, so a revoked or
+    // withdrawn key stops being served at once.
+    Ok(Json(Document {
         software: "muster",
         interconnect: Versions { versions: &["1"] },
         instance_id: state.instance_id,
@@ -50,11 +51,5 @@ pub(super) async fn document(State(state): State<AppState>) -> ApiResult<Respons
         policy,
         keys: keys::published(&state.db).await?,
     })
-    .into_response();
-    // Public and identical for everyone; peers may keep it briefly.
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=300"),
-    );
-    Ok(response)
+    .into_response())
 }

@@ -14598,7 +14598,8 @@ async fn interconnect_document_follows_the_policy() {
         .call(Method::GET, "/.well-known/muster-interconnect", None, None)
         .await;
     assert_eq!(status, StatusCode::OK, "{document}");
-    assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=300");
+    // Never cached: a revoked key must stop being served at once.
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(document["software"], "muster");
     assert_eq!(document["interconnect"]["versions"], json!(["1"]));
     assert_eq!(document["instanceId"], h.instance_id.to_string());

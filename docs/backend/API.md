@@ -127,7 +127,8 @@ while the policy is `disabled`. Audited as `interconnect.key.rotate`.
 policy is `disabled` (or `MUSTER_PUBLIC_URL` is unset); otherwise
 `{ "software": "muster", "interconnect": { "versions": ["1"] }, "instanceId",
 "origin", "policy", "keys" }`, with `keys` as above, served with
-`Cache-Control: public, max-age=300`. It is separate from `/.well-known/muster`:
+`Cache-Control: no-store`, so a revoked key stops being served at once. It is
+separate from `/.well-known/muster`:
 turning Interconnect on never lists the instance in directories.
 
 ## Discovery indexer — Implemented (Backend 11)
