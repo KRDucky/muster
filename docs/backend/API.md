@@ -17,7 +17,7 @@ implements them, through a recorded Weft decision.
   "version": "0.1.0",
   "instanceId": "01a23631-…",
   "apiVersions": ["v1"],
-  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "availability", "blogs", "calendar", "communities", "documents", "emotes", "files", "forms", "import.discord", "levels", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks", "webhooks.outgoing"],
+  "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.web", "availability", "blogs", "calendar", "communities", "documents", "emotes", "files", "forms", "import.discord", "levels", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks", "webhooks.incoming", "webhooks.outgoing"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
   "signIn": { "steam": false, "keys": true }
@@ -759,82 +759,24 @@ community_suspended`, and nobody can join.
 …/{id}/owner` with `{ "userId" }` (any active account; it joins if needed).
 Each is recorded in the instance audit log and the community's audit log.
 
-## Outgoing webhooks — Implemented (Backend 10)
-
-Community events delivered to addresses the community's managers chose, so
-self-hosters can connect n8n, Node-RED or their own scripts. Managing them
-needs `community.manage` (`403` otherwise). At most 10 per community.
-
-- `GET /api/v1/communities/{id}/outgoing-webhooks`: `{ items: [{ id, url,
-  events, createdBy, createdAt }] }`.
-- `POST /api/v1/communities/{id}/outgoing-webhooks` `{ url, events }`: `201`
-  with the webhook plus `secret` (`whsec_…`), shown only here and when it is
-  replaced. `url` is an `https://` address of at most 500 characters on the
-  public internet (`400` keyed `url` otherwise; see `MUSTER_OUTBOUND_ALLOW_LOCAL`
-  in the deployment guide). `events` lists one or more of `member.joined`
-  and `member.left`.
-- `PATCH …/outgoing-webhooks/{webhookId}` `{ url?, events? }`. Deliveries not
-  yet made go to the new address.
-- `POST …/outgoing-webhooks/{webhookId}/secret`: a new secret; every later
-  attempt, retries included, is signed with it.
-- `DELETE …/outgoing-webhooks/{webhookId}`: `204`; undelivered events are
-  dropped.
-- `POST …/outgoing-webhooks/{webhookId}/test`: `202`; queues a `webhook.test`
-  event for this webhook only.
-- `GET …/outgoing-webhooks/{webhookId}/deliveries`: the latest 50 deliveries,
-  newest event first: `{ eventId, type, status, attempts, lastStatus,
-  lastError, nextAttemptAt, updatedAt }`, with `status` `pending`,
-  `delivered` or `failed`. Kept a week after they finish.
-
-A webhook of another community is `404` through this one. Changes are
-recorded in the community audit log (`outgoing_webhook.create`, `.update`,
-`.secret`, `.delete`).
-
-**Events.** Each event is a `POST` of this envelope as JSON:
-
-```json
-{ "id": "…", "type": "member.joined", "version": 1, "occurredAt": "…",
-  "instanceId": "…", "communityId": "…",
-  "resource": { "kind": "member", "id": "…" },
-  "data": { "userId": "…", "username": "kestrel", "via": "invite" } }
-```
-
-- `member.joined`: `data.via` is `invite`, `open` (open recruitment) or
-  `application`.
-- `member.left`: `data.reason` is `left`, `kicked` or `banned`.
-- `webhook.test`: `resource` is the webhook; `data.requestedBy` the manager.
-
-The event is written in the transaction that made the change, so it exists
-exactly when the change does. Receivers deduplicate on `id`, which is the
-same on every attempt.
-
-**Signatures** follow the Standard Webhooks specification: headers
-`webhook-id` (the envelope's `id`), `webhook-timestamp` (Unix seconds) and
-`webhook-signature: v1,<base64 HMAC-SHA256 over "{id}.{timestamp}.{body}">`,
-keyed with the base64 part of the secret after `whsec_`. Any Standard
-Webhooks library verifies them; reject timestamps more than a few minutes
-old.
-
-**Delivery.** A `2xx` answer within 10 seconds is a success; redirects are
-not followed. Anything else is retried after 30 s, doubling each time (at
-most six hours, ±20%), for 8 attempts in all, and then marked `failed`.
-Addresses are checked again at each attempt: one that resolves to a private
-or reserved address is refused and retried like a failure.
-
 ## Messages — Implemented (Backend 06)
 
 Chat in `text` and `announcement` channels, in direct channels (see
 Direct messages), and posts in forum threads (see Forums). A message is:
 
 ```json
-{ "id": "…", "channelId": "…", "authorId": "…", "body": "Hello **unit**",
+{ "id": "…", "channelId": "…", "authorId": "…", "webhook": null,
+  "body": "Hello **unit**",
   "markup": "markdown", "createdAt": "…", "editedAt": null, "replyToId": null,
   "threadId": null, "threadReplyCount": 0, "pinned": false,
   "reactions": [{ "emoji": "🔥", "count": 2, "byMe": true }],
   "attachments": [], "embeds": [] }
 ```
 
-`authorId` is `null` once the author's account is deleted. `threadId` is the
+`authorId` is `null` once the author's account is deleted, and for webhook
+posts. `webhook` is `{ id, name }` for a message an incoming webhook posted
+(see Incoming webhooks): show `name` as its author; `id` is `null` once the
+webhook is deleted. It is `null` for messages people wrote. `threadId` is the
 forum thread of a forum post, `null` otherwise. `reactions` lists
 each emoji in the order it was first added; `byMe` is whether the account
 reading it reacted with it. `attachments` lists the files sent with it
@@ -998,6 +940,107 @@ invisible; the user always sees their own choice.
 - `GET /api/v1/communities/{id}/presence` (members only, `404` otherwise)
   returns `{ "items": [{ userId, presence }] }`: the members who do not appear
   offline, for a client's initial view; events keep it current.
+
+## Incoming webhooks — Implemented (Backend 10)
+
+A webhook is a secret address that posts messages into one `text` or
+`announcement` channel: for game servers, alerts and scripts. Managing
+webhooks needs `channels.manage` in the channel (`403` for members without
+it, `404` for channels the caller cannot see).
+
+- `GET /api/v1/channels/{id}/webhooks`: `{ items: [{ id, channelId, name,
+  createdBy, createdAt }] }`, oldest first.
+- `POST /api/v1/channels/{id}/webhooks` `{ name }` (1–80 characters on one
+  line): `201` with the webhook plus `token` and `path`
+  (`/api/v1/webhooks/{id}/{token}`, relative to the server's origin). The
+  token is shown only here and when it is replaced; the server stores its
+  SHA-256 hash. Other channel types are `409`, as are more than 10 webhooks
+  in one channel.
+- `PATCH /api/v1/webhooks/{id}` `{ name }`: renames it. Earlier posts keep
+  the name they were posted under.
+- `POST /api/v1/webhooks/{id}/token`: a new token and `path`; the old token
+  stops working at once.
+- `DELETE /api/v1/webhooks/{id}`: `204`. Its posts stay, with `webhook.id`
+  `null`.
+
+All four are recorded in the community audit log (`webhook.create`,
+`webhook.update`, `webhook.token`, `webhook.delete`).
+
+**Posting.** `POST /api/v1/webhooks/{id}/{token}` needs no session:
+`{ body, name?, markup? }`. `body` follows the rules for messages; `name`
+(1–80 characters on one line) replaces the webhook's name for this post;
+`markup` is `markdown` (default) or `bbcode`. Discord's field names are
+accepted too (`content` for `body`, `username` for `name`) and other fields
+(embeds, avatars) are ignored, so tools that post to Discord webhooks work
+by changing the address. `201` with the message, which reaches the channel's
+viewers as `message.created`. An unknown webhook and a wrong token are both
+`404`. Archived channels are `409`, as is a channel whose type no longer
+takes webhooks; a community being deleted is `409 community_deleting`, a
+suspended one `403 community_suspended`. At most 30 posts a minute per
+webhook (`429`). Webhook posts have no author: nobody can edit them (people
+with `messages.manage` can delete them), and they notify nobody of mentions.
+
+## Outgoing webhooks — Implemented (Backend 10)
+
+Community events delivered to addresses the community's managers chose, so
+self-hosters can connect n8n, Node-RED or their own scripts. Managing them
+needs `community.manage` (`403` otherwise). At most 10 per community.
+
+- `GET /api/v1/communities/{id}/outgoing-webhooks`: `{ items: [{ id, url,
+  events, createdBy, createdAt }] }`.
+- `POST /api/v1/communities/{id}/outgoing-webhooks` `{ url, events }`: `201`
+  with the webhook plus `secret` (`whsec_…`), shown only here and when it is
+  replaced. `url` is an `https://` address of at most 500 characters on the
+  public internet (`400` keyed `url` otherwise; see `MUSTER_OUTBOUND_ALLOW_LOCAL`
+  in the deployment guide). `events` lists one or more of `member.joined`
+  and `member.left`.
+- `PATCH …/outgoing-webhooks/{webhookId}` `{ url?, events? }`. Deliveries not
+  yet made go to the new address.
+- `POST …/outgoing-webhooks/{webhookId}/secret`: a new secret; every later
+  attempt, retries included, is signed with it.
+- `DELETE …/outgoing-webhooks/{webhookId}`: `204`; undelivered events are
+  dropped.
+- `POST …/outgoing-webhooks/{webhookId}/test`: `202`; queues a `webhook.test`
+  event for this webhook only.
+- `GET …/outgoing-webhooks/{webhookId}/deliveries`: the latest 50 deliveries,
+  newest event first: `{ eventId, type, status, attempts, lastStatus,
+  lastError, nextAttemptAt, updatedAt }`, with `status` `pending`,
+  `delivered` or `failed`. Kept a week after they finish.
+
+A webhook of another community is `404` through this one. Changes are
+recorded in the community audit log (`outgoing_webhook.create`, `.update`,
+`.secret`, `.delete`).
+
+**Events.** Each event is a `POST` of this envelope as JSON:
+
+```json
+{ "id": "…", "type": "member.joined", "version": 1, "occurredAt": "…",
+  "instanceId": "…", "communityId": "…",
+  "resource": { "kind": "member", "id": "…" },
+  "data": { "userId": "…", "username": "kestrel", "via": "invite" } }
+```
+
+- `member.joined`: `data.via` is `invite`, `open` (open recruitment) or
+  `application`.
+- `member.left`: `data.reason` is `left`, `kicked` or `banned`.
+- `webhook.test`: `resource` is the webhook; `data.requestedBy` the manager.
+
+The event is written in the transaction that made the change, so it exists
+exactly when the change does. Receivers deduplicate on `id`, which is the
+same on every attempt.
+
+**Signatures** follow the Standard Webhooks specification: headers
+`webhook-id` (the envelope's `id`), `webhook-timestamp` (Unix seconds) and
+`webhook-signature: v1,<base64 HMAC-SHA256 over "{id}.{timestamp}.{body}">`,
+keyed with the base64 part of the secret after `whsec_`. Any Standard
+Webhooks library verifies them; reject timestamps more than a few minutes
+old.
+
+**Delivery.** A `2xx` answer within 10 seconds is a success; redirects are
+not followed. Anything else is retried after 30 s, doubling each time (at
+most six hours, ±20%), for 8 attempts in all, and then marked `failed`.
+Addresses are checked again at each attempt: one that resolves to a private
+or reserved address is refused and retried like a failure.
 
 ## Direct messages — Implemented (Backend 06)
 
@@ -1673,6 +1716,9 @@ was created with: editing the message does not change it.
 | `GET /api/v1/channels/{id}/form`; `POST …/form/responses` | can view the form or application channel | Backend 08 |
 | `PUT /api/v1/channels/{id}/form`; `GET …/form/responses`; `POST /api/v1/form-responses/{id}/approve`, `…/deny` | `channels.manage` | Backend 08 |
 | `PUT`, `DELETE /api/v1/messages/{id}/reactions/{emoji}` | member who can view (+ `messages.react` to add) | Backend 06 |
+| `GET`, `POST /api/v1/channels/{id}/webhooks` | `channels.manage` there | Backend 10 |
+| `PATCH`, `DELETE /api/v1/webhooks/{id}`; `POST /api/v1/webhooks/{id}/token` | `channels.manage` in its channel | Backend 10 |
+| `POST /api/v1/webhooks/{id}/{token}` | the webhook's token | Backend 10 |
 | `GET`, `POST /api/v1/communities/{id}/outgoing-webhooks` | `community.manage` | Backend 10 |
 | `PATCH`, `DELETE …/outgoing-webhooks/{webhookId}`; `POST …/secret`, `POST …/test`; `GET …/deliveries` | `community.manage` | Backend 10 |
 | `PUT /api/v1/presence` | session | Backend 05 |

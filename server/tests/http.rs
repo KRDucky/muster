@@ -15656,6 +15656,337 @@ async fn interconnect_document_follows_the_policy() {
     h.cleanup().await;
 }
 
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn incoming_webhooks() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 90]).await;
+    let (_, owner) = h.account("wh_owner", false).await;
+    let (member_id, member) = h.account("wh_member", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let id = community(&h, &owner, "Webhook Unit").await;
+    let base = format!("/api/v1/communities/{id}");
+    let call = |method: Method, path: String, token: Option<&str>, body: Option<Value>| {
+        let (h, token) = (&h, token.map(str::to_owned));
+        async move {
+            let (status, _, body) = h.call(method, &path, token.as_deref(), body).await;
+            (status, body)
+        }
+    };
+    let (_, invite) = call(
+        Method::POST,
+        format!("{base}/invites"),
+        Some(&owner),
+        Some(json!({ "maxUses": 1 })),
+    )
+    .await;
+    let (status, _) = call(
+        Method::POST,
+        "/api/v1/communities/join".into(),
+        Some(&member),
+        Some(json!({ "code": invite["code"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let channel = |kind: &'static str, name: &'static str| {
+        let body = json!({ "type": kind, "name": name });
+        let fetch = call(
+            Method::POST,
+            format!("{base}/channels"),
+            Some(&owner),
+            Some(body),
+        );
+        async move {
+            let (status, body) = fetch.await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let alerts = channel("text", "alerts").await;
+    let radio = channel("voice", "radio").await;
+    let hooks = format!("/api/v1/channels/{alerts}/webhooks");
+    let (_, capabilities) = call(Method::GET, "/api/capabilities".into(), None, None).await;
+    assert!(
+        capabilities["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("webhooks.incoming"))
+    );
+
+    // Managing needs channels.manage there.
+    let (status, body) = call(
+        Method::POST,
+        hooks.clone(),
+        Some(&member),
+        Some(json!({ "name": "Arma" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(Method::GET, hooks.clone(), Some(&member), None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(
+        Method::POST,
+        hooks.clone(),
+        Some(&owner),
+        Some(json!({ "name": " " })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, body) = call(
+        Method::POST,
+        format!("/api/v1/channels/{radio}/webhooks"),
+        Some(&owner),
+        Some(json!({ "name": "Radio" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, created) = call(
+        Method::POST,
+        hooks.clone(),
+        Some(&owner),
+        Some(json!({ "name": "Server Monitor" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let hook = created["id"].as_str().unwrap().to_owned();
+    let token = created["token"].as_str().unwrap().to_owned();
+    assert_eq!(token.len(), 32);
+    assert_eq!(created["path"], format!("/api/v1/webhooks/{hook}/{token}"));
+    assert_eq!(created["channelId"], alerts);
+    let (status, listed) = call(Method::GET, hooks.clone(), Some(&owner), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["items"][0]["name"], "Server Monitor");
+    assert!(listed["items"][0].get("token").is_none(), "{listed}");
+
+    // Posting needs only the address. Discord's field names work, and
+    // fields Muster does not know are ignored.
+    let post = |path: String, body: Value| call(Method::POST, path, None, Some(body));
+    let path = format!("/api/v1/webhooks/{hook}/{token}");
+    let username: String = sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
+        .bind(member_id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    let (status, message) = post(
+        path.clone(),
+        json!({
+            "content": format!("Server restarted @{username}"),
+            "username": "Arma 3",
+            "embeds": [{ "title": "ignored" }],
+            "avatar_url": "https://example.org/a.png"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{message}");
+    assert_eq!(message["authorId"], Value::Null);
+    assert_eq!(message["webhook"], json!({ "id": hook, "name": "Arma 3" }));
+    assert_eq!(message["channelId"], alerts);
+    let first = message["id"].as_str().unwrap().to_owned();
+    // Webhook posts notify nobody of mentions.
+    let mentions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notifications WHERE user_id = $1 AND kind = 'mention'",
+    )
+    .bind(member_id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(mentions, 0);
+    let (status, message) = post(path.clone(), json!({ "body": "All clear" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{message}");
+    assert_eq!(message["webhook"]["name"], "Server Monitor");
+    for body in [
+        json!({ "body": "" }),
+        json!({ "embeds": [] }),
+        json!({ "body": "x", "markup": "html" }),
+        json!({ "body": "x", "username": "a\nb" }),
+    ] {
+        let (status, error) = post(path.clone(), body).await;
+        assert_error(status, &error, StatusCode::BAD_REQUEST, "validation_failed");
+    }
+    for wrong in [
+        format!("/api/v1/webhooks/{hook}/{}", "0".repeat(32)),
+        format!("/api/v1/webhooks/{hook}/short"),
+        format!("/api/v1/webhooks/{}/{token}", Uuid::now_v7()),
+    ] {
+        let (status, error) = post(wrong, json!({ "body": "x" })).await;
+        assert_error(status, &error, StatusCode::NOT_FOUND, "not_found");
+    }
+
+    // Members read webhook posts like any other; nobody can edit them.
+    let (_, page) = call(
+        Method::GET,
+        format!("/api/v1/channels/{alerts}/messages"),
+        Some(&member),
+        None,
+    )
+    .await;
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1]["webhook"]["name"], "Arma 3");
+    let (status, _) = call(
+        Method::PATCH,
+        format!("/api/v1/messages/{first}"),
+        Some(&owner),
+        Some(json!({ "body": "edited" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Renaming keeps earlier posts' names; a new token retires the old one.
+    let (status, renamed) = call(
+        Method::PATCH,
+        format!("/api/v1/webhooks/{hook}"),
+        Some(&owner),
+        Some(json!({ "name": "Monitor" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["name"], "Monitor");
+    let (status, renewed) = call(
+        Method::POST,
+        format!("/api/v1/webhooks/{hook}/token"),
+        Some(&owner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renewed}");
+    let (status, _) = post(path.clone(), json!({ "body": "old token" })).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let new_path = renewed["path"].as_str().unwrap().to_owned();
+    let (status, message) = post(new_path.clone(), json!({ "body": "new token" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{message}");
+    assert_eq!(message["webhook"]["name"], "Monitor");
+    let (status, _) = call(
+        Method::PATCH,
+        format!("/api/v1/webhooks/{hook}"),
+        Some(&member),
+        Some(json!({ "name": "Mine" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // At most 30 posts a minute per webhook.
+    let mut limited = false;
+    for n in 0..31 {
+        let (status, _) = post(new_path.clone(), json!({ "body": format!("tick {n}") })).await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    assert!(limited);
+
+    // Archived channels take no posts.
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/channels/{alerts}"),
+        Some(&owner),
+        Some(json!({ "name": "alerts", "topic": "", "categoryId": null, "position": 0, "archived": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let second = channel("text", "status").await;
+    let (_, other) = call(
+        Method::POST,
+        format!("/api/v1/channels/{second}/webhooks"),
+        Some(&owner),
+        Some(json!({ "name": "Status" })),
+    )
+    .await;
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/channels/{second}"),
+        Some(&owner),
+        Some(json!({ "name": "status", "topic": "", "categoryId": null, "position": 0, "archived": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = post(
+        other["path"].as_str().unwrap().to_owned(),
+        json!({ "body": "late" }),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    // At most 10 per channel.
+    for n in 1..10 {
+        let (status, _) = call(
+            Method::POST,
+            format!("/api/v1/channels/{second}/webhooks"),
+            Some(&owner),
+            Some(json!({ "name": format!("Hook {n}") })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let (status, body) = call(
+        Method::POST,
+        format!("/api/v1/channels/{second}/webhooks"),
+        Some(&owner),
+        Some(json!({ "name": "Eleventh" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    // Deleting keeps the posts under the name they had.
+    let (status, _) = call(
+        Method::DELETE,
+        format!("/api/v1/webhooks/{hook}"),
+        Some(&owner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = post(new_path, json!({ "body": "gone" })).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, page) = call(
+        Method::GET,
+        format!("/api/v1/channels/{alerts}/messages?limit=100"),
+        Some(&member),
+        None,
+    )
+    .await;
+    let oldest = page["items"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(oldest["webhook"], json!({ "id": null, "name": "Arma 3" }));
+
+    // Nothing is posted while the community is being deleted.
+    let third = channel("text", "ops").await;
+    let (_, hook) = call(
+        Method::POST,
+        format!("/api/v1/channels/{third}/webhooks"),
+        Some(&owner),
+        Some(json!({ "name": "Ops" })),
+    )
+    .await;
+    let hook_path = hook["path"].as_str().unwrap().to_owned();
+    let (status, _) = post(hook_path.clone(), json!({ "body": "before" })).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, audit) = call(Method::GET, format!("{base}/audit"), Some(&owner), None).await;
+    let (status, body) = call(Method::DELETE, base.clone(), Some(&owner), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post(hook_path, json!({ "body": "after" })).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "community_deleting");
+
+    let actions: Vec<&str> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["action"].as_str())
+        .collect();
+    for action in [
+        "webhook.create",
+        "webhook.update",
+        "webhook.token",
+        "webhook.delete",
+    ] {
+        assert!(actions.contains(&action), "{action} in {actions:?}");
+    }
+    h.cleanup().await;
+}
+
 /// A webhook receiver: records each request's headers and body, and answers
 /// with the status in `status`.
 #[derive(Clone, Default)]
