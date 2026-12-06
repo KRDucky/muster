@@ -42,6 +42,7 @@ const FEATURES: &[&str] = &[
     "forms",
     "forums",
     "import.discord",
+    "interconnect.identity",
     "levels",
     "media",
     "messages",

@@ -23,6 +23,7 @@ mod forms;
 mod health;
 mod ics;
 pub mod instance;
+pub mod interconnect;
 mod invite_code;
 pub mod keys;
 pub mod messages;
@@ -137,6 +138,7 @@ pub fn app(state: AppState) -> Router {
         .merge(registration::router())
         .merge(steam::router())
         .merge(keys::router())
+        .merge(interconnect::router())
         .merge(realtime::router())
         .merge(messages::router())
         .merge(notifications::router())

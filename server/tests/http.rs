@@ -54,6 +54,14 @@ impl Harness {
         Self::build(peer, proxies, None).await
     }
 
+    /// As `new`, with `MUSTER_PUBLIC_URL` set to `STEAM_TEST_ORIGIN`.
+    async fn with_origin(peer: [u8; 4]) -> Self {
+        Self::build_with(peer, "", None, |state| {
+            state.with_public_url(Some(reqwest::Url::parse(STEAM_TEST_ORIGIN).unwrap()))
+        })
+        .await
+    }
+
     /// As `behind`, with Steam sign-in pointed at a stand-in OpenID provider.
     async fn build(peer: [u8; 4], proxies: &str, steam: Option<reqwest::Url>) -> Self {
         Self::build_with(peer, proxies, steam, |state| state).await
@@ -297,11 +305,16 @@ impl Harness {
         sqlx::query(
             "UPDATE instance_settings SET registration_policy = 'closed', name = 'Muster',
              description = '', accent_color = NULL, language = 'en', tags = '{}',
-             public_listing = false, show_member_count = false, steam_sign_in = false",
+             public_listing = false, show_member_count = false, steam_sign_in = false,
+             interconnect_policy = 'disabled'",
         )
         .execute(&self.pool)
         .await
         .unwrap();
+        sqlx::query("DELETE FROM instance_keys")
+            .execute(&self.pool)
+            .await
+            .unwrap();
         sqlx::query(
             "DELETE FROM admin_audit WHERE target_id IN
              (SELECT id FROM instance_invites WHERE created_by = ANY($1))",
@@ -15171,6 +15184,405 @@ async fn community_nicknames() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(nickname_of(member_id).await, Value::Null);
+
+    h.cleanup().await;
+}
+
+// Interconnect 1.1: the instance signing key (docs/backend/INTERCONNECT.md §5).
+
+async fn instance_key_count(pool: &PgPool, status: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM instance_keys WHERE status = $1")
+        .bind(status)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+fn decode32(value: &Value) -> [u8; 32] {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    URL_SAFE_NO_PAD
+        .decode(value.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn interconnect_enable_needs_public_url() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 4, 1]).await;
+    let (_, admin) = h.account("ic_admin", true).await;
+    let token = h.login(&admin).await;
+
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            "/api/v1/admin/interconnect",
+            Some(&token),
+            Some(json!({ "policy": "approved" })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "public_url_required");
+    let (status, _, body) = h
+        .call(
+            Method::GET,
+            "/api/v1/admin/interconnect",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["policy"], "disabled");
+    assert_eq!(body["publicUrl"], Value::Null);
+    assert_eq!(body["keys"], json!([]));
+    assert_eq!(instance_key_count(&h.pool, "active").await, 0);
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn interconnect_enable_creates_one_key_and_reuses_it() {
+    let _serial = serial().await;
+    let mut h = Harness::with_origin([127, 0, 4, 2]).await;
+    let (_, admin) = h.account("ic_admin", true).await;
+    let token = h.login(&admin).await;
+    let put = |policy: &'static str| {
+        h.call(
+            Method::PUT,
+            "/api/v1/admin/interconnect",
+            Some(&token),
+            Some(json!({ "policy": policy })),
+        )
+    };
+
+    let (status, _, body) = put("sideways").await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["policy"].is_string(), "{body}");
+
+    let (status, _, enabled) = put("approved").await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+    assert_eq!(enabled["policy"], "approved");
+    assert_eq!(enabled["publicUrl"], STEAM_TEST_ORIGIN);
+    let keys = enabled["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0]["status"], "active");
+    assert_eq!(keys[0]["algorithm"], "ed25519");
+    assert_eq!(keys[0]["continuity"], Value::Null);
+    decode32(&keys[0]["publicKey"]);
+    let first = keys[0]["id"].clone();
+
+    let (status, _, disabled) = put("disabled").await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    assert_eq!(disabled["policy"], "disabled");
+    let (_, _, again) = put("approved").await;
+    assert_eq!(again["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(again["keys"][0]["id"], first);
+    assert_eq!(instance_key_count(&h.pool, "active").await, 1);
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn interconnect_concurrent_enable_one_key() {
+    let _serial = serial().await;
+    let mut h = Harness::with_origin([127, 0, 4, 3]).await;
+    let (_, admin) = h.account("ic_admin", true).await;
+    let token = h.login(&admin).await;
+    let enable = || {
+        h.call(
+            Method::PUT,
+            "/api/v1/admin/interconnect",
+            Some(&token),
+            Some(json!({ "policy": "approved" })),
+        )
+    };
+    let ((a, _, _), (b, _, _)) = tokio::join!(enable(), enable());
+    assert_eq!((a, b), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(instance_key_count(&h.pool, "active").await, 1);
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn interconnect_rotate_scheduled_and_compromised() {
+    let _serial = serial().await;
+    let mut h = Harness::with_origin([127, 0, 4, 4]).await;
+    let (_, admin) = h.account("ic_admin", true).await;
+    let token = h.login(&admin).await;
+    let (_, _, enabled) = h
+        .call(
+            Method::PUT,
+            "/api/v1/admin/interconnect",
+            Some(&token),
+            Some(json!({ "policy": "approved" })),
+        )
+        .await;
+    let first = enabled["keys"][0].clone();
+    let rotate = |compromised: bool| {
+        h.call(
+            Method::POST,
+            "/api/v1/admin/interconnect/keys/rotate",
+            Some(&token),
+            Some(json!({ "compromised": compromised })),
+        )
+    };
+
+    let (status, _, rotated) = rotate(false).await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    let keys = rotated["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2, "{rotated}");
+    let (new, old) = (&keys[0], &keys[1]);
+    assert_eq!(new["status"], "active");
+    assert_eq!(old["id"], first["id"]);
+    assert_eq!(old["status"], "retiring");
+    let retires = OffsetDateTime::parse(old["retiresAt"].as_str().unwrap(), &Rfc3339).unwrap();
+    let overlap = retires - OffsetDateTime::now_utc();
+    assert!(overlap > time::Duration::days(6) && overlap <= time::Duration::days(7));
+    assert_eq!(new["continuity"]["previousKeyId"], first["id"]);
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let signature: [u8; 64] = URL_SAFE_NO_PAD
+        .decode(new["continuity"]["signature"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert!(muster_server::interconnect::keys::verify_continuity(
+        h.instance_id,
+        &decode32(&first["publicKey"]),
+        first["id"].as_str().unwrap().parse().unwrap(),
+        new["id"].as_str().unwrap().parse().unwrap(),
+        &decode32(&new["publicKey"]),
+        &signature,
+    ));
+
+    let (status, _, after) = rotate(true).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    let keys = after["keys"].as_array().unwrap();
+    assert_eq!(keys[0]["status"], "active");
+    assert_eq!(keys[0]["continuity"], Value::Null);
+    // A compromise usually means a leaked database dump, which holds every
+    // key: the retiring key goes too, so only the new key is published.
+    assert_eq!(keys.len(), 1, "{after}");
+    assert_eq!(instance_key_count(&h.pool, "revoked").await, 2);
+    assert_eq!(instance_key_count(&h.pool, "retiring").await, 0);
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn interconnect_rotate_while_disabled() {
+    let _serial = serial().await;
+    let mut h = Harness::with_origin([127, 0, 4, 5]).await;
+    let (_, admin) = h.account("ic_admin", true).await;
+    let token = h.login(&admin).await;
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/admin/interconnect/keys/rotate",
+            Some(&token),
+            Some(json!({ "compromised": false })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "interconnect_disabled");
+    assert_eq!(instance_key_count(&h.pool, "active").await, 0);
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn interconnect_admin_only() {
+    let _serial = serial().await;
+    let mut h = Harness::with_origin([127, 0, 4, 6]).await;
+    let (_, member) = h.account("ic_member", false).await;
+    let member_token = h.login(&member).await;
+    for (method, path, body) in [
+        (Method::GET, "/api/v1/admin/interconnect", None),
+        (
+            Method::PUT,
+            "/api/v1/admin/interconnect",
+            Some(json!({ "policy": "approved" })),
+        ),
+        (
+            Method::POST,
+            "/api/v1/admin/interconnect/keys/rotate",
+            Some(json!({ "compromised": false })),
+        ),
+    ] {
+        let (status, _, response) = h.call(method.clone(), path, None, body.clone()).await;
+        assert_error(status, &response, StatusCode::UNAUTHORIZED, "unauthorized");
+        let (status, _, response) = h.call(method, path, Some(&member_token), body).await;
+        assert_error(status, &response, StatusCode::FORBIDDEN, "forbidden");
+    }
+    assert_eq!(instance_key_count(&h.pool, "active").await, 0);
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn interconnect_never_returns_private_key_and_audits() {
+    let _serial = serial().await;
+    let mut h = Harness::with_origin([127, 0, 4, 7]).await;
+    let (admin_id, admin) = h.account("ic_admin", true).await;
+    let token = h.login(&admin).await;
+    let mut bodies = Vec::new();
+    let (_, _, body) = h
+        .call(
+            Method::PUT,
+            "/api/v1/admin/interconnect",
+            Some(&token),
+            Some(json!({ "policy": "approved" })),
+        )
+        .await;
+    bodies.push(body);
+    let (_, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/admin/interconnect/keys/rotate",
+            Some(&token),
+            Some(json!({ "compromised": false })),
+        )
+        .await;
+    bodies.push(body);
+    let (_, _, body) = h
+        .call(
+            Method::GET,
+            "/api/v1/admin/interconnect",
+            Some(&token),
+            None,
+        )
+        .await;
+    bodies.push(body);
+    let (_, _, body) = h
+        .call(Method::GET, "/.well-known/muster-interconnect", None, None)
+        .await;
+    bodies.push(body);
+
+    use base64::{
+        Engine,
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    };
+    let privates: Vec<Vec<u8>> = sqlx::query_scalar("SELECT private_key FROM instance_keys")
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(privates.len(), 2);
+    for body in &bodies {
+        let text = body.to_string();
+        for private in &privates {
+            assert!(!text.contains(&URL_SAFE_NO_PAD.encode(private)), "{text}");
+            assert!(
+                !text.contains(STANDARD.encode(private).trim_end_matches('=')),
+                "{text}"
+            );
+        }
+    }
+
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM admin_audit WHERE actor_id = $1 AND target_id = $2 ORDER BY id",
+    )
+    .bind(admin_id)
+    .bind(h.instance_id)
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        actions,
+        ["interconnect.policy.update", "interconnect.key.rotate"]
+    );
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn interconnect_document_follows_the_policy() {
+    let _serial = serial().await;
+    let mut h = Harness::with_origin([127, 0, 4, 8]).await;
+    let (_, admin) = h.account("ic_admin", true).await;
+    let token = h.login(&admin).await;
+
+    let (_, _, caps) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert!(
+        caps["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("interconnect.identity")),
+        "{caps}"
+    );
+
+    let (status, _, body) = h
+        .call(Method::GET, "/.well-known/muster-interconnect", None, None)
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    h.call(
+        Method::PUT,
+        "/api/v1/admin/interconnect",
+        Some(&token),
+        Some(json!({ "policy": "approved" })),
+    )
+    .await;
+    let (status, headers, document) = h
+        .call(Method::GET, "/.well-known/muster-interconnect", None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{document}");
+    // Never cached: a revoked key must stop being served at once.
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(document["software"], "muster");
+    assert_eq!(document["interconnect"]["versions"], json!(["1"]));
+    assert_eq!(document["instanceId"], h.instance_id.to_string());
+    assert_eq!(document["origin"], STEAM_TEST_ORIGIN);
+    assert_eq!(document["policy"], "approved");
+    let keys = document["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 1);
+    decode32(&keys[0]["publicKey"]);
+
+    // Being peerable never lists the instance in directories.
+    let (status, _, body) = h.call(Method::GET, "/.well-known/muster", None, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // A retiring key drops out once its overlap has passed.
+    h.call(
+        Method::POST,
+        "/api/v1/admin/interconnect/keys/rotate",
+        Some(&token),
+        Some(json!({ "compromised": false })),
+    )
+    .await;
+    let (_, _, document) = h
+        .call(Method::GET, "/.well-known/muster-interconnect", None, None)
+        .await;
+    assert_eq!(document["keys"].as_array().unwrap().len(), 2);
+    sqlx::query("UPDATE instance_keys SET retires_at = now() - interval '1 second' WHERE status = 'retiring'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (_, _, document) = h
+        .call(Method::GET, "/.well-known/muster-interconnect", None, None)
+        .await;
+    let keys = document["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0]["status"], "active");
+
+    // Turning it off hides the document again but keeps the key.
+    h.call(
+        Method::PUT,
+        "/api/v1/admin/interconnect",
+        Some(&token),
+        Some(json!({ "policy": "disabled" })),
+    )
+    .await;
+    let (status, _, body) = h
+        .call(Method::GET, "/.well-known/muster-interconnect", None, None)
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(instance_key_count(&h.pool, "active").await, 1);
 
     h.cleanup().await;
 }
