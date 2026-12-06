@@ -86,7 +86,21 @@ pub async fn reconcile_with(state: &AppState, grace: Duration) -> Result<usize> 
             }
         }
     }
-    super::states::prune(state, &present, grace).await?;
+    // Out of their channel: whoever was not in their community's room. The
+    // list above may be seconds old, and someone may have reconnected
+    // since, so each is asked about again before being taken out.
+    for seen in super::states::joined_before(state, grace).await? {
+        if present.contains(&(seen.community_id, seen.user_id)) {
+            continue;
+        }
+        let room = seen.community_id.to_string();
+        if !server
+            .has_participant(&room, &seen.user_id.to_string())
+            .await?
+        {
+            super::states::take_out(state, &seen).await?;
+        }
+    }
     Ok(removed)
 }
 
@@ -168,6 +182,19 @@ impl Server {
             .into_iter()
             .map(|participant| participant.identity)
             .collect())
+    }
+
+    /// Whether `identity` is in `room` now.
+    async fn has_participant(&self, room: &str, identity: &str) -> Result<bool> {
+        let body = serde_json::json!({ "room": room, "identity": identity });
+        match self
+            .call::<serde_json::Value>("GetParticipant", admin(room), &body)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(error) if error.downcast_ref::<NotFound>().is_some() => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Disconnects `identity` from `room`. Already gone is success.

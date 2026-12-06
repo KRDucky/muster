@@ -17831,6 +17831,9 @@ struct FakeLiveKit {
     up: Arc<std::sync::atomic::AtomicU16>,
     rooms: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>>>,
     removed: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// Participants left out of `ListParticipants`, as if reconnecting at
+    /// that moment, but found by `GetParticipant`.
+    reconnecting: Arc<std::sync::Mutex<Vec<String>>>,
     /// Calls whose token did not carry the grants they need.
     refused: Arc<AtomicUsize>,
 }
@@ -17884,9 +17887,24 @@ impl FakeLiveKit {
                     let Some(list) = rooms.get(room.as_deref().unwrap()) else {
                         return (StatusCode::NOT_FOUND, "{}".into());
                     };
+                    let reconnecting = fake.reconnecting.lock().unwrap();
                     json!({
-                        "participants": list.iter().map(|id| json!({ "identity": id })).collect::<Vec<_>>()
+                        "participants": list
+                            .iter()
+                            .filter(|id| !reconnecting.contains(id))
+                            .map(|id| json!({ "identity": id }))
+                            .collect::<Vec<_>>()
                     })
+                }
+                "GetParticipant" => {
+                    let identity = body["identity"].as_str().unwrap();
+                    let found = rooms
+                        .get(room.as_deref().unwrap())
+                        .is_some_and(|list| list.iter().any(|id| id == identity));
+                    if !found {
+                        return (StatusCode::NOT_FOUND, "{}".into());
+                    }
+                    json!({ "identity": identity })
                 }
                 "RemoveParticipant" => {
                     let room = room.unwrap();
@@ -18503,6 +18521,22 @@ async fn voice_channels() {
         .insert(id.clone(), vec![owner_id.to_string()]);
     voice::reconcile(&h.state).await.unwrap();
     assert_eq!(states(&owner).await.len(), 2, "still within the grace");
+    // Missing from the room's list but back by the time it is asked about
+    // again (a reconnect): stays in the channel.
+    fake.rooms.lock().unwrap().insert(
+        id.clone(),
+        vec![owner_id.to_string(), member_id.to_string()],
+    );
+    *fake.reconnecting.lock().unwrap() = vec![member_id.to_string()];
+    voice::reconcile_with(&h.state, std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(states(&owner).await.len(), 2, "reconnected");
+    fake.reconnecting.lock().unwrap().clear();
+    fake.rooms
+        .lock()
+        .unwrap()
+        .insert(id.clone(), vec![owner_id.to_string()]);
     voice::reconcile_with(&h.state, std::time::Duration::ZERO)
         .await
         .unwrap();

@@ -46,9 +46,9 @@ pub(super) fn router() -> Router<AppState> {
 /// One account in one voice channel.
 #[derive(Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
-struct VoiceState {
-    user_id: Uuid,
-    community_id: Uuid,
+pub(super) struct VoiceState {
+    pub(super) user_id: Uuid,
+    pub(super) community_id: Uuid,
     channel_id: Uuid,
     #[serde(with = "time::serde::rfc3339")]
     joined_at: OffsetDateTime,
@@ -188,42 +188,37 @@ async fn remove(conn: &mut PgConnection, user: Uuid) -> sqlx::Result<Option<Voic
     .await
 }
 
-/// Takes out of their channel everyone in a voice channel for longer than
-/// `grace` who is not in `present` (community, user), and tells the
-/// channels' viewers. Returns how many were taken out.
-pub(super) async fn prune(
+/// Everyone who joined their voice channel more than `grace` ago.
+pub(super) async fn joined_before(
     state: &AppState,
-    present: &std::collections::HashSet<(Uuid, Uuid)>,
     grace: Duration,
-) -> sqlx::Result<usize> {
-    let candidates: Vec<VoiceState> = sqlx::query_as(
+) -> sqlx::Result<Vec<VoiceState>> {
+    sqlx::query_as(
         "SELECT user_id, community_id, channel_id, joined_at FROM voice_states
          WHERE joined_at < now() - make_interval(secs => $1)",
     )
     .bind(grace.as_secs_f64())
     .fetch_all(&state.db)
+    .await
+}
+
+/// Takes `seen` out of its channel and tells the channel's viewers, unless
+/// the account has joined again since: that newer row stays. Returns
+/// whether it was taken out.
+pub(super) async fn take_out(state: &AppState, seen: &VoiceState) -> sqlx::Result<bool> {
+    let gone: Option<VoiceState> = sqlx::query_as(
+        "DELETE FROM voice_states WHERE user_id = $1 AND channel_id = $2 AND joined_at = $3
+         RETURNING user_id, community_id, channel_id, joined_at",
+    )
+    .bind(seen.user_id)
+    .bind(seen.channel_id)
+    .bind(seen.joined_at)
+    .fetch_optional(&state.db)
     .await?;
-    let mut pruned = 0;
-    for candidate in candidates {
-        if present.contains(&(candidate.community_id, candidate.user_id)) {
-            continue;
-        }
-        // Only the row seen: a join in the meantime is newer and stays.
-        let gone: Option<VoiceState> = sqlx::query_as(
-            "DELETE FROM voice_states WHERE user_id = $1 AND channel_id = $2 AND joined_at = $3
-             RETURNING user_id, community_id, channel_id, joined_at",
-        )
-        .bind(candidate.user_id)
-        .bind(candidate.channel_id)
-        .bind(candidate.joined_at)
-        .fetch_optional(&state.db)
-        .await?;
-        if let Some(gone) = gone {
-            announce(state, "voice.left", &gone).await;
-            pruned += 1;
-        }
+    if let Some(gone) = &gone {
+        announce(state, "voice.left", gone).await;
     }
-    Ok(pruned)
+    Ok(gone.is_some())
 }
 
 /// Sends `kind` about `voice` to the connected members who can view its
