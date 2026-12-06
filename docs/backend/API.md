@@ -503,8 +503,10 @@ creates a role at position 1 with the source's colour, permissions and group,
 and copies of the source's group and channel overrides; nobody holds it.
 `name` defaults to `<source name> copy`, shortened to fit 40 characters. It
 needs what creating that role needs (`roles.manage`, a role above the default,
-every permission it carries), plus `channels.manage` when the source has
-overrides (`403` otherwise). `201` with the role; audited as `role.clone`.
+every permission it carries). Each override copied must be one the copier
+could set there: `channels.manage` in that group or channel and every
+permission it allows or denies (`403` otherwise). `201` with the role;
+audited as `role.clone`.
 
 **Group roles.** `POST …/roles` with `groupId` creates a role that applies only
 inside that game group; it may hold only channel-scoped permissions, and its
@@ -642,7 +644,9 @@ Returns `{ "categories", "channels", "roles" }` counts; audited as
 topic and position, unarchived, with copies of its overrides. Its content
 (messages, events, documents, forms and the rest) is not copied. `name`
 defaults to `<source name> copy`, shortened to fit 80 characters. Needs
-`channels.manage` where the source is; a channel you cannot see is `404`.
+`channels.manage` where the source is, and each copied override must be one
+the copier could set (a role below theirs or a member they outrank, and every
+permission it touches; `403` otherwise); a channel you cannot see is `404`.
 `201` with the channel; audited as `channel.clone`.
 
 **Overrides.** `GET`, `PUT …/groups/{groupId}/overrides` and

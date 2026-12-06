@@ -469,7 +469,7 @@ pub(super) async fn clone(
     Json(input): Json<super::roles::CloneInput>,
 ) -> ApiResult<(StatusCode, Json<Channel>)> {
     let mut tx = state.db.begin().await?;
-    permissions::check_in(
+    let me = permissions::check_in(
         &mut tx,
         id,
         user.user_id,
@@ -477,6 +477,20 @@ pub(super) async fn clone(
         Need::Permission(Permission::ChannelsManage),
     )
     .await?;
+    // Each copied override is one the copier could set on the channel.
+    let overrides: Vec<super::overrides::StoredOverride> = sqlx::query_as(
+        "SELECT role_id, user_id, allow, deny FROM permission_overrides WHERE channel_id = $1",
+    )
+    .bind(channel_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (role, member, allow, deny) in &overrides {
+        let touched: Vec<Permission> = permissions::parse_stored(allow)
+            .into_iter()
+            .chain(permissions::parse_stored(deny))
+            .collect();
+        super::overrides::require_settable(&mut tx, &me, *role, *member, &touched).await?;
+    }
     let source: Channel = sqlx::query_as(concat!(
         "SELECT ",
         channel_columns!(),

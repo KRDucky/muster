@@ -311,13 +311,33 @@ pub(super) async fn clone(
     if !me.outranks(0) || !me.may_grant(&role.permissions) {
         return Err(ApiError::forbidden());
     }
-    let overrides: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM permission_overrides WHERE role_id = $1")
-            .bind(role_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    if overrides > 0 && !me.has(Permission::ChannelsManage) {
-        return Err(ApiError::forbidden());
+    // Each copied override is one the copier could set there themselves.
+    let overrides: Vec<super::overrides::StoredOverride> = sqlx::query_as(
+        "SELECT group_id, channel_id, allow, deny FROM permission_overrides WHERE role_id = $1",
+    )
+    .bind(role_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (group, channel, allow, deny) in &overrides {
+        let scope = match (group, channel) {
+            (Some(group), _) => permissions::Scope::Group(*group),
+            (_, Some(channel)) => permissions::Scope::Channel(*channel),
+            _ => continue,
+        };
+        let there = permissions::check_in(
+            &mut tx,
+            id,
+            user.user_id,
+            scope,
+            Need::Permission(Permission::ChannelsManage),
+        )
+        .await
+        .map_err(|_| ApiError::forbidden())?;
+        let touched: Vec<Permission> = permissions::parse_stored(allow)
+            .into_iter()
+            .chain(permissions::parse_stored(deny))
+            .collect();
+        super::overrides::require_settable(&mut tx, &there, None, None, &touched).await?;
     }
     let copy = insert(&mut tx, id, &role, source.group_id).await?;
     sqlx::query(
