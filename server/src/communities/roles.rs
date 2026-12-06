@@ -209,6 +209,23 @@ pub(super) async fn create(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
+/// Adds a community-wide role at position 1, as `insert`. The caller has
+/// checked that the name is valid and that it may grant `permissions`.
+pub(super) async fn insert_checked(
+    conn: &mut PgConnection,
+    community: Uuid,
+    name: String,
+    color: Option<String>,
+    permissions: Vec<Permission>,
+) -> ApiResult<Uuid> {
+    let role = ValidRole {
+        name,
+        color,
+        permissions,
+    };
+    insert(conn, community, &role, None).await
+}
+
 /// Adds `role` at position 1, moving every other role but the default up.
 async fn insert(
     conn: &mut PgConnection,

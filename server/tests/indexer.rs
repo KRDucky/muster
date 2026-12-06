@@ -184,6 +184,7 @@ async fn instance() -> (String, PgPool) {
         storage_root: root.to_string_lossy().into_owned(),
         trusted_proxies: Vec::new(),
         public_url: None,
+        discord_templates: None,
     })
     .await
     .unwrap();

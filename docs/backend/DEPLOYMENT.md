@@ -32,6 +32,10 @@ proxy's address.
    (the desktop client's usual way to join) and Steam cannot be turned on. `http://` is accepted only for loopback addresses, for
    development. The server makes outbound HTTPS requests to
    `steamcommunity.com` when Steam sign-in is on.
+8. **Discord template import** fetches templates from `discord.com` when an
+   administrator gives a `discord.new` link. Set
+   `MUSTER_DISCORD_TEMPLATES=off` to stop the server contacting Discord;
+   administrators can still paste a template's JSON.
 
 Check the result after signing in: `GET /api/v1/auth/sessions` should show your
 real public address as `ipAddress`, not the proxy's.

@@ -12,6 +12,9 @@ pub struct Config {
     /// The origin clients reach this server at (`MUSTER_PUBLIC_URL`), named
     /// in sign-in requests so they cannot be relayed to another server.
     pub public_url: Option<reqwest::Url>,
+    /// Where Discord templates are fetched from (`MUSTER_DISCORD_TEMPLATES`):
+    /// Discord by default, `None` when set to `off`.
+    pub discord_templates: Option<reqwest::Url>,
 }
 
 impl Config {
@@ -31,6 +34,10 @@ impl Config {
                 Ok(value) if !value.trim().is_empty() => Some(parse_public_url(&value)?),
                 _ => None,
             },
+            discord_templates: crate::communities::discord::endpoint_from_env(
+                env::var("MUSTER_DISCORD_TEMPLATES").ok().as_deref(),
+            )
+            .context("Invalid MUSTER_DISCORD_TEMPLATES")?,
         })
     }
 }
