@@ -13786,6 +13786,131 @@ async fn role_and_channel_cloning() {
     .await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
 
+    // A copy never carries an override the copier could not set there
+    // themselves, and channel managers of just those channels may copy.
+    let lobby = lobby["id"].as_str().unwrap().to_owned();
+    let new_role = |name: &'static str, permissions: Value| {
+        let fetch = call(
+            Method::POST,
+            format!("{base}/roles"),
+            &owner,
+            Some(json!({ "name": name, "permissions": permissions })),
+        );
+        async move {
+            let (status, body) = fetch.await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let set_override = |channel: &str, body: Value| {
+        call(
+            Method::PUT,
+            format!("{base}/channels/{channel}/overrides"),
+            &owner,
+            Some(body),
+        )
+    };
+    let pinner = new_role("Pinner", json!([])).await;
+    let reader = new_role("Reader", json!([])).await;
+    let deputy = new_role("Deputy", json!(["roles.manage", "channels.manage"])).await;
+    let (status, _) = set_override(
+        &lobby,
+        json!({ "roleId": pinner, "allow": ["documents.edit"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = set_override(
+        &lobby,
+        json!({ "roleId": reader, "allow": ["messages.send"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let assign = |role: &str, method: Method| {
+        call(
+            method,
+            format!("{base}/members/{officer_id}/roles/{role}"),
+            &owner,
+            None,
+        )
+    };
+    let (status, _) = assign(&manager, Method::DELETE).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = assign(&deputy, Method::PUT).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let clone_role = |role: &str| {
+        call(
+            Method::POST,
+            format!("{base}/roles/{role}/clone"),
+            &officer,
+            Some(json!({})),
+        )
+    };
+    let (status, body) = clone_role(&pinner).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = clone_role(&reader).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // channels.manage on the lobby alone is enough to copy the lobby's
+    // overrides.
+    let scoped = new_role("Scoped", json!(["roles.manage"])).await;
+    let (status, _) = assign(&deputy, Method::DELETE).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = assign(&scoped, Method::PUT).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = set_override(
+        &lobby,
+        json!({ "userId": officer_id, "allow": ["channels.manage"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = clone_role(&reader).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = clone_role(&squad).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    // Copying the lobby would copy the Pinner's documents.edit.
+    let (status, body) = call(
+        Method::POST,
+        format!("{base}/channels/{lobby}/clone"),
+        &officer,
+        Some(json!({})),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _) = set_override(&lobby, json!({ "roleId": pinner })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // Nor may it copy an override for a role above the copier's.
+    let (status, body) = call(
+        Method::POST,
+        format!("{base}/channels/{lobby}/clone"),
+        &officer,
+        Some(json!({})),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    // A channel whose overrides are all the copier's to set copies fine.
+    let (status, quiet) = call(
+        Method::POST,
+        format!("{base}/channels"),
+        &owner,
+        Some(json!({ "type": "text", "name": "quiet" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let quiet = quiet["id"].as_str().unwrap().to_owned();
+    let (status, _) = set_override(
+        &quiet,
+        json!({ "userId": officer_id, "allow": ["channels.manage"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(
+        Method::POST,
+        format!("{base}/channels/{quiet}/clone"),
+        &officer,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
     // Audited.
     let (_, audit) = call(Method::GET, format!("{base}/audit"), &owner, None).await;
     let actions: Vec<&str> = audit["items"]

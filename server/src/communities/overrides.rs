@@ -9,6 +9,7 @@
 
 use axum::{extract::State, http::StatusCode};
 use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -17,8 +18,38 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Page, Path},
     auth::Authenticated,
-    permissions::{self, Need, Permission, Scope},
+    permissions::{self, Membership, Need, Permission, Scope},
 };
+
+/// An override as stored: two ids (subject or scope) and its lists.
+pub(super) type StoredOverride = (Option<Uuid>, Option<Uuid>, Vec<String>, Vec<String>);
+
+/// `403` unless `me`, checked with `channels.manage` in the override's scope,
+/// may set an override for `role` or `member` (a role below theirs, a member
+/// they outrank or themselves; neither for a role created just now, which is
+/// below everyone) that adds or removes `touched` there.
+pub(super) async fn require_settable(
+    conn: &mut PgConnection,
+    me: &Membership,
+    role: Option<Uuid>,
+    member: Option<Uuid>,
+    touched: impl IntoIterator<Item = &Permission>,
+) -> ApiResult<()> {
+    if let Some(role) = role {
+        let (position, _, _) = locate(conn, me.community_id, role).await?;
+        if !me.outranks(position) {
+            return Err(ApiError::forbidden());
+        }
+    }
+    if let Some(member) = member {
+        require_actionable(conn, me, member).await?;
+    }
+    if me.may_grant(touched) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden())
+    }
+}
 
 #[derive(Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
@@ -120,20 +151,11 @@ async fn set(
     )
     .await?;
     let (group, channel) = columns(scope);
-    match (input.role_id, input.user_id) {
-        (Some(role), None) => {
-            let (position, _, _) = locate(&mut tx, id, role).await?;
-            if !me.outranks(position) {
-                return Err(ApiError::forbidden());
-            }
-        }
-        (None, Some(member)) => require_actionable(&mut tx, &me, member).await?,
-        _ => {
-            return Err(ApiError::validation([(
-                "roleId",
-                "Give exactly one of roleId and userId",
-            )]));
-        }
+    if input.role_id.is_some() == input.user_id.is_some() {
+        return Err(ApiError::validation([(
+            "roleId",
+            "Give exactly one of roleId and userId",
+        )]));
     }
     let current: Option<(Vec<String>, Vec<String>)> = sqlx::query_as(
         "SELECT allow, deny FROM permission_overrides
@@ -156,9 +178,7 @@ async fn set(
         touched.extend(permissions::parse_stored(old_allow));
         touched.extend(permissions::parse_stored(old_deny));
     }
-    if !me.may_grant(&touched) {
-        return Err(ApiError::forbidden());
-    }
+    require_settable(&mut tx, &me, input.role_id, input.user_id, &touched).await?;
     sqlx::query(
         "DELETE FROM permission_overrides
          WHERE community_id = $1 AND group_id IS NOT DISTINCT FROM $2
