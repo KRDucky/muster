@@ -57,7 +57,8 @@ async fn main() -> Result<()> {
     let mut state = AppState::new(db, storage, instance_id, config.trusted_proxies.clone())
         .await?
         .with_public_url(config.public_url.clone())
-        .with_discord_templates(config.discord_templates.clone());
+        .with_discord_templates(config.discord_templates.clone())
+        .with_voice(config.voice.clone())?;
     if config.outbound_allow_local {
         tracing::warn!(
             "MUSTER_OUTBOUND_ALLOW_LOCAL is on: http:// and private addresses can be requested. \

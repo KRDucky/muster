@@ -43,6 +43,16 @@ proxy's address.
    for example to try a template mirror or webhook receiver on your own
    machine. **Development only**: it lets members make the server request
    internal services.
+10. **Voice** is optional. To turn it on, run a
+   [LiveKit](https://docs.livekit.io/home/self-hosting/) server (Apache-2.0)
+   and set all three of `MUSTER_LIVEKIT_URL` (the `wss://` address clients
+   reach it at; `ws://` only on a loopback address, for development),
+   `MUSTER_LIVEKIT_API_KEY` and `MUSTER_LIVEKIT_API_SECRET` (at least 32
+   characters; the same pair as in LiveKit's `keys` setting). Keep the secret
+   out of logs and version control: it signs every voice token. Muster checks
+   the LiveKit server's `/` from `/health/ready`, which reports it as
+   `voice` without failing readiness. LiveKit's built-in TURN covers most
+   restrictive networks; run coturn only if you need more.
 
 Check the result after signing in: `GET /api/v1/auth/sessions` should show your
 real public address as `ipAddress`, not the proxy's.

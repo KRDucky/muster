@@ -78,7 +78,7 @@ exposing a `router()` that `app()` merges:
 | `messages`, continued (DMs, forums, reactions, search, unread, typing, notifications) | 06 | `communities`, `permissions`, `realtime` |
 | `files` and `content` (uploads, emotes, documents, blogs) | 07 | `storage`, `permissions` |
 | `planning` (calendar, polls, forms, tasks, XP) | 08 | `communities`, `permissions` |
-| `media` (rooms, tokens, routing rules) | 11–12 | `permissions`, `realtime` |
+| `voice` (rooms, tokens, routing rules; see MEDIA.md) | 12–13 | `permissions`, `realtime` |
 
 Rules:
 

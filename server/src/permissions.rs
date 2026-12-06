@@ -94,6 +94,7 @@ permissions! {
     EmotesManage => "emotes.manage", false, "Add, rename and delete the community's custom emotes";
     DocumentsEdit => "documents.edit", true, "Create, edit, publish and delete documents, and see drafts";
     EventsManage => "events.manage", true, "Edit and delete anyone's events in calendar channels";
+    VoiceConnect => "voice.connect", false, "Connect to the community's voice server";
 }
 
 /// Permissions the default role starts with in a new community.
@@ -102,6 +103,7 @@ pub const DEFAULT_ROLE_PERMISSIONS: &[Permission] = &[
     Permission::ChannelsView,
     Permission::MessagesSend,
     Permission::MessagesReact,
+    Permission::VoiceConnect,
 ];
 
 /// Roles a new community starts with above the default role, highest
