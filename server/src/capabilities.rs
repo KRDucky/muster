@@ -41,6 +41,7 @@ const FEATURES: &[&str] = &[
     "files",
     "forms",
     "forums",
+    "interconnect.identity",
     "levels",
     "media",
     "messages",

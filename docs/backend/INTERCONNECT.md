@@ -1,9 +1,10 @@
 # Muster Interconnect — proposed architecture
 
-**Status: proposal (Phase 0).** Nothing in this document is implemented
-unless it says **Exists today**. Muster has no federation; see
-[ARCHITECTURE.md](ARCHITECTURE.md). No work past Phase 0 starts without
-explicit approval, recorded in Weft.
+**Status: Phase 1 in progress.** Only what is marked **Implemented** (or
+**Exists today**, for what predates Interconnect) exists; the rest is the
+approved direction. Muster does not federate; see
+[ARCHITECTURE.md](ARCHITECTURE.md). Each phase starts only with explicit
+approval, recorded in Weft. The exact API is in [API.md](API.md).
 
 Interconnect is the working name for optional, selective interoperability
 between independently hosted Muster instances. It is deliberately small: one
@@ -51,7 +52,7 @@ Reviewed at `main` `f68c4bd` (Backends 01–08 and 11 merged, 09 in progress).
 
 | Area | Exists today | Interconnect readiness |
 | --- | --- | --- |
-| Instance identity | `instance_identity.id`: a UUIDv7 created on first start, stored in PostgreSQL, published in `/api/capabilities` and `/.well-known/muster`. | **Good base.** Stable, globally unique, survives an address change and a database backup/restore because it lives in the database. **Gaps:** self-asserted (no key, so nothing proves it); no rotation; restoring one backup onto two hosts clones the identity. |
+| Instance identity | `instance_identity.id`: a UUIDv7 created on first start, stored in PostgreSQL, published in `/api/capabilities` and `/.well-known/muster`. | **Good base.** Stable, globally unique, survives an address change and a database backup/restore because it lives in the database. **Gaps at review time:** self-asserted (no key, so nothing proves it); no rotation (both closed by 1.1); restoring one backup onto two hosts clones the identity. |
 | Instance address | `MUSTER_PUBLIC_URL`, optional; key sign-in and Steam need it. | Interconnect would require it. The address is a locator, not the identity, which is already how the code treats it. |
 | Discovery | Opt-in manifest `GET /.well-known/muster` (404 unless `publicListing`); `muster-indexer` keyed by origin, treats `instanceId` as an untrusted claim; SSRF-controlled fetcher in `discovery::fetch`. | **Good.** The well-known endpoint already exists and the indexer already distrusts self-asserted data. **Gap:** "discoverable for peering" and "listed in directories" are one switch. |
 | Capabilities | `/api/capabilities`: unversioned, additive-only, `apiVersions` plus `area.capability` feature names. | **Good.** The same pattern serves capability advertisement and version negotiation for peers. |
@@ -210,21 +211,26 @@ Rules:
 
 ### Instance identity (Phase 1)
 
-- An Ed25519 **instance key** stored next to `instance_identity`, generated on
-  first start when Interconnect is enabled, published with a key id and
-  validity in the well-known document. `instanceId` stays the identity; the key
-  proves it; the origin locates it.
+- **Implemented (1.1):** an Ed25519 **instance key** in `instance_keys`,
+  created the first time an administrator turns Interconnect on, published with
+  its id and status at `/.well-known/muster-interconnect` — a separate
+  document from the directory manifest, so peering never lists an instance
+  (D4). `instanceId` stays the identity; the key proves it; the origin locates
+  it.
 - **Pinning:** a peer is stored as (`instanceId`, pinned key, current origin,
   policy, per-capability permissions). The first contact is approved by an
   administrator (or accepted automatically under the public policy).
-- **Rotation:** a new key is published alongside the old one, together with a
-  statement signed by the old key naming the new one; peers move their pin when
-  they verify it. A lost key means re-approval by peers' administrators.
+- **Rotation — implemented (1.1):** a scheduled rotation keeps the old key
+  published for 7 days and has it sign a plain-text continuity statement
+  naming the new key; peers move their pin when they verify it. A rotation
+  marked compromised revokes the old key at once and signs nothing, so peers'
+  administrators must approve again.
 - **Address change:** same `instanceId`, valid signature from the pinned key,
   new origin → peers update the origin. A different key for a known
   `instanceId` is a hard stop that an administrator resolves (covers cloned
   backups and impersonation).
-- **Backups:** the key travels with the database backup like `instance_identity`.
+- **Backups — implemented (1.1):** the key travels with the database backup
+  like `instance_identity` (see DEPLOYMENT.md, Backups).
 
 ### Server-to-server messages (Phase 1+)
 
@@ -303,23 +309,23 @@ Rules:
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| 0 — Readiness | This review, this document, Weft cards, the Backend 10 shape (if D2 approved). | In progress |
-| 1 — Instance interoperability | Instance key, publication and rotation; peering advertisement and capability negotiation; peer table, trust policies (disabled, approved peers only, restricted, public) and admin UI/API; signed server requests (after the RFC 9421 library spike). | Not approved |
+| 0 — Readiness | This review, this document, Weft cards, the Backend 10 shape. | Done |
+| 1 — Instance interoperability | Instance key, publication and rotation; peering advertisement and capability negotiation; peer table, trust policies (disabled, approved peers only, restricted, public) and admin UI/API; signed server requests (after the RFC 9421 library spike). | Approved; 1.1 implemented |
 | 2 — Social | Guest accounts by key proof; friends lists in the client; friend requests and DM pointers; cross-instance DMs; presence sharing; blocking. | Not approved |
 | 3 — Shared resources | Membership attestations; linked channels for every channel type; revocation and cross-instance moderation. | Not approved |
 | 4 — Multimedia | Media tokens for guests; cross-instance voice, video, screen sharing and streaming. | Not approved |
 
-## 10. Decisions needing approval
+## 10. Decisions
 
-| # | Decision | Proposal |
+| # | Decision | Proposal or outcome |
 | --- | --- | --- |
-| D1 | Interconnect model | Hybrid: direct client access to the owner for all content, realtime and media; small signed server messages only for trust and notifications (§5). |
-| D2 | Backend 10 delivery shape | PostgreSQL outbox, versioned event envelope, Standard Webhooks signatures, shared SSRF-controlled client, extensible audit actor kind (§3). |
+| D1 | Interconnect model | **Decided:** hybrid — direct client access to the owner for all content, realtime and media; small signed server messages only for trust and notifications (§5). |
+| D2 | Backend 10 delivery shape | **Decided:** PostgreSQL outbox, versioned event envelope, Standard Webhooks signatures, shared SSRF-controlled client, extensible audit actor kind (§3). |
 | D3 | Remote people on an owning instance | Guest accounts proven by the person's own key, rather than accounts created by peers. |
-| D4 | Peering versus listing | A separate opt-in for peering, independent of `publicListing`. |
-| D5 | Format for client-carried signed statements | JWS/EdDSA (RFC 7515/8037) versus the existing plain-text signing format with a new domain line. |
+| D4 | Peering versus listing | **Decided:** a separate opt-in (the Interconnect policy) and a separate document, `/.well-known/muster-interconnect`, independent of `publicListing`. |
+| D5 | Format for client-carried signed statements | JWS/EdDSA (RFC 7515/8037) versus the existing plain-text signing format with a new domain line. Instance key rotation uses the plain-text format (1.1); membership attestations (Phase 3) remain open. |
 | D6 | RFC 9421 library | Decided by a Phase 1 spike (`httpsig` maturity); never a custom implementation. |
 | D7 | Key privacy in the client | Offer one key per instance as an option, so accounts on different instances are not linkable by key. Desktop client decision. |
 | D8 | `user@host` addressing / WebFinger | Not needed by the proposed model; add only if wanted for display or sharing. |
 | D9 | Cross-instance DM eligibility | Which rule replaces "share a community" across instances (e.g. mutual friends only). |
-| D10 | Default trust policy when Interconnect is turned on | "Approved peers only". |
+| D10 | Default trust policy when Interconnect is turned on | **Decided:** "approved peers only" (`approved`) is the only policy besides `disabled` until 1.3. |

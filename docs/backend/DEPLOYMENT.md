@@ -126,6 +126,11 @@ The dump also holds the instance's identity (`instance_identity`, published as
 moving or recovering an instance. Do not restore one dump onto a second
 instance that will run at the same time: both would claim the same identity.
 
+When Interconnect is on, the dump also holds the instance's private signing key
+(`instance_keys`). If a dump leaks, rotate the key as compromised
+(`POST /api/v1/admin/interconnect/keys/rotate` with `{ "compromised": true }`)
+and ask your peers to approve the instance again.
+
 ## Running a discovery indexer
 
 `muster-indexer` is optional and independent of any instance. Build it with the

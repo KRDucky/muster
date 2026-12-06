@@ -14562,3 +14562,90 @@ async fn interconnect_never_returns_private_key_and_audits() {
 
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn interconnect_document_follows_the_policy() {
+    let _serial = serial().await;
+    let mut h = Harness::with_origin([127, 0, 4, 8]).await;
+    let (_, admin) = h.account("ic_admin", true).await;
+    let token = h.login(&admin).await;
+
+    let (_, _, caps) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert!(
+        caps["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("interconnect.identity")),
+        "{caps}"
+    );
+
+    let (status, _, body) = h
+        .call(Method::GET, "/.well-known/muster-interconnect", None, None)
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    h.call(
+        Method::PUT,
+        "/api/v1/admin/interconnect",
+        Some(&token),
+        Some(json!({ "policy": "approved" })),
+    )
+    .await;
+    let (status, headers, document) = h
+        .call(Method::GET, "/.well-known/muster-interconnect", None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{document}");
+    assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=300");
+    assert_eq!(document["software"], "muster");
+    assert_eq!(document["interconnect"]["versions"], json!(["1"]));
+    assert_eq!(document["instanceId"], h.instance_id.to_string());
+    assert_eq!(document["origin"], STEAM_TEST_ORIGIN);
+    assert_eq!(document["policy"], "approved");
+    let keys = document["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 1);
+    decode32(&keys[0]["publicKey"]);
+
+    // Being peerable never lists the instance in directories.
+    let (status, _, body) = h.call(Method::GET, "/.well-known/muster", None, None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // A retiring key drops out once its overlap has passed.
+    h.call(
+        Method::POST,
+        "/api/v1/admin/interconnect/keys/rotate",
+        Some(&token),
+        Some(json!({ "compromised": false })),
+    )
+    .await;
+    let (_, _, document) = h
+        .call(Method::GET, "/.well-known/muster-interconnect", None, None)
+        .await;
+    assert_eq!(document["keys"].as_array().unwrap().len(), 2);
+    sqlx::query("UPDATE instance_keys SET retires_at = now() - interval '1 second' WHERE status = 'retiring'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (_, _, document) = h
+        .call(Method::GET, "/.well-known/muster-interconnect", None, None)
+        .await;
+    let keys = document["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0]["status"], "active");
+
+    // Turning it off hides the document again but keeps the key.
+    h.call(
+        Method::PUT,
+        "/api/v1/admin/interconnect",
+        Some(&token),
+        Some(json!({ "policy": "disabled" })),
+    )
+    .await;
+    let (status, _, body) = h
+        .call(Method::GET, "/.well-known/muster-interconnect", None, None)
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(instance_key_count(&h.pool, "active").await, 1);
+
+    h.cleanup().await;
+}

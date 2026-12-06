@@ -76,6 +76,60 @@ are `null` and communities are listed oldest first, so the order does not
 reveal size either. Owners, members, roles and application questions are never
 published.
 
+## Interconnect instance key — Implemented (Interconnect 1.1)
+
+Optional, and off by default; see [INTERCONNECT.md](INTERCONNECT.md). It gives
+the instance an Ed25519 key that proves its `instanceId` to other instances.
+Nothing talks to peers yet: peer approval comes in Interconnect 1.3 and signed
+server requests in 1.4. The feature name is `interconnect.identity`.
+
+`GET /api/v1/admin/interconnect` (instance administrators) returns
+`{ "policy", "publicUrl", "keys" }`:
+
+- `policy`: `disabled` (default) or `approved` (only peers an administrator
+  approves; 1.3 adds `restricted` and `public`).
+- `publicUrl`: `MUSTER_PUBLIC_URL`, or `null`.
+- `keys`: the published keys, newest first, each
+  `{ "id", "algorithm": "ed25519", "publicKey", "status", "createdAt",
+  "retiresAt", "continuity" }`. `publicKey` is 32 bytes as unpadded base64url.
+  `status` is `active` or `retiring`; a retiring key is listed until
+  `retiresAt`. `continuity` is `null` or `{ "previousKeyId", "signature" }`
+  (64 bytes, unpadded base64url). Private keys are never returned.
+
+`PUT /api/v1/admin/interconnect` with `{ "policy" }` sets the policy and returns
+the same object. Turning Interconnect on creates the instance key the first
+time and reuses it afterwards; turning it off keeps the key.
+`400 validation_failed` (`fields.policy`) for any other value;
+`409 public_url_required` when turning it on without `MUSTER_PUBLIC_URL`.
+Audited as `interconnect.policy.update`.
+
+`POST /api/v1/admin/interconnect/keys/rotate` with `{ "compromised": bool }`
+replaces the active key and returns the same object; `409 interconnect_disabled`
+while the policy is `disabled`. Audited as `interconnect.key.rotate`.
+
+- `compromised: false` (scheduled): the old key becomes `retiring` for 7 days,
+  and signs, with Ed25519, this text (UTF-8, `\n` line breaks, no trailing
+  newline) naming the new key, published as the new key's `continuity`:
+
+  ```
+  muster-interconnect-key-rotation-v1
+  <instanceId>
+  <previousKeyId>
+  <newKeyId>
+  <new publicKey, unpadded base64url>
+  ```
+
+- `compromised: true`: the old key is revoked at once and disappears from
+  `keys`; the new key has no `continuity`. Peers must approve the instance
+  again.
+
+`GET /.well-known/muster-interconnect` is public. It returns `404` while the
+policy is `disabled` (or `MUSTER_PUBLIC_URL` is unset); otherwise
+`{ "software": "muster", "interconnect": { "versions": ["1"] }, "instanceId",
+"origin", "policy", "keys" }`, with `keys` as above, served with
+`Cache-Control: public, max-age=300`. It is separate from `/.well-known/muster`:
+turning Interconnect on never lists the instance in directories.
+
 ## Discovery indexer — Implemented (Backend 11)
 
 A discovery indexer is a separate service (`muster-indexer`) that lists

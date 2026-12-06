@@ -4,6 +4,7 @@
 
 mod admin;
 pub mod keys;
+mod publish;
 
 use axum::{
     Router,
@@ -23,6 +24,7 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/v1/admin/interconnect/keys/rotate",
             post(admin::rotate),
         )
+        .route("/.well-known/muster-interconnect", get(publish::document))
 }
 
 /// The instance's Interconnect policy: `disabled` or `approved`.
