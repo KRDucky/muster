@@ -126,6 +126,7 @@ pub fn app(state: AppState) -> Router {
         .merge(registration::router())
         .merge(steam::router())
         .merge(keys::router())
+        .merge(interconnect::router())
         .merge(realtime::router())
         .merge(messages::router())
         .merge(notifications::router())
