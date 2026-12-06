@@ -17064,8 +17064,9 @@ async fn automations() {
             .unwrap()
         }
     };
-    // New roles start at the bottom, so the officers' role, made first,
-    // outranks the others.
+    // New roles start at the bottom, so roles made first outrank the
+    // others: command above the officers, the officers above the rest.
+    let command = role("Command", json!(["channels.view"])).await;
     let officers = role(
         "Officers",
         json!([
@@ -17298,6 +17299,63 @@ async fn automations() {
     assert_eq!(deliver_due(&h.state).await.unwrap(), 1);
     receiver.take();
 
+    // An automation never acts on what its creator cannot see: an event in
+    // a hidden channel is skipped, and hidden channels cannot be chosen.
+    let staff = channel("text", "staff").await;
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/channels/{staff}/overrides"),
+        &owner,
+        Some(json!({ "roleId": default_role, "deny": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, error) = call(
+        Method::POST,
+        autos.clone(),
+        &officer,
+        Some(json!({ "name": "Spy", "trigger": { "type": "message.created", "words": ["secret"], "channelId": staff },
+                     "action": { "type": "webhook.send", "webhookId": hook } })),
+    )
+    .await;
+    assert_error(status, &error, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, spy) = call(
+        Method::POST,
+        autos.clone(),
+        &officer,
+        Some(
+            json!({ "name": "Spy", "trigger": { "type": "message.created", "words": ["secret"] },
+                     "action": { "type": "webhook.send", "webhookId": hook } }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{spy}");
+    let spy = spy["id"].as_str().unwrap().to_owned();
+    for (place, text) in [(&staff, "secret plans"), (&welcome, "no secret here")] {
+        let (status, _) = call(
+            Method::POST,
+            format!("/api/v1/channels/{place}/messages"),
+            &owner,
+            Some(json!({ "body": text })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(run_due(&h.state).await.unwrap(), 1);
+    }
+    let (_, runs) = call(Method::GET, format!("{autos}/{spy}/runs"), &owner, None).await;
+    assert_eq!(runs["items"][0]["status"], "done");
+    assert_eq!(runs["items"][1]["status"], "skipped");
+    assert_eq!(
+        runs["items"][1]["error"],
+        "Its creator cannot see the channel this happened in"
+    );
+    assert_eq!(deliver_due(&h.state).await.unwrap(), 1);
+    let forwarded = receiver.take();
+    assert_eq!(forwarded.len(), 1);
+    assert_eq!(forwarded[0].1["data"]["body"], "no secret here");
+    let (status, _) = call(Method::DELETE, format!("{autos}/{spy}"), &owner, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
     // Old events are purged, but not while a run is pending.
     let (status, _) = call(
         Method::POST,
@@ -17446,6 +17504,54 @@ async fn automations() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // An event about a member who outranks the creator fails for that
+    // member only; the automation keeps running.
+    let (status, ranked) = call(
+        Method::POST,
+        autos.clone(),
+        &officer,
+        Some(
+            json!({ "name": "Rules squad", "trigger": { "type": "rules.accepted" },
+                     "action": { "type": "role.assign", "roleId": squad } }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ranked}");
+    let ranked = ranked["id"].as_str().unwrap().to_owned();
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/members/{member_id}/roles/{command}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        Method::POST,
+        format!("/api/v1/channels/{rules}/page/accept"),
+        &member,
+        Some(json!({ "revision": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(run_due(&h.state).await.unwrap(), 2);
+    let (_, runs) = call(Method::GET, format!("{autos}/{ranked}/runs"), &owner, None).await;
+    assert_eq!(runs["items"][0]["status"], "failed");
+    assert_eq!(
+        runs["items"][0]["error"],
+        "The member ranks too high for its creator"
+    );
+    assert_eq!(show(ranked.clone()).await["enabled"], true);
+    let (status, _) = call(Method::DELETE, format!("{autos}/{ranked}"), &owner, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/members/{member_id}/roles/{command}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     // Losing their role pauses everything the officer made.
     let (status, _) = call(
         Method::DELETE,
@@ -17584,5 +17690,102 @@ async fn automations() {
     for query in ["DELETE FROM automations", "DELETE FROM outgoing_webhooks"] {
         sqlx::query(query).execute(&h.pool).await.unwrap();
     }
+    h.cleanup().await;
+}
+
+/// A run locks the community before its automation, in the order the
+/// routes that edit or delete automations take, so the two never deadlock.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn automation_runs_lock_the_community_first() {
+    use muster_server::automations::run_due;
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 95]).await;
+    sqlx::query("DELETE FROM automations")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (_, owner) = h.account("al_owner", false).await;
+    let (_, member) = h.account("al_member", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let id = community(&h, &owner, "Lock Unit").await;
+    let base = format!("/api/v1/communities/{id}");
+    let (_, _, role) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&owner),
+            Some(json!({ "name": "Recruit", "permissions": ["channels.view"] })),
+        )
+        .await;
+    let (status, _, automation) = h
+        .call(
+            Method::POST,
+            &format!("{base}/automations"),
+            Some(&owner),
+            Some(
+                json!({ "name": "Recruits", "trigger": { "type": "member.joined" },
+                         "action": { "type": "role.assign", "roleId": role["id"] } }),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{automation}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // An edit holds the community, as its permission check does...
+    let community_id = Uuid::parse_str(&id).unwrap();
+    let mut edit = h.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM communities WHERE id = $1 FOR UPDATE")
+        .bind(community_id)
+        .execute(&mut *edit)
+        .await
+        .unwrap();
+    // ...while a run starts, and waits.
+    let state = h.state.clone();
+    let run = tokio::spawn(async move { run_due(&state).await });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!run.is_finished());
+    // The edit can still change the automation: the run holds nothing of it.
+    sqlx::query("SET LOCAL lock_timeout = '3s'")
+        .execute(&mut *edit)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE automations SET name = 'Renamed' WHERE id = $1")
+        .bind(Uuid::parse_str(automation["id"].as_str().unwrap()).unwrap())
+        .execute(&mut *edit)
+        .await
+        .expect("the edit is not blocked by the run");
+    edit.commit().await.unwrap();
+    assert_eq!(run.await.unwrap().unwrap(), 1);
+    // ...and then runs to the end, with no deadlock to abort it.
+    let (status, error): (String, Option<String>) =
+        sqlx::query_as("SELECT status, error FROM automation_runs WHERE automation_id = $1")
+            .bind(Uuid::parse_str(automation["id"].as_str().unwrap()).unwrap())
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), error), ("done", None));
+    sqlx::query("DELETE FROM automations WHERE community_id = $1")
+        .bind(community_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
     h.cleanup().await;
 }

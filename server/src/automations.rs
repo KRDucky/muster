@@ -14,7 +14,9 @@
 //! each run in its own transaction. An automation acts with its creator's
 //! authority, checked when it is saved and again on every run; when the
 //! check fails it pauses and says why (Weft decision "Backend 10:
-//! automations"). Posts by automations and webhooks trigger nothing, so
+//! automations"). An event in a channel its creator cannot see is skipped,
+//! whatever the action, so an automation never forwards or reacts to what
+//! its creator could not read themselves. Posts by automations and webhooks trigger nothing, so
 //! automations cannot set each other off.
 
 use axum::{
@@ -36,7 +38,7 @@ use crate::{
     communities::{members, record, record_automation},
     messages::automated,
     metadata,
-    permissions::{self, Membership, Need, Permission},
+    permissions::{self, Membership, Need, Permission, Scope},
 };
 
 /// Runs claimed per round of the event task.
@@ -294,6 +296,33 @@ async fn channel_of(
 /// Checks `trigger` and returns its columns: channel and words.
 async fn checked_trigger(
     conn: &mut PgConnection,
+    me: &Membership,
+    trigger: &Trigger,
+) -> ApiResult<(&'static str, Option<Uuid>, Vec<String>)> {
+    let community = me.community_id;
+    let checked = checked_trigger_fields(conn, community, trigger).await?;
+    // Only channels the creator can see, so the choice reveals nothing.
+    if let Some(channel) = checked.1
+        && permissions::check_in(
+            conn,
+            community,
+            me.user_id,
+            Scope::Channel(channel),
+            Need::View,
+        )
+        .await
+        .is_err()
+    {
+        return Err(ApiError::validation([(
+            "trigger.channelId",
+            "Must be a channel you can see",
+        )]));
+    }
+    Ok(checked)
+}
+
+async fn checked_trigger_fields(
+    conn: &mut PgConnection,
     community: Uuid,
     trigger: &Trigger,
 ) -> ApiResult<(&'static str, Option<Uuid>, Vec<String>)> {
@@ -364,33 +393,15 @@ async fn checked_action(
             let role = role_id.ok_or_else(|| {
                 ApiError::validation([("action.roleId", "Must be a role of this community")])
             })?;
-            let found: Option<(i32, bool, Vec<String>)> = sqlx::query_as(
-                "SELECT position, is_default, permissions FROM community_roles
-                 WHERE id = $1 AND community_id = $2 AND group_id IS NULL",
-            )
-            .bind(role)
-            .bind(community)
-            .fetch_optional(&mut *conn)
-            .await?;
-            let Some((position, is_default, granted)) = found else {
-                return Err(ApiError::validation([(
-                    "action.roleId",
-                    "Must be a community-wide role of this community",
-                )]));
-            };
-            if is_default {
-                return Err(ApiError::validation([(
-                    "action.roleId",
-                    "Every member has the default role",
-                )]));
-            }
-            let granted: Vec<Permission> = granted
-                .iter()
-                .filter_map(|p| Permission::parse(p))
-                .collect();
-            if !me.has(Permission::RolesManage) || !me.outranks(position) || !me.may_grant(&granted)
-            {
-                return Err(ApiError::forbidden());
+            match may_assign(conn, me, role).await? {
+                Assignable::Missing => {
+                    return Err(ApiError::validation([(
+                        "action.roleId",
+                        "Must be a community-wide role of this community other than the default",
+                    )]));
+                }
+                Assignable::Not => return Err(ApiError::forbidden()),
+                Assignable::Yes => {}
             }
             Ok((
                 "role.assign",
@@ -461,6 +472,52 @@ async fn checked_action(
     }
 }
 
+enum Assignable {
+    Yes,
+    Not,
+    /// Gone, not community-wide, or the default role.
+    Missing,
+}
+
+/// Whether `me` may hand out `role`: they hold `roles.manage`, outrank it
+/// and hold every permission it carries. The rule for people
+/// (`members::set_role`), less the member, which is checked per event.
+async fn may_assign(
+    conn: &mut PgConnection,
+    me: &Membership,
+    role: Uuid,
+) -> Result<Assignable, sqlx::Error> {
+    let found: Option<(i32, Vec<String>)> = sqlx::query_as(
+        "SELECT position, permissions FROM community_roles
+         WHERE id = $1 AND community_id = $2 AND group_id IS NULL AND NOT is_default",
+    )
+    .bind(role)
+    .bind(me.community_id)
+    .fetch_optional(conn)
+    .await?;
+    let Some((position, granted)) = found else {
+        return Ok(Assignable::Missing);
+    };
+    let granted: Vec<Permission> = granted
+        .iter()
+        .filter_map(|p| Permission::parse(p))
+        .collect();
+    Ok(
+        if me.has(Permission::RolesManage) && me.outranks(position) && me.may_grant(&granted) {
+            Assignable::Yes
+        } else {
+            Assignable::Not
+        },
+    )
+}
+
+/// Whether a refused authority check means the creator lost the authority
+/// (refused, or no longer a member), as opposed to something that may pass
+/// next time (the community suspended, a database error).
+fn lost_authority(error: &ApiError) -> bool {
+    matches!(error.code(), "forbidden" | "not_found")
+}
+
 async fn load(conn: &mut PgConnection, community: Uuid, automation: Uuid) -> ApiResult<Row> {
     sqlx::query_as(concat!(
         "SELECT",
@@ -512,7 +569,7 @@ async fn create(
     if count >= MAX_PER_COMMUNITY {
         return Err(ApiError::conflict("A community has at most 20 automations"));
     }
-    let (trigger, trigger_channel, words) = checked_trigger(&mut tx, id, &input.trigger).await?;
+    let (trigger, trigger_channel, words) = checked_trigger(&mut tx, &me, &input.trigger).await?;
     let (action, columns) = checked_action(&mut tx, &me, &input.action).await?;
     let row: Row = sqlx::query_as(concat!(
         "INSERT INTO automations (id, community_id, name, trigger, trigger_channel_id, words,
@@ -663,6 +720,9 @@ enum Outcome {
     /// This run failed (the member left meanwhile, say); the automation
     /// keeps running.
     Failed(String),
+    /// This event is not the automation's to act on (it happened where its
+    /// creator cannot see); it keeps running.
+    Skipped(String),
 }
 
 /// Runs up to `BATCH` pending runs, each in its own transaction. Returns how
@@ -671,27 +731,50 @@ pub async fn run_due(state: &AppState) -> Result<usize, sqlx::Error> {
     let mut ran = 0;
     while ran < BATCH as usize {
         let mut tx = state.db.begin().await?;
-        let claimed: Option<(Uuid, Uuid, sqlx::types::Json<Value>)> = sqlx::query_as(
-            "SELECT r.automation_id, r.event_id, e.envelope
-             FROM automation_runs r JOIN outbox_events e ON e.id = r.event_id
+        let candidate: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+            "SELECT r.automation_id, r.event_id, a.community_id
+             FROM automation_runs r JOIN automations a ON a.id = r.automation_id
              WHERE r.status = 'pending'
-             ORDER BY r.event_id LIMIT 1
-             FOR UPDATE OF r SKIP LOCKED",
+             ORDER BY r.event_id LIMIT 1",
         )
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((automation, event, envelope)) = claimed else {
+        let Some((automation, event, community)) = candidate else {
             break;
         };
         ran += 1;
-        let row: Row = sqlx::query_as(concat!(
+        // The community first, as every route that edits or deletes an
+        // automation locks it first: a run never holds the automation or
+        // its runs while waiting for the community, so they cannot deadlock.
+        sqlx::query("SELECT id FROM communities WHERE id = $1 FOR UPDATE")
+            .bind(community)
+            .execute(&mut *tx)
+            .await?;
+        let claimed: Option<sqlx::types::Json<Value>> = sqlx::query_scalar(
+            "SELECT e.envelope
+             FROM automation_runs r JOIN outbox_events e ON e.id = r.event_id
+             WHERE r.automation_id = $1 AND r.event_id = $2 AND r.status = 'pending'
+             FOR UPDATE OF r SKIP LOCKED",
+        )
+        .bind(automation)
+        .bind(event)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(envelope) = claimed else {
+            // Another server ran it, or the automation was deleted, meanwhile.
+            continue;
+        };
+        let Some(row): Option<Row> = sqlx::query_as(concat!(
             "SELECT",
             columns!(),
             "FROM automations WHERE id = $1 FOR UPDATE"
         ))
         .bind(automation)
-        .fetch_one(&mut *tx)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            continue;
+        };
         // A savepoint, so a failed action leaves nothing behind but its
         // outcome.
         let mut attempt = sqlx::Connection::begin(&mut *tx).await?;
@@ -710,7 +793,7 @@ pub async fn run_due(state: &AppState) -> Result<usize, sqlx::Error> {
         }
         let (status, error) = match &outcome {
             Outcome::Done => ("done", None),
-            Outcome::Paused(reason) => ("skipped", Some(reason.clone())),
+            Outcome::Paused(reason) | Outcome::Skipped(reason) => ("skipped", Some(reason.clone())),
             Outcome::Failed(reason) => (
                 if row.paused_reason.is_some() {
                     "skipped"
@@ -758,6 +841,31 @@ async fn act(
     };
     let community = row.community_id;
     let data = &envelope["data"];
+    if let Err(error) = permissions::check(&mut *conn, community, creator, Need::View).await {
+        return Ok(if lost_authority(&error) {
+            Outcome::Paused("Its creator is no longer a member".into())
+        } else {
+            Outcome::Failed(error.message().to_owned())
+        });
+    }
+    if let Some(channel) = data["channelId"]
+        .as_str()
+        .and_then(|id| id.parse::<Uuid>().ok())
+        && let Err(error) = permissions::check_in(
+            &mut *conn,
+            community,
+            creator,
+            Scope::Channel(channel),
+            Need::View,
+        )
+        .await
+    {
+        return Ok(if lost_authority(&error) {
+            Outcome::Skipped("Its creator cannot see the channel this happened in".into())
+        } else {
+            Outcome::Failed(error.message().to_owned())
+        });
+    }
     let member = data["userId"]
         .as_str()
         .or(data["authorId"].as_str())
@@ -780,8 +888,16 @@ async fn act(
             .await
             {
                 Ok(me) => me,
-                Err(_) => return Ok(lost("assign roles here")),
+                Err(error) if lost_authority(&error) => return Ok(lost("assign roles here")),
+                Err(error) => return Ok(Outcome::Failed(error.message().to_owned())),
             };
+            match may_assign(&mut *conn, &me, role).await? {
+                Assignable::Yes => {}
+                Assignable::Not => return Ok(lost("assign this role")),
+                Assignable::Missing => {
+                    return Ok(Outcome::Paused("Its role can no longer be assigned".into()));
+                }
+            }
             match members::set_role(&mut *conn, &me, member, role, true).await {
                 Ok(true) => {
                     record_automation(
@@ -795,9 +911,11 @@ async fn act(
                     Ok(Outcome::Done)
                 }
                 Ok(false) => Ok(Outcome::Done),
-                Err(error) if error.status() == StatusCode::FORBIDDEN => {
-                    Ok(lost("assign this role"))
-                }
+                // The role was checked above, so this is about the member:
+                // they rank too high for the creator. Only this run fails.
+                Err(error) if error.status() == StatusCode::FORBIDDEN => Ok(Outcome::Failed(
+                    "The member ranks too high for its creator".into(),
+                )),
                 Err(error) if error.status() == StatusCode::NOT_FOUND => {
                     Ok(Outcome::Failed("The member is no longer here".into()))
                 }
@@ -820,14 +938,7 @@ async fn act(
                     *posted = Some(message);
                     Ok(Outcome::Done)
                 }
-                Err(error)
-                    if matches!(
-                        error.status(),
-                        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
-                    ) =>
-                {
-                    Ok(lost("post in its channel"))
-                }
+                Err(error) if lost_authority(&error) => Ok(lost("post in its channel")),
                 Err(error) => Ok(Outcome::Failed(error.message().to_owned())),
             }
         }
@@ -835,8 +946,12 @@ async fn act(
             let Some(webhook) = webhook_id else {
                 return Ok(Outcome::Paused("Its webhook was deleted".into()));
             };
-            if manage(&mut *conn, community, creator).await.is_err() {
-                return Ok(lost("manage this community's webhooks"));
+            match manage(&mut *conn, community, creator).await {
+                Ok(_) => {}
+                Err(error) if lost_authority(&error) => {
+                    return Ok(lost("manage this community's webhooks"));
+                }
+                Err(error) => return Ok(Outcome::Failed(error.message().to_owned())),
             }
             sqlx::query(
                 "INSERT INTO webhook_deliveries (webhook_id, event_id) VALUES ($1, $2)
@@ -857,6 +972,21 @@ mod tests {
 
     fn phrases(list: &[&str]) -> Vec<String> {
         list.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    #[test]
+    fn only_refusals_mean_lost_authority() {
+        use axum::http::StatusCode;
+        assert!(lost_authority(&ApiError::forbidden()));
+        assert!(lost_authority(&ApiError::not_found()));
+        assert!(!lost_authority(&permissions::community_suspended()));
+        assert!(!lost_authority(&permissions::community_deleting()));
+        assert!(!lost_authority(&ApiError::internal("connection reset")));
+        assert!(!lost_authority(&ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "busy"
+        )));
     }
 
     #[test]

@@ -1126,6 +1126,12 @@ Turning it back on checks the action against the manager who does it, who
 becomes the creator it acts for. A run that fails for this event only (the
 member left meanwhile) is `failed` and the automation keeps running.
 
+An automation never acts on what its creator cannot see: a message posted
+or rules accepted in a channel they cannot view is `skipped` for it, whatever
+the action, and only channels they can view can be chosen as the trigger's
+`channelId` (`400` otherwise). If the creator is no longer a member, the
+automation pauses.
+
 Runs happen shortly after the event, in the background, on the same event
 stream as outgoing webhooks; role changes they make are in the audit log
 with `actorKind: "automation"` and the creator as `actorId`.
