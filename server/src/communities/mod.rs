@@ -485,6 +485,7 @@ async fn remove(
     record(&mut tx, id, user.user_id, "community.delete", None).await?;
     let detail = detail(&mut tx, &membership).await?;
     tx.commit().await?;
+    crate::voice::nudge(&state);
     Ok(Json(detail))
 }
 

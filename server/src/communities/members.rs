@@ -270,6 +270,7 @@ pub(super) async fn kick(
     )
     .await?;
     tx.commit().await?;
+    crate::voice::nudge(&state);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -303,5 +304,6 @@ pub(super) async fn leave(
     )
     .await?;
     tx.commit().await?;
+    crate::voice::nudge(&state);
     Ok(StatusCode::NO_CONTENT)
 }

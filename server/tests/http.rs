@@ -17821,28 +17821,114 @@ async fn automation_runs_lock_the_community_first() {
     h.cleanup().await;
 }
 
-/// A stand-in LiveKit server: `GET /` answers with `status`.
-async fn fake_livekit(status: Arc<std::sync::atomic::AtomicU16>) -> String {
-    async fn root(
-        axum::extract::State(status): axum::extract::State<Arc<std::sync::atomic::AtomicU16>>,
-    ) -> StatusCode {
-        StatusCode::from_u16(status.load(Ordering::SeqCst)).unwrap()
+const LIVEKIT_KEY: &str = "muster-test";
+const LIVEKIT_SECRET: &str = "voice-test-secret-0123456789abcdef";
+
+/// A stand-in LiveKit server: `GET /` answers with `up`, and RoomService
+/// lists and removes participants of `rooms`, checking each call's token.
+#[derive(Clone, Default)]
+struct FakeLiveKit {
+    up: Arc<std::sync::atomic::AtomicU16>,
+    rooms: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>>>,
+    removed: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// Calls whose token did not carry the grants they need.
+    refused: Arc<AtomicUsize>,
+}
+
+impl FakeLiveKit {
+    async fn start() -> (Self, String) {
+        let fake = FakeLiveKit::default();
+        fake.up.store(200, Ordering::SeqCst);
+        async fn root(axum::extract::State(fake): axum::extract::State<FakeLiveKit>) -> StatusCode {
+            StatusCode::from_u16(fake.up.load(Ordering::SeqCst)).unwrap()
+        }
+        async fn room_service(
+            axum::extract::State(fake): axum::extract::State<FakeLiveKit>,
+            uri: axum::http::Uri,
+            headers: HeaderMap,
+            body: String,
+        ) -> (StatusCode, String) {
+            let method = uri.path().rsplit('/').next().unwrap().to_owned();
+            let body: Value = serde_json::from_str(&body).unwrap();
+            let room = body["room"].as_str().map(str::to_owned);
+            let token = headers[header::AUTHORIZATION]
+                .to_str()
+                .unwrap()
+                .strip_prefix("Bearer ")
+                .unwrap();
+            let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+            validation.set_issuer(&[LIVEKIT_KEY]);
+            validation.set_required_spec_claims(&["exp", "nbf", "iss"]);
+            let claims = jsonwebtoken::decode::<Value>(
+                token,
+                &jsonwebtoken::DecodingKey::from_secret(LIVEKIT_SECRET.as_bytes()).unwrap(),
+                &validation,
+            )
+            .unwrap()
+            .claims;
+            let video = &claims["video"];
+            let allowed = match method.as_str() {
+                "ListRooms" => video["roomList"] == true,
+                _ => video["roomAdmin"] == true && video["room"].as_str() == room.as_deref(),
+            };
+            if !allowed {
+                fake.refused.fetch_add(1, Ordering::SeqCst);
+                return (StatusCode::UNAUTHORIZED, "{}".into());
+            }
+            let mut rooms = fake.rooms.lock().unwrap();
+            let reply = match method.as_str() {
+                "ListRooms" => json!({
+                    "rooms": rooms.keys().map(|name| json!({ "name": name })).collect::<Vec<_>>()
+                }),
+                "ListParticipants" => {
+                    let Some(list) = rooms.get(room.as_deref().unwrap()) else {
+                        return (StatusCode::NOT_FOUND, "{}".into());
+                    };
+                    json!({
+                        "participants": list.iter().map(|id| json!({ "identity": id })).collect::<Vec<_>>()
+                    })
+                }
+                "RemoveParticipant" => {
+                    let room = room.unwrap();
+                    let identity = body["identity"].as_str().unwrap().to_owned();
+                    let list = rooms.get_mut(&room).unwrap();
+                    let Some(at) = list.iter().position(|id| *id == identity) else {
+                        return (StatusCode::NOT_FOUND, "{}".into());
+                    };
+                    list.remove(at);
+                    fake.removed.lock().unwrap().push((room, identity));
+                    json!({})
+                }
+                _ => return (StatusCode::NOT_FOUND, "{}".into()),
+            };
+            (StatusCode::OK, reply.to_string())
+        }
+        let app = Router::new()
+            .route("/", axum::routing::get(root))
+            .route(
+                "/twirp/livekit.RoomService/{method}",
+                axum::routing::post(room_service),
+            )
+            .with_state(fake.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (fake, format!("ws://{address}"))
     }
-    let app = Router::new()
-        .route("/", axum::routing::get(root))
-        .with_state(status);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    format!("ws://{address}")
+
+    fn take_removed(&self) -> Vec<(String, String)> {
+        let mut removed: Vec<_> = self.removed.lock().unwrap().drain(..).collect();
+        removed.sort();
+        removed
+    }
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL (DATABASE_URL)"]
 async fn voice_connect() {
     use muster_server::voice::Settings;
-    const KEY: &str = "muster-test";
-    const SECRET: &str = "voice-test-secret-0123456789abcdef";
+    const KEY: &str = LIVEKIT_KEY;
+    const SECRET: &str = LIVEKIT_SECRET;
     let _serial = serial().await;
 
     // Without a voice server: not advertised, not connectable, not required.
@@ -17876,8 +17962,8 @@ async fn voice_connect() {
     );
     off.cleanup().await;
 
-    let up = Arc::new(std::sync::atomic::AtomicU16::new(200));
-    let url = fake_livekit(up.clone()).await;
+    let (fake, url) = FakeLiveKit::start().await;
+    let up = fake.up.clone();
     let settings = Settings::new(&url, KEY, SECRET).unwrap();
     let mut h = Harness::build_with([127, 0, 1, 96], "", None, move |state| {
         state.with_voice(Some(settings)).unwrap()
@@ -18012,5 +18098,196 @@ async fn voice_connect() {
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
     let (status, body) = connect(&owner, json!({ "communityId": id })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_removes_who_may_not_connect() {
+    use muster_server::voice::{self, Settings};
+    let _serial = serial().await;
+    let (fake, url) = FakeLiveKit::start().await;
+    let settings = Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let mut h = Harness::build_with([127, 0, 1, 97], "", None, move |state| {
+        state.with_voice(Some(settings)).unwrap()
+    })
+    .await;
+    let (_, admin) = h.account("vr_admin", true).await;
+    let admin = h.login(&admin).await;
+    let (owner_id, owner) = h.account("vr_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Voice Removal").await;
+    let base = format!("/api/v1/communities/{id}");
+    let mut people = Vec::new();
+    for name in [
+        "vr_member",
+        "vr_kicked",
+        "vr_leaver",
+        "vr_demoted",
+        "vr_banned",
+    ] {
+        let (user, token) = h.account(name, false).await;
+        let token = h.login(&token).await;
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        people.push((user, token));
+    }
+    let [member, kicked, leaver, demoted, banned] = [0, 1, 2, 3, 4].map(|i| people[i].clone());
+    let (stranger, _) = h.account("vr_stranger", false).await;
+    let ghost = Uuid::now_v7();
+    let members = [owner_id, member.0, kicked.0, leaver.0, demoted.0, banned.0];
+    let names = |users: &[Uuid]| users.iter().map(Uuid::to_string).collect::<Vec<_>>();
+
+    // Everyone in the room may connect: nobody is removed.
+    fake.rooms
+        .lock()
+        .unwrap()
+        .insert(id.clone(), names(&members));
+    assert_eq!(voice::reconcile(&h.state).await.unwrap(), 0);
+    assert!(fake.take_removed().is_empty());
+    {
+        let mut rooms = fake.rooms.lock().unwrap();
+        let mut present = names(&members);
+        present.extend([stranger.to_string(), "egress-recorder".to_owned()]);
+        rooms.insert(id.clone(), present);
+        // A room for a community that does not exist, and one not Muster's.
+        rooms.insert(ghost.to_string(), vec![owner_id.to_string()]);
+        rooms.insert("not-a-community".into(), vec!["someone".into()]);
+    }
+
+    // Kicked, left, lost voice.connect, never a member, not a Muster
+    // identity, or in a room whose community is gone: removed.
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/members/{}", kicked.0),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("{base}/leave"),
+            Some(&leaver.1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, voice_role) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&owner),
+            Some(json!({ "name": "Voice", "permissions": ["voice.connect"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{voice_role}");
+    for user in [member.0, banned.0] {
+        let (status, _, body) = h
+            .call(
+                Method::PUT,
+                &format!(
+                    "{base}/members/{user}/roles/{}",
+                    voice_role["id"].as_str().unwrap()
+                ),
+                Some(&owner),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    let everyone = role_id(&roles(&h, &owner, &id).await, "everyone");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/roles/{everyone}"),
+            Some(&owner),
+            Some(json!({
+                "name": "everyone",
+                "permissions": ["members.invite", "channels.view", "messages.send"]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(voice::reconcile(&h.state).await.unwrap(), 6);
+    let mut expected = vec![
+        (id.clone(), kicked.0.to_string()),
+        (id.clone(), leaver.0.to_string()),
+        (id.clone(), demoted.0.to_string()),
+        (id.clone(), stranger.to_string()),
+        (id.clone(), "egress-recorder".to_owned()),
+        (ghost.to_string(), owner_id.to_string()),
+    ];
+    expected.sort();
+    assert_eq!(fake.take_removed(), expected);
+    assert_eq!(
+        fake.rooms.lock().unwrap()["not-a-community"],
+        vec!["someone".to_owned()]
+    );
+    assert_eq!(voice::reconcile(&h.state).await.unwrap(), 0);
+
+    // While running, a ban or a suspension removes people without waiting
+    // for the next regular pass.
+    let task = tokio::spawn(voice::run(h.state.clone()));
+    let removed_soon = |expected: Vec<(String, String)>| {
+        let fake = fake.clone();
+        async move {
+            let mut seen = Vec::new();
+            for _ in 0..50 {
+                seen.extend(fake.take_removed());
+                seen.sort();
+                if seen == expected {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            panic!("removed {seen:?}, expected {expected:?}");
+        }
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("{base}/bans"),
+            Some(&owner),
+            Some(json!({ "userId": banned.0, "reason": "" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    removed_soon(vec![(id.clone(), banned.0.to_string())]).await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/admin/communities/{id}/suspend"),
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let mut expected = vec![
+        (id.clone(), owner_id.to_string()),
+        (id.clone(), member.0.to_string()),
+    ];
+    expected.sort();
+    removed_soon(expected).await;
+    task.abort();
+    assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
     h.cleanup().await;
 }

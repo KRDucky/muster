@@ -11,9 +11,15 @@
 //! server's decision, never the client's. Until routing arrives, a
 //! connection carries presence only: no publishing and no data messages.
 //!
+//! Participants who may no longer connect (kicked, banned, left, lost
+//! `voice.connect`, community suspended or deleted) are removed from the
+//! media server by `rooms::run`, within seconds of the change.
+//!
 //! Voice is optional. Without `MUSTER_LIVEKIT_URL`, `_API_KEY` and
 //! `_API_SECRET` the `voice.connect` capability is not advertised and
 //! connecting answers `503`.
+
+mod rooms;
 
 use std::time::Duration;
 
@@ -120,48 +126,66 @@ impl Settings {
         };
         // Both schemes are special, so switching between them cannot fail.
         url.set_scheme(scheme).expect("ws to http");
+        // A directory, so RoomService paths join under it.
+        if !url.path().ends_with('/') {
+            let path = format!("{}/", url.path());
+            url.set_path(&path);
+        }
         url
     }
 
     /// A LiveKit access token joining `room` as `identity` for `ttl`:
-    /// presence only. Signed with HS256 by `jsonwebtoken`.
+    /// presence only.
     fn token(&self, room: Uuid, identity: Uuid, ttl: Duration) -> ApiResult<String> {
+        let grants = Grants {
+            room_join: true,
+            room: room.to_string(),
+            // LiveKit grants each of these when it is absent, so every one
+            // is spelled out.
+            can_subscribe: false,
+            can_publish: false,
+            can_publish_data: false,
+            can_update_own_metadata: false,
+        };
+        self.sign(Some(identity.to_string()), ttl, grants)
+            .map_err(ApiError::internal)
+    }
+
+    /// A token carrying `video` grants, signed with HS256 by `jsonwebtoken`.
+    fn sign<G: Serialize>(
+        &self,
+        sub: Option<String>,
+        ttl: Duration,
+        video: G,
+    ) -> jsonwebtoken::errors::Result<String> {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let claims = Claims {
             iss: &self.api_key,
-            sub: identity.to_string(),
+            sub,
             nbf: now,
             exp: now + ttl.as_secs() as i64,
-            video: Grants {
-                room_join: true,
-                room: room.to_string(),
-                // LiveKit grants each of these when it is absent, so every one
-                // is spelled out.
-                can_subscribe: false,
-                can_publish: false,
-                can_publish_data: false,
-                can_update_own_metadata: false,
-            },
+            video,
         };
         jsonwebtoken::encode(
             &Header::new(jsonwebtoken::Algorithm::HS256),
             &claims,
             &self.signing_key,
         )
-        .map_err(ApiError::internal)
     }
 }
 
 /// LiveKit's access token claims, as far as Muster uses them.
 #[derive(Serialize)]
-struct Claims<'a> {
+struct Claims<'a, G> {
     /// The API key the token is signed for.
     iss: &'a str,
-    /// The participant's identity: the Muster user id.
-    sub: String,
+    /// The participant's identity, the Muster user id; absent on the
+    /// server's own tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sub: Option<String>,
     nbf: i64,
     exp: i64,
-    video: Grants,
+    video: G,
 }
 
 /// LiveKit's video grant: what the participant may do in the room.
@@ -176,12 +200,14 @@ struct Grants {
     can_update_own_metadata: bool,
 }
 
-/// A configured voice server and the client that checks it is up. The
-/// address is the administrator's, not a user's, so this client is not the
+/// A configured voice server and the client that reaches it. The address
+/// is the administrator's, not a user's, so this client is not the
 /// `outbound` one.
 pub(crate) struct Server {
     settings: Settings,
     http: reqwest::Client,
+    /// Wakes `rooms::run` early, after a change that may remove someone.
+    wake: tokio::sync::Notify,
 }
 
 impl Server {
@@ -190,7 +216,11 @@ impl Server {
             .user_agent(user_agent)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        Ok(Self { settings, http })
+        Ok(Self {
+            settings,
+            http,
+            wake: tokio::sync::Notify::new(),
+        })
     }
 }
 
@@ -208,6 +238,16 @@ pub(crate) async fn probe(state: &AppState) -> &'static str {
     match request.await {
         Ok(response) if response.status().is_success() => "ok",
         _ => "unavailable",
+    }
+}
+
+pub use rooms::{reconcile, run};
+
+/// Asks for participants who may no longer connect to be removed now rather
+/// than at the next regular pass. Call after committing such a change.
+pub(crate) fn nudge(state: &AppState) {
+    if let Some(server) = &state.voice {
+        server.wake.notify_one();
     }
 }
 

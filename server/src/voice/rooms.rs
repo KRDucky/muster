@@ -1,0 +1,225 @@
+//! Keeps the media server's rooms to the people Muster lets connect.
+//!
+//! A LiveKit token stays valid until it expires and LiveKit refreshes the
+//! token of a connected participant itself, so taking `voice.connect` away
+//! in Muster does not by itself disconnect anyone. `run` therefore checks
+//! every participant of every room on a short interval, and at once after a
+//! nudge (kick, ban, leave, suspension, deletion), and removes whoever may
+//! not connect any more. Checking the media server's own list, rather than
+//! acting on each change, also covers role and override edits, account
+//! deletion and anything a missed nudge would leave behind.
+//!
+//! The calls are LiveKit's RoomService API: JSON over HTTP, authorized by a
+//! short-lived token with `roomList` or `roomAdmin` for one room.
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use uuid::Uuid;
+
+use super::Server;
+use crate::{
+    AppState,
+    permissions::{self, Need, Permission, Scope},
+};
+
+/// How often every room is checked without a nudge.
+const INTERVAL: Duration = Duration::from_secs(15);
+
+/// How long the server's own RoomService tokens are valid.
+const ADMIN_TTL: Duration = Duration::from_secs(60);
+
+/// Checks rooms every `INTERVAL`, or sooner when nudged, until the process
+/// ends. Returns at once when no voice server is configured.
+pub async fn run(state: AppState) {
+    let Some(server) = state.voice.clone() else {
+        return;
+    };
+    loop {
+        if let Err(error) = reconcile(&state).await {
+            tracing::warn!(error = format!("{error:#}"), "voice room check failed");
+        }
+        tokio::select! {
+            () = tokio::time::sleep(INTERVAL) => {}
+            () = server.wake.notified() => {}
+        }
+    }
+}
+
+/// One pass over every room: removes each participant who may not connect.
+/// Returns how many were removed.
+pub async fn reconcile(state: &AppState) -> Result<usize> {
+    let Some(server) = &state.voice else {
+        return Ok(0);
+    };
+    let mut removed = 0;
+    for room in server.list_rooms().await? {
+        // Rooms are named by community id; anything else is not Muster's.
+        let Ok(community) = Uuid::parse_str(&room) else {
+            continue;
+        };
+        for identity in server.list_participants(&room).await? {
+            let allowed = match Uuid::parse_str(&identity) {
+                Ok(user) => may_connect(state, community, user).await?,
+                // Muster issues every token with a user id as identity.
+                Err(_) => false,
+            };
+            if !allowed {
+                server.remove_participant(&room, &identity).await?;
+                tracing::info!(%community, %identity, "removed from voice");
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Whether `user` may connect to `community`'s voice now. Refusals
+/// (non-member, no `voice.connect`, suspended, being deleted, gone) are
+/// `false`; failures to decide are errors, so nobody is removed by mistake.
+async fn may_connect(state: &AppState, community: Uuid, user: Uuid) -> Result<bool> {
+    let mut conn = state.db.acquire().await?;
+    match permissions::check_in_shared(
+        &mut conn,
+        community,
+        user,
+        Scope::Community,
+        Need::Permission(Permission::VoiceConnect),
+    )
+    .await
+    {
+        Ok(_) => Ok(true),
+        Err(error) if error.status().is_client_error() => Ok(false),
+        Err(error) => bail!("permission check failed: {}", error.message()),
+    }
+}
+
+/// `roomList` (every room) or `roomAdmin` for one room.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminGrants<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    room: Option<&'a str>,
+    room_admin: bool,
+    room_list: bool,
+}
+
+#[derive(Deserialize)]
+struct Rooms {
+    #[serde(default)]
+    rooms: Vec<Named>,
+}
+
+#[derive(Deserialize)]
+struct Participants {
+    #[serde(default)]
+    participants: Vec<Participant>,
+}
+
+#[derive(Deserialize)]
+struct Named {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Participant {
+    identity: String,
+}
+
+impl Server {
+    async fn list_rooms(&self) -> Result<Vec<String>> {
+        let grants = AdminGrants {
+            room: None,
+            room_admin: false,
+            room_list: true,
+        };
+        let rooms: Rooms = self
+            .call("ListRooms", grants, &serde_json::json!({}))
+            .await?;
+        Ok(rooms.rooms.into_iter().map(|room| room.name).collect())
+    }
+
+    async fn list_participants(&self, room: &str) -> Result<Vec<String>> {
+        let found: Participants = self
+            .call(
+                "ListParticipants",
+                admin(room),
+                &serde_json::json!({ "room": room }),
+            )
+            .await?;
+        Ok(found
+            .participants
+            .into_iter()
+            .map(|participant| participant.identity)
+            .collect())
+    }
+
+    /// Disconnects `identity` from `room`. Already gone is success.
+    async fn remove_participant(&self, room: &str, identity: &str) -> Result<()> {
+        let body = serde_json::json!({ "room": room, "identity": identity });
+        match self
+            .call::<serde_json::Value>("RemoveParticipant", admin(room), &body)
+            .await
+        {
+            Err(error) if error.downcast_ref::<NotFound>().is_some() => Ok(()),
+            other => other.map(|_| ()),
+        }
+    }
+
+    /// Calls RoomService `method` with a token carrying `grants`.
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        grants: AdminGrants<'_>,
+        body: &serde_json::Value,
+    ) -> Result<T> {
+        let token = self.settings.sign(None, ADMIN_TTL, grants)?;
+        let url = self
+            .settings
+            .http_url()
+            .join(&format!("twirp/livekit.RoomService/{method}"))?;
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(body)?)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .with_context(|| format!("LiveKit {method}"))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(NotFound.into());
+        }
+        if !status.is_success() {
+            bail!("LiveKit {method} answered {status}");
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .with_context(|| format!("LiveKit {method} response"))?;
+        serde_json::from_slice(&bytes).with_context(|| format!("LiveKit {method} response"))
+    }
+}
+
+fn admin(room: &str) -> AdminGrants<'_> {
+    AdminGrants {
+        room: Some(room),
+        room_admin: true,
+        room_list: false,
+    }
+}
+
+/// RoomService's `not_found`: the room or participant is already gone.
+#[derive(Debug)]
+struct NotFound;
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not found")
+    }
+}
+
+impl std::error::Error for NotFound {}

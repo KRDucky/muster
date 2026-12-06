@@ -51,7 +51,10 @@ proxy's address.
    characters; the same pair as in LiveKit's `keys` setting). Keep the secret
    out of logs and version control: it signs every voice token. Muster checks
    the LiveKit server's `/` from `/health/ready`, which reports it as
-   `voice` without failing readiness. LiveKit's built-in TURN covers most
+   `voice` without failing readiness. Muster also calls LiveKit's RoomService
+   API (`/twirp/livekit.RoomService/…` on the same address) every 15 seconds
+   to disconnect anyone who may no longer connect, so that address must be
+   reachable from the Muster server too. LiveKit's built-in TURN covers most
    restrictive networks; run coturn only if you need more.
 
 Check the result after signing in: `GET /api/v1/auth/sessions` should show your

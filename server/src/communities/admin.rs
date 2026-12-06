@@ -98,6 +98,7 @@ async fn set_status(
     audit::record(&mut tx, actor, id, action).await?;
     record(&mut tx, id, actor, action, None).await?;
     tx.commit().await?;
+    crate::voice::nudge(&state);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -136,6 +137,7 @@ async fn remove(
     }
     audit::record(&mut tx, actor, id, "community.delete").await?;
     tx.commit().await?;
+    crate::voice::nudge(&state);
     Ok(StatusCode::NO_CONTENT)
 }
 
