@@ -70,6 +70,7 @@ pub(crate) fn router() -> Router<AppState> {
             get(show).put(update).delete(remove),
         )
         .route("/api/v1/communities/{id}/owner", post(transfer))
+        .route("/api/v1/communities/{id}/restore", post(restore))
         .route("/api/v1/communities/{id}/leave", post(members::leave))
         .route("/api/v1/communities/{id}/audit", get(audit_log))
         .route(
@@ -177,6 +178,7 @@ macro_rules! community_columns {
     () => {
         "c.id, c.name, c.tag, c.description, c.owner_id, c.status, c.recruitment,
          c.application_questions, c.created_at,
+         c.deleting_at + interval '7 days' AS deletes_at,
          lower(c.name) AS sort_key,
          (SELECT count(*) FROM community_members cm WHERE cm.community_id = c.id) AS member_count"
     };
@@ -198,6 +200,9 @@ pub(crate) struct Community {
     member_count: i64,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
+    /// While the owner's deletion is pending: when it will be purged.
+    #[serde(with = "time::serde::rfc3339::option")]
+    deletes_at: Option<OffsetDateTime>,
     #[serde(skip)]
     sort_key: String,
 }
@@ -394,20 +399,78 @@ async fn update(
     Ok(Json(detail))
 }
 
-/// `DELETE /api/v1/communities/{id}`: owner only. Deletes everything in it.
+/// Days between an owner deleting a community and its purge.
+const DELETION_GRACE_DAYS: i32 = 7;
+
+/// `DELETE /api/v1/communities/{id}`: owner only. Starts the grace period:
+/// the community turns read-only and closed to new members, and is purged
+/// after `DELETION_GRACE_DAYS` unless the owner restores it.
 async fn remove(
     State(state): State<AppState>,
     user: Authenticated,
     Path(id): Path<Uuid>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Json<CommunityDetail>> {
     let mut tx = state.db.begin().await?;
-    permissions::check(&mut tx, id, user.user_id, Need::Owner).await?;
-    sqlx::query("DELETE FROM communities WHERE id = $1")
+    let membership = permissions::check(&mut tx, id, user.user_id, Need::Owner).await?;
+    sqlx::query("UPDATE communities SET deleting_at = now(), updated_at = now() WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    record(&mut tx, id, user.user_id, "community.delete", None).await?;
+    let detail = detail(&mut tx, &membership).await?;
     tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(detail))
+}
+
+/// `POST /api/v1/communities/{id}/restore`: the owner cancels a pending
+/// deletion. `409` when none is pending.
+async fn restore(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<CommunityDetail>> {
+    let mut tx = state.db.begin().await?;
+    let membership = permissions::check(&mut tx, id, user.user_id, Need::View).await?;
+    if !membership.is_owner {
+        return Err(ApiError::forbidden());
+    }
+    if !membership.deleting {
+        return Err(ApiError::conflict("This community is not being deleted"));
+    }
+    sqlx::query("UPDATE communities SET deleting_at = NULL, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    record(&mut tx, id, user.user_id, "community.undelete", None).await?;
+    let membership = permissions::check(&mut tx, id, user.user_id, Need::View).await?;
+    let detail = detail(&mut tx, &membership).await?;
+    tx.commit().await?;
+    Ok(Json(detail))
+}
+
+/// Purges communities whose deletion grace has ended; returns how many.
+pub async fn purge_deleted(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "DELETE FROM communities
+         WHERE deleting_at <= now() - make_interval(days => $1)",
+    )
+    .bind(DELETION_GRACE_DAYS)
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
+/// Runs `purge_deleted` hourly for the life of the process.
+pub async fn run_deletion_purge(pool: sqlx::PgPool) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
+    loop {
+        interval.tick().await;
+        match purge_deleted(&pool).await {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "Purged deleted communities"),
+            Err(error) => tracing::warn!(%error, "Community purge failed"),
+        }
+    }
 }
 
 #[derive(Deserialize)]
