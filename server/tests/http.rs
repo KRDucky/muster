@@ -13567,13 +13567,15 @@ async fn community_nicknames() {
     let (mod_id, moderator) = h.account("nick_mod", false).await;
     let (member_id, member) = h.account("nick_member", false).await;
     let (outsider_id, outsider) = h.account("nick_out", false).await;
+    let (rookie_id, rookie) = h.account("nick_rookie", false).await;
+    let rookie = h.login(&rookie).await;
     let owner = h.login(&owner).await;
     let moderator = h.login(&moderator).await;
     let member = h.login(&member).await;
     let outsider = h.login(&outsider).await;
     let id = community(&h, &owner, "Nick Unit").await;
     let base = format!("/api/v1/communities/{id}");
-    for token in [&moderator, &member] {
+    for token in [&moderator, &member, &rookie] {
         let (_, _, invite) = h
             .call(
                 Method::POST,
@@ -13663,6 +13665,32 @@ async fn community_nicknames() {
     // Others' nicknames need nicknames.manage and a higher rank.
     let (status, body) = set(&member, mod_id, json!("Boss")).await;
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, senior) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&owner),
+            Some(json!({ "name": "Senior" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!(
+                "{base}/members/{member_id}/roles/{}",
+                senior["id"].as_str().unwrap()
+            ),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = set(&member, rookie_id, json!("Newbie")).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _) = set(&moderator, rookie_id, json!("Newbie")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(nickname_of(rookie_id).await, "Newbie");
     let (status, _) = set(&moderator, member_id, Value::Null).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(nickname_of(member_id).await, Value::Null);
@@ -13684,7 +13712,7 @@ async fn community_nicknames() {
         .iter()
         .filter(|entry| entry["action"] == "member.nickname")
         .count();
-    assert_eq!(nicknamed, 6);
+    assert_eq!(nicknamed, 7);
 
     // Leaving forgets it.
     let (status, _) = set(&member, member_id, json!("Ghost")).await;

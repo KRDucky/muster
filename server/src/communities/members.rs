@@ -72,7 +72,9 @@ pub(super) async fn set_nickname(
         }
         require_actionable(&mut tx, &me, target).await?;
     }
-    let changed = sqlx::query(
+    // Membership is settled: the caller's by the check, anyone else's by
+    // `require_actionable`, both under the community lock.
+    sqlx::query(
         "UPDATE community_members SET nickname = $3 WHERE community_id = $1 AND user_id = $2",
     )
     .bind(id)
@@ -80,9 +82,6 @@ pub(super) async fn set_nickname(
     .bind(&nickname)
     .execute(&mut *tx)
     .await?;
-    if changed.rows_affected() == 0 {
-        return Err(ApiError::not_found());
-    }
     record(&mut tx, id, user.user_id, "member.nickname", Some(target)).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
