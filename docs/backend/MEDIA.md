@@ -1,8 +1,8 @@
 # Media: plan for Backends 12 and 13
 
-Status: **draft for review**. Nothing here is built yet. Decisions marked
-**M1–M5** are Ian's to make; the rest follows from them and from the media
-boundary in `ARCHITECTURE.md`.
+Status: **approved plan** (decisions M1–M5 settled by Ian on 2026-12-06; see
+§7). Nothing here is built yet. The rest follows from those decisions and
+from the media boundary in `ARCHITECTURE.md`.
 
 ## 1. What has to work
 
@@ -66,7 +66,8 @@ question the proof of concept must answer with numbers.
 
 ### Rooms
 
-**M1. One LiveKit room per community (proposed), or per Muster voice channel.**
+**M1 (decided): one LiveKit room per community**, not one per Muster voice
+channel.
 
 - *Per community:* every connected member is one participant in the
   community's LiveKit room. Muster voice channels, nets and whispers are all
@@ -93,7 +94,8 @@ question the proof of concept must answer with numbers.
   net permissions and updates subscriptions; `endTransmit()` restores them.
 - Whisper privacy: while whispering, the speaker's own room is unsubscribed
   from them, so a whisper is not also heard in the room.
-- **M2. Fallback if switching is too slow:** publish one track per active
+- **M2 (decided): measure both and keep the faster.** The alternative to
+  resubscribing on each key press is to publish one track per active
   target class (room, whisper, broadcast, net) and keep subscriptions
   standing, muting and unmuting tracks instead of resubscribing. More tracks,
   no subscription churn on the key press.
@@ -106,25 +108,24 @@ voice), and per net: `net.monitor`, `net.transmit`. Admin presets gain them.
 
 ### Radio nets
 
-**M3. Nets as a new channel type (proposed) or as tags on voice channels.**
+**M3 (decided): nets are a new channel type**, not tags on voice channels.
 A net channel has no members "in" it; people monitor it (hear it) and
 transmit on it (with a key), from wherever they sit. Being a channel gives
 nets the existing permission overrides, categories and groups for free.
 
 ### Streaming and screen share
 
-**M4. What "server-based streaming" means.** Proposed tiers:
+**M4 (decided).** The server forwards a streamer to the viewers for every
+stream and screen share in a community; only 1:1 DM calls are peer-to-peer.
+Tiers:
 
 1. *Default:* room video and screen share go through LiveKit (it is already a
    server-forwarding SFU); private 1:1 calls are peer-to-peer with TURN
    fallback.
-2. *Server-based streaming (opt-in by the instance owner):* large-audience
+2. *Large-audience streaming (opt-in by the instance owner):* large-audience
    streams (one sharer to many viewers) via LiveKit egress/ingress or
    MediaMTX (also the OBS ingest path), which the owner deploys and sizes
    themselves, with their own coturn for restrictive networks.
-
-If you meant something else by "P2P/LiveKit is default", this tier list is
-the place to correct it.
 
 ### Endpoints (sketch)
 
@@ -174,14 +175,14 @@ Each a small PR, in order:
 6. PoC measurements and the Mumble comparison; write-up and decision
    (Backend 12 done).
 7. Backend 13: moderation, video and screen share limits, private calls,
-   MediaMTX ingest, server-based streaming tier (M4).
+   MediaMTX ingest, large-audience streaming tier (M4).
 
-## 7. Decisions needed
+## 7. Decisions (settled by Ian, 2026-12-06)
 
-| # | Question | Proposed |
+| # | Question | Decision |
 | --- | --- | --- |
 | M1 | LiveKit room per community or per voice channel | Per community |
-| M2 | Routing by resubscribing one track, or standing tracks per target class | Measure both; choose by latency |
-| M3 | Radio nets as a channel type or as tags | Channel type |
-| M4 | Meaning of server-based streaming | Tiers in §4 |
-| M5 | Go ahead with LiveKit as primary and Mumble only as the measured comparison | Yes, unless the PoC shows LiveKit cannot meet the switch latency |
+| M2 | Routing by resubscribing one track, or standing tracks per target class | Measure both; keep the faster |
+| M3 | Radio nets as a channel type or as tags | New channel type |
+| M4 | Meaning of server-based streaming | The server forwards streams and screen shares to viewers; only 1:1 DM calls are peer-to-peer (TURN fallback). Large-audience egress/MediaMTX stays an owner opt-in. |
+| M5 | LiveKit as primary, Mumble only as the measured comparison | Yes |
