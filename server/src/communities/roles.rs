@@ -295,16 +295,33 @@ pub(super) async fn clone(
         return Err(ApiError::forbidden());
     }
     // Each copied override is one the copier could set there themselves.
-    let overrides: Vec<super::overrides::StoredOverride> = sqlx::query_as(
-        "SELECT group_id, channel_id, allow, deny FROM permission_overrides WHERE role_id = $1",
+    #[derive(sqlx::FromRow)]
+    struct Copied {
+        group_id: Option<Uuid>,
+        category_id: Option<Uuid>,
+        channel_id: Option<Uuid>,
+        allow: Vec<String>,
+        deny: Vec<String>,
+    }
+    let overrides: Vec<Copied> = sqlx::query_as(
+        "SELECT group_id, category_id, channel_id, allow, deny FROM permission_overrides
+         WHERE role_id = $1",
     )
     .bind(role_id)
     .fetch_all(&mut *tx)
     .await?;
-    for (group, channel, allow, deny) in &overrides {
-        let scope = match (group, channel) {
-            (Some(group), _) => permissions::Scope::Group(*group),
-            (_, Some(channel)) => permissions::Scope::Channel(*channel),
+    for Copied {
+        group_id,
+        category_id,
+        channel_id,
+        allow,
+        deny,
+    } in &overrides
+    {
+        let scope = match (group_id, category_id, channel_id) {
+            (Some(group), _, _) => permissions::Scope::Group(*group),
+            (_, Some(category), _) => permissions::Scope::Category(*category),
+            (_, _, Some(channel)) => permissions::Scope::Channel(*channel),
             _ => continue,
         };
         let there = permissions::check_in(
@@ -325,8 +342,8 @@ pub(super) async fn clone(
     let copy = insert(&mut tx, id, &role, source.group_id).await?;
     sqlx::query(
         "INSERT INTO permission_overrides
-             (id, community_id, group_id, channel_id, role_id, allow, deny)
-         SELECT gen_random_uuid(), community_id, group_id, channel_id, $2, allow, deny
+             (id, community_id, group_id, category_id, channel_id, role_id, allow, deny)
+         SELECT gen_random_uuid(), community_id, group_id, category_id, channel_id, $2, allow, deny
          FROM permission_overrides WHERE role_id = $1",
     )
     .bind(role_id)

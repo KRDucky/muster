@@ -13,7 +13,8 @@
 //!    role included.
 //! 3. In a group, or a channel in a group, add the member's roles for that
 //!    group.
-//! 4. Apply that group's overrides, then (in a channel) the channel's. Each
+//! 4. Apply that group's overrides, then (in a category, or a channel in one)
+//!    the category's, then (in a channel) the channel's. Each
 //!    level has three steps, each applying allows and then denies: the default
 //!    role's override; then the overrides of the member's other active roles
 //!    (where two roles conflict, deny beats allow); then the member's own
@@ -167,7 +168,17 @@ pub fn names(permissions: &[Permission]) -> Vec<&'static str> {
 pub enum Scope {
     Community,
     Group(Uuid),
+    Category(Uuid),
     Channel(Uuid),
+}
+
+/// Where permissions are resolved: a group, a category in it, a channel in
+/// that category; each `None` where the place has none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+    pub group: Option<Uuid>,
+    pub category: Option<Uuid>,
+    pub channel: Option<Uuid>,
 }
 
 #[derive(Debug)]
@@ -182,6 +193,7 @@ struct RoleGrant {
 #[derive(Debug)]
 struct Override {
     group: Option<Uuid>,
+    category: Option<Uuid>,
     channel: Option<Uuid>,
     /// `None`: the member's own override.
     role: Option<Uuid>,
@@ -199,9 +211,14 @@ pub struct Grants {
 }
 
 impl Grants {
-    /// Effective permissions in `group` (if any) and `channel` (if any; a
-    /// channel's `group` must be its own).
-    pub fn resolve(&self, group: Option<Uuid>, channel: Option<Uuid>) -> HashSet<Permission> {
+    /// Effective permissions at `place`, whose group and category must be
+    /// those of its channel (or category).
+    pub fn resolve(&self, place: Place) -> HashSet<Permission> {
+        let Place {
+            group,
+            category,
+            channel,
+        } = place;
         if self.is_owner {
             return Permission::ALL.iter().copied().collect();
         }
@@ -258,6 +275,9 @@ impl Grants {
         };
         if let Some(group) = group {
             apply_level(&|o| o.group == Some(group));
+        }
+        if let Some(category) = category {
+            apply_level(&|o| o.category == Some(category));
         }
         if let Some(channel) = channel {
             apply_level(&|o| o.channel == Some(channel));
@@ -321,8 +341,17 @@ impl Membership {
 
     /// Permissions in another channel of the same community, resolved from
     /// data already loaded (for filtering lists).
-    pub fn in_channel(&self, group: Option<Uuid>, channel: Uuid) -> HashSet<Permission> {
-        self.grants.resolve(group, Some(channel))
+    pub fn in_channel(
+        &self,
+        group: Option<Uuid>,
+        category: Option<Uuid>,
+        channel: Uuid,
+    ) -> HashSet<Permission> {
+        self.grants.resolve(Place {
+            group,
+            category,
+            channel: Some(channel),
+        })
     }
 }
 
@@ -426,8 +455,8 @@ async fn decide(
         return Err(ApiError::not_found());
     };
     let grants = load_grants(conn, community, user, owner == user).await?;
-    let (group, channel) = match scope {
-        Scope::Community => (None, None),
+    let place = match scope {
+        Scope::Community => Place::default(),
         Scope::Group(group) => {
             let exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM community_groups WHERE community_id = $1 AND id = $2)",
@@ -439,19 +468,42 @@ async fn decide(
             if !exists {
                 return Err(ApiError::not_found());
             }
-            (Some(group), None)
+            Place {
+                group: Some(group),
+                ..Place::default()
+            }
+        }
+        Scope::Category(category) => {
+            let group: Option<Option<Uuid>> = sqlx::query_scalar(
+                "SELECT group_id FROM channel_categories WHERE community_id = $1 AND id = $2",
+            )
+            .bind(community)
+            .bind(category)
+            .fetch_optional(&mut *conn)
+            .await?;
+            Place {
+                group: group.ok_or_else(ApiError::not_found)?,
+                category: Some(category),
+                channel: None,
+            }
         }
         Scope::Channel(channel) => {
-            let group: Option<Option<Uuid>> = sqlx::query_scalar(
-                "SELECT group_id FROM channels WHERE community_id = $1 AND id = $2",
+            let found: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+                "SELECT group_id, category_id FROM channels WHERE community_id = $1 AND id = $2",
             )
             .bind(community)
             .bind(channel)
             .fetch_optional(&mut *conn)
             .await?;
-            (group.ok_or_else(ApiError::not_found)?, Some(channel))
+            let (group, category) = found.ok_or_else(ApiError::not_found)?;
+            Place {
+                group,
+                category,
+                channel: Some(channel),
+            }
         }
     };
+    let channel = place.channel;
     let membership = Membership {
         community_id: community,
         user_id: user,
@@ -459,7 +511,7 @@ async fn decide(
         suspended,
         deleting,
         highest: grants.highest(),
-        granted: grants.resolve(group, channel),
+        granted: grants.resolve(place),
         grants,
     };
     if channel.is_some() && !membership.has(Permission::ChannelsView) {
@@ -518,19 +570,23 @@ pub(crate) async fn visible_channels(
                 Err(error) if error.code() == "not_found" => continue,
                 Err(error) => return Err(error),
             };
-        let channels: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
-            "SELECT id, group_id FROM channels WHERE community_id = $1 AND type = $2",
+        let channels: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id, group_id, category_id FROM channels WHERE community_id = $1 AND type = $2",
         )
         .bind(community)
         .bind(kind)
         .fetch_all(&mut *conn)
         .await?;
-        visible.extend(channels.into_iter().filter_map(|(channel, group)| {
-            membership
-                .in_channel(group, channel)
-                .contains(&Permission::ChannelsView)
-                .then_some(channel)
-        }));
+        visible.extend(
+            channels
+                .into_iter()
+                .filter_map(|(channel, group, category)| {
+                    membership
+                        .in_channel(group, category, channel)
+                        .contains(&Permission::ChannelsView)
+                        .then_some(channel)
+                }),
+        );
     }
     Ok(visible)
 }
@@ -544,15 +600,16 @@ pub async fn channel_viewers(
     channel: Uuid,
     candidates: &[Uuid],
 ) -> Result<Vec<Uuid>, sqlx::Error> {
-    let Some((owner, group)): Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
-        "SELECT c.owner_id, ch.group_id FROM channels ch
+    let Some((owner, group, category)): Option<(Uuid, Option<Uuid>, Option<Uuid>)> =
+        sqlx::query_as(
+            "SELECT c.owner_id, ch.group_id, ch.category_id FROM channels ch
          JOIN communities c ON c.id = ch.community_id
          WHERE ch.id = $1 AND ch.community_id = $2",
-    )
-    .bind(channel)
-    .bind(community)
-    .fetch_optional(&mut *conn)
-    .await?
+        )
+        .bind(channel)
+        .bind(community)
+        .fetch_optional(&mut *conn)
+        .await?
     else {
         return Ok(Vec::new());
     };
@@ -581,29 +638,19 @@ pub async fn channel_viewers(
     .bind(&members)
     .fetch_all(&mut *conn)
     .await?;
-    // Only overrides on this channel or its group can matter here.
-    let overrides: Vec<(Option<Uuid>, OverrideRow)> = sqlx::query_as::<
-        _,
-        (
-            Option<Uuid>,
-            Option<Uuid>,
-            Option<Uuid>,
-            Option<Uuid>,
-            Vec<String>,
-            Vec<String>,
-        ),
-    >(
-        "SELECT user_id, group_id, channel_id, role_id, allow, deny FROM permission_overrides
-         WHERE community_id = $1 AND (channel_id = $2 OR (channel_id IS NULL AND group_id = $3))",
-    )
+    // Only overrides on this channel, its category or its group can matter.
+    let overrides: Vec<OverrideRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        override_columns!(),
+        " FROM permission_overrides
+         WHERE community_id = $1 AND (channel_id = $2 OR category_id = $3 OR group_id = $4)"
+    ))
     .bind(community)
     .bind(channel)
+    .bind(category)
     .bind(group)
     .fetch_all(&mut *conn)
-    .await?
-    .into_iter()
-    .map(|(user, group, channel, role, allow, deny)| (user, (group, channel, role, allow, deny)))
-    .collect();
+    .await?;
 
     let viewers = members
         .into_iter()
@@ -628,23 +675,21 @@ pub async fn channel_viewers(
                     .collect(),
                 overrides: overrides
                     .iter()
-                    .filter(|(user, (_, _, role, _, _))| {
-                        *user == Some(member)
-                            || role.is_some_and(|role| {
+                    .filter(|row| {
+                        row.user_id == Some(member)
+                            || row.role_id.is_some_and(|role| {
                                 mine.contains(&role) || roles.iter().any(|r| r.0 == role && r.1)
                             })
                     })
-                    .map(|(_, (group, channel, role, allow, deny))| Override {
-                        group: *group,
-                        channel: *channel,
-                        role: *role,
-                        allow: parse_stored(allow),
-                        deny: parse_stored(deny),
-                    })
+                    .map(OverrideRow::parse)
                     .collect(),
             };
             grants
-                .resolve(group, Some(channel))
+                .resolve(Place {
+                    group,
+                    category,
+                    channel: Some(channel),
+                })
                 .contains(&Permission::ChannelsView)
         })
         .collect();
@@ -653,13 +698,37 @@ pub async fn channel_viewers(
 
 type RoleRow = (Uuid, bool, i32, Option<Uuid>, Vec<String>);
 
-type OverrideRow = (
-    Option<Uuid>,
-    Option<Uuid>,
-    Option<Uuid>,
-    Vec<String>,
-    Vec<String>,
-);
+macro_rules! override_columns {
+    () => {
+        "user_id, group_id, category_id, channel_id, role_id, allow, deny"
+    };
+}
+use override_columns;
+
+/// A `permission_overrides` row as read.
+#[derive(sqlx::FromRow)]
+struct OverrideRow {
+    user_id: Option<Uuid>,
+    group_id: Option<Uuid>,
+    category_id: Option<Uuid>,
+    channel_id: Option<Uuid>,
+    role_id: Option<Uuid>,
+    allow: Vec<String>,
+    deny: Vec<String>,
+}
+
+impl OverrideRow {
+    fn parse(&self) -> Override {
+        Override {
+            group: self.group_id,
+            category: self.category_id,
+            channel: self.channel_id,
+            role: self.role_id,
+            allow: parse_stored(&self.allow),
+            deny: parse_stored(&self.deny),
+        }
+    }
+}
 
 async fn load_grants(
     conn: &mut PgConnection,
@@ -679,10 +748,12 @@ async fn load_grants(
     .fetch_all(&mut *conn)
     .await?;
     let role_ids: Vec<Uuid> = roles.iter().map(|role| role.0).collect();
-    let overrides: Vec<OverrideRow> = sqlx::query_as(
-        "SELECT group_id, channel_id, role_id, allow, deny FROM permission_overrides
-         WHERE community_id = $1 AND (user_id = $2 OR role_id = ANY($3))",
-    )
+    let overrides: Vec<OverrideRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        override_columns!(),
+        " FROM permission_overrides
+         WHERE community_id = $1 AND (user_id = $2 OR role_id = ANY($3))"
+    ))
     .bind(community)
     .bind(user)
     .bind(&role_ids)
@@ -700,16 +771,7 @@ async fn load_grants(
                 permissions: parse_stored(&names),
             })
             .collect(),
-        overrides: overrides
-            .into_iter()
-            .map(|(group, channel, role, allow, deny)| Override {
-                group,
-                channel,
-                role,
-                allow: parse_stored(&allow),
-                deny: parse_stored(&deny),
-            })
-            .collect(),
+        overrides: overrides.iter().map(OverrideRow::parse).collect(),
     })
 }
 
@@ -768,6 +830,7 @@ mod tests {
     ) -> Override {
         Override {
             group: group.map(Uuid::from_u128),
+            category: None,
             channel: channel.map(Uuid::from_u128),
             role: role.map(Uuid::from_u128),
             allow: set(allow),
@@ -791,7 +854,20 @@ mod tests {
     const SQUAD: u128 = 3;
 
     fn resolve(g: &Grants, group: Option<u128>, channel: Option<u128>) -> HashSet<Permission> {
-        g.resolve(group.map(Uuid::from_u128), channel.map(Uuid::from_u128))
+        resolve_in(g, group, None, channel)
+    }
+
+    fn resolve_in(
+        g: &Grants,
+        group: Option<u128>,
+        category: Option<u128>,
+        channel: Option<u128>,
+    ) -> HashSet<Permission> {
+        g.resolve(Place {
+            group: group.map(Uuid::from_u128),
+            category: category.map(Uuid::from_u128),
+            channel: channel.map(Uuid::from_u128),
+        })
     }
 
     #[test]
@@ -842,6 +918,82 @@ mod tests {
         );
         assert_eq!(resolve(&g, Some(OTHER_G), None), set(&[ChannelsView]));
         assert_eq!(g.highest(), 0, "group roles do not raise rank");
+    }
+
+    const CAT: u128 = 300;
+
+    fn at_category(
+        category: u128,
+        role: Option<u128>,
+        allow: &[Permission],
+        deny: &[Permission],
+    ) -> Override {
+        Override {
+            group: None,
+            category: Some(Uuid::from_u128(category)),
+            channel: None,
+            role: role.map(Uuid::from_u128),
+            allow: set(allow),
+            deny: set(deny),
+        }
+    }
+
+    #[test]
+    fn category_overrides_sit_between_group_and_channel() {
+        let roles = || {
+            vec![
+                role(DEFAULT, 0, None, &[ChannelsView]),
+                role(OFFICER, 2, None, &[ChannelsView]),
+            ]
+        };
+        // Hidden in the category: every channel in it, and the category.
+        let g = grants(
+            roles(),
+            vec![at_category(CAT, Some(DEFAULT), &[], &[ChannelsView])],
+        );
+        assert!(!resolve_in(&g, None, Some(CAT), Some(C)).contains(&ChannelsView));
+        assert!(!resolve_in(&g, None, Some(CAT), None).contains(&ChannelsView));
+        // Channels outside the category are untouched.
+        assert!(resolve_in(&g, None, None, Some(C)).contains(&ChannelsView));
+        assert!(resolve_in(&g, Some(G), Some(OTHER_G), Some(C)).contains(&ChannelsView));
+        // After the group: the category re-allows what the group denied.
+        let g = grants(
+            roles(),
+            vec![
+                at(Some(G), None, Some(DEFAULT), &[], &[MessagesSend]),
+                at_category(CAT, Some(DEFAULT), &[MessagesSend], &[]),
+            ],
+        );
+        assert!(resolve_in(&g, Some(G), Some(CAT), Some(C)).contains(&MessagesSend));
+        assert!(!resolve_in(&g, Some(G), None, Some(C)).contains(&MessagesSend));
+        // Before the channel: a channel override re-allows what the category
+        // denied, and the category's role steps follow the usual order.
+        let g = grants(
+            roles(),
+            vec![
+                at_category(CAT, Some(DEFAULT), &[], &[ChannelsView]),
+                at(None, Some(C), Some(DEFAULT), &[ChannelsView], &[]),
+            ],
+        );
+        assert!(resolve_in(&g, None, Some(CAT), Some(C)).contains(&ChannelsView));
+        let g = grants(
+            roles(),
+            vec![
+                at_category(CAT, Some(DEFAULT), &[], &[ChannelsView]),
+                at_category(CAT, Some(OFFICER), &[ChannelsView], &[]),
+            ],
+        );
+        assert!(resolve_in(&g, None, Some(CAT), Some(C)).contains(&ChannelsView));
+        // A channel denies after a category allows.
+        let g = grants(
+            roles(),
+            vec![
+                at_category(CAT, None, &[MessagesManage], &[]),
+                at(None, Some(C), None, &[], &[MessagesManage]),
+            ],
+        );
+        assert!(resolve_in(&g, None, Some(CAT), None).contains(&MessagesManage));
+        assert!(!resolve_in(&g, None, Some(CAT), Some(C)).contains(&MessagesManage));
     }
 
     #[test]
