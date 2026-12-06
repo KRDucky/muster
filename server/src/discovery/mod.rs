@@ -20,7 +20,7 @@
 
 mod fetch;
 
-pub use fetch::{Origin, is_public};
+pub use fetch::Origin;
 
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -87,11 +87,10 @@ impl Config {
         if contact.as_ref().is_some_and(|value| value.len() > 200) {
             bail!("MUSTER_INDEXER_CONTACT must be at most 200 characters");
         }
-        let allow_local = match env::var("MUSTER_INDEXER_ALLOW_LOCAL").as_deref() {
-            Err(_) | Ok("" | "false" | "0") => false,
-            Ok("true" | "1") => true,
-            Ok(other) => bail!("MUSTER_INDEXER_ALLOW_LOCAL must be true or false, not {other}"),
-        };
+        let allow_local = crate::config::parse_flag(
+            "MUSTER_INDEXER_ALLOW_LOCAL",
+            env::var("MUSTER_INDEXER_ALLOW_LOCAL").ok().as_deref(),
+        )?;
         Ok(Self {
             bind: env::var("MUSTER_INDEXER_BIND")
                 .unwrap_or_else(|_| "127.0.0.1:8790".into())

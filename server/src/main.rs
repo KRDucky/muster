@@ -54,10 +54,17 @@ async fn main() -> Result<()> {
         db.clone(),
         storage.clone(),
     ));
-    let state = AppState::new(db, storage, instance_id, config.trusted_proxies.clone())
+    let mut state = AppState::new(db, storage, instance_id, config.trusted_proxies.clone())
         .await?
         .with_public_url(config.public_url.clone())
         .with_discord_templates(config.discord_templates.clone());
+    if config.outbound_allow_local {
+        tracing::warn!(
+            "MUSTER_OUTBOUND_ALLOW_LOCAL is on: http:// and private addresses can be requested. \
+             Use only for development."
+        );
+        state = state.with_local_outbound()?;
+    }
     let app = muster_server::app(state);
 
     let listener = tokio::net::TcpListener::bind(config.bind)

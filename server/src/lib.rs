@@ -29,6 +29,7 @@ pub mod keys;
 pub mod messages;
 mod metadata;
 pub mod notifications;
+pub mod outbound;
 mod pages;
 pub mod permissions;
 mod polls;
@@ -93,9 +94,12 @@ impl AppState {
             steam: steam::Verifier::new()?,
             public_origin: None,
             realtime,
-            discord: communities::discord::Templates::new(Some(reqwest::Url::parse(
-                communities::discord::DISCORD_TEMPLATES,
-            )?))?,
+            discord: communities::discord::Templates::new(
+                Some(reqwest::Url::parse(
+                    communities::discord::DISCORD_TEMPLATES,
+                )?),
+                false,
+            )?,
         })
     }
 
@@ -110,6 +114,13 @@ impl AppState {
     pub fn with_discord_templates(mut self, endpoint: Option<reqwest::Url>) -> Self {
         self.discord.endpoint = endpoint;
         self
+    }
+
+    /// Lets requests to addresses others chose reach `http://` and private
+    /// addresses (`MUSTER_OUTBOUND_ALLOW_LOCAL`). Development and tests only.
+    pub fn with_local_outbound(mut self) -> anyhow::Result<Self> {
+        self.discord = communities::discord::Templates::new(self.discord.endpoint.clone(), true)?;
+        Ok(self)
     }
 
     /// Points Steam sign-in at a stand-in OpenID provider. For tests only:
