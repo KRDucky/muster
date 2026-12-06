@@ -207,6 +207,15 @@ fn channel_type(kind: u8) -> Option<&'static str> {
     }
 }
 
+/// The channel-scoped Muster permissions in an overwrite's `bits`: the only
+/// ones an override can hold. Administrator means nothing in an overwrite.
+fn scoped(bits: u64) -> Vec<Permission> {
+    convert(bits & !ADMINISTRATOR)
+        .into_iter()
+        .filter(|p| p.channel_scoped())
+        .collect()
+}
+
 const CATEGORY: u8 = 4;
 
 /// `text` on one line without control characters, cut to `max` characters;
@@ -367,8 +376,8 @@ pub(super) async fn import(
         .collect();
     for channel in &channels {
         for overwrite in &channel.permission_overwrites {
-            needed.extend(convert(bits(&overwrite.allow) & !ADMINISTRATOR));
-            needed.extend(convert(bits(&overwrite.deny) & !ADMINISTRATOR));
+            needed.extend(scoped(bits(&overwrite.allow)));
+            needed.extend(scoped(bits(&overwrite.deny)));
         }
     }
     if !me.may_grant(&needed) {
@@ -454,12 +463,6 @@ pub(super) async fn import(
             else {
                 continue;
             };
-            let scoped = |bits: u64| -> Vec<Permission> {
-                convert(bits & !ADMINISTRATOR)
-                    .into_iter()
-                    .filter(|p| p.channel_scoped())
-                    .collect()
-            };
             let deny = scoped(bits(&overwrite.deny));
             let allow: Vec<Permission> = scoped(bits(&overwrite.allow))
                 .into_iter()
@@ -537,6 +540,10 @@ mod tests {
                 Permission::ChannelsView,
                 Permission::MessagesSend
             ]
+        );
+        assert_eq!(
+            scoped(ADMINISTRATOR | (1 << 5) | (1 << 11) | (1 << 10)),
+            vec![Permission::ChannelsView, Permission::MessagesSend]
         );
         let every: u64 = PERMISSION_MAP.iter().map(|(bit, _)| bit).sum();
         assert_eq!(convert(every).len(), PERMISSION_MAP.len());

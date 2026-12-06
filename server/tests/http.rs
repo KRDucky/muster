@@ -14131,6 +14131,23 @@ async fn discord_template_import() {
     assert_eq!(status, StatusCode::OK, "{renamed}");
     let (status, body) = call(&member, json!({ "template": plain.clone() })).await;
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    // With channels.manage back, an overwrite holding permissions no override
+    // can (Manage Server) does not stop the import; they are dropped.
+    let (status, _, renamed) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/roles/{}", roles_only["id"].as_str().unwrap()),
+            Some(&owner),
+            Some(json!({ "name": "Clerk", "permissions": ["roles.manage", "channels.manage", "messages.send", "channels.view"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    let mut odd = plain.clone();
+    odd["serialized_source_guild"]["channels"][0]["permission_overwrites"] =
+        json!([{ "id": 5, "type": 0, "allow": "2080", "deny": "0" }]);
+    let (status, body) = call(&member, json!({ "template": odd })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "categories": 0, "channels": 1, "roles": 1 }));
     async fn role_count(h: &Harness, owner: &str, id: &str) -> usize {
         roles(h, owner, id).await.len()
     }
@@ -14274,7 +14291,7 @@ async fn discord_template_import() {
         .iter()
         .filter(|entry| entry["action"] == "community.import")
         .count();
-    assert_eq!(imports, 2);
+    assert_eq!(imports, 3);
 
     // Past a limit, nothing is created.
     let before = role_count(&h, &owner, &id).await;
