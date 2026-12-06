@@ -480,13 +480,22 @@ for every community route, whether or not the community exists.
 description and `channelScoped`: `community.manage`, `roles.manage`,
 `members.invite`, `members.kick`, `members.ban`, `applications.review`,
 `audit.view`, `emotes.manage`, and the channel-scoped `channels.view`, `channels.manage`,
-`messages.send`, `messages.react`, `messages.manage` and `documents.edit`. Later increments
+`messages.send`, `messages.react`, `messages.manage`, `documents.edit` and `events.manage`. Later increments
 add more. New communities give the default role `members.invite`,
 `channels.view`, `messages.send` and `messages.react` (migrations 0017 and
 0018 added the last two to existing default roles). The
 owner holds everything everywhere; for everyone else, see "Permission model"
 in ARCHITECTURE.md: community-wide roles, plus group roles inside their group,
 adjusted by group and channel overrides.
+
+**Preset roles.** A new community also starts with four ordinary roles above
+the default role (Weft decision "Backend 09: preset editable roles"), which
+nobody holds until assigned and which the owner can rename, change, move or
+delete like any other: `Admin` (position 4, every permission), `Moderator` (3:
+`members.kick`, `members.ban`, `applications.review`, `audit.view`,
+`messages.manage`), `Officer` (2: `applications.review`, `documents.edit`,
+`events.manage`) and `Member` (1, no permissions beyond the default role's).
+Existing communities are not changed.
 
 **Roles.** Ordered by `position`; 0 is the default role (`isDefault`), held by
 every member, which can be edited but not moved, assigned or deleted. A new
