@@ -253,11 +253,11 @@ pub(super) struct CloneInput {
     pub(super) name: Option<String>,
 }
 
-/// The copy's name: `name` if given, else `<source> copy` cut to `max`
+/// The copy's name (validation trims it): `name` if given, else `<source> copy` cut to `max`
 /// characters.
 pub(super) fn copy_name(name: Option<&str>, source: &str, max: usize) -> String {
     match name {
-        Some(name) => name.trim().to_owned(),
+        Some(name) => name.to_owned(),
         None => {
             let base: String = source.chars().take(max.saturating_sub(5)).collect();
             format!("{} copy", base.trim_end())
