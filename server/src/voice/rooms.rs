@@ -66,11 +66,13 @@ pub async fn reconcile_with(state: &AppState, grace: Duration) -> Result<usize> 
     };
     let mut removed = 0;
     let mut present = HashSet::new();
+    let mut communities = Vec::new();
     for room in server.list_rooms().await? {
         // Rooms are named by community id; anything else is not Muster's.
         let Ok(community) = Uuid::parse_str(&room) else {
             continue;
         };
+        communities.push(community);
         for identity in server.list_participants(&room).await? {
             let allowed = match Uuid::parse_str(&identity) {
                 Ok(user) => may_connect(state, community, user).await?,
@@ -101,6 +103,10 @@ pub async fn reconcile_with(state: &AppState, grace: Duration) -> Result<usize> 
             super::states::take_out(state, &seen).await?;
         }
     }
+    // And route everyone again, which catches permission changes.
+    for community in communities {
+        super::routing::sync(state, community).await?;
+    }
     Ok(removed)
 }
 
@@ -127,7 +133,7 @@ async fn may_connect(state: &AppState, community: Uuid, user: Uuid) -> Result<bo
 /// `roomList` (every room) or `roomAdmin` for one room.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AdminGrants<'a> {
+pub(super) struct AdminGrants<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     room: Option<&'a str>,
     room_admin: bool,
@@ -146,14 +152,44 @@ struct Participants {
     participants: Vec<Participant>,
 }
 
+/// A participant as RoomService describes it, as far as Muster needs.
 #[derive(Deserialize)]
-struct Named {
-    name: String,
+pub(super) struct Participant {
+    pub(super) identity: String,
+    #[serde(default)]
+    pub(super) tracks: Vec<Track>,
+}
+
+/// A published track.
+#[derive(Deserialize)]
+pub(super) struct Track {
+    pub(super) sid: String,
+    #[serde(default)]
+    pub(super) source: Source,
+}
+
+/// Where a track comes from. LiveKit's JSON names the enum
+/// (`"MICROPHONE"`); its number (`2`) is accepted too.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) enum Source {
+    Microphone,
+    #[default]
+    Other,
+}
+
+impl<'de> Deserialize<'de> for Source {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::String(name) if name == "MICROPHONE" => Self::Microphone,
+            serde_json::Value::Number(number) if number.as_u64() == Some(2) => Self::Microphone,
+            _ => Self::Other,
+        })
+    }
 }
 
 #[derive(Deserialize)]
-struct Participant {
-    identity: String,
+struct Named {
+    name: String,
 }
 
 impl Server {
@@ -170,6 +206,16 @@ impl Server {
     }
 
     async fn list_participants(&self, room: &str) -> Result<Vec<String>> {
+        Ok(self
+            .participants(room)
+            .await?
+            .into_iter()
+            .map(|participant| participant.identity)
+            .collect())
+    }
+
+    /// Everyone in `room`, with their published tracks.
+    pub(super) async fn participants(&self, room: &str) -> Result<Vec<Participant>> {
         let found: Participants = self
             .call(
                 "ListParticipants",
@@ -177,11 +223,7 @@ impl Server {
                 &serde_json::json!({ "room": room }),
             )
             .await?;
-        Ok(found
-            .participants
-            .into_iter()
-            .map(|participant| participant.identity)
-            .collect())
+        Ok(found.participants)
     }
 
     /// Whether `identity` is in `room` now.
@@ -198,7 +240,7 @@ impl Server {
     }
 
     /// Disconnects `identity` from `room`. Already gone is success.
-    async fn remove_participant(&self, room: &str, identity: &str) -> Result<()> {
+    pub(super) async fn remove_participant(&self, room: &str, identity: &str) -> Result<()> {
         let body = serde_json::json!({ "room": room, "identity": identity });
         match self
             .call::<serde_json::Value>("RemoveParticipant", admin(room), &body)
@@ -210,7 +252,7 @@ impl Server {
     }
 
     /// Calls RoomService `method` with a token carrying `grants`.
-    async fn call<T: DeserializeOwned>(
+    pub(super) async fn call<T: DeserializeOwned>(
         &self,
         method: &str,
         grants: AdminGrants<'_>,
@@ -246,7 +288,7 @@ impl Server {
     }
 }
 
-fn admin(room: &str) -> AdminGrants<'_> {
+pub(super) fn admin(room: &str) -> AdminGrants<'_> {
     AdminGrants {
         room: Some(room),
         room_admin: true,
@@ -256,7 +298,7 @@ fn admin(room: &str) -> AdminGrants<'_> {
 
 /// RoomService's `not_found`: the room or participant is already gone.
 #[derive(Debug)]
-struct NotFound;
+pub(super) struct NotFound;
 
 impl std::fmt::Display for NotFound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

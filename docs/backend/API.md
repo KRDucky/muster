@@ -539,10 +539,11 @@ description and `channelScoped`: `community.manage`, `roles.manage`,
 `members.invite`, `members.kick`, `members.ban`, `members.nick`, `applications.review`,
 `audit.view`, `emotes.manage`, and the channel-scoped `channels.view`, `channels.manage`,
 `messages.send`, `messages.react`, `messages.manage`, `documents.edit` and `events.manage`, and
-`voice.connect` (community-wide). Later increments add more. New communities
-give the default role `members.invite`, `channels.view`, `messages.send`,
-`messages.react` and `voice.connect` (migrations 0017, 0018 and 0044 added the
-last three to existing default roles). The
+`voice.connect` (community-wide) and `voice.speak` (channel-scoped). Later
+increments add more. New communities give the default role `members.invite`,
+`channels.view`, `messages.send`, `messages.react`, `voice.connect` and
+`voice.speak` (migrations 0017, 0018, 0044 and 0046 added the last four to
+existing default roles). The
 owner holds everything everywhere; for everyone else, see "Permission model"
 in ARCHITECTURE.md: community-wide roles, plus group roles inside their group,
 adjusted by group and channel overrides.
@@ -1178,9 +1179,10 @@ returns what a client needs to join:
 
 - The token is valid for five minutes, long enough to join; LiveKit refreshes
   it for a connected participant. `identity` is the caller's user id.
-- The token never lets a client subscribe to anything itself: who hears whom
-  is decided by the server. Until audio routing arrives in later increments,
-  a connection is presence only, with no publishing and no data messages.
+- The token lets a client publish its microphone and nothing else, never
+  subscribe to anything itself, and never send data messages: who hears whom
+  is decided by the server (below).
+
 **Voice channels.** After connecting, a member joins a voice channel with
 `POST /api/v1/voice/channels/{id}/join` (needs `voice.connect` and a channel
 they can view; `404` otherwise, `400` for a channel that is not `voice`,
@@ -1194,6 +1196,20 @@ same shape for the channels the caller can view. Joins and leaves are sent as
 Someone in a voice channel but not connected to the community's voice room
 is taken out of it, 30 seconds after joining at the earliest, so clients may
 connect and join in either order.
+
+**Who hears whom.** Muster subscribes each listener to the microphones they
+may hear, through LiveKit's server API: everyone in the same voice channel
+who has `voice.speak` there (channel-scoped, so an override can take it
+away). A member without it still hears the channel. Routing is worked out
+again after every join, leave or move, after every role, member-role or
+override change, on every LiveKit event that concerns the room, and on every
+room check (every 15 seconds), which catches anything else. Whispers, broadcasts and radio nets come next.
+
+`POST /api/v1/voice/livekit/events` receives LiveKit's webhooks. Each must
+carry LiveKit's token in `Authorization`, signed with Muster's API key and
+secret and holding the SHA-256 of the body; anything else is `401`. Events
+only prompt Muster to look again: what it does is decided from LiveKit's and
+its own state.
 
 - Anyone who may no longer connect (kicked, banned, left, lost
   `voice.connect`, community suspended or being deleted, account gone) is
@@ -1797,6 +1813,7 @@ was created with: editing the message does not change it.
 | `POST /api/v1/voice/connect` | `voice.connect` | Backend 12 |
 | `POST /api/v1/voice/channels/{id}/join` | `voice.connect`, can view the channel | Backend 12 |
 | `POST /api/v1/voice/leave` | signed in | Backend 12 |
+| `POST /api/v1/voice/livekit/events` | LiveKit's signed webhook | Backend 12 |
 | `GET /api/v1/voice/communities/{id}/states` | member (lists viewable channels) | Backend 12 |
 | `POST /api/v1/auth/logout` | session | foundation |
 | `GET /api/v1/auth/me` | session | foundation |
