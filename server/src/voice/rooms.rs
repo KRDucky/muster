@@ -240,7 +240,7 @@ impl Server {
     }
 
     /// Disconnects `identity` from `room`. Already gone is success.
-    async fn remove_participant(&self, room: &str, identity: &str) -> Result<()> {
+    pub(super) async fn remove_participant(&self, room: &str, identity: &str) -> Result<()> {
         let body = serde_json::json!({ "room": room, "identity": identity });
         match self
             .call::<serde_json::Value>("RemoveParticipant", admin(room), &body)

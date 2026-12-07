@@ -17845,6 +17845,9 @@ struct FakeLiveKit {
     subscribed: Arc<
         std::sync::Mutex<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
     >,
+    /// Participants whose unsubscribe calls fail, as if LiveKit did not
+    /// process them.
+    failing_unsubscribe: Arc<std::sync::Mutex<Vec<String>>>,
     /// Every `UpdateSubscriptions` call: (identity, subscribe).
     updates: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
     /// Calls whose token did not carry the grants they need.
@@ -17927,6 +17930,11 @@ impl FakeLiveKit {
                         .is_some_and(|list| list.contains(&identity))
                     {
                         return (StatusCode::NOT_FOUND, "{}".into());
+                    }
+                    if body["subscribe"] == false
+                        && fake.failing_unsubscribe.lock().unwrap().contains(&identity)
+                    {
+                        return (StatusCode::SERVICE_UNAVAILABLE, "{}".into());
                     }
                     fake.updates
                         .lock()
@@ -18927,6 +18935,30 @@ async fn voice_routing() {
     }
     task.abort();
     assert_eq!(fake.hears(&owner.0), names(&[&bob.0]));
+
+    // An unsubscribe LiveKit does not process: the listener is disconnected
+    // rather than left hearing someone they may no longer hear, and the
+    // pass reports the failure.
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{alpha}/overrides"),
+            Some(&owner.1),
+            Some(json!({ "roleId": muted, "deny": ["voice.speak"] })),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    fake.failing_unsubscribe
+        .lock()
+        .unwrap()
+        .push(owner.0.to_string());
+    assert!(fake.take_removed().is_empty());
+    assert!(
+        voice::sync(&h.state, Uuid::parse_str(&id).unwrap())
+            .await
+            .is_err()
+    );
+    assert_eq!(fake.take_removed(), vec![(id.clone(), owner.0.to_string())]);
     assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
     h.cleanup().await;
 }

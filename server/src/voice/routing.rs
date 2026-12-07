@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use super::{Server, rooms::Source};
@@ -93,6 +93,7 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
             speaking_in.insert(user, channel);
         }
     }
+    let mut failed = None;
     for participant in &participants {
         let Ok(listener) = Uuid::parse_str(&participant.identity) else {
             continue;
@@ -111,16 +112,29 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
             }
         }
         // Unsubscribe first: a listener is never subscribed to an old and a
-        // new channel at once, and a failure leaves them hearing less, not
-        // more.
-        server
+        // new channel at once. If that fails they may still hear something
+        // they must not, so they are disconnected instead (their client
+        // reconnects and is routed afresh); other listeners carry on.
+        if let Err(error) = server
             .update_subscriptions(&room, &participant.identity, &unwanted, false)
-            .await?;
-        server
+            .await
+        {
+            server
+                .remove_participant(&room, &participant.identity)
+                .await
+                .with_context(|| format!("disconnecting after a failed unsubscribe: {error:#}"))?;
+            failed.get_or_insert(error);
+            continue;
+        }
+        if let Err(error) = server
             .update_subscriptions(&room, &participant.identity, &wanted, true)
-            .await?;
+            .await
+        {
+            failed.get_or_insert(error);
+        }
     }
-    Ok(())
+    // Reported once the room is done, so the next pass retries.
+    failed.map_or(Ok(()), Err)
 }
 
 /// Whether `user` has `permission` in `channel`. A refusal is `false`; a
