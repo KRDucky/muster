@@ -137,6 +137,34 @@ Tiers:
 - LiveKit webhooks (signed) to Muster to keep presence honest when a client
   drops.
 
+### Audio quality and platform audio (Ian, 2026-12-06)
+
+Requirement: audio quality and stability must exceed Discord's, on Linux and
+Windows. What that means for each side:
+
+- **Server.** LiveKit forwards Opus packets without transcoding, so the
+  server adds no quality loss; its part is stability: routing that never
+  drops a listener (`routing`), TURN for restrictive networks, and
+  forwarding of redundant audio (RED) and Opus in-band FEC, which protect
+  against packet loss. Muster may cap bitrates but never lowers quality on
+  its own.
+- **Client (desktop, owned by Claude after the backend).** Quality is decided
+  by the encoder and the audio path:
+  - Opus at 48 kHz, fullband, with the existing profiles (24–256 kbps,
+    stereo for music), FEC and RED on, DTX off for music, an adaptive
+    jitter buffer.
+  - Native audio, not the webview's WebRTC: WebKitGTK's WebRTC support
+    varies by version and distribution build, so voice runs in the Tauri
+    core with LiveKit's Rust SDK and Muster's own audio input and output.
+  - Linux: PipeWire natively, with PulseAudio and JACK clients supported.
+    Windows: WASAPI (shared mode, and exclusive mode for the lowest
+    latency). Echo cancellation, noise suppression and automatic gain are
+    switchable per profile, off for music.
+- **Measured, not assumed.** The proof of concept (§5) compares against
+  Discord as well as TeamSpeak 6 and Mumble: objective quality with ViSQOL
+  at each profile and loss rate, mouth-to-ear latency, and recovery from
+  network changes.
+
 ## 5. Proof of concept (Backend 12)
 
 Built against a real `livekit-server` (single binary, Apache-2.0), with

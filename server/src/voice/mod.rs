@@ -1,15 +1,18 @@
 //! Voice: the control plane for the media server (`docs/backend/MEDIA.md`).
 //!
 //! Muster never carries audio or video. It decides who may connect, issues
-//! short-lived LiveKit access tokens, and (in later increments) drives the
-//! media server's subscriptions so restricted audio reaches only the
-//! listeners it is meant for.
+//! short-lived LiveKit access tokens, and drives the media server's
+//! subscriptions (`routing`) so audio reaches only the listeners it is
+//! meant for.
 //!
 //! Each community has one LiveKit room, named by the community's id (Weft
 //! decision "Media: LiveKit primary, per-community rooms"). Tokens never
 //! allow a client to subscribe to anything itself: who hears whom is the
-//! server's decision, never the client's. Until routing arrives, a
-//! connection carries presence only: no publishing and no data messages.
+//! server's decision, never the client's. A client may publish its
+//! microphone and nothing else, and may not send data messages.
+//!
+//! LiveKit tells Muster when someone connects, disconnects, publishes or
+//! unpublishes (`events`), so routing follows within moments.
 //!
 //! Participants who may no longer connect (kicked, banned, left, lost
 //! `voice.connect`, community suspended or deleted) are removed from the
@@ -19,7 +22,9 @@
 //! `_API_SECRET` the `voice.connect` capability is not advertised and
 //! connecting answers `503`.
 
+mod events;
 mod rooms;
+mod routing;
 mod states;
 
 use std::time::Duration;
@@ -54,6 +59,8 @@ pub struct Settings {
     api_key: String,
     /// The API secret, as the HS256 signing key.
     signing_key: EncodingKey,
+    /// The API secret, as the key checking LiveKit's webhook tokens.
+    verifying_key: jsonwebtoken::DecodingKey,
 }
 
 impl std::fmt::Debug for Settings {
@@ -113,6 +120,7 @@ impl Settings {
             url,
             api_key: api_key.to_owned(),
             signing_key: EncodingKey::from_secret(api_secret.as_bytes())?,
+            verifying_key: jsonwebtoken::DecodingKey::from_secret(api_secret.as_bytes())?,
         })
     }
 
@@ -135,8 +143,9 @@ impl Settings {
         url
     }
 
-    /// A LiveKit access token joining `room` as `identity` for `ttl`:
-    /// presence only.
+    /// A LiveKit access token joining `room` as `identity` for `ttl`. It
+    /// may publish a microphone, which reaches only the listeners Muster
+    /// subscribes to it, and may subscribe to nothing itself.
     fn token(&self, room: Uuid, identity: Uuid, ttl: Duration) -> ApiResult<String> {
         let grants = Grants {
             room_join: true,
@@ -144,7 +153,8 @@ impl Settings {
             // LiveKit grants each of these when it is absent, so every one
             // is spelled out.
             can_subscribe: false,
-            can_publish: false,
+            can_publish: true,
+            can_publish_sources: vec!["microphone"],
             can_publish_data: false,
             can_update_own_metadata: false,
         };
@@ -197,6 +207,7 @@ struct Grants {
     room: String,
     can_subscribe: bool,
     can_publish: bool,
+    can_publish_sources: Vec<&'static str>,
     can_publish_data: bool,
     can_update_own_metadata: bool,
 }
@@ -209,6 +220,8 @@ pub(crate) struct Server {
     http: reqwest::Client,
     /// Wakes `rooms::run` early, after a change that may remove someone.
     wake: tokio::sync::Notify,
+    /// Held while routing is worked out, so passes do not interleave.
+    routing: tokio::sync::Mutex<()>,
 }
 
 impl Server {
@@ -221,6 +234,7 @@ impl Server {
             settings,
             http,
             wake: tokio::sync::Notify::new(),
+            routing: tokio::sync::Mutex::new(()),
         })
     }
 }
@@ -243,6 +257,7 @@ pub(crate) async fn probe(state: &AppState) -> &'static str {
 }
 
 pub use rooms::{reconcile, reconcile_with, run};
+pub use routing::sync;
 
 /// Asks for participants who may no longer connect to be removed now rather
 /// than at the next regular pass. Call after committing such a change.
@@ -255,6 +270,7 @@ pub(crate) fn nudge(state: &AppState) {
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/voice/connect", post(connect))
+        .route("/api/v1/voice/livekit/events", post(events::receive))
         .merge(states::router())
 }
 
@@ -407,14 +423,16 @@ mod tests {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let exp = claims["exp"].as_i64().unwrap();
         assert!(exp > now && exp <= now + TOKEN_TTL.as_secs() as i64);
-        // Exactly these grants: nothing to subscribe, publish or administer.
+        // Exactly these grants: a microphone at most, nothing to subscribe
+        // to or administer.
         assert_eq!(
             claims["video"],
             serde_json::json!({
                 "roomJoin": true,
                 "room": room.to_string(),
                 "canSubscribe": false,
-                "canPublish": false,
+                "canPublish": true,
+                "canPublishSources": ["microphone"],
                 "canPublishData": false,
                 "canUpdateOwnMetadata": false,
             })

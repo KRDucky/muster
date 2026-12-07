@@ -117,8 +117,12 @@ async fn join(
     tx.commit().await?;
     if let Some(previous) = previous {
         announce(&state, "voice.left", &previous).await;
+        if previous.community_id != community {
+            super::routing::resync(&state, previous.community_id);
+        }
     }
     announce(&state, "voice.joined", &joined).await;
+    super::routing::resync(&state, community);
     Ok(Json(joined))
 }
 
@@ -129,6 +133,7 @@ async fn leave(State(state): State<AppState>, session: Authenticated) -> ApiResu
     let mut conn = state.db.acquire().await?;
     if let Some(previous) = remove(&mut conn, session.user_id).await? {
         announce(&state, "voice.left", &previous).await;
+        super::routing::resync(&state, previous.community_id);
     }
     Ok(StatusCode::NO_CONTENT)
 }

@@ -2108,7 +2108,8 @@ async fn community_roles_hierarchy_and_membership() {
             "emotes.manage",
             "documents.edit",
             "events.manage",
-            "voice.connect"
+            "voice.connect",
+            "voice.speak"
         ])
     );
     let id = created["id"].as_str().unwrap().to_owned();
@@ -2165,7 +2166,8 @@ async fn community_roles_hierarchy_and_membership() {
                 "channels.view",
                 "messages.send",
                 "messages.react",
-                "voice.connect"
+                "voice.connect",
+                "voice.speak"
             ])
         );
     }
@@ -2213,7 +2215,7 @@ async fn community_roles_hierarchy_and_membership() {
         })
         .collect();
     let all: Vec<_> = presets[0].2.as_array().unwrap().clone();
-    assert_eq!(all.len(), 17, "Admin holds every permission");
+    assert_eq!(all.len(), 18, "Admin holds every permission");
     assert_eq!(
         presets
             .iter()
@@ -2247,7 +2249,8 @@ async fn community_roles_hierarchy_and_membership() {
                     "channels.view",
                     "messages.send",
                     "messages.react",
-                    "voice.connect"
+                    "voice.connect",
+                    "voice.speak"
                 ])
             ),
         ]
@@ -2701,7 +2704,7 @@ async fn community_roles_hierarchy_and_membership() {
         .call(Method::GET, &base, Some(&moderator_token), None)
         .await;
     assert_eq!(now["isOwner"], true);
-    assert_eq!(now["permissions"].as_array().unwrap().len(), 17);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 18);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
         .await;
@@ -2894,7 +2897,8 @@ async fn instance_admin_community_powers_are_minimal() {
             "channels.view",
             "messages.send",
             "messages.react",
-            "voice.connect"
+            "voice.connect",
+            "voice.speak"
         ])
     );
 
@@ -14650,7 +14654,8 @@ async fn discord_template_import() {
             "channels.view",
             "messages.send",
             "messages.react",
-            "voice.connect"
+            "voice.connect",
+            "voice.speak"
         ])
     );
 
@@ -17834,6 +17839,12 @@ struct FakeLiveKit {
     /// Participants left out of `ListParticipants`, as if reconnecting at
     /// that moment, but found by `GetParticipant`.
     reconnecting: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Participants publishing a microphone, as track `MIC_<identity>`.
+    publishing: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    /// The tracks each participant is subscribed to.
+    subscribed: Arc<
+        std::sync::Mutex<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
+    >,
     /// Calls whose token did not carry the grants they need.
     refused: Arc<AtomicUsize>,
 }
@@ -17888,13 +17899,44 @@ impl FakeLiveKit {
                         return (StatusCode::NOT_FOUND, "{}".into());
                     };
                     let reconnecting = fake.reconnecting.lock().unwrap();
+                    let publishing = fake.publishing.lock().unwrap();
                     json!({
                         "participants": list
                             .iter()
                             .filter(|id| !reconnecting.contains(id))
-                            .map(|id| json!({ "identity": id }))
+                            .map(|id| {
+                                let tracks: Vec<Value> = if publishing.contains(id) {
+                                    vec![
+                                        json!({ "sid": format!("MIC_{id}"), "type": "AUDIO", "source": "MICROPHONE" }),
+                                        json!({ "sid": format!("CAM_{id}"), "type": "VIDEO", "source": "CAMERA" }),
+                                    ]
+                                } else {
+                                    Vec::new()
+                                };
+                                json!({ "identity": id, "tracks": tracks })
+                            })
                             .collect::<Vec<_>>()
                     })
+                }
+                "UpdateSubscriptions" => {
+                    let identity = body["identity"].as_str().unwrap().to_owned();
+                    if !rooms
+                        .get(room.as_deref().unwrap())
+                        .is_some_and(|list| list.contains(&identity))
+                    {
+                        return (StatusCode::NOT_FOUND, "{}".into());
+                    }
+                    let mut subscribed = fake.subscribed.lock().unwrap();
+                    let tracks = subscribed.entry(identity).or_default();
+                    for sid in body["trackSids"].as_array().unwrap() {
+                        let sid = sid.as_str().unwrap().to_owned();
+                        if body["subscribe"] == true {
+                            tracks.insert(sid);
+                        } else {
+                            tracks.remove(&sid);
+                        }
+                    }
+                    json!({})
                 }
                 "GetParticipant" => {
                     let identity = body["identity"].as_str().unwrap();
@@ -17932,6 +17974,21 @@ impl FakeLiveKit {
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (fake, format!("ws://{address}"))
+    }
+
+    /// The microphones `identity` is subscribed to, by speaker.
+    fn hears(&self, identity: &Uuid) -> Vec<String> {
+        self.subscribed
+            .lock()
+            .unwrap()
+            .get(&identity.to_string())
+            .map(|tracks| {
+                tracks
+                    .iter()
+                    .map(|sid| sid.strip_prefix("MIC_").unwrap_or(sid).to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn take_removed(&self) -> Vec<(String, String)> {
@@ -18045,8 +18102,9 @@ async fn voice_connect() {
     assert_eq!(ready["voice"], "unavailable");
     up.store(200, Ordering::SeqCst);
 
-    // Members get a token for their community's room that cannot subscribe,
-    // publish or send data; the server decides who hears whom.
+    // Members get a token for their community's room that can publish a
+    // microphone but not subscribe or send data; the server decides who
+    // hears whom.
     for (token, user) in [(&owner, &owner_id), (&member, &member_id)] {
         let (status, descriptor) = connect(token, json!({ "communityId": id })).await;
         assert_eq!(status, StatusCode::OK, "{descriptor}");
@@ -18074,7 +18132,8 @@ async fn voice_connect() {
                 "roomJoin": true,
                 "room": id,
                 "canSubscribe": false,
-                "canPublish": false,
+                "canPublish": true,
+                "canPublishSources": ["microphone"],
                 "canPublishData": false,
                 "canUpdateOwnMetadata": false,
             })
@@ -18552,5 +18611,313 @@ async fn voice_channels() {
     assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
     drop(owner_ws);
     drop(member_ws);
+    h.cleanup().await;
+}
+
+/// A LiveKit webhook delivery for `event`, signed as LiveKit signs them
+/// (or with `secret` instead, to forge one).
+fn livekit_webhook(event: &Value, secret: &str) -> (String, String) {
+    use base64::Engine;
+    use sha2::Digest;
+    let body = event.to_string();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let claims = json!({
+        "iss": LIVEKIT_KEY,
+        "nbf": now,
+        "exp": now + 300,
+        "sha256": base64::engine::general_purpose::STANDARD
+            .encode(sha2::Sha256::digest(body.as_bytes())),
+    });
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    (body, token)
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_routing() {
+    use muster_server::voice::{self, Settings};
+    let _serial = serial().await;
+    let (fake, url) = FakeLiveKit::start().await;
+    let settings = Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let mut h = Harness::build_with([127, 0, 1, 99], "", None, move |state| {
+        state.with_voice(Some(settings)).unwrap()
+    })
+    .await;
+    let (owner_id, owner) = h.account("vro_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Voice Routing").await;
+    let base = format!("/api/v1/communities/{id}");
+    let mut people = vec![(owner_id, owner.clone())];
+    for name in ["vro_alice", "vro_bob", "vro_carol"] {
+        let (user, token) = h.account(name, false).await;
+        let token = h.login(&token).await;
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        people.push((user, token));
+    }
+    let [owner, alice, bob, carol] = [0, 1, 2, 3].map(|i| people[i].clone());
+    let voice_channel = |name: &'static str| {
+        let (h, base, token) = (&h, base.clone(), owner.1.clone());
+        async move {
+            let (status, _, made) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(&token),
+                    Some(json!({ "type": "voice", "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{made}");
+            made["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let alpha = voice_channel("Alpha").await;
+    let bravo = voice_channel("Bravo").await;
+    {
+        let everyone: Vec<String> = people.iter().map(|(user, _)| user.to_string()).collect();
+        fake.rooms
+            .lock()
+            .unwrap()
+            .insert(id.clone(), everyone.clone());
+        fake.publishing.lock().unwrap().extend(everyone);
+    }
+    let join = |who: &(Uuid, String), channel: &str| {
+        let (h, token, path) = (
+            &h,
+            who.1.clone(),
+            format!("/api/v1/voice/channels/{channel}/join"),
+        );
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    let names = |users: &[&Uuid]| {
+        let mut names: Vec<String> = users.iter().map(|user| user.to_string()).collect();
+        names.sort();
+        names
+    };
+    let sync = || async {
+        voice::sync(&h.state, Uuid::parse_str(&id).unwrap())
+            .await
+            .unwrap()
+    };
+
+    // Everyone in a channel hears the others there who may speak, and no
+    // one else; cameras are never routed.
+    join(&owner, &alpha).await;
+    join(&alice, &alpha).await;
+    join(&bob, &alpha).await;
+    join(&carol, &bravo).await;
+    sync().await;
+    assert_eq!(fake.hears(&owner.0), names(&[&alice.0, &bob.0]));
+    assert_eq!(fake.hears(&alice.0), names(&[&owner.0, &bob.0]));
+    assert_eq!(fake.hears(&bob.0), names(&[&owner.0, &alice.0]));
+    assert!(fake.hears(&carol.0).is_empty());
+
+    // Without voice.speak in a channel, nobody there hears you; you still
+    // hear them.
+    let (status, _, muted) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&owner.1),
+            Some(json!({ "name": "Muted", "permissions": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{muted}");
+    let muted = muted["id"].as_str().unwrap().to_owned();
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/members/{}/roles/{muted}", bob.0),
+            Some(&owner.1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{alpha}/overrides"),
+            Some(&owner.1),
+            Some(json!({ "roleId": muted, "deny": ["voice.speak"] })),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    sync().await;
+    assert_eq!(fake.hears(&owner.0), names(&[&alice.0]));
+    assert_eq!(fake.hears(&alice.0), names(&[&owner.0]));
+    assert_eq!(fake.hears(&bob.0), names(&[&owner.0, &alice.0]));
+
+    // Moving and leaving re-route.
+    join(&carol, &alpha).await;
+    sync().await;
+    assert_eq!(fake.hears(&carol.0), names(&[&owner.0, &alice.0]));
+    assert_eq!(fake.hears(&owner.0), names(&[&alice.0, &carol.0]));
+    let (status, _, _) = h
+        .call(Method::POST, "/api/v1/voice/leave", Some(&alice.1), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    sync().await;
+    assert!(fake.hears(&alice.0).is_empty());
+    assert_eq!(fake.hears(&owner.0), names(&[&carol.0]));
+    assert_eq!(fake.hears(&carol.0), names(&[&owner.0]));
+
+    // Carol stops publishing; LiveKit drops subscriptions to the track.
+    fake.publishing.lock().unwrap().remove(&carol.0.to_string());
+    for tracks in fake.subscribed.lock().unwrap().values_mut() {
+        tracks.remove(&format!("MIC_{}", carol.0));
+    }
+    sync().await;
+    assert!(fake.hears(&owner.0).is_empty());
+
+    // LiveKit's signed events re-route at once; forged ones are refused.
+    let deliver = |body: String, token: String| {
+        let app = h.app.clone();
+        async move {
+            app.oneshot(
+                Request::post("/api/v1/voice/livekit/events")
+                    .header(header::AUTHORIZATION, token)
+                    .header(header::CONTENT_TYPE, "application/webhook+json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }
+    };
+    let event = json!({ "event": "track_published", "room": { "name": id } });
+    fake.publishing.lock().unwrap().insert(carol.0.to_string());
+    let (body, _) = livekit_webhook(&event, LIVEKIT_SECRET);
+    let (_, other_body_token) =
+        livekit_webhook(&json!({ "event": "room_finished" }), LIVEKIT_SECRET);
+    let (_, forged) = livekit_webhook(&event, "a-different-secret-0123456789abcdef");
+    for token in [forged, other_body_token, String::new()] {
+        assert_eq!(deliver(body.clone(), token).await, StatusCode::UNAUTHORIZED);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        fake.hears(&owner.0).is_empty(),
+        "refused events route nothing"
+    );
+    let (body, token) = livekit_webhook(&event, LIVEKIT_SECRET);
+    assert_eq!(deliver(body, token).await, StatusCode::OK);
+    for _ in 0..50 {
+        if !fake.hears(&owner.0).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(fake.hears(&owner.0), names(&[&carol.0]));
+    assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
+    h.cleanup().await;
+}
+
+/// Muster against a real LiveKit server, when `MUSTER_TEST_LIVEKIT_URL`
+/// names one (`ws://127.0.0.1:7880`) whose keys include `LIVEKIT_KEY` with
+/// `LIVEKIT_SECRET`. Checks what a stand-in cannot: that LiveKit accepts
+/// Muster's tokens and that its RoomService answers parse.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL) and MUSTER_TEST_LIVEKIT_URL"]
+async fn voice_against_livekit() {
+    use muster_server::voice::{self, Settings};
+    let Ok(url) = std::env::var("MUSTER_TEST_LIVEKIT_URL") else {
+        eprintln!("MUSTER_TEST_LIVEKIT_URL not set: skipped");
+        return;
+    };
+    let _serial = serial().await;
+    let settings = Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let mut h = Harness::build_with([127, 0, 1, 100], "", None, move |state| {
+        state.with_voice(Some(settings)).unwrap()
+    })
+    .await;
+    let (_, owner) = h.account("vlk_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Voice LiveKit").await;
+    let http = url.replacen("ws", "http", 1);
+    let client = reqwest::Client::new();
+
+    // LiveKit accepts the join token Muster issues.
+    let (status, _, descriptor) = h
+        .call(
+            Method::POST,
+            "/api/v1/voice/connect",
+            Some(&owner),
+            Some(json!({ "communityId": id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{descriptor}");
+    let validated = client
+        .get(format!(
+            "{http}/rtc/validate?access_token={}",
+            descriptor["token"].as_str().unwrap()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(validated.status(), reqwest::StatusCode::OK);
+    let forged = client
+        .get(format!("{http}/rtc/validate?access_token=e30.e30.e30"))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(forged.status(), reqwest::StatusCode::OK);
+
+    // RoomService accepts the server's tokens, with and without the room.
+    let community_id = Uuid::parse_str(&id).unwrap();
+    voice::sync(&h.state, community_id).await.unwrap();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let admin = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &json!({ "iss": LIVEKIT_KEY, "nbf": now, "exp": now + 60, "video": { "roomCreate": true } }),
+        &jsonwebtoken::EncodingKey::from_secret(LIVEKIT_SECRET.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    let created = client
+        .post(format!("{http}/twirp/livekit.RoomService/CreateRoom"))
+        .bearer_auth(&admin)
+        .header(header::CONTENT_TYPE.as_str(), "application/json")
+        .body(json!({ "name": id, "emptyTimeout": 60 }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        created.status().is_success(),
+        "{}",
+        created.text().await.unwrap()
+    );
+    assert_eq!(voice::reconcile(&h.state).await.unwrap(), 0);
+    voice::sync(&h.state, community_id).await.unwrap();
+    let deleted = client
+        .post(format!("{http}/twirp/livekit.RoomService/DeleteRoom"))
+        .bearer_auth(&admin)
+        .header(header::CONTENT_TYPE.as_str(), "application/json")
+        .body(json!({ "room": id }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert!(deleted.status().is_success());
     h.cleanup().await;
 }
