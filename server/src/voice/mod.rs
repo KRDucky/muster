@@ -23,6 +23,7 @@
 //! connecting answers `503`.
 
 mod events;
+mod moderation;
 mod nets;
 mod rooms;
 mod routing;
@@ -279,6 +280,7 @@ pub(crate) fn router() -> Router<AppState> {
         .merge(states::router())
         .merge(transmit::router())
         .merge(nets::router())
+        .merge(moderation::router())
 }
 
 #[derive(Deserialize)]

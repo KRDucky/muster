@@ -540,7 +540,7 @@ description and `channelScoped`: `community.manage`, `roles.manage`,
 `audit.view`, `emotes.manage`, and the channel-scoped `channels.view`, `channels.manage`,
 `messages.send`, `messages.react`, `messages.manage`, `documents.edit` and `events.manage`, and
 `voice.connect` (community-wide), and `voice.speak`, `voice.whisper`,
-`voice.broadcast`, `net.monitor` and `net.transmit` (channel-scoped). Later
+`voice.broadcast`, `voice.moderate`, `net.monitor` and `net.transmit` (channel-scoped). Later
 increments add more. New communities give the default role `members.invite`,
 `channels.view`, `messages.send`, `messages.react`, `voice.connect`,
 `voice.speak`, `net.monitor` and `net.transmit` (migrations 0017, 0018,
@@ -554,7 +554,7 @@ the default role (Weft decision "Backend 09: preset editable roles"), which
 nobody holds until assigned and which the owner can rename, change, move or
 delete like any other: `Admin` (position 4, every permission), `Moderator` (3:
 `members.kick`, `members.ban`, `members.nick`, `applications.review`,
-`audit.view`, `messages.manage`), `Officer` (2: `applications.review`, `documents.edit`,
+`audit.view`, `messages.manage`, `voice.moderate`), `Officer` (2: `applications.review`, `documents.edit`,
 `events.manage`) and `Member` (1, no permissions beyond the default role's).
 Existing communities are not changed.
 
@@ -665,6 +665,8 @@ creator's authority (`actorId` is the creator; `webhook` is reserved). Actions: 
 `role.create`, `role.update`,
 `role.delete`, `member.role.add`, `member.role.remove`, `member.join`,
 `member.leave`, `member.kick`, `member.ban`, `member.unban`, `bot.add`,
+`voice.mute`, `voice.unmute`, `voice.deafen`, `voice.undeafen`, `voice.move`,
+`voice.disconnect` (target: the member),
 `recruitment.update`, `application.approve`, `application.deny`,
 `invite.create`,
 `invite.revoke`, and the
@@ -907,7 +909,8 @@ client itself, not sent by the server. Implemented so far:
 - `forum.thread.created` `{ thread }`, `forum.thread.updated` `{ thread }`,
   `forum.thread.deleted` `{ threadId, channelId }` (see Forums).
 
-- `voice.joined`, `voice.left` `{ communityId, channelId, userId }`, to members
+- `voice.joined`, `voice.updated` `{ communityId, channelId, userId, muted,
+  deafened }` and `voice.left` `{ communityId, channelId, userId }`, to members
   who can view the channel (see Voice).
 
 **Delivery** goes only to users allowed to see the event's subject, decided
@@ -1188,7 +1191,7 @@ returns what a client needs to join:
 `POST /api/v1/voice/channels/{id}/join` (needs `voice.connect` and a channel
 they can view; `404` otherwise, `400` for a channel that is not `voice`,
 `409` when archived, `503` without a voice server). It returns
-`{ userId, communityId, channelId, joinedAt }`. An account is in one voice
+`{ userId, communityId, channelId, joinedAt, muted, deafened }`. An account is in one voice
 channel at a time: joining another, in any community, moves it.
 `POST /api/v1/voice/leave` leaves (`204`, also when not in one).
 `GET /api/v1/voice/communities/{id}/states` lists `{ items: [...] }` in the
@@ -1249,6 +1252,29 @@ transmit on it with `{ "type": "net", "netId" }` as the transmit target.
 - `net.monitor` and `net.transmit` are on the default role (migration 0047
   adds them to existing ones); overrides on a net restrict them. Both are
   checked again whenever routing is worked out.
+
+**Moderation** (Backend 13). Needs `voice.moderate` in the channel the
+member is in (in the community when they are not in voice) and a rank above
+theirs, as kicking does; nobody outranks the owner. Every action is in the
+audit log.
+
+- `PATCH /api/v1/voice/communities/{id}/members/{userId} { muted?, deafened? }`
+  sets a server mute or deafen (at least one field; `400` otherwise) and
+  returns `{ userId, muted, deafened }`. A muted member is heard by nobody,
+  whispers and nets included (`POST /voice/transmit` answers `409`); a
+  deafened member hears nobody. Routing enforces both, not the client. They
+  belong to the membership: they outlast leaving and rejoining voice, and go
+  when the member leaves the community. Members in voice get `voice.updated`.
+- `POST /api/v1/voice/communities/{id}/members/{userId}/move { channelId }`
+  moves a member in voice to another voice channel, ending any transmission.
+  Also needs `voice.moderate` in the destination; `404` for one the caller
+  cannot view, `400` when not `voice`, `409` when archived, when the member
+  could not join it themselves, or when they are not in voice. Returns their
+  voice state; viewers get `voice.left` and `voice.joined`.
+- `POST /api/v1/voice/communities/{id}/members/{userId}/disconnect` takes a
+  member out of their voice channel (`204`, also when not in one). They stay
+  connected to the voice server, hearing nobody, and may join again.
+- Voice states (`join`, `GET …/states`) carry `muted` and `deafened`.
 
 `POST /api/v1/voice/livekit/events` receives LiveKit's webhooks. Each must
 carry LiveKit's token in `Authorization`, signed with Muster's API key and
@@ -1862,6 +1888,7 @@ was created with: editing the message does not change it.
 | `DELETE /api/v1/voice/transmit` | signed in | Backend 12 |
 | `PUT/DELETE /api/v1/voice/nets/{id}/monitor` | `net.monitor` on the net | Backend 13 |
 | `GET /api/v1/voice/nets/monitoring` | signed in | Backend 13 |
+| `PATCH /api/v1/voice/communities/{id}/members/{userId}`, `POST …/move`, `POST …/disconnect` | `voice.moderate` where the member is (and in a move's destination), outranking them | Backend 13 |
 | `POST /api/v1/voice/livekit/events` | LiveKit's signed webhook | Backend 12 |
 | `GET /api/v1/voice/communities/{id}/states` | member (lists viewable channels) | Backend 12 |
 | `POST /api/v1/auth/logout` | session | foundation |
