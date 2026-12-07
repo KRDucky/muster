@@ -20174,6 +20174,7 @@ async fn voice_moderation() {
         .await
         .unwrap();
     assert_eq!(left, 0);
+    h.cleanup().await;
 }
 
 /// The proof of concept's measurement, against a real LiveKit server with
