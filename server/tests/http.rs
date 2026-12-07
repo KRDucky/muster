@@ -19097,3 +19097,123 @@ async fn voice_against_livekit() {
     assert!(deleted.status().is_success());
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_follows_automation_roles() {
+    use muster_server::{automations::run_due, voice};
+    let _serial = serial().await;
+    let (fake, url) = FakeLiveKit::start().await;
+    let settings = voice::Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let mut h = Harness::build_with([127, 0, 1, 101], "", None, move |state| {
+        state.with_voice(Some(settings)).unwrap()
+    })
+    .await;
+    // Runs are instance-wide: start without what a failed run left.
+    sqlx::query("DELETE FROM automations")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (owner_id, owner) = h.account("vau_owner", false).await;
+    let (recruit_id, recruit) = h.account("vau_recruit", false).await;
+    let owner = h.login(&owner).await;
+    let recruit = h.login(&recruit).await;
+    let id = community(&h, &owner, "Voice Automation").await;
+    let base = format!("/api/v1/communities/{id}");
+    // Members may not speak until an automation gives them a role that may.
+    let everyone = role_id(&roles(&h, &owner, &id).await, "everyone");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/roles/{everyone}"),
+            Some(&owner),
+            Some(json!({
+                "name": "everyone",
+                "permissions": ["members.invite", "channels.view", "messages.send", "voice.connect"]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, role) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&owner),
+            Some(json!({ "name": "Speaker", "permissions": ["voice.speak"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{role}");
+    let (status, _, automation) = h
+        .call(
+            Method::POST,
+            &format!("{base}/automations"),
+            Some(&owner),
+            Some(
+                json!({ "name": "Speakers", "trigger": { "type": "member.joined" },
+                         "action": { "type": "role.assign", "roleId": role["id"] } }),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{automation}");
+    let (_, _, channel) = h
+        .call(
+            Method::POST,
+            &format!("{base}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "voice", "name": "Ops" })),
+        )
+        .await;
+    let channel = channel["id"].as_str().unwrap().to_owned();
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&recruit),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for token in [&owner, &recruit] {
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                &format!("/api/v1/voice/channels/{channel}/join"),
+                Some(token),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    {
+        let present = vec![owner_id.to_string(), recruit_id.to_string()];
+        fake.rooms.lock().unwrap().insert(id.clone(), present);
+        fake.publishing
+            .lock()
+            .unwrap()
+            .insert(recruit_id.to_string());
+    }
+    let task = tokio::spawn(voice::run(h.state.clone()));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(fake.hears(&owner_id).is_empty(), "not a speaker yet");
+
+    // The automation gives the role; routing follows without waiting for
+    // the next regular pass.
+    assert_eq!(run_due(&h.state).await.unwrap(), 1);
+    for _ in 0..30 {
+        if !fake.hears(&owner_id).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    task.abort();
+    assert_eq!(fake.hears(&owner_id), vec![recruit_id.to_string()]);
+    h.cleanup().await;
+}

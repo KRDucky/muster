@@ -824,6 +824,10 @@ pub async fn run_due(state: &AppState) -> Result<usize, sqlx::Error> {
         if let Some(posted) = posted {
             posted.announce(state).await;
         }
+        // A role given may change who is heard: voice routing follows now.
+        if matches!(outcome, Outcome::Done) && row.action == "role.assign" {
+            crate::voice::nudge(state);
+        }
     }
     Ok(ran)
 }
