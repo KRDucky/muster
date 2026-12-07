@@ -94,6 +94,7 @@ impl Harness {
             discord_templates: None,
             outbound_allow_local: false,
             voice: None,
+            media: None,
         })
         .await
         .expect("storage");
@@ -20372,5 +20373,292 @@ async fn voice_measure_routing() {
         );
     }
     drop(listeners);
+    h.cleanup().await;
+}
+
+/// Opus RTP parameters as a browser's mediasoup-client sends them, with an
+/// empty CNAME as Chrome leaves it.
+fn opus_parameters(ssrc: u32) -> Value {
+    json!({
+        "mid": "0",
+        "codecs": [{
+            "mimeType": "audio/opus", "payloadType": 111, "clockRate": 48000, "channels": 2,
+            "parameters": { "minptime": 10, "useinbandfec": 1 },
+            "rtcpFeedback": [{ "type": "transport-cc", "parameter": "" }]
+        }],
+        "headerExtensions": [],
+        "encodings": [{ "ssrc": ssrc, "dtx": false }],
+        "rtcp": { "cname": "", "reducedSize": true }
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn media_signalling() {
+    use muster_server::media::{Media, Settings};
+    let _serial = serial().await;
+
+    // Off: not advertised, reported off, and the endpoints refuse.
+    let off = Harness::new([127, 0, 4, 20]).await;
+    let (_, _, caps) = off.call(Method::GET, "/api/capabilities", None, None).await;
+    assert!(
+        !caps["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("media.webrtc"))
+    );
+    let (_, _, ready) = off.call(Method::GET, "/health/ready", None, None).await;
+    assert_eq!(ready["media"], "off");
+    let (status, _, body) = off
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/media/transports/{}", Uuid::now_v7()),
+            None,
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::UNAUTHORIZED, "unauthorized");
+    off.cleanup().await;
+
+    let settings = Settings::new("127.0.0.1".parse().unwrap(), None, 45100..=45199, 1).unwrap();
+    let media = Arc::new(Media::start(settings).await.unwrap());
+    let mut h = Harness::build_with([127, 0, 4, 21], "", None, move |state| {
+        state.with_media(Some(media))
+    })
+    .await;
+    let (_, owner) = h.account("md_owner", false).await;
+    let (_, member) = h.account("md_member", false).await;
+    let (_, stranger) = h.account("md_stranger", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let stranger = h.login(&stranger).await;
+    let id = community(&h, &owner, "Media Unit").await;
+    let base = format!("/api/v1/communities/{id}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let post = |token: &str, path: String, body: Value| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&token), Some(body)).await;
+            (status, body)
+        }
+    };
+
+    let (_, _, caps) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert!(
+        caps["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("media.webrtc"))
+    );
+    let (_, _, ready) = h.call(Method::GET, "/health/ready", None, None).await;
+    assert_eq!(ready["media"], "ok");
+
+    // The router's capabilities, with Opus asking for in-band FEC and the
+    // video codecs to come.
+    let (status, rtp) = post(
+        &member,
+        "/api/v1/media/capabilities".into(),
+        json!({ "communityId": id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rtp}");
+    let mimes: Vec<&str> = rtp["codecs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|codec| codec["mimeType"].as_str())
+        .collect();
+    for mime in ["audio/opus", "video/VP8", "video/H264", "video/AV1"] {
+        assert!(mimes.contains(&mime), "{mime} in {mimes:?}");
+    }
+    let opus = rtp["codecs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|codec| codec["mimeType"] == "audio/opus")
+        .unwrap();
+    assert_eq!(opus["parameters"]["useinbandfec"], 1);
+
+    // Strangers and unknown communities look the same.
+    for community in [id.clone(), Uuid::now_v7().to_string()] {
+        for (path, body) in [
+            ("capabilities", json!({ "communityId": community })),
+            (
+                "transports",
+                json!({ "communityId": community, "direction": "send" }),
+            ),
+        ] {
+            let (status, body) = post(&stranger, format!("/api/v1/media/{path}"), body).await;
+            assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+        }
+    }
+
+    // Transports: a receiving one needs the client's capabilities, a
+    // sending one takes none.
+    let transports = "/api/v1/media/transports".to_string();
+    let (status, body) = post(
+        &member,
+        transports.clone(),
+        json!({ "communityId": id, "direction": "recv" }),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, body) = post(
+        &member,
+        transports.clone(),
+        json!({ "communityId": id, "direction": "send", "rtpCapabilities": rtp }),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, recv) = post(
+        &member,
+        transports.clone(),
+        json!({ "communityId": id, "direction": "recv", "rtpCapabilities": rtp }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{recv}");
+    let (status, send) = post(
+        &member,
+        transports.clone(),
+        json!({ "communityId": id, "direction": "send" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{send}");
+    assert_eq!(send["direction"], "send");
+    let candidate = &send["iceCandidates"][0];
+    assert_eq!(candidate["address"], "127.0.0.1");
+    assert!((45100..=45199).contains(&candidate["port"].as_u64().unwrap()));
+    assert!(send["iceParameters"]["usernameFragment"].is_string());
+    assert!(
+        !send["dtlsParameters"]["fingerprints"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let send_path = format!("{transports}/{}", send["id"].as_str().unwrap());
+    let recv_path = format!("{transports}/{}", recv["id"].as_str().unwrap());
+
+    // Only the microphone, as audio, on a sending transport, once.
+    let produce =
+        |token: &str, path: &str, body: Value| post(token, format!("{path}/produce"), body);
+    let (status, body) = produce(
+        &member,
+        &send_path,
+        json!({ "kind": "video", "source": "microphone", "rtpParameters": opus_parameters(1) }),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, _) = produce(
+        &member,
+        &send_path,
+        json!({ "kind": "video", "source": "camera", "rtpParameters": opus_parameters(1) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = produce(
+        &member,
+        &recv_path,
+        json!({ "kind": "audio", "source": "microphone", "rtpParameters": opus_parameters(1) }),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, body) = produce(
+        &member,
+        &send_path,
+        json!({ "kind": "audio", "source": "microphone", "rtpParameters": { "codecs": [] } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, produced) = produce(
+        &member,
+        &send_path,
+        json!({ "kind": "audio", "source": "microphone", "rtpParameters": opus_parameters(1) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{produced}");
+    assert!(produced["id"].is_string());
+    let (status, body) = produce(
+        &member,
+        &send_path,
+        json!({ "kind": "audio", "source": "microphone", "rtpParameters": opus_parameters(2) }),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    // DTLS parameters are taken once.
+    let dtls = json!({
+        "dtlsParameters": {
+            "role": "client",
+            "fingerprints": [{ "algorithm": "sha-256", "value":
+                "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99" }]
+        }
+    });
+    let (status, body) = post(&member, format!("{send_path}/connect"), dtls.clone()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = post(&member, format!("{send_path}/connect"), dtls.clone()).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "media_rejected");
+
+    // Another member's transports look absent.
+    let (status, body) = post(&owner, format!("{recv_path}/connect"), dtls.clone()).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, body) = produce(
+        &owner,
+        &send_path,
+        json!({ "kind": "audio", "source": "microphone", "rtpParameters": opus_parameters(3) }),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, _, body) = h.call(Method::DELETE, &recv_path, Some(&owner), None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Without voice.connect, a member can neither connect nor produce.
+    let everyone = role_id(&roles(&h, &owner, &id).await, "everyone");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/roles/{everyone}"),
+            Some(&owner),
+            Some(json!({
+                "name": "everyone",
+                "permissions": ["members.invite", "channels.view", "messages.send"]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post(&member, format!("{recv_path}/connect"), dtls).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = post(
+        &member,
+        transports.clone(),
+        json!({ "communityId": id, "direction": "send" }),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+
+    // Closing: once.
+    let (status, _, _) = h
+        .call(Method::DELETE, &recv_path, Some(&member), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, body) = h
+        .call(Method::DELETE, &recv_path, Some(&member), None)
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
     h.cleanup().await;
 }

@@ -1,0 +1,1158 @@
+//! Media: the mediasoup engine, run in-process through the `mediasoup`
+//! crate (`docs/backend/MEDIA.md` §9, Weft decision "Media engine: mediasoup
+//! with Rust control for voice, video and screen share").
+//!
+//! Muster owns the media path. Each community gets one mediasoup `Router`,
+//! created on first use on the least-recently chosen worker. Members reach it
+//! through WebRTC transports they create over Muster's authenticated API: at
+//! most one sending and one receiving transport each. They may produce only
+//! the sources the server allows (a microphone, for now).
+//!
+//! Clients never create consumers. The server makes them (`consume`), paused,
+//! for the listeners routing decides on, and tells clients which exist.
+//!
+//! Media is optional. Without `MUSTER_MEDIA_LISTEN_IP` no workers start, the
+//! `media.webrtc` capability is not advertised, and these endpoints answer
+//! `503`.
+
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    num::{NonZeroU8, NonZeroU32},
+    ops::RangeInclusive,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use anyhow::{Context, Result, bail};
+use axum::{
+    Router,
+    extract::State,
+    http::StatusCode,
+    routing::{delete, post},
+};
+use mediasoup::prelude::*;
+use mediasoup::worker::WorkerLogLevel;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use crate::{
+    AppState,
+    api::{ApiError, ApiResult, Json, Path},
+    auth::Authenticated,
+    permissions::{self, Need, Permission, Scope},
+};
+
+/// Most workers a server may run: one per core is the most that helps.
+const MAX_WORKERS: usize = 64;
+
+/// The bitrate a new transport starts its bandwidth estimate at, in bit/s.
+/// mediasoup's default (600 kbit/s) makes a 1080p stream take about 20 s to
+/// reach full quality (`MEDIA.md` §9, "ramp").
+const INITIAL_OUTGOING_BITRATE: u64 = 1_000_000;
+
+/// Where mediasoup listens, and how many workers it runs.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// The address RTC sockets bind to.
+    listen_ip: IpAddr,
+    /// The address or host name clients are told to reach, when it differs
+    /// from `listen_ip` (NAT, containers).
+    announced_address: Option<String>,
+    /// UDP ports RTC sockets bind in.
+    rtc_ports: RangeInclusive<u16>,
+    workers: usize,
+}
+
+impl Settings {
+    /// Reads `MUSTER_MEDIA_LISTEN_IP` (required to turn media on),
+    /// `MUSTER_MEDIA_ANNOUNCED_ADDRESS`, `MUSTER_MEDIA_RTC_PORTS`
+    /// (default `40000-40999`) and `MUSTER_MEDIA_WORKERS` (default 1).
+    pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
+        let get = |name: &str| {
+            var(name)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        let Some(listen_ip) = get("MUSTER_MEDIA_LISTEN_IP") else {
+            for name in [
+                "MUSTER_MEDIA_ANNOUNCED_ADDRESS",
+                "MUSTER_MEDIA_RTC_PORTS",
+                "MUSTER_MEDIA_WORKERS",
+            ] {
+                if get(name).is_some() {
+                    bail!("{name} needs MUSTER_MEDIA_LISTEN_IP");
+                }
+            }
+            return Ok(None);
+        };
+        let listen_ip = listen_ip
+            .parse()
+            .context("MUSTER_MEDIA_LISTEN_IP must be an IP address")?;
+        let rtc_ports =
+            parse_ports(&get("MUSTER_MEDIA_RTC_PORTS").unwrap_or("40000-40999".into()))?;
+        let workers = match get("MUSTER_MEDIA_WORKERS") {
+            None => 1,
+            Some(value) => value
+                .parse()
+                .ok()
+                .filter(|count| (1..=MAX_WORKERS).contains(count))
+                .with_context(|| {
+                    format!("MUSTER_MEDIA_WORKERS must be a number from 1 to {MAX_WORKERS}")
+                })?,
+        };
+        Self::new(
+            listen_ip,
+            get("MUSTER_MEDIA_ANNOUNCED_ADDRESS"),
+            rtc_ports,
+            workers,
+        )
+        .map(Some)
+    }
+
+    pub fn new(
+        listen_ip: IpAddr,
+        announced_address: Option<String>,
+        rtc_ports: RangeInclusive<u16>,
+        workers: usize,
+    ) -> Result<Self> {
+        if listen_ip.is_unspecified() && announced_address.is_none() {
+            bail!(
+                "MUSTER_MEDIA_LISTEN_IP is {listen_ip}: set MUSTER_MEDIA_ANNOUNCED_ADDRESS \
+                 to the address clients reach"
+            );
+        }
+        if let Some(address) = &announced_address
+            && (address.len() > 253
+                || !address
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')))
+        {
+            bail!("MUSTER_MEDIA_ANNOUNCED_ADDRESS must be an IP address or host name");
+        }
+        if !(1..=MAX_WORKERS).contains(&workers) {
+            bail!("MUSTER_MEDIA_WORKERS must be a number from 1 to {MAX_WORKERS}");
+        }
+        Ok(Self {
+            listen_ip,
+            announced_address,
+            rtc_ports,
+            workers,
+        })
+    }
+
+    fn listen_info(&self) -> ListenInfo {
+        ListenInfo {
+            protocol: Protocol::Udp,
+            ip: self.listen_ip,
+            announced_address: self.announced_address.clone(),
+            expose_internal_ip: false,
+            port: None,
+            port_range: Some(self.rtc_ports.clone()),
+            flags: None,
+            send_buffer_size: None,
+            recv_buffer_size: None,
+        }
+    }
+}
+
+/// `a-b`, unprivileged, `a <= b`.
+fn parse_ports(value: &str) -> Result<RangeInclusive<u16>> {
+    let range = value
+        .split_once('-')
+        .and_then(|(low, high)| Some((low.trim().parse().ok()?, high.trim().parse().ok()?)))
+        .filter(|&(low, high): &(u16, u16)| low >= 1024 && low <= high)
+        .map(|(low, high)| low..=high);
+    range.context("MUSTER_MEDIA_RTC_PORTS must be a range such as 40000-40999, from port 1024 up")
+}
+
+/// What the router can carry. Opus asks for in-band FEC: audio loss
+/// recovery is the client's (FEC and its jitter buffer), and consumers carry
+/// the producer's parameters, so a sender that enables FEC reaches every
+/// listener with it. VP8, H.264 and AV1 are for video (MEDIA.md §9).
+fn codecs() -> Vec<RtpCodecCapability> {
+    let feedback = vec![
+        RtcpFeedback::Nack,
+        RtcpFeedback::NackPli,
+        RtcpFeedback::CcmFir,
+        RtcpFeedback::GoogRemb,
+        RtcpFeedback::TransportCc,
+    ];
+    let video = |mime_type, parameters| RtpCodecCapability::Video {
+        mime_type,
+        preferred_payload_type: None,
+        clock_rate: NonZeroU32::new(90_000).expect("non-zero"),
+        parameters,
+        rtcp_feedback: feedback.clone(),
+    };
+    vec![
+        RtpCodecCapability::Audio {
+            mime_type: MimeTypeAudio::Opus,
+            preferred_payload_type: None,
+            clock_rate: NonZeroU32::new(48_000).expect("non-zero"),
+            channels: NonZeroU8::new(2).expect("non-zero"),
+            parameters: RtpCodecParametersParameters::from([("useinbandfec", 1_u32.into())]),
+            rtcp_feedback: vec![RtcpFeedback::TransportCc],
+        },
+        video(MimeTypeVideo::Vp8, RtpCodecParametersParameters::default()),
+        video(
+            MimeTypeVideo::H264,
+            RtpCodecParametersParameters::from([
+                ("packetization-mode", 1_u32.into()),
+                ("level-asymmetry-allowed", 1_u32.into()),
+                ("profile-level-id", "42e01f".into()),
+            ]),
+        ),
+        video(MimeTypeVideo::AV1, RtpCodecParametersParameters::default()),
+    ]
+}
+
+/// Which way a transport carries media, seen from the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    Send,
+    Recv,
+}
+
+/// What a producer captures. The server decides which sources a member may
+/// send; only the microphone exists so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Microphone,
+}
+
+impl Source {
+    fn kind(self) -> MediaKind {
+        match self {
+            Self::Microphone => MediaKind::Audio,
+        }
+    }
+}
+
+/// A member's transport: WebRTC for clients, plain RTP for tests and tools
+/// that send or receive media without ICE and DTLS.
+#[derive(Clone, Debug)]
+enum MemberTransport {
+    WebRtc(WebRtcTransport),
+    Plain(PlainTransport),
+}
+
+impl MemberTransport {
+    fn id(&self) -> TransportId {
+        match self {
+            Self::WebRtc(transport) => transport.id(),
+            Self::Plain(transport) => transport.id(),
+        }
+    }
+
+    async fn produce(&self, options: ProducerOptions) -> Result<Producer, ProduceError> {
+        match self {
+            Self::WebRtc(transport) => transport.produce(options).await,
+            Self::Plain(transport) => transport.produce(options).await,
+        }
+    }
+
+    async fn consume(&self, options: ConsumerOptions) -> Result<Consumer, ConsumeError> {
+        match self {
+            Self::WebRtc(transport) => transport.consume(options).await,
+            Self::Plain(transport) => transport.consume(options).await,
+        }
+    }
+}
+
+/// One member's media in one community.
+#[derive(Default)]
+///
+/// Producers and consumers each hold their transport open, so the engine is
+/// their only long-lived owner: dropping them here is what closes them.
+struct Peer {
+    transports: HashMap<Direction, MemberTransport>,
+    producers: HashMap<Source, Producer>,
+    /// What the member receives, on its receiving transport.
+    consumers: HashMap<ConsumerId, Consumer>,
+    /// What the member's client can receive, given with its receiving
+    /// transport.
+    rtp_capabilities: Option<RtpCapabilities>,
+}
+
+/// A community's router and the members using it.
+struct Room {
+    router: mediasoup::router::Router,
+    peers: HashMap<Uuid, Peer>,
+}
+
+#[derive(Default)]
+struct Rooms {
+    by_community: HashMap<Uuid, Room>,
+    /// Transport id to its community and member.
+    owners: HashMap<TransportId, (Uuid, Uuid)>,
+}
+
+/// The running engine: its workers and every community's router.
+pub struct Media {
+    settings: Settings,
+    /// Keeps the workers' threads alive.
+    _manager: WorkerManager,
+    workers: Vec<Worker>,
+    next: AtomicUsize,
+    rooms: Mutex<Rooms>,
+}
+
+impl std::fmt::Debug for Media {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Media")
+            .field("settings", &self.settings)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Media {
+    /// Starts `settings.workers` workers.
+    pub async fn start(settings: Settings) -> Result<Self> {
+        let manager = WorkerManager::new();
+        let mut workers = Vec::with_capacity(settings.workers);
+        for _ in 0..settings.workers {
+            let mut worker_settings = WorkerSettings::default();
+            worker_settings.log_level = WorkerLogLevel::Warn;
+            let worker = manager
+                .create_worker(worker_settings)
+                .await
+                .context("Failed to start a media worker")?;
+            worker
+                .on_dead(|result| tracing::error!(?result, "Media worker died"))
+                .detach();
+            workers.push(worker);
+        }
+        tracing::info!(workers = workers.len(), ports = ?settings.rtc_ports, "Media engine started");
+        Ok(Self {
+            settings,
+            _manager: manager,
+            workers,
+            next: AtomicUsize::new(0),
+            rooms: Mutex::new(Rooms::default()),
+        })
+    }
+
+    /// `ok` while every worker runs.
+    pub fn probe(&self) -> &'static str {
+        if self.workers.iter().any(Worker::closed) {
+            "unavailable"
+        } else {
+            "ok"
+        }
+    }
+
+    /// The community's room, created on the next worker in turn.
+    async fn room<'a>(&self, rooms: &'a mut Rooms, community: Uuid) -> ApiResult<&'a mut Room> {
+        use std::collections::hash_map::Entry;
+        match rooms.by_community.entry(community) {
+            Entry::Occupied(room) => Ok(room.into_mut()),
+            Entry::Vacant(slot) => {
+                let index = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
+                let router = self.workers[index]
+                    .create_router(RouterOptions::new(codecs()))
+                    .await
+                    .map_err(ApiError::internal)?;
+                Ok(slot.insert(Room {
+                    router,
+                    peers: HashMap::new(),
+                }))
+            }
+        }
+    }
+
+    /// The community router's RTP capabilities.
+    pub async fn capabilities(&self, community: Uuid) -> ApiResult<RtpCapabilitiesFinalized> {
+        let mut rooms = self.rooms.lock().await;
+        Ok(self
+            .room(&mut rooms, community)
+            .await?
+            .router
+            .rtp_capabilities()
+            .clone())
+    }
+
+    /// A new WebRTC transport for `user` in `community`, replacing the one
+    /// in the same direction, if any.
+    pub async fn create_transport(
+        &self,
+        community: Uuid,
+        user: Uuid,
+        direction: Direction,
+        rtp_capabilities: Option<RtpCapabilities>,
+    ) -> ApiResult<WebRtcTransport> {
+        let mut rooms = self.rooms.lock().await;
+        let room = self.room(&mut rooms, community).await?;
+        let mut options = WebRtcTransportOptions::new(WebRtcTransportListenInfos::new(
+            self.settings.listen_info(),
+        ));
+        options.initial_available_outgoing_bitrate = INITIAL_OUTGOING_BITRATE;
+        let transport = room
+            .router
+            .create_webrtc_transport(options)
+            .await
+            .map_err(ApiError::internal)?;
+        Self::attach(
+            &mut rooms,
+            community,
+            user,
+            direction,
+            rtp_capabilities,
+            MemberTransport::WebRtc(transport.clone()),
+        );
+        Ok(transport)
+    }
+
+    /// A plain RTP transport for `user` in `community`, replacing the one in
+    /// the same direction, if any: for tests and tools that carry real media
+    /// without ICE and DTLS. A sending one learns its peer from the first
+    /// packet; a receiving one sends to `remote` and can receive every codec
+    /// the router has.
+    pub async fn plain_transport(
+        &self,
+        community: Uuid,
+        user: Uuid,
+        remote: Option<SocketAddr>,
+    ) -> Result<PlainTransport> {
+        let mut rooms = self.rooms.lock().await;
+        let room = self
+            .room(&mut rooms, community)
+            .await
+            .map_err(|error| anyhow::anyhow!("{}", error.message()))?;
+        let mut options = PlainTransportOptions::new(self.settings.listen_info());
+        options.rtcp_mux = true;
+        options.comedia = remote.is_none();
+        let transport = room.router.create_plain_transport(options).await?;
+        let (direction, capabilities) = match remote {
+            None => (Direction::Send, None),
+            Some(remote) => {
+                transport
+                    .connect(PlainTransportRemoteParameters {
+                        ip: Some(remote.ip()),
+                        port: Some(remote.port()),
+                        rtcp_port: None,
+                        srtp_parameters: None,
+                    })
+                    .await?;
+                let capabilities = room.router.rtp_capabilities().clone();
+                let capabilities = serde_json::from_value(serde_json::to_value(capabilities)?)?;
+                (Direction::Recv, Some(capabilities))
+            }
+        };
+        Self::attach(
+            &mut rooms,
+            community,
+            user,
+            direction,
+            capabilities,
+            MemberTransport::Plain(transport.clone()),
+        );
+        Ok(transport)
+    }
+
+    /// Makes `transport` `user`'s one in `direction`, closing the old one.
+    fn attach(
+        rooms: &mut Rooms,
+        community: Uuid,
+        user: Uuid,
+        direction: Direction,
+        rtp_capabilities: Option<RtpCapabilities>,
+        transport: MemberTransport,
+    ) {
+        let id = transport.id();
+        let room = rooms.by_community.get_mut(&community).expect("created");
+        let peer = room.peers.entry(user).or_default();
+        if direction == Direction::Recv {
+            peer.rtp_capabilities = rtp_capabilities;
+        }
+        let old = peer.transports.insert(direction, transport);
+        // Producers and consumers live on the transport they replace.
+        match direction {
+            Direction::Send => peer.producers.clear(),
+            Direction::Recv => peer.consumers.clear(),
+        }
+        if let Some(old) = old {
+            rooms.owners.remove(&old.id());
+        }
+        rooms.owners.insert(id, (community, user));
+    }
+
+    /// `user`'s transport `id`, with its direction and community.
+    async fn owned(
+        &self,
+        id: TransportId,
+        user: Uuid,
+    ) -> ApiResult<(Uuid, Direction, MemberTransport)> {
+        let rooms = self.rooms.lock().await;
+        let &(community, owner) = rooms.owners.get(&id).ok_or_else(ApiError::not_found)?;
+        if owner != user {
+            return Err(ApiError::not_found());
+        }
+        let peer = &rooms.by_community[&community].peers[&user];
+        let (direction, transport) = peer
+            .transports
+            .iter()
+            .find(|(_, transport)| transport.id() == id)
+            .ok_or_else(ApiError::not_found)?;
+        Ok((community, *direction, transport.clone()))
+    }
+
+    /// Closes `user`'s transport `id`, with its producers and consumers.
+    pub async fn close_transport(&self, id: TransportId, user: Uuid) -> ApiResult<()> {
+        let mut rooms = self.rooms.lock().await;
+        let &(community, owner) = rooms.owners.get(&id).ok_or_else(ApiError::not_found)?;
+        if owner != user {
+            return Err(ApiError::not_found());
+        }
+        rooms.owners.remove(&id);
+        let room = rooms.by_community.get_mut(&community).expect("owned");
+        let peer = room.peers.get_mut(&user).expect("owned");
+        peer.transports.retain(|_, transport| transport.id() != id);
+        if !peer.transports.contains_key(&Direction::Send) {
+            peer.producers.clear();
+        }
+        if !peer.transports.contains_key(&Direction::Recv) {
+            peer.consumers.clear();
+        }
+        if peer.transports.is_empty() {
+            room.peers.remove(&user);
+        }
+        if room.peers.is_empty() {
+            // Dropping the router closes it.
+            rooms.by_community.remove(&community);
+        }
+        Ok(())
+    }
+
+    /// A producer of `source` on `user`'s sending transport `id`. The caller
+    /// has checked the member may send it.
+    pub async fn produce(
+        &self,
+        id: TransportId,
+        user: Uuid,
+        source: Source,
+        mut parameters: RtpParameters,
+    ) -> ApiResult<ProducerId> {
+        let mut rooms = self.rooms.lock().await;
+        let &(community, owner) = rooms.owners.get(&id).ok_or_else(ApiError::not_found)?;
+        if owner != user {
+            return Err(ApiError::not_found());
+        }
+        let peer = rooms
+            .by_community
+            .get_mut(&community)
+            .and_then(|room| room.peers.get_mut(&user))
+            .expect("owned");
+        let transport = match peer.transports.get(&Direction::Send) {
+            Some(transport) if transport.id() == id => transport.clone(),
+            _ => {
+                return Err(ApiError::conflict(
+                    "Media is produced on a sending transport",
+                ));
+            }
+        };
+        if peer.producers.contains_key(&source) {
+            return Err(ApiError::conflict("That source is already being sent"));
+        }
+        // Browsers may leave the CNAME empty. mediasoup's Node library fills
+        // one in; the Rust crate does not, and the worker rejects an empty one.
+        if parameters.rtcp.cname.as_deref().is_none_or(str::is_empty) {
+            parameters.rtcp.cname = Some(user.simple().to_string());
+        }
+        let producer = transport
+            .produce(ProducerOptions::new(source.kind(), parameters))
+            .await
+            .map_err(media_rejected)?;
+        let id = producer.id();
+        peer.producers.insert(source, producer);
+        Ok(id)
+    }
+
+    /// A paused consumer of `producer` for `listener`, on the listener's
+    /// receiving transport, kept by the engine. `None` when the listener has
+    /// no receiving transport or cannot decode the producer's codec.
+    pub async fn consume(
+        &self,
+        community: Uuid,
+        listener: Uuid,
+        producer: ProducerId,
+    ) -> Result<Option<Consumed>> {
+        let mut rooms = self.rooms.lock().await;
+        let Some(room) = rooms.by_community.get_mut(&community) else {
+            return Ok(None);
+        };
+        let can_consume =
+            |capabilities: &RtpCapabilities| room.router.can_consume(&producer, capabilities);
+        let Some(peer) = room.peers.get_mut(&listener) else {
+            return Ok(None);
+        };
+        let (Some(transport), Some(capabilities)) = (
+            peer.transports.get(&Direction::Recv),
+            peer.rtp_capabilities.clone(),
+        ) else {
+            return Ok(None);
+        };
+        if !can_consume(&capabilities) {
+            return Ok(None);
+        }
+        let mut options = ConsumerOptions::new(producer, capabilities);
+        options.paused = true;
+        let consumer = transport.consume(options).await?;
+        // A consumer closes with its producer; forget those.
+        peer.consumers.retain(|_, consumer| !consumer.closed());
+        let consumed = Consumed {
+            id: consumer.id(),
+            producer_id: producer,
+            kind: consumer.kind(),
+            rtp_parameters: consumer.rtp_parameters().clone(),
+        };
+        peer.consumers.insert(consumer.id(), consumer);
+        Ok(Some(consumed))
+    }
+
+    /// Pauses or resumes `listener`'s consumer `id`. `false` when it no
+    /// longer exists.
+    pub async fn set_paused(
+        &self,
+        community: Uuid,
+        listener: Uuid,
+        id: ConsumerId,
+        paused: bool,
+    ) -> Result<bool> {
+        let consumer = {
+            let rooms = self.rooms.lock().await;
+            let consumer = rooms
+                .by_community
+                .get(&community)
+                .and_then(|room| room.peers.get(&listener))
+                .and_then(|peer| peer.consumers.get(&id))
+                .filter(|consumer| !consumer.closed());
+            match consumer {
+                Some(consumer) => consumer.clone(),
+                None => return Ok(false),
+            }
+        };
+        if paused {
+            consumer.pause().await?;
+        } else {
+            consumer.resume().await?;
+        }
+        Ok(true)
+    }
+}
+
+/// A consumer the engine made, as its client needs to receive it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Consumed {
+    pub id: ConsumerId,
+    pub producer_id: ProducerId,
+    pub kind: MediaKind,
+    pub rtp_parameters: RtpParameters,
+}
+
+pub(crate) fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/media/capabilities", post(capabilities))
+        .route("/api/v1/media/transports", post(create_transport))
+        .route("/api/v1/media/transports/{id}", delete(close_transport))
+        .route("/api/v1/media/transports/{id}/connect", post(connect))
+        .route("/api/v1/media/transports/{id}/produce", post(produce))
+}
+
+fn media_unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "media_unavailable",
+        "This server has no media engine configured",
+    )
+}
+
+/// A client's parameters that mediasoup refused.
+fn media_rejected(cause: impl std::fmt::Display) -> ApiError {
+    tracing::debug!(error = %cause, "Media parameters rejected");
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "media_rejected",
+        "The media parameters were not accepted",
+    )
+}
+
+/// The media engine, after checking `user` may connect in `community`.
+async fn allowed(state: &AppState, community: Uuid, user: Uuid) -> ApiResult<&Media> {
+    let media = state.media.as_deref().ok_or_else(media_unavailable)?;
+    let mut conn = state.db.acquire().await?;
+    permissions::check_in_shared(
+        &mut conn,
+        community,
+        user,
+        Scope::Community,
+        Need::Permission(Permission::VoiceConnect),
+    )
+    .await?;
+    Ok(media)
+}
+
+fn transport_id(id: Uuid) -> TransportId {
+    // Only the textual form converts; a UUID's is always valid.
+    id.to_string().parse().expect("UUID")
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CommunityRequest {
+    community_id: Uuid,
+}
+
+/// `POST /api/v1/media/capabilities` `{ communityId }`: the community
+/// router's RTP capabilities. Needs `voice.connect`.
+async fn capabilities(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Json(input): Json<CommunityRequest>,
+) -> ApiResult<Json<RtpCapabilitiesFinalized>> {
+    let media = allowed(&state, input.community_id, session.user_id).await?;
+    Ok(Json(media.capabilities(input.community_id).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TransportRequest {
+    community_id: Uuid,
+    direction: Direction,
+    /// What the client can receive; required for a receiving transport.
+    #[serde(default)]
+    rtp_capabilities: Option<RtpCapabilities>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TransportDescriptor {
+    id: TransportId,
+    direction: Direction,
+    ice_parameters: IceParameters,
+    ice_candidates: Vec<IceCandidate>,
+    dtls_parameters: DtlsParameters,
+}
+
+/// `POST /api/v1/media/transports` `{ communityId, direction,
+/// rtpCapabilities? }`: a WebRTC transport, replacing the member's previous
+/// one in that direction. Needs `voice.connect`.
+async fn create_transport(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Json(input): Json<TransportRequest>,
+) -> ApiResult<(StatusCode, Json<TransportDescriptor>)> {
+    match (input.direction, &input.rtp_capabilities) {
+        (Direction::Recv, None) => {
+            return Err(ApiError::validation([(
+                "rtpCapabilities",
+                "Required for a receiving transport",
+            )]));
+        }
+        (Direction::Send, Some(_)) => {
+            return Err(ApiError::validation([(
+                "rtpCapabilities",
+                "Only for a receiving transport",
+            )]));
+        }
+        _ => {}
+    }
+    let media = allowed(&state, input.community_id, session.user_id).await?;
+    let transport = media
+        .create_transport(
+            input.community_id,
+            session.user_id,
+            input.direction,
+            input.rtp_capabilities,
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(TransportDescriptor {
+            id: transport.id(),
+            direction: input.direction,
+            ice_parameters: transport.ice_parameters().clone(),
+            ice_candidates: transport.ice_candidates().clone(),
+            dtls_parameters: transport.dtls_parameters(),
+        }),
+    ))
+}
+
+/// `DELETE /api/v1/media/transports/{id}`: closes one of the caller's
+/// transports.
+async fn close_transport(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let media = state.media.as_deref().ok_or_else(media_unavailable)?;
+    media
+        .close_transport(transport_id(id), session.user_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConnectRequest {
+    dtls_parameters: DtlsParameters,
+}
+
+/// `POST /api/v1/media/transports/{id}/connect` `{ dtlsParameters }`.
+/// Needs `voice.connect`, checked again.
+async fn connect(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<ConnectRequest>,
+) -> ApiResult<StatusCode> {
+    let media = state.media.as_deref().ok_or_else(media_unavailable)?;
+    let (community, _, transport) = media.owned(transport_id(id), session.user_id).await?;
+    let MemberTransport::WebRtc(transport) = transport else {
+        return Err(ApiError::conflict("Not a WebRTC transport"));
+    };
+    allowed(&state, community, session.user_id).await?;
+    transport
+        .connect(WebRtcTransportRemoteParameters {
+            dtls_parameters: input.dtls_parameters,
+        })
+        .await
+        .map_err(media_rejected)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProduceRequest {
+    kind: MediaKind,
+    source: Source,
+    rtp_parameters: RtpParameters,
+}
+
+#[derive(Serialize)]
+struct Produced {
+    id: ProducerId,
+}
+
+/// `POST /api/v1/media/transports/{id}/produce` `{ kind, source,
+/// rtpParameters }`: a producer on the caller's sending transport, for a
+/// source the server allows. Needs `voice.connect`, checked again.
+async fn produce(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<ProduceRequest>,
+) -> ApiResult<(StatusCode, Json<Produced>)> {
+    let media = state.media.as_deref().ok_or_else(media_unavailable)?;
+    let id = transport_id(id);
+    let (community, direction, _) = media.owned(id, session.user_id).await?;
+    if direction != Direction::Send {
+        return Err(ApiError::conflict(
+            "Media is produced on a sending transport",
+        ));
+    }
+    if input.kind != input.source.kind() {
+        return Err(ApiError::validation([(
+            "kind",
+            "Does not match the source",
+        )]));
+    }
+    allowed(&state, community, session.user_id).await?;
+    let producer = media
+        .produce(id, session.user_id, input.source, input.rtp_parameters)
+        .await?;
+    Ok((StatusCode::CREATED, Json(Produced { id: producer })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        }
+    }
+
+    #[test]
+    fn settings() {
+        assert!(Settings::from_env(env(&[])).unwrap().is_none());
+        assert!(Settings::from_env(env(&[("MUSTER_MEDIA_WORKERS", "2")])).is_err());
+        let settings = Settings::from_env(env(&[("MUSTER_MEDIA_LISTEN_IP", "127.0.0.1")]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.rtc_ports, 40000..=40999);
+        assert_eq!(settings.workers, 1);
+        let settings = Settings::from_env(env(&[
+            ("MUSTER_MEDIA_LISTEN_IP", "0.0.0.0"),
+            ("MUSTER_MEDIA_ANNOUNCED_ADDRESS", "media.example.org"),
+            ("MUSTER_MEDIA_RTC_PORTS", "50000-50099"),
+            ("MUSTER_MEDIA_WORKERS", "4"),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(settings.rtc_ports, 50000..=50099);
+        assert_eq!(settings.workers, 4);
+        assert_eq!(
+            settings.listen_info().announced_address.as_deref(),
+            Some("media.example.org")
+        );
+        for bad in [
+            &[("MUSTER_MEDIA_LISTEN_IP", "0.0.0.0")][..],
+            &[("MUSTER_MEDIA_LISTEN_IP", "media.example.org")],
+            &[
+                ("MUSTER_MEDIA_LISTEN_IP", "127.0.0.1"),
+                ("MUSTER_MEDIA_RTC_PORTS", "500-600"),
+            ],
+            &[
+                ("MUSTER_MEDIA_LISTEN_IP", "127.0.0.1"),
+                ("MUSTER_MEDIA_RTC_PORTS", "50000-40000"),
+            ],
+            &[
+                ("MUSTER_MEDIA_LISTEN_IP", "127.0.0.1"),
+                ("MUSTER_MEDIA_RTC_PORTS", "50000"),
+            ],
+            &[
+                ("MUSTER_MEDIA_LISTEN_IP", "127.0.0.1"),
+                ("MUSTER_MEDIA_WORKERS", "0"),
+            ],
+            &[
+                ("MUSTER_MEDIA_LISTEN_IP", "127.0.0.1"),
+                ("MUSTER_MEDIA_WORKERS", "65"),
+            ],
+            &[
+                ("MUSTER_MEDIA_LISTEN_IP", "0.0.0.0"),
+                ("MUSTER_MEDIA_ANNOUNCED_ADDRESS", "a b"),
+            ],
+        ] {
+            assert!(Settings::from_env(env(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn opus_asks_for_fec() {
+        let RtpCodecCapability::Audio { parameters, .. } = &codecs()[0] else {
+            panic!("Opus first");
+        };
+        assert_eq!(parameters.get("useinbandfec"), Some(&1_u32.into()));
+    }
+
+    /// An Opus RTP packet: payload type 100, SSRC 1111.
+    fn rtp(seq: u16, payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0x80, 100];
+        packet.extend_from_slice(&seq.to_be_bytes());
+        packet.extend_from_slice(&(u32::from(seq) * 960).to_be_bytes());
+        packet.extend_from_slice(&1111_u32.to_be_bytes());
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    /// The payloads of the RTP packets with `ssrc` that `socket` receives
+    /// within `wait`. Others, such as mediasoup's bandwidth probes and RTCP,
+    /// are skipped.
+    async fn received(
+        socket: &tokio::net::UdpSocket,
+        ssrc: u32,
+        wait: std::time::Duration,
+    ) -> Vec<Vec<u8>> {
+        let mut packets = Vec::new();
+        let mut buffer = [0_u8; 1500];
+        while let Ok(Ok(len)) = tokio::time::timeout(wait, socket.recv(&mut buffer)).await {
+            let packet = &buffer[..len];
+            if len < 12 || packet[8..12] != ssrc.to_be_bytes() {
+                continue;
+            }
+            let mut offset = 12 + 4 * usize::from(packet[0] & 0x0f);
+            if packet[0] & 0x10 != 0 && len >= offset + 4 {
+                let words = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+                offset += 4 + 4 * usize::from(words);
+            }
+            if offset <= len {
+                packets.push(packet[offset..].to_vec());
+            }
+        }
+        packets
+    }
+
+    fn ssrc(consumer: &Consumed) -> u32 {
+        consumer.rtp_parameters.encodings[0].ssrc.expect("SSRC")
+    }
+
+    /// Real Opus RTP through a worker: a paused consumer delivers nothing,
+    /// a resumed one delivers what was sent, a listener never given a
+    /// running consumer receives nothing, and closing a transport closes
+    /// its consumers.
+    #[tokio::test]
+    async fn real_media_through_plain_transports() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let media = Media::start(Settings::new(ip, None, 45000..=45099, 1).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(media.probe(), "ok");
+        let community = Uuid::now_v7();
+        let (alice, bob, bravo) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+
+        let bob_socket = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+        let bravo_socket = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+        // The media engine keeps the transport; closing it drops the last handle.
+        // The engine keeps its own handle to each transport: closing one
+        // drops the last.
+        drop(
+            media
+                .plain_transport(community, bob, Some(bob_socket.local_addr().unwrap()))
+                .await
+                .unwrap(),
+        );
+        drop(
+            media
+                .plain_transport(community, bravo, Some(bravo_socket.local_addr().unwrap()))
+                .await
+                .unwrap(),
+        );
+        let send = media.plain_transport(community, alice, None).await.unwrap();
+        let parameters: RtpParameters = serde_json::from_value(serde_json::json!({
+            "codecs": [{
+                "mimeType": "audio/opus", "payloadType": 100, "clockRate": 48000,
+                "channels": 2, "parameters": { "useinbandfec": 1 }, "rtcpFeedback": []
+            }],
+            "headerExtensions": [],
+            "encodings": [{ "ssrc": 1111 }],
+            "rtcp": { "cname": "", "reducedSize": true }
+        }))
+        .unwrap();
+        let producer = media
+            .produce(send.id(), alice, Source::Microphone, parameters.clone())
+            .await
+            .unwrap();
+        // One source, one producer; and only on the member's own transport.
+        assert_eq!(
+            media
+                .produce(send.id(), alice, Source::Microphone, parameters.clone())
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            media
+                .produce(send.id(), bob, Source::Microphone, parameters)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let to_bob = media
+            .consume(community, bob, producer)
+            .await
+            .unwrap()
+            .unwrap();
+        let to_bravo = media
+            .consume(community, bravo, producer)
+            .await
+            .unwrap()
+            .unwrap();
+        // The listener gets the sender's FEC request.
+        assert_eq!(
+            to_bob.rtp_parameters.codecs[0]
+                .parameters()
+                .get("useinbandfec"),
+            Some(&1_u32.into())
+        );
+        // Nobody in another community, and nobody without a receiving
+        // transport.
+        assert!(
+            media
+                .consume(Uuid::now_v7(), bob, producer)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            media
+                .consume(community, alice, producer)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let alice_socket = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+        let target = SocketAddr::new(ip, send.tuple().local_port());
+        let wait = std::time::Duration::from_millis(300);
+        for seq in 0..20_u16 {
+            alice_socket
+                .send_to(&rtp(seq, b"paused"), target)
+                .await
+                .unwrap();
+        }
+        assert!(
+            received(&bob_socket, ssrc(&to_bob), wait).await.is_empty(),
+            "paused delivered"
+        );
+
+        assert!(
+            media
+                .set_paused(community, bob, to_bob.id, false)
+                .await
+                .unwrap()
+        );
+        for seq in 20..50_u16 {
+            alice_socket
+                .send_to(&rtp(seq, b"resumed"), target)
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let packets = received(&bob_socket, ssrc(&to_bob), wait).await;
+        assert!(packets.len() >= 25, "{} of 30 packets", packets.len());
+        assert!(packets.iter().all(|payload| payload == b"resumed"));
+        assert!(
+            received(&bravo_socket, ssrc(&to_bravo), wait)
+                .await
+                .is_empty(),
+            "bravo heard"
+        );
+
+        // Closing bob's receiving transport stops his media and forgets his
+        // consumer, while his sending transport stays.
+        drop(media.plain_transport(community, bob, None).await.unwrap());
+        let bob_transport = {
+            let rooms = media.rooms.lock().await;
+            rooms.by_community[&community].peers[&bob].transports[&Direction::Recv].id()
+        };
+        media.close_transport(bob_transport, bob).await.unwrap();
+        // Dropping the last handle sends the worker its close request
+        // without waiting for it.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        for seq in 50..60_u16 {
+            alice_socket
+                .send_to(&rtp(seq, b"closed"), target)
+                .await
+                .unwrap();
+        }
+        assert!(
+            received(&bob_socket, ssrc(&to_bob), wait).await.is_empty(),
+            "closed delivered"
+        );
+        assert!(
+            !media
+                .set_paused(community, bob, to_bob.id, false)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            media
+                .close_transport(bob_transport, bob)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+}

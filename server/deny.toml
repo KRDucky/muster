@@ -28,4 +28,13 @@ allow = [
     "Unlicense",
     # Mozilla's root certificate list, bundled by webpki-roots.
     "CDLA-Permissive-2.0",
+    # Public-domain equivalent; event-listener-primitives (mediasoup).
+    "0BSD",
+]
+# One crate each, never the whole licence (Weft decision "Server licence and
+# audit policy for mediasoup's dependencies", 2026-12-07).
+exceptions = [
+    # mediasoup's oneshot channel, used unmodified: MPL-2.0's copyleft covers
+    # only this crate's own files, so Muster stays MIT.
+    { crate = "async-oneshot", allow = ["MPL-2.0"] },
 ]

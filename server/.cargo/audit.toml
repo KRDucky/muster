@@ -1,0 +1,14 @@
+# cargo audit configuration (CI runs `cargo audit --deny warnings` in server/).
+# Weft decision "Server licence and audit policy for mediasoup's dependencies"
+# (2026-12-07). Only these two IDs are ignored: both are "unmaintained"
+# notices, not vulnerabilities, on crates mediasoup 0.36 uses at compile time
+# only, with no maintained replacement upstream. Revisit on every mediasoup
+# upgrade and delete an entry once its crate leaves Cargo.lock.
+
+[advisories]
+ignore = [
+    # paste 0.1: proc-macro, via h264-profile-level-id -> bitpattern.
+    "RUSTSEC-2024-0436",
+    # basic-toml: build-dependency, via mediasoup-sys -> planus-codegen -> askama.
+    "RUSTSEC-2026-0374",
+]

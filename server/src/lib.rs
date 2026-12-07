@@ -28,6 +28,7 @@ pub mod instance;
 pub mod interconnect;
 mod invite_code;
 pub mod keys;
+pub mod media;
 pub mod messages;
 mod metadata;
 pub mod notifications;
@@ -86,6 +87,8 @@ pub struct AppState {
     outbound_allow_local: bool,
     /// The media server, when one is configured (`MUSTER_LIVEKIT_*`).
     voice: Option<Arc<voice::Server>>,
+    /// The media engine, when configured (`MUSTER_MEDIA_*`).
+    media: Option<Arc<media::Media>>,
 }
 
 impl AppState {
@@ -116,6 +119,7 @@ impl AppState {
             outbound: outbound::client(USER_AGENT, false)?,
             outbound_allow_local: false,
             voice: None,
+            media: None,
         })
     }
 
@@ -148,6 +152,13 @@ impl AppState {
             None => None,
         };
         Ok(self)
+    }
+
+    /// Sets the media engine (`MUSTER_MEDIA_*`, started with
+    /// `media::Media::start`); `None` leaves media off.
+    pub fn with_media(mut self, media: Option<Arc<media::Media>>) -> Self {
+        self.media = media;
+        self
     }
 
     /// Points Steam sign-in at a stand-in OpenID provider. For tests only:
@@ -189,6 +200,7 @@ pub fn app(state: AppState) -> Router {
         .merge(bots::community_router())
         .merge(automations::router())
         .merge(voice::router())
+        .merge(media::router())
         .merge(interconnect::router())
         .merge(realtime::router())
         .merge(messages::router())

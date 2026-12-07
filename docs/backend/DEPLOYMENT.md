@@ -59,6 +59,17 @@ proxy's address.
    `webhook: { api_key: <MUSTER_LIVEKIT_API_KEY>, urls: [https://<muster>/api/v1/voice/livekit/events] }`.
    Without them, routing still follows within 15 seconds. LiveKit's built-in TURN covers most
    restrictive networks; run coturn only if you need more.
+11. **Media engine** (replacing LiveKit; in progress, see `MEDIA.md` §9).
+   Muster runs mediasoup in-process. Set `MUSTER_MEDIA_LISTEN_IP` to the
+   address RTC sockets bind (for example the host's public address, or
+   `0.0.0.0` together with `MUSTER_MEDIA_ANNOUNCED_ADDRESS`, the address or
+   host name clients reach, behind NAT or in a container). Open the UDP
+   port range `MUSTER_MEDIA_RTC_PORTS` (default `40000-40999`; from port
+   1024 up) to clients. `MUSTER_MEDIA_WORKERS` (default 1, at most 64) sets
+   how many worker threads carry media; one per spare core is the most that
+   helps. `/health/ready` reports `media` without failing readiness.
+   Building the server compiles mediasoup's C++ worker: the build needs a
+   C++ compiler and `python3` with `pip` (it fetches meson and ninja).
 
 Check the result after signing in: `GET /api/v1/auth/sessions` should show your
 real public address as `ipAddress`, not the proxy's.
