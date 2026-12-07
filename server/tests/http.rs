@@ -19751,3 +19751,286 @@ async fn voice_radio_nets() {
     assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
     h.cleanup().await;
 }
+
+/// A LiveKit participant run by the `lk` CLI, logging to a file.
+struct LkParticipant {
+    /// Killed when dropped.
+    _child: tokio::process::Child,
+    log: std::path::PathBuf,
+}
+
+impl LkParticipant {
+    async fn join(lk: &str, url: &str, room: &str, identity: Uuid, publish: Option<&str>) -> Self {
+        let log = std::env::temp_dir().join(format!("muster-lk-{identity}.log"));
+        let file = std::fs::File::create(&log).unwrap();
+        let mut command = tokio::process::Command::new(lk);
+        command
+            .args(["room", "join", "--identity", &identity.to_string()])
+            .env("LIVEKIT_URL", url.replacen("ws", "http", 1))
+            .env("LIVEKIT_API_KEY", LIVEKIT_KEY)
+            .env("LIVEKIT_API_SECRET", LIVEKIT_SECRET)
+            .env("LK_NO_SKILLS_PROMPT", "1")
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .kill_on_drop(true);
+        if let Some(file) = publish {
+            command.args(["--publish", file]);
+        }
+        command.arg(room);
+        Self {
+            _child: command.spawn().unwrap(),
+            log,
+        }
+    }
+
+    /// When this participant last started or stopped receiving `speaker`'s
+    /// track, from its own log: `(subscribed, at)`, in order.
+    fn track_events(&self, speaker: Uuid) -> Vec<(bool, OffsetDateTime)> {
+        let format = time::format_description::parse_borrowed::<2>(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond][offset_hour][offset_minute]",
+        )
+        .unwrap();
+        let speaker = format!("\"participant\": \"{speaker}\"");
+        std::fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("lk/room.go") && line.contains(&speaker))
+            .filter_map(|line| {
+                let subscribed = if line.contains("track subscribed") {
+                    true
+                } else if line.contains("track unsubscribed") {
+                    false
+                } else {
+                    return None;
+                };
+                let at = OffsetDateTime::parse(line.split('\t').next()?, &format).ok()?;
+                Some((subscribed, at))
+            })
+            .collect()
+    }
+
+    /// Waits up to `limit` for this participant to be (un)subscribed to
+    /// `speaker` after `since`; when it happened.
+    async fn wait_for(
+        &self,
+        speaker: Uuid,
+        subscribed: bool,
+        since: OffsetDateTime,
+        limit: std::time::Duration,
+    ) -> Option<OffsetDateTime> {
+        let deadline = std::time::Instant::now() + limit;
+        while std::time::Instant::now() < deadline {
+            if let Some((_, at)) = self
+                .track_events(speaker)
+                .into_iter()
+                .find(|(state, at)| *state == subscribed && *at >= since)
+            {
+                return Some(at);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        None
+    }
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    let at = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    sorted[at]
+}
+
+/// The proof of concept's measurement, against a real LiveKit server with
+/// `lk` participants publishing real Opus audio: how long Muster takes to
+/// route a push-to-talk whisper and its release, and that nobody else ever
+/// receives it. Needs `MUSTER_TEST_LIVEKIT_URL`, `MUSTER_TEST_LK` (the `lk`
+/// binary), `MUSTER_TEST_TONE` (an Opus `.ogg`) and
+/// `MUSTER_TEST_MUSTER_ADDR`, where LiveKit's webhooks are sent
+/// (`/api/v1/voice/livekit/events`). Prints the results.
+#[tokio::test]
+#[ignore = "requires PostgreSQL, a LiveKit server and the lk CLI"]
+async fn voice_measure_routing() {
+    use muster_server::voice::{self, Settings};
+    let (Ok(url), Ok(lk), Ok(tone), Ok(address)) = (
+        std::env::var("MUSTER_TEST_LIVEKIT_URL"),
+        std::env::var("MUSTER_TEST_LK"),
+        std::env::var("MUSTER_TEST_TONE"),
+        std::env::var("MUSTER_TEST_MUSTER_ADDR"),
+    ) else {
+        eprintln!("measurement environment not set: skipped");
+        return;
+    };
+    let rounds: usize = std::env::var("MUSTER_TEST_ROUNDS")
+        .ok()
+        .and_then(|rounds| rounds.parse().ok())
+        .unwrap_or(20);
+    // How long the key is held, and released, in each round.
+    let hold = std::time::Duration::from_millis(
+        std::env::var("MUSTER_TEST_HOLD_MS")
+            .ok()
+            .and_then(|hold| hold.parse().ok())
+            .unwrap_or(300),
+    );
+    let _serial = serial().await;
+    let settings = Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let mut h = Harness::build_with([127, 0, 1, 104], "", None, move |state| {
+        state.with_voice(Some(settings)).unwrap()
+    })
+    .await;
+    // LiveKit's webhooks reach this harness.
+    let listener = std::net::TcpListener::bind(&address).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    let app = h.app.clone();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (commander, owner) = h.account("vm_commander", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Voice Measure").await;
+    let base = format!("/api/v1/communities/{id}");
+    let mut people = Vec::new();
+    for name in ["vm_staff", "vm_alpha", "vm_bravo"] {
+        let (user, token) = h.account(name, false).await;
+        let token = h.login(&token).await;
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        people.push((user, token));
+    }
+    let [staff, alpha, bravo] = [0, 1, 2].map(|i| people[i].clone());
+    let make = |name: &'static str| {
+        let (h, base, owner) = (&h, base.clone(), owner.clone());
+        async move {
+            let (_, _, made) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(&owner),
+                    Some(json!({ "type": "voice", "name": name })),
+                )
+                .await;
+            made["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let command = make("Command").await;
+    let squad_a = make("Squad A").await;
+    let squad_b = make("Squad B").await;
+    for (token, channel) in [
+        (&owner, &command),
+        (&staff.1, &command),
+        (&alpha.1, &squad_a),
+        (&bravo.1, &squad_b),
+    ] {
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                &format!("/api/v1/voice/channels/{channel}/join"),
+                Some(token),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let task = tokio::spawn(voice::run(h.state.clone()));
+
+    // Real participants: the commander publishes a tone; the others listen
+    // and subscribe to nothing themselves.
+    let listeners = [
+        LkParticipant::join(&lk, &url, &id, staff.0, None).await,
+        LkParticipant::join(&lk, &url, &id, alpha.0, None).await,
+        LkParticipant::join(&lk, &url, &id, bravo.0, None).await,
+    ];
+    let [in_command, in_alpha, in_bravo] = &listeners;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let started = OffsetDateTime::now_utc();
+    let _speaker = LkParticipant::join(&lk, &url, &id, commander, Some(&tone)).await;
+    let first = in_command
+        .wait_for(commander, true, started, std::time::Duration::from_secs(20))
+        .await
+        .expect("the Command channel hears the commander");
+    eprintln!(
+        "join to heard in own channel (connect, publish, webhook, route): {} ms",
+        (first - started).whole_milliseconds()
+    );
+
+    let mut press = Vec::new();
+    let mut release = Vec::new();
+    for _ in 0..rounds {
+        // Key down: whisper to Alpha.
+        let t0 = OffsetDateTime::now_utc();
+        let (status, _, _) = h
+            .call(
+                Method::POST,
+                "/api/v1/voice/transmit",
+                Some(&owner),
+                Some(json!({ "target": { "type": "user", "userId": alpha.0 } })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let heard = in_alpha
+            .wait_for(commander, true, t0, std::time::Duration::from_secs(5))
+            .await
+            .expect("Alpha hears the whisper");
+        press.push((heard - t0).as_seconds_f64() * 1000.0);
+        tokio::time::sleep(hold).await;
+        // Key up: back to the Command channel.
+        let t1 = OffsetDateTime::now_utc();
+        let (status, _, _) = h
+            .call(Method::DELETE, "/api/v1/voice/transmit", Some(&owner), None)
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        // `lk` logs subscriptions, not their end: a fresh subscription after
+        // release shows the Command channel had been cut off during the
+        // whisper, and Alpha's fresh one on the next press that release
+        // cut Alpha off.
+        let back = in_command
+            .wait_for(commander, true, t1, std::time::Duration::from_secs(5))
+            .await
+            .expect("the Command channel hears the commander again");
+        release.push((back - t1).as_seconds_f64() * 1000.0);
+        tokio::time::sleep(hold).await;
+    }
+    task.abort();
+
+    // Every press and release was a fresh subscription.
+    assert_eq!(
+        in_alpha
+            .track_events(commander)
+            .iter()
+            .filter(|(subscribed, _)| *subscribed)
+            .count(),
+        rounds
+    );
+    // Bravo was never the target: never subscribed, not even briefly.
+    assert!(
+        in_bravo.track_events(commander).is_empty(),
+        "a whisper leaked to Bravo"
+    );
+    for (name, samples) in [
+        ("key down → whisper target receiving", &mut press),
+        ("key up → own channel receiving again", &mut release),
+    ] {
+        samples.sort_by(f64::total_cmp);
+        eprintln!(
+            "{name}: n={} p50={:.0} ms p95={:.0} ms max={:.0} ms",
+            samples.len(),
+            percentile(samples, 0.5),
+            percentile(samples, 0.95),
+            samples[samples.len() - 1],
+        );
+    }
+    drop(listeners);
+    h.cleanup().await;
+}

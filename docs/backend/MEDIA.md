@@ -189,6 +189,55 @@ What this sandbox cannot do honestly: real-network latency and loss across
 the internet (only loopback and simulated loss here) and subjective audio
 quality. Those numbers come from a run on your hardware.
 
+### Results so far (2026-12-07, loopback)
+
+Setup: LiveKit server 1.9.11 and Muster on one 2-vCPU Xeon VM (2.3 GHz),
+PostgreSQL 16, participants run by LiveKit's CLI (`lk` 2.19.3) publishing a
+64 kbps Opus tone. Listeners subscribe to nothing themselves; Muster routes
+everything. Measured by `voice_measure_routing` (below), from the HTTP call
+to the moment the listener's client reports the track subscribed, i.e.
+Muster's routing plus LiveKit's subscription, without network delay.
+
+| Measurement | p50 | p95 | max |
+| --- | --- | --- | --- |
+| Join and publish → own channel hears (connect, webhook, route) | 114–165 ms (one sample per run) | | |
+| Key down → whisper target receiving (100 rounds, 300 ms holds) | 36 ms | 177 ms | 180 ms |
+| Key up → own channel receiving again (100 rounds, 300 ms holds) | 174 ms | 178 ms | 338 ms |
+| Key down (15 rounds, 1 s holds) | 35 ms | 96 ms | 875 ms |
+| Key up (15 rounds, 1 s holds) | 36 ms | 38 ms | 55 ms |
+| Key down (15 rounds, 3 s holds) | 35 ms | 52 ms | 57 ms |
+| Key up (15 rounds, 3 s holds) | 35 ms | 38 ms | 38 ms |
+
+- **Muster's own part is about 3 ms** per routing pass (timed separately:
+  each `UpdateSubscriptions` call takes about 1 ms on loopback).
+- **Re-subscribing within about 300 ms of an unsubscribe costs about
+  175 ms**, which is LiveKit's: with holds of a second or more both
+  directions settle at about 35 ms. Quick taps under a third of a second
+  would clip about the first 175 ms. This is the case M2's alternative
+  (standing tracks per target, muted and unmuted by the client) avoids; it
+  needs the desktop client to measure, so it is measured there.
+- **No leaks:** across all runs, the listener who was never a target never
+  received the commander's track, not even briefly.
+- **Resources:** LiveKit used about 62 MB of memory and 1 % CPU with four
+  participants and one audio publisher.
+
+Still to measure: behaviour under packet loss, LiveKit under load (`lk perf
+load-test`), the Mumble comparison, and everything on a real network and by
+ear (Discord, TeamSpeak 6), which needs your hardware.
+
+**How to rerun:** start a LiveKit server whose keys include
+`muster-test: voice-test-secret-0123456789abcdef` and whose webhooks go to
+`http://127.0.0.1:7998/api/v1/voice/livekit/events`, then:
+
+```sh
+MUSTER_TEST_LIVEKIT_URL=ws://127.0.0.1:7880 MUSTER_TEST_LK=/path/to/lk \
+MUSTER_TEST_TONE=tone.ogg MUSTER_TEST_MUSTER_ADDR=127.0.0.1:7998 \
+MUSTER_TEST_ROUNDS=100 MUSTER_TEST_HOLD_MS=300 \
+cargo test --test http voice_measure_routing -- --ignored --nocapture
+```
+
+`tone.ogg`: `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=48000:duration=600 -ac 1 -c:a libopus -b:a 64k tone.ogg`.
+
 ## 6. Increments
 
 Each a small PR, in order:
