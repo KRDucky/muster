@@ -17845,6 +17845,8 @@ struct FakeLiveKit {
     subscribed: Arc<
         std::sync::Mutex<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
     >,
+    /// Every `UpdateSubscriptions` call: (identity, subscribe).
+    updates: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
     /// Calls whose token did not carry the grants they need.
     refused: Arc<AtomicUsize>,
 }
@@ -17926,6 +17928,10 @@ impl FakeLiveKit {
                     {
                         return (StatusCode::NOT_FOUND, "{}".into());
                     }
+                    fake.updates
+                        .lock()
+                        .unwrap()
+                        .push((identity.clone(), body["subscribe"] == true));
                     let mut subscribed = fake.subscribed.lock().unwrap();
                     let tracks = subscribed.entry(identity).or_default();
                     for sid in body["trackSids"].as_array().unwrap() {
@@ -18770,9 +18776,27 @@ async fn voice_routing() {
     assert_eq!(fake.hears(&alice.0), names(&[&owner.0]));
     assert_eq!(fake.hears(&bob.0), names(&[&owner.0, &alice.0]));
 
-    // Moving and leaving re-route.
+    // Moving and leaving re-route. Each listener is unsubscribed from what
+    // they may no longer hear before being subscribed to anything new.
     join(&carol, &alpha).await;
     sync().await;
+    // Let the join's own background pass finish, then watch one pass.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    fake.updates.lock().unwrap().clear();
+    sync().await;
+    let updates = fake.updates.lock().unwrap().clone();
+    assert!(
+        updates.contains(&(owner.0.to_string(), false)),
+        "{updates:?}"
+    );
+    for (at, (identity, subscribe)) in updates.iter().enumerate() {
+        if *subscribe {
+            assert!(
+                !updates[at..].contains(&(identity.clone(), false)),
+                "{identity} subscribed before unsubscribing: {updates:?}"
+            );
+        }
+    }
     assert_eq!(fake.hears(&carol.0), names(&[&owner.0, &alice.0]));
     assert_eq!(fake.hears(&owner.0), names(&[&alice.0, &carol.0]));
     let (status, _, _) = h
@@ -18945,6 +18969,27 @@ async fn voice_against_livekit() {
         &jsonwebtoken::EncodingKey::from_secret(LIVEKIT_SECRET.as_bytes()).unwrap(),
     )
     .unwrap();
+    // When LiveKit's webhooks point at `MUSTER_TEST_LIVEKIT_WEBHOOK_ADDR`,
+    // catch the delivery creating the room causes, as LiveKit sent it.
+    let caught = std::env::var("MUSTER_TEST_LIVEKIT_WEBHOOK_ADDR")
+        .ok()
+        .map(|address| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+            let catch = move |headers: HeaderMap, body: String| {
+                let sender = sender.clone();
+                async move {
+                    let token = headers[header::AUTHORIZATION].to_str().unwrap().to_owned();
+                    let _ = sender.send((token, body));
+                    StatusCode::OK
+                }
+            };
+            let app = Router::new().route("/hook", axum::routing::post(catch));
+            let listener = std::net::TcpListener::bind(&address).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            receiver
+        });
     let created = client
         .post(format!("{http}/twirp/livekit.RoomService/CreateRoom"))
         .bearer_auth(&admin)
@@ -18960,6 +19005,33 @@ async fn voice_against_livekit() {
     );
     assert_eq!(voice::reconcile(&h.state).await.unwrap(), 0);
     voice::sync(&h.state, community_id).await.unwrap();
+    // A real delivery is accepted as LiveKit signed it; altered, refused.
+    if let Some(mut caught) = caught {
+        let (token, body) = tokio::time::timeout(std::time::Duration::from_secs(10), caught.recv())
+            .await
+            .expect("a webhook from LiveKit")
+            .unwrap();
+        let deliver = |token: String, body: String| {
+            let app = h.app.clone();
+            async move {
+                app.oneshot(
+                    Request::post("/api/v1/voice/livekit/events")
+                        .header(header::AUTHORIZATION, token)
+                        .header(header::CONTENT_TYPE, "application/webhook+json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        assert_eq!(deliver(token.clone(), body.clone()).await, StatusCode::OK);
+        assert_eq!(
+            deliver(token, body.replacen('{', "{ ", 1)).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
     let deleted = client
         .post(format!("{http}/twirp/livekit.RoomService/DeleteRoom"))
         .bearer_auth(&admin)

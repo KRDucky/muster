@@ -110,11 +110,14 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
                 unwanted.extend(tracks.iter().cloned());
             }
         }
-        server
-            .update_subscriptions(&room, &participant.identity, &wanted, true)
-            .await?;
+        // Unsubscribe first: a listener is never subscribed to an old and a
+        // new channel at once, and a failure leaves them hearing less, not
+        // more.
         server
             .update_subscriptions(&room, &participant.identity, &unwanted, false)
+            .await?;
+        server
+            .update_subscriptions(&room, &participant.identity, &wanted, true)
             .await?;
     }
     Ok(())
