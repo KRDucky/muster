@@ -49,7 +49,7 @@ pub(super) fn router() -> Router<AppState> {
 pub(super) struct VoiceState {
     pub(super) user_id: Uuid,
     pub(super) community_id: Uuid,
-    channel_id: Uuid,
+    pub(super) channel_id: Uuid,
     #[serde(with = "time::serde::rfc3339")]
     joined_at: OffsetDateTime,
 }
@@ -190,6 +190,20 @@ async fn remove(conn: &mut PgConnection, user: Uuid) -> sqlx::Result<Option<Voic
     )
     .bind(user)
     .fetch_optional(conn)
+    .await
+}
+
+/// Everyone in a voice channel of `community`.
+pub(super) async fn in_community(
+    state: &AppState,
+    community: Uuid,
+) -> sqlx::Result<Vec<VoiceState>> {
+    sqlx::query_as(
+        "SELECT user_id, community_id, channel_id, joined_at FROM voice_states
+         WHERE community_id = $1",
+    )
+    .bind(community)
+    .fetch_all(&state.db)
     .await
 }
 

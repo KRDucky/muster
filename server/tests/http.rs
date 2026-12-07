@@ -18831,6 +18831,56 @@ async fn voice_routing() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(fake.hears(&owner.0), names(&[&carol.0]));
+    // Losing sight of the channel: out of it, and hearing no one there.
+    let (status, _, blind) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&owner.1),
+            Some(json!({ "name": "Blind", "permissions": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{blind}");
+    let blind = blind["id"].as_str().unwrap().to_owned();
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/members/{}/roles/{blind}", carol.0),
+            Some(&owner.1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{alpha}/overrides"),
+            Some(&owner.1),
+            Some(json!({ "roleId": blind, "deny": ["channels.view"] })),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    sync().await;
+    assert!(fake.hears(&carol.0).is_empty());
+    assert!(fake.hears(&owner.0).is_empty());
+    let (_, _, listed) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/voice/communities/{id}/states"),
+            Some(&owner.1),
+            None,
+        )
+        .await;
+    let mut in_channels: Vec<String> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|state| state["userId"].as_str().unwrap().to_owned())
+        .collect();
+    in_channels.sort();
+    // Bob, muted, is still there; Carol is not.
+    assert_eq!(in_channels, names(&[&owner.0, &bob.0]));
+
     assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
     h.cleanup().await;
 }

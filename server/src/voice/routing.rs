@@ -51,7 +51,24 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
         Err(error) if error.downcast_ref::<super::rooms::NotFound>().is_some() => return Ok(()),
         Err(error) => return Err(error),
     };
-    let channels = channels(state, community).await?;
+    // Where each account is, dropping (and taking out of their channel)
+    // anyone who can no longer view it, so they stop hearing it at once.
+    let mut channels = HashMap::new();
+    for seen in super::states::in_community(state, community).await? {
+        if allowed(
+            state,
+            community,
+            seen.user_id,
+            seen.channel_id,
+            Permission::ChannelsView,
+        )
+        .await?
+        {
+            channels.insert(seen.user_id, seen.channel_id);
+        } else {
+            super::states::take_out(state, &seen).await?;
+        }
+    }
     // Each participant's microphones, and the channel they speak into when
     // they may speak there.
     let mut microphones: HashMap<Uuid, Vec<String>> = HashMap::new();
@@ -71,7 +88,7 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
         }
         microphones.insert(user, tracks);
         if let Some(&channel) = channels.get(&user)
-            && may_speak(state, community, user, channel).await?
+            && allowed(state, community, user, channel, Permission::VoiceSpeak).await?
         {
             speaking_in.insert(user, channel);
         }
@@ -103,26 +120,22 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
     Ok(())
 }
 
-/// Which voice channel each account in `community` is in.
-async fn channels(state: &AppState, community: Uuid) -> Result<HashMap<Uuid, Uuid>> {
-    let rows: Vec<(Uuid, Uuid)> =
-        sqlx::query_as("SELECT user_id, channel_id FROM voice_states WHERE community_id = $1")
-            .bind(community)
-            .fetch_all(&state.db)
-            .await?;
-    Ok(rows.into_iter().collect())
-}
-
-/// Whether `user` may speak in `channel`. A refusal is `false`; a failure
-/// to decide is an error, so nobody is heard by mistake.
-async fn may_speak(state: &AppState, community: Uuid, user: Uuid, channel: Uuid) -> Result<bool> {
+/// Whether `user` has `permission` in `channel`. A refusal is `false`; a
+/// failure to decide is an error, so nobody is heard by mistake.
+async fn allowed(
+    state: &AppState,
+    community: Uuid,
+    user: Uuid,
+    channel: Uuid,
+    permission: Permission,
+) -> Result<bool> {
     let mut conn = state.db.acquire().await?;
     match permissions::check_in_shared(
         &mut conn,
         community,
         user,
         Scope::Channel(channel),
-        Need::Permission(Permission::VoiceSpeak),
+        Need::Permission(permission),
     )
     .await
     {
