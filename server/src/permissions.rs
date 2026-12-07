@@ -96,6 +96,8 @@ permissions! {
     EventsManage => "events.manage", true, "Edit and delete anyone's events in calendar channels";
     VoiceConnect => "voice.connect", false, "Connect to the community's voice server";
     VoiceSpeak => "voice.speak", true, "Be heard in voice channels";
+    VoiceWhisper => "voice.whisper", true, "Whisper from this channel to a person, channels or a role";
+    VoiceBroadcast => "voice.broadcast", true, "Broadcast from this channel to every voice channel of a group";
 }
 
 /// Permissions the default role starts with in a new community.

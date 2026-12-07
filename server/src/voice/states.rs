@@ -105,6 +105,10 @@ async fn join(
         return Err(ApiError::conflict("This channel is archived"));
     }
     let previous = remove(&mut tx, session.user_id).await?;
+    // Moving ends any whisper or broadcast: it was for where they were.
+    if let Some(server) = &state.voice {
+        server.transmissions.end(session.user_id);
+    }
     let joined: VoiceState = sqlx::query_as(
         "INSERT INTO voice_states (user_id, community_id, channel_id) VALUES ($1, $2, $3)
          RETURNING user_id, community_id, channel_id, joined_at",
@@ -131,6 +135,9 @@ async fn join(
 async fn leave(State(state): State<AppState>, session: Authenticated) -> ApiResult<StatusCode> {
     limited(session.user_id)?;
     let mut conn = state.db.acquire().await?;
+    if let Some(server) = &state.voice {
+        server.transmissions.end(session.user_id);
+    }
     if let Some(previous) = remove(&mut conn, session.user_id).await? {
         announce(&state, "voice.left", &previous).await;
         super::routing::resync(&state, previous.community_id);
