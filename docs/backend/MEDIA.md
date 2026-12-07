@@ -4,7 +4,7 @@ Status: **superseded in part.** On 2026-12-07 Ian chose mediasoup, run
 in-process from the Rust crate, as Muster's one media engine for voice,
 video and screen share, replacing LiveKit (Weft decision "Media engine:
 mediasoup with Rust control for voice, video and screen share"; benchmark
-write-up in §9 once merged). The LiveKit design below (§4–§7, decisions
+write-up in §8–§9). The LiveKit design below (§4–§7, decisions
 M1–M5 of 2026-12-06) shipped in PRs #72–#80 and is kept as history; what
 carries over is the audience logic (channels, `voice.speak`, whispers,
 broadcasts, nets, moderation), one router per community as M1's one room
@@ -304,10 +304,326 @@ Each a small PR, in order:
 | M4 | Meaning of server-based streaming | The server forwards streams and screen shares to viewers; only 1:1 DM calls are peer-to-peer (TURN fallback). Large-audience egress/MediaMTX stays an owner opt-in. |
 | M5 | LiveKit as primary, Mumble only as the measured comparison | Yes |
 
+## 8. Engine benchmark (2026-12-07, mediamouse)
+
+Status: **draft for Ian.** §5 showed LiveKit switches by subscription
+change, slower than engines that switch per packet. This section tests every
+realistic engine on the same scenario and ranks them. It proposes M6 below;
+M1–M5 stand until Ian decides.
+
+### Method
+
+One scenario for every engine (`harness.py` in the bench). A commander sends
+a continuous 440 Hz Opus tone in 20 ms packets. Three listeners: staff (the
+commander's own Command channel), alpha (the whisper target) and bravo (never
+a target). Each round:
+
+- key down routes the commander to alpha only;
+- a hold of 300 ms or 1 s, plus a random 0–40 ms so key events do not
+  phase-lock to the packet cycle;
+- key up routes the commander back to Command.
+
+What is recorded:
+
+- **Press:** time from key down to the first packet at alpha.
+- **Release:** time from key up to the first packet at staff.
+- **Cut-off:** time from the key event to the last packet at the audience
+  that should have stopped. For engines that switch on the server this is a
+  privacy number.
+- **Bravo packets:** must be 0.
+
+All times are taken at packet arrival, before any jitter buffer or decoding.
+An engine that switches per packet waits for the next 20 ms packet, so its
+floor is a p50 of about 10 ms and a p95 of about 20 ms.
+
+The test host was mediamouse (Ryzen 9 9900X, 64 GB). Unless a row says
+otherwise, every engine ran on loopback. The host's production load (load
+average 39–81) is recorded beside each run. The finalists were rerun on a
+quiet host (load 13–17).
+
+### Results: switching (p50 / p95 ms; bravo 0 and no failed round in every run)
+
+| Engine | Switching method | Press | Release | Cut-off p95 | Load |
+| --- | --- | --- | --- | --- | --- |
+| mediasoup, Rust control (crate 0.35, worker from mediasoup-sys 0.26), **quiet** | server pauses and resumes each listener's consumer | 9.4 / 19.3 | 10.3 / 21.7 | 0–0.4 | 15 |
+| Mumble 1.5.517, **quiet** | client marks each packet with a whisper target; server checks the permission per packet | 10.9 / 19.9 | 11.7 / 20.3 | 0 | 14 |
+| Own SFU on str0m 0.26 (Rust), **quiet** | server gate per listener, checked on every forwarded packet | 13.1 / 21.9 | 12.3 / 22.3 | 1.9–2.6 | 15 |
+| Own SFU on Pion v4.2.29 (Go) | same gate as str0m | 8.7 / 19.7 | 11.2 / 21.8 | 0–0.9 | 39 |
+| mediasoup 3.34.0, Node control | same as Rust control | 13.1 / 23.3 | 11.0 / 21.6 | 0.8 | 45 |
+| Medooze 1.156.2, mute | server mutes and unmutes each listener's outgoing track | 12.6 / 23.4 | 13.4 / 24.5 | 0.7–0.9 | 79 |
+| Medooze 1.156.2, attach | server attaches and detaches each listener's outgoing track | 13.2 / 28.8 | 16.5 / 30.7 | 2.1–3.3 | 60 |
+| Janus 1.1.2 VideoRoom | server pauses and starts each subscriber | 13.9 / 25.6 | 12.8 / 28.4 | 1.0–1.2 | 47 |
+| LiveKit 1.9.11 with the PR #81 patch, standing tracks | client switches which track carries audio | 26.1 / 35.8 | 29.0 / 39.5 | **80** | 44 |
+| LiveKit 1.9.11 with the PR #81 patch, resubscribe | server unsubscribes and resubscribes | 38.3 / 65.3 | 39.1 / 55.6 | 0.6–1.6 | 42 |
+
+The 15 rounds × 1 s runs agree with these within a few ms; all runs are in
+`results.jsonl`.
+
+- Every engine that switches per packet sits at the floor. Below about 3 ms
+  the differences are noise, so latency on its own does not separate them.
+- str0m's 2 ms cut-off belongs to the bench's minimal SFU code, not to str0m.
+- LiveKit standing tracks switch on the client. The 80 ms cut-off is audio
+  recorded before the key press still draining to the old audience. That is
+  harmless for privacy, but the routing is then trusted to the client.
+- LiveKit is out (Ian, 2026-12-07): it switches more slowly and does not
+  enforce routing on the server without a forked server.
+
+**Could not be driven per listener from the server:**
+
+- **Jitsi Videobridge 2.3**, driven directly over colibri2 without Jicofo or
+  XMPP. A listener's set of accepted media can only grow, force-mute silences
+  the speaker for everyone, and the only per-listener filter is a message from
+  the client. Measured: bravo heard everything.
+- **Galene 1.2.2.** Each client chooses which streams it receives, and
+  server-side actions apply to a user for everyone. Read from the source, not
+  run, because group switching by reconnecting is not a fair substitute.
+
+### Results: real network
+
+Listeners ran on a desktop reached over Tailscale: a direct path over the
+internet, desktop on Wi‑Fi, minimum RTT 40 ms. The server stayed on
+mediamouse. Remote arrival times were mapped onto the server's clock with the
+offset from a minimum-RTT UDP ping. The offset drifted by 0.5–2.3 ms within a
+run, so these numbers are good to about ±2 ms.
+
+| Engine | Press | Release | Cut-off p95 |
+| --- | --- | --- | --- |
+| mediasoup, Rust control | 32.4 / 42.5 | 33.6 / 42.6 | 21–22 |
+| Mumble 1.5.517 | 34.1 / 43.7 | 35.4 / 43.7 | 23 |
+| str0m | 33.9 / 45.7 | 34.7 / 44.9 | 22–24 |
+
+Each result is the one-way delay (about 20 ms) plus the packet floor; no
+engine adds anything of its own. The cut-off here is packets already in
+flight when the server stopped sending, not a leak. The three are tied.
+
+### Results: packet loss
+
+Listeners ran in a VM on the same host. Incoming UDP was dropped at random
+inside the VM. Values are press p95 / max in ms; bravo was 0 and no round
+failed.
+
+| Loss | mediasoup, Rust control | str0m |
+| --- | --- | --- |
+| 0 % | 21.3 / 25 | 20.9 / 28 |
+| 2 % | 21.4 / 42 | 22.1 / 40 |
+| 5 % | 24.2 / 43 | 22.6 / 43 |
+| 10 % | 25.8 / 50 | 37.3 / 42 (host load 28) |
+
+- A lost packet delays the switch by one packet, so the tail grows and the
+  median does not.
+- Neither engine recovered lost audio in these setups. Recovery would come
+  from Opus in-band FEC and the client's jitter buffer, which this bench does
+  not measure. That belongs to the desktop client.
+- Mumble was left out: the test client (pymumble) sends voice through
+  Mumble's TCP tunnel, so dropping UDP would not affect it. Mumble's loss
+  behaviour needs a real Mumble client.
+
+### Results: load (audio only, every listener receives every speaker; 30 s window)
+
+| Engine | 10 speakers × 40 listeners: CPU % (1 core = 100) / RSS MB | 1 × 100 | Notes |
+| --- | --- | --- | --- |
+| str0m (own SFU) | 22 / 25 | 30 / 25 | 99 % of packets delivered at 1 × 100 |
+| mediasoup, Node control | 25 / 248 | 11 / 137 | |
+| mediasoup, Rust control | 27 / 178 | 11 / 75 | |
+| Mumble | 31 / 18 | 15 / 25 | clients used 232 % CPU |
+| Pion (own SFU) | 38 / 322 | 18 / 528 | clients used 114 % CPU |
+| Janus | 95 / 61 | 124 / 92 | some listeners got only 89–95 % of packets |
+| Medooze | 118 / 1990 | 35 / 627 | plain-RTP mode needs one session per stream, probably inflated |
+
+The clients ran on the same host as the server, at host load 29–71, so these
+figures are upper bounds on each server's cost. LiveKit is not measured: its
+SDK clients failed under host load, and Ian ruled it out.
+
+### Ranking
+
+The switching rows above are measured. The license, client and operations
+columns are assessments, made from each project's code and documentation.
+
+| # | Engine | Why |
+| --- | --- | --- |
+| 1 | **mediasoup, Rust control** | At the floor, with 0 cut-off. The server enforces routing per listener and the client cannot override it. Low CPU and memory. ISC license. Mature, with video (simulcast and SVC) in the same engine. Muster drives it from Rust through the `mediasoup` crate. |
+| 2 | **Own SFU on str0m** | The same latency, and the smallest footprint (25 MB). Pure Rust, MIT or Apache-2.0, and str0m can also run on the client. The cost is that Muster would own an SFU: congestion control, NACK and RTX, and simulcast for video are all ours to write and maintain. |
+| 3 | **Mumble** | At the floor, and very light. Whisper, channel listeners and ACLs are built in. But it has no video, so it means running two media systems. The client chooses the target and the server only checks the permission, so Muster must mirror its permissions into Mumble ACLs. The client also needs a Mumble protocol stack. BSD-3-Clause. |
+| 4 | Own SFU on Pion | The fastest p50, but Go rather than Rust, and 528 MB of memory at 1 × 100. Its advantages over str0m don't matter for Muster. |
+| 5 | Janus | Close to the floor, but its CPU was high under load and listeners lost packets at 1 × 100. GPL-3.0. |
+| 6 | Medooze | It works, but its GitHub source repositories now return 404, the last npm release was Nov 2024, and it builds only on Node 20. Too risky to maintain. |
+| 7 | LiveKit (patched) | Slower, and server-side routing needs the PR #81 fork. |
+| — | Jitsi Videobridge, Galene | Cannot route per listener from the server. |
+
+Opus controls (bitrate, FEC, DTX, stereo) are set by the sender's encoder.
+Every engine above forwards Opus without transcoding, so none of them limits
+those controls. Mumble additionally caps bandwidth on the server.
+
+### Recommendation (proposed M6)
+
+**Use mediasoup with Rust control for voice, video and screen share.** Step 7
+(§9) confirmed it for video.
+
+- **Muster's role:** Muster runs the mediasoup workers as a separate
+  `muster-media` process and drives it per listener. Because the media
+  process is separate, the §2 boundary holds: the Muster server itself still
+  never touches packets.
+- **What it replaces:** LiveKit (M5) and the PR #81 patch.
+- **Native client:** the Tauri client needs WebRTC (libwebrtc bindings, or
+  str0m on the client). The leanest native audio path is SRTP straight into a
+  mediasoup plain transport. That path has not been measured, and it would
+  have no ICE or TURN.
+- **Operations:** a community owner deploys Muster, the media process and a
+  UDP port range. Building the mediasoup crate compiles its C++ worker, so
+  the build needs a C++ toolchain.
+- **Fallback:** str0m, if Muster would rather own all of its media code in
+  Rust.
+- **Mumble:** it adds nothing a per-packet SFU lacks, and it would mean
+  running a second system for video.
+
+### Still open
+
+- VP9 SVC (no frames through any engine in this Chromium build) and
+  1440p60 / 4K30 game streams (§9).
+- Capacity with the clients on other machines.
+- Mumble under loss with a real Mumble client.
+- Audio quality by ear against Discord and TeamSpeak 6, with Ian.
+
+## 9. Video and screen-share benchmark (2026-12-07, mediamouse)
+
+### Method
+
+- **Engines:** mediasoup 3.x through the Rust crate (0.35), LiveKit 1.9.11
+  (patched) and Janus 1.1.2 VideoRoom. A direct peer-to-peer call is the
+  baseline. The own SFUs (Pion, str0m) were not run: they forward no video
+  today and have neither simulcast layer selection nor bandwidth estimation.
+  Adding those is exactly the work mediasoup and LiveKit already contain.
+- **Client:** headless Chromium 159 through Playwright 1.65, one page per
+  participant, with each engine's own JS client (mediasoup-client 3.26,
+  livekit-client 2.26, plain `RTCPeerConnection` for Janus).
+- **Sources:** two 6 s 1080p30 y4m loops, "screen" (text and UI) and "game"
+  (high motion). A 38-block binary timestamp strip is drawn into every frame
+  at send time.
+- **Latency:** glass to glass, read from the strip in
+  `requestVideoFrameCallback`. On one host there is one clock; for viewers
+  in the LAN VM the clock offset is measured per page (about −1.7 ms,
+  0.6 ms RTT) and subtracted.
+- **Defaults:** VP8 simulcast (3 layers, top 3.5 Mbit/s), 60 s windows after
+  a 30 s warm-up, bravo (never allowed) present in every run.
+- One JSON line per run in `video-results.jsonl`.
+
+### Results: join, switch, enforcement (n = 30, ms)
+
+| Engine | Join p50 / p95 | Switch p50 / p95 | Old frames after switch | Bravo |
+| --- | --- | --- | --- | --- |
+| mediasoup | 832 / 1858 | 291 / 491 | 0 | 0 bytes, 0 frames |
+| LiveKit | 537 / 952 | 455 / 779 | 0 | 0 bytes, 0 frames |
+| Janus | 809 / 1262 | 502 / 3397 | 0 | 0 bytes, 0 frames |
+
+Join includes different work per engine: mediasoup's transport DTLS happens
+on the first consume, Janus opens a new PeerConnection, LiveKit's subscriber
+connection already exists. Over the LAN VM: mediasoup 838 / 1824, LiveKit
+461 / 885. Bravo received nothing in any scenario.
+
+### Results: steady 1080p30 (60 s, 2 viewers)
+
+| Engine, codec | Screen fps, latency p50/p95 | Game fps, latency p50/p95 | Server CPU, RSS |
+| --- | --- | --- | --- |
+| Peer to peer, VP8 single | 29, 48/65 | 30, 29/46 (Chrome sent 360p) | — |
+| mediasoup VP8 simulcast | 26.5, 78/129 ¹ | 27, 41/44 | 1.1 %, 40 MB |
+| mediasoup AV1 SVC (L3T3_KEY) | 29.5, 88–122/139–172 | 23.4, 38/56 | 0.8 %, 39 MB |
+| mediasoup H.264 simulcast | 29.5, 34/51–66 | 30, 25/41 (held 540p) | 0.7 %, 39 MB |
+| LiveKit VP8 simulcast | 27, 82/102 ¹ | 25.7, 31/48 | 2.6 %, 265 MB |
+| LiveKit AV1 SVC | 29.4, 58/75 | 23.2, 30/46 | 1.4 %, 122 MB |
+| Janus VP8 simulcast | 28.3, 60/79 | 24.1, 28/45 | 2.6 %, 31 MB |
+| Janus AV1 SVC | 29.4, 55/89 | 29.8, 52/69 | 1.8 %, 28 MB |
+
+¹ About 18 freezes (5–6 s in all) per minute, in 300 ms gaps exactly every
+6 s: the loop point of the screen clip, where the whole picture changes at
+once. mediasoup and LiveKit pace that burst out to the viewer; Janus
+forwards it immediately and showed no freezes. It is an artefact of the
+test clip (a real screen share does this on a window switch, not every
+6 s), and it does not occur with AV1 or H.264.
+
+### Results: constrained viewer (one viewer in the VM, `netem rate`; screen, VP8 simulcast)
+
+| Engine | 1.5 Mbit/s | 800 kbit/s | Limit lifted |
+| --- | --- | --- | --- |
+| mediasoup | Moved to 480 wide in 9.5 s; 21.5 fps, 3 s frozen | 480 wide; 27.5 fps, 0.2 s frozen | Back to 1080p in 1.4 s |
+| LiveKit | 960 wide after 18.7 s; 7.8 fps, 10 s frozen | 480 wide after 8.5 s; 7.8 fps, 17 s frozen | 1080p only after 28.6 s |
+| Janus | No adaptation: 0.2 fps | 0 fps | Recovered |
+
+The two unconstrained viewers were unaffected on every engine. Janus
+VideoRoom does not choose a lower layer for a slow subscriber by itself;
+Muster would have to build that.
+
+### Results: loss on one viewer (fps on that viewer; the others unaffected)
+
+| Engine | 2 % | 5 % | 10 % |
+| --- | --- | --- | --- |
+| mediasoup | 25 | 22.9 | 20.4 (moved to 960 wide) |
+| LiveKit | 17.5 | 15.7 | 8.9 (13 s frozen) |
+| Janus | 2.2 ² | 21.5 | 10.3 (13 s frozen) |
+
+² Unexplained: worse than 5 %, with 11 PLIs. Otherwise recovery was by
+NACK/RTX on all three (0–3 PLIs per phase).
+
+### Results: codecs (screen share, end to end)
+
+| Codec | mediasoup | LiveKit | Janus |
+| --- | --- | --- | --- |
+| VP8 simulcast | yes | yes | yes |
+| H.264 simulcast | yes | yes, capped at 720p | yes |
+| AV1 (L3T3_KEY SVC) | yes | yes | yes |
+| AV1 simulcast | yes | sent as one SVC stream | sent as one layer |
+| VP9 simulcast | yes | fell back to VP8 ³ | sent as one L3T1 stream |
+| VP9 SVC (L3T3, L2T3) | no frames | fell back to VP8 ³ | no frames |
+
+Even peer to peer, this Chromium sent L1T2 when asked for VP9 L3T3_KEY, so
+the VP9 SVC failure is probably the browser build, not the engines.
+³ Possibly the bench's LiveKit glue rather than LiveKit.
+
+### Results: load (VP8; 30 s window; all clients on mediamouse)
+
+| Shape | mediasoup CPU, RSS | LiveKit CPU, RSS | Janus CPU, RSS | Delivered fps p50 |
+| --- | --- | --- | --- | --- |
+| 1 × 1 | 0.8 %, 40 MB | 1.7 %, 115 MB | 1.8 %, 28 MB | 26.5–27.8 |
+| 1 × 10 | 3.2 %, 44 MB | 5.0 %, 174 MB | 11.1 %, 38 MB | 27.1–27.8 |
+| 1 × 25 | 7.6 %, 49 MB | 11.7 %, 306 MB | 33 %, 61 MB | 20–24 ⁴ |
+| 1 × 50 | 12.1 %, 58 MB | 16.8 %, 438 MB | 44.5 %, 87 MB | 8–9.5 ⁴ |
+| 5 × 10 | 13.8 %, 68 MB | 24 %, 532 MB | 35 %, 85 MB | 8–17 ⁴ |
+| 20 cameras 360p, all to all (380 tracks) | 28 %, 70 MB | 42 %, 483 MB | 77 %, 113 MB | 9–10 ⁴ |
+
+⁴ **The clients were the limit,** not the servers: the headless Chromes used
+11–18 cores (client CPU 1130–1800 %) and the host load reached about 60, and
+fps fell the same way on all three engines. Server CPU and RSS are
+comparable across engines; delivered fps at 25+ viewers is not.
+
+### Ranking (video and screen share)
+
+| # | Engine | Why |
+| --- | --- | --- |
+| 1 | **mediasoup, Rust control** | Best adaptation by far (a slow viewer moved down in 9.5 s and back in 1.4 s) and best under loss. Fastest switch. Lowest server CPU and memory under load. AV1, H.264 and VP8 all work. The Rust crate lacked nothing needed; it only needed the empty CNAME filled as Node mediasoup does. Slowest join p95 (1.9 s), because transport setup happens on first consume. |
+| 2 | LiveKit (patched) | Fastest join, works, but adaptation is slow (19 s, with long freezes), weaker under loss, 5–8 × the memory, and server-side routing still needs the PR #81 fork. |
+| 3 | Janus VideoRoom | Lowest latency on steady screen and no pacing freezes, but no per-subscriber adaptation (a 1.5 Mbit viewer got 0.2 fps), a 3.4 s switch p95, and the highest CPU under load. GPL-3.0. |
+
+### One engine or a split
+
+**One engine: mediasoup with Rust control, for both audio and video.** It
+was first for audio and is first for video. A split would add a second media
+system without buying anything: no other engine beats it on more than join
+time. What Muster still has to write is the policy on top: which layer a
+viewer may get (mediasoup already picks by bandwidth), keyframe requests on
+join, and the channel permissions that decide who consumes what. Simulcast,
+SVC and bandwidth estimation come with the engine. The desktop client needs
+libwebrtc (or str0m) either way; mediasoup's protocol is plain SDP-less
+parameters, which a Rust client can drive without mediasoup-client.
+
+The bench and its raw results live in `voice-bench/` on mediamouse. They move
+to `scripts/voice/bench/` once PR #81 is merged or superseded.
+
 ## 10. Routing on mediasoup (Backend 13)
 
 Muster owns the media path, so routing needs no external server, token or
-webhook:
+webhook. The workers run inside the Muster server process (the crate starts
+them as threads), not as the separate `muster-media` process §8 proposed,
+so the §2 boundary no longer holds as written: the server process now
+carries packets, on the workers' own threads.
 
 - **Transports.** Each member has at most one sending and one receiving
   WebRTC transport per community, made through the media API
