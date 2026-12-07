@@ -170,6 +170,17 @@ async fn start(
     let Some((community, channel)) = where_ else {
         return Err(ApiError::conflict("Join a voice channel first"));
     };
+    let muted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM voice_moderation
+         WHERE community_id = $1 AND user_id = $2 AND muted)",
+    )
+    .bind(community)
+    .bind(session.user_id)
+    .fetch_one(&state.db)
+    .await?;
+    if muted {
+        return Err(ApiError::conflict("A moderator has muted you"));
+    }
     match check(&state, community, session.user_id, channel, &input.target).await {
         Ok(Checked::Allowed) => {}
         Ok(Checked::Forbidden) => return Err(ApiError::forbidden()),

@@ -122,7 +122,7 @@ pub(super) async fn list(
 /// Requires `target` to be a member that `me` may act on: themselves, or
 /// someone they outrank. `404` when not a member. Rank comes from
 /// community-wide roles only, for both sides: group roles never raise it.
-pub(super) async fn require_actionable(
+pub(crate) async fn require_actionable(
     conn: &mut PgConnection,
     me: &Membership,
     target: Uuid,

@@ -2,9 +2,10 @@
 //! tokens say so); Muster subscribes each listener to exactly the
 //! microphones they may hear, through LiveKit's `UpdateSubscriptions`.
 //!
-//! For now that is the people in the same voice channel who have
-//! `voice.speak` there. Whispers, broadcasts and radio nets extend
-//! `wanted` in later increments.
+//! A speaker is heard by their channel when they have `voice.speak` there,
+//! or by their transmission's target (`transmit`). A moderator's server
+//! mute silences them everywhere and a deafen leaves them hearing nobody
+//! (`moderation`).
 //!
 //! A community's routing is worked out again whenever it may have changed:
 //! a join, leave or move, a LiveKit event (someone connected, disconnected,
@@ -69,6 +70,16 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
             super::states::take_out(state, &seen).await?;
         }
     }
+    let moderated: HashMap<Uuid, (bool, bool)> = sqlx::query_as::<_, (Uuid, bool, bool)>(
+        "SELECT user_id, muted, deafened FROM voice_moderation
+         WHERE community_id = $1 AND (muted OR deafened)",
+    )
+    .bind(community)
+    .fetch_all(&state.db)
+    .await?
+    .into_iter()
+    .map(|(user, muted, deafened)| (user, (muted, deafened)))
+    .collect();
     // Each participant's microphones, and who hears them: the target of
     // their transmission if they are transmitting and still may, otherwise
     // their channel if they may speak there.
@@ -88,6 +99,11 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
             continue;
         }
         microphones.insert(user, tracks);
+        // Server-muted: heard by nobody, whatever they transmit to.
+        if moderated.get(&user).is_some_and(|&(muted, _)| muted) {
+            server.transmissions.end(user);
+            continue;
+        }
         let Some(&channel) = channels.get(&user) else {
             continue;
         };
@@ -122,10 +138,14 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
         };
         let mut wanted = Vec::new();
         let mut unwanted = Vec::new();
+        let deafened = moderated
+            .get(&listener)
+            .is_some_and(|&(_, deafened)| deafened);
         for (speaker, tracks) in &microphones {
-            let hears = audiences
-                .get(speaker)
-                .is_some_and(|heard| heard.contains(&listener));
+            let hears = !deafened
+                && audiences
+                    .get(speaker)
+                    .is_some_and(|heard| heard.contains(&listener));
             if hears {
                 wanted.extend(tracks.iter().cloned());
             } else {

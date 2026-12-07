@@ -2112,6 +2112,7 @@ async fn community_roles_hierarchy_and_membership() {
             "voice.speak",
             "voice.whisper",
             "voice.broadcast",
+            "voice.moderate",
             "net.monitor",
             "net.transmit"
         ])
@@ -2221,7 +2222,7 @@ async fn community_roles_hierarchy_and_membership() {
         })
         .collect();
     let all: Vec<_> = presets[0].2.as_array().unwrap().clone();
-    assert_eq!(all.len(), 22, "Admin holds every permission");
+    assert_eq!(all.len(), 23, "Admin holds every permission");
     assert_eq!(
         presets
             .iter()
@@ -2238,7 +2239,8 @@ async fn community_roles_hierarchy_and_membership() {
                     "members.nick",
                     "applications.review",
                     "audit.view",
-                    "messages.manage"
+                    "messages.manage",
+                    "voice.moderate"
                 ])
             ),
             (
@@ -2712,7 +2714,7 @@ async fn community_roles_hierarchy_and_membership() {
         .call(Method::GET, &base, Some(&moderator_token), None)
         .await;
     assert_eq!(now["isOwner"], true);
-    assert_eq!(now["permissions"].as_array().unwrap().len(), 22);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 23);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
         .await;
@@ -18537,7 +18539,8 @@ async fn voice_channels() {
     assert_eq!(joined["channelId"], alpha);
     assert_eq!(joined["communityId"], id);
     let event = json!({
-        "type": "voice.joined", "communityId": id, "channelId": alpha, "userId": member_id
+        "type": "voice.joined", "communityId": id, "channelId": alpha, "userId": member_id,
+        "muted": false, "deafened": false
     });
     assert_eq!(next_voice_event(&mut owner_ws).await, event);
     assert_eq!(next_voice_event(&mut member_ws).await, event);
@@ -18550,7 +18553,7 @@ async fn voice_channels() {
         );
         assert_eq!(
             next_voice_event(ws).await,
-            json!({ "type": "voice.joined", "communityId": id, "channelId": bravo, "userId": member_id })
+            json!({ "type": "voice.joined", "communityId": id, "channelId": bravo, "userId": member_id, "muted": false, "deafened": false })
         );
     }
 
@@ -18560,7 +18563,7 @@ async fn voice_channels() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         next_voice_event(&mut owner_ws).await,
-        json!({ "type": "voice.joined", "communityId": id, "channelId": hidden, "userId": owner_id })
+        json!({ "type": "voice.joined", "communityId": id, "channelId": hidden, "userId": owner_id, "muted": false, "deafened": false })
     );
     let mut all = vec![
         (member_id.to_string(), bravo.clone()),
@@ -19836,6 +19839,309 @@ impl LkParticipant {
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     let at = ((sorted.len() as f64 - 1.0) * p).round() as usize;
     sorted[at]
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_moderation() {
+    use muster_server::voice::{self, Settings};
+    let _serial = serial().await;
+    let (fake, url) = FakeLiveKit::start().await;
+    let settings = Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let mut h = Harness::build_with([127, 0, 1, 105], "", None, move |state| {
+        state.with_voice(Some(settings)).unwrap()
+    })
+    .await;
+    let (owner_id, owner) = h.account("vmo_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Voice Moderation").await;
+    let base = format!("/api/v1/communities/{id}");
+    let mut people = vec![(owner_id, owner.clone())];
+    for name in ["vmo_mod", "vmo_alice", "vmo_bob", "vmo_carol"] {
+        let (user, token) = h.account(name, false).await;
+        let token = h.login(&token).await;
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        people.push((user, token));
+    }
+    let [owner, moderator, alice, bob, carol] = [0, 1, 2, 3, 4].map(|i| people[i].clone());
+    let all_roles = roles(&h, &owner.1, &id).await;
+    let (moderator_role, everyone_role) = (
+        role_id(&all_roles, "Moderator"),
+        role_id(&all_roles, "everyone"),
+    );
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/members/{}/roles/{moderator_role}", moderator.0),
+            Some(&owner.1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let channel = |kind: &'static str, name: &'static str| {
+        let (h, base, token) = (&h, base.clone(), owner.1.clone());
+        async move {
+            let (status, _, made) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(&token),
+                    Some(json!({ "type": kind, "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{made}");
+            made["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let alpha = channel("voice", "Alpha").await;
+    let bravo = channel("voice", "Bravo").await;
+    let hidden = channel("voice", "Hidden").await;
+    let chat = channel("text", "Chat").await;
+    {
+        let everyone: Vec<String> = people.iter().map(|(user, _)| user.to_string()).collect();
+        fake.rooms
+            .lock()
+            .unwrap()
+            .insert(id.clone(), everyone.clone());
+        fake.publishing.lock().unwrap().extend(everyone);
+    }
+    let join = |who: &(Uuid, String), channel: &str| {
+        let (h, token, path) = (
+            &h,
+            who.1.clone(),
+            format!("/api/v1/voice/channels/{channel}/join"),
+        );
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    let names = |users: &[&Uuid]| {
+        let mut names: Vec<String> = users.iter().map(|user| user.to_string()).collect();
+        names.sort();
+        names
+    };
+    let sync = || async {
+        voice::sync(&h.state, Uuid::parse_str(&id).unwrap())
+            .await
+            .unwrap()
+    };
+    let member = |user: Uuid| format!("/api/v1/voice/communities/{id}/members/{user}");
+    let moderate = |who: &(Uuid, String), body: Value, user: Uuid| {
+        let (h, token, path) = (&h, who.1.clone(), member(user));
+        async move { h.call(Method::PATCH, &path, Some(&token), Some(body)).await }
+    };
+    let move_to = |who: &(Uuid, String), user: Uuid, channel: &str| {
+        let (h, token, path) = (&h, who.1.clone(), format!("{}/move", member(user)));
+        let body = json!({ "channelId": channel });
+        async move { h.call(Method::POST, &path, Some(&token), Some(body)).await }
+    };
+    let state_of = |user: Uuid| {
+        let (h, token) = (&h, owner.1.clone());
+        let path = format!("/api/v1/voice/communities/{id}/states");
+        async move {
+            let (status, _, body) = h.call(Method::GET, &path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["userId"] == user.to_string())
+                .cloned()
+        }
+    };
+
+    join(&moderator, &alpha).await;
+    join(&alice, &alpha).await;
+    join(&bob, &alpha).await;
+    join(&carol, &bravo).await;
+    sync().await;
+    assert_eq!(fake.hears(&alice.0), names(&[&moderator.0, &bob.0]));
+
+    // Muting needs voice.moderate.
+    let (status, _, body) = moderate(&alice, json!({ "muted": true }), bob.0).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, _, body) = moderate(&moderator, json!({}), bob.0).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // Nobody outranks the owner.
+    let (status, _, body) = moderate(&moderator, json!({ "muted": true }), owner.0).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // A server-muted member is heard by nobody, and still hears.
+    let (status, _, body) = moderate(&moderator, json!({ "muted": true }), bob.0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({ "userId": bob.0, "muted": true, "deafened": false })
+    );
+    sync().await;
+    assert_eq!(fake.hears(&alice.0), names(&[&moderator.0]));
+    assert_eq!(fake.hears(&moderator.0), names(&[&alice.0]));
+    assert_eq!(fake.hears(&bob.0), names(&[&moderator.0, &alice.0]));
+    let bob_state = state_of(bob.0).await.unwrap();
+    assert_eq!(
+        (bob_state["muted"].clone(), bob_state["deafened"].clone()),
+        (json!(true), json!(false))
+    );
+    // Nor can they whisper or use a net around it.
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/voice/transmit",
+            Some(&bob.1),
+            Some(json!({ "target": { "type": "channel", "channelId": bravo } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    // The mute outlasts leaving and rejoining voice.
+    let (status, _, _) = h
+        .call(Method::POST, "/api/v1/voice/leave", Some(&bob.1), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    join(&bob, &alpha).await;
+    sync().await;
+    assert_eq!(fake.hears(&alice.0), names(&[&moderator.0]));
+
+    // A deafened member hears nobody, and is still heard.
+    let (status, _, body) = moderate(&moderator, json!({ "deafened": true }), alice.0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    sync().await;
+    assert!(fake.hears(&alice.0).is_empty());
+    assert_eq!(fake.hears(&moderator.0), names(&[&alice.0]));
+
+    // Clearing them restores routing; each field is independent.
+    let (status, _, body) = moderate(&moderator, json!({ "muted": false }), bob.0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = moderate(&moderator, json!({ "deafened": false }), alice.0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({ "userId": alice.0, "muted": false, "deafened": false })
+    );
+    sync().await;
+    assert_eq!(fake.hears(&alice.0), names(&[&moderator.0, &bob.0]));
+
+    // Moving: to voice channels only, that the member could join.
+    let (status, _, body) = move_to(&alice, bob.0, &bravo).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, _, body) = move_to(&moderator, bob.0, &chat).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _, body) = move_to(&moderator, owner.0, &bravo).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    for (role, deny, allow) in [
+        (&everyone_role, json!(["channels.view"]), json!([])),
+        (&moderator_role, json!([]), json!(["channels.view"])),
+    ] {
+        let (status, _, body) = h
+            .call(
+                Method::PUT,
+                &format!("{base}/channels/{hidden}/overrides"),
+                Some(&owner.1),
+                Some(json!({ "roleId": role, "deny": deny, "allow": allow })),
+            )
+            .await;
+        assert!(status.is_success(), "{body}");
+    }
+    let (status, _, body) = move_to(&moderator, bob.0, &hidden).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, _, body) = move_to(&moderator, bob.0, &bravo).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["channelId"], bravo);
+    sync().await;
+    assert_eq!(fake.hears(&alice.0), names(&[&moderator.0]));
+    assert_eq!(fake.hears(&carol.0), names(&[&bob.0]));
+    assert_eq!(state_of(bob.0).await.unwrap()["channelId"], bravo);
+
+    // voice.moderate is per channel: denied in Bravo, they cannot act there.
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{bravo}/overrides"),
+            Some(&owner.1),
+            Some(json!({ "roleId": moderator_role, "deny": ["voice.moderate"] })),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    let (status, _, body) = move_to(&moderator, bob.0, &alpha).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // Nor move anyone into it.
+    let (status, _, body) = move_to(&moderator, alice.0, &bravo).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, _, body) = moderate(&moderator, json!({ "muted": true }), carol.0).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Disconnecting takes a member out of voice; again is a no-op.
+    let disconnect = |who: &(Uuid, String), user: Uuid| {
+        let (h, token, path) = (&h, who.1.clone(), format!("{}/disconnect", member(user)));
+        async move { h.call(Method::POST, &path, Some(&token), None).await.0 }
+    };
+    assert_eq!(disconnect(&alice, bob.0).await, StatusCode::FORBIDDEN);
+    assert_eq!(disconnect(&owner, carol.0).await, StatusCode::NO_CONTENT);
+    assert!(state_of(carol.0).await.is_none());
+    assert_eq!(disconnect(&owner, carol.0).await, StatusCode::NO_CONTENT);
+    sync().await;
+    assert!(fake.hears(&bob.0).is_empty());
+
+    // Every action is in the audit log.
+    let (_, _, audit) = h
+        .call(
+            Method::GET,
+            &format!("{base}/audit?limit=100"),
+            Some(&owner.1),
+            None,
+        )
+        .await;
+    let actions: Vec<_> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["action"].as_str().unwrap())
+        .collect();
+    for action in [
+        "voice.mute",
+        "voice.unmute",
+        "voice.deafen",
+        "voice.undeafen",
+        "voice.move",
+        "voice.disconnect",
+    ] {
+        assert!(actions.contains(&action), "{action} in {actions:?}");
+    }
+
+    // Mute and deafen go with the membership.
+    let (status, _, body) = moderate(&owner, json!({ "muted": true }), alice.0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/members/{}", alice.0),
+            Some(&owner.1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM voice_moderation WHERE user_id = $1")
+        .bind(alice.0)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 }
 
 /// The proof of concept's measurement, against a real LiveKit server with

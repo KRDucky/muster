@@ -32,6 +32,31 @@ use crate::{
     rate_limit::FixedWindow,
 };
 
+/// Selects a voice state from the row set `$v` with its mute and deafen.
+macro_rules! with_moderation {
+    ($v:literal) => {
+        concat!(
+            "SELECT ",
+            $v,
+            ".user_id, ",
+            $v,
+            ".community_id, ",
+            $v,
+            ".channel_id, ",
+            $v,
+            ".joined_at, coalesce(m.muted, false) AS muted, ",
+            "coalesce(m.deafened, false) AS deafened FROM ",
+            $v,
+            " LEFT JOIN voice_moderation m ON m.community_id = ",
+            $v,
+            ".community_id AND m.user_id = ",
+            $v,
+            ".user_id"
+        )
+    };
+}
+pub(super) use with_moderation;
+
 /// Joins and leaves one account may make per `WINDOW`.
 const LIMIT: u32 = 20;
 const WINDOW: Duration = Duration::from_secs(60);
@@ -51,7 +76,13 @@ pub(super) struct VoiceState {
     pub(super) community_id: Uuid,
     pub(super) channel_id: Uuid,
     #[serde(with = "time::serde::rfc3339")]
-    joined_at: OffsetDateTime,
+    pub(super) joined_at: OffsetDateTime,
+    /// Server-muted or deafened by a moderator (`moderation`). Read only
+    /// where the query selects them; `false` elsewhere.
+    #[sqlx(default)]
+    pub(super) muted: bool,
+    #[sqlx(default)]
+    pub(super) deafened: bool,
 }
 
 fn limited(user: Uuid) -> ApiResult<()> {
@@ -109,10 +140,11 @@ async fn join(
     if let Some(server) = &state.voice {
         server.transmissions.end(session.user_id);
     }
-    let joined: VoiceState = sqlx::query_as(
-        "INSERT INTO voice_states (user_id, community_id, channel_id) VALUES ($1, $2, $3)
-         RETURNING user_id, community_id, channel_id, joined_at",
-    )
+    let joined: VoiceState = sqlx::query_as(concat!(
+        "WITH v AS (INSERT INTO voice_states (user_id, community_id, channel_id)
+                    VALUES ($1, $2, $3) RETURNING *) ",
+        with_moderation!("v")
+    ))
     .bind(session.user_id)
     .bind(community)
     .bind(id)
@@ -161,12 +193,17 @@ async fn list(
         user_id: Uuid,
         channel_id: Uuid,
         joined_at: OffsetDateTime,
+        muted: bool,
+        deafened: bool,
         group_id: Option<Uuid>,
         category_id: Option<Uuid>,
     }
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT v.user_id, v.channel_id, v.joined_at, ch.group_id, ch.category_id
+        "SELECT v.user_id, v.channel_id, v.joined_at, ch.group_id, ch.category_id,
+                coalesce(m.muted, false) AS muted, coalesce(m.deafened, false) AS deafened
          FROM voice_states v JOIN channels ch ON ch.id = v.channel_id
+         LEFT JOIN voice_moderation m
+           ON m.community_id = v.community_id AND m.user_id = v.user_id
          WHERE v.community_id = $1 ORDER BY v.joined_at, v.user_id",
     )
     .bind(id)
@@ -184,6 +221,8 @@ async fn list(
             community_id: id,
             channel_id: row.channel_id,
             joined_at: row.joined_at,
+            muted: row.muted,
+            deafened: row.deafened,
         })
         .collect();
     Ok(Json(json!({ "items": items })))
@@ -248,8 +287,8 @@ pub(super) async fn take_out(state: &AppState, seen: &VoiceState) -> sqlx::Resul
 }
 
 /// Sends `kind` about `voice` to the connected members who can view its
-/// channel.
-async fn announce(state: &AppState, kind: &str, voice: &VoiceState) {
+/// channel. Joins and updates carry mute and deafen; leaves do not.
+pub(super) async fn announce(state: &AppState, kind: &str, voice: &VoiceState) {
     let connected = state.realtime.connected_users();
     if connected.is_empty() {
         return;
@@ -267,15 +306,19 @@ async fn announce(state: &AppState, kind: &str, voice: &VoiceState) {
         Err(error) => Err(error),
     };
     match viewers {
-        Ok(viewers) => state.realtime.send(
-            &viewers,
-            &json!({
+        Ok(viewers) => {
+            let mut event = json!({
                 "type": kind,
                 "communityId": voice.community_id,
                 "channelId": voice.channel_id,
                 "userId": voice.user_id,
-            }),
-        ),
+            });
+            if kind != "voice.left" {
+                event["muted"] = voice.muted.into();
+                event["deafened"] = voice.deafened.into();
+            }
+            state.realtime.send(&viewers, &event)
+        }
         Err(error) => tracing::warn!(%error, "voice event delivery failed"),
     }
 }

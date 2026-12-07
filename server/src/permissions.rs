@@ -98,6 +98,7 @@ permissions! {
     VoiceSpeak => "voice.speak", true, "Be heard in voice channels";
     VoiceWhisper => "voice.whisper", true, "Whisper from this channel to a person, channels or a role";
     VoiceBroadcast => "voice.broadcast", true, "Broadcast from this channel to every voice channel of a group";
+    VoiceModerate => "voice.moderate", true, "Server-mute, deafen, move and disconnect members in voice whose highest role is below yours";
     NetMonitor => "net.monitor", true, "Hear this radio net while in voice";
     NetTransmit => "net.transmit", true, "Transmit on this radio net";
 }
@@ -128,6 +129,7 @@ pub const PRESET_ROLES: &[(&str, &[Permission])] = &[
             Permission::ApplicationsReview,
             Permission::AuditView,
             Permission::MessagesManage,
+            Permission::VoiceModerate,
         ],
     ),
     (

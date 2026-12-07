@@ -103,8 +103,11 @@ channel.
 ### Permissions (new, channel-scoped)
 
 `voice.connect`, `voice.speak`, `voice.whisper`, `voice.broadcast`,
-`voice.video`, `voice.share`, `voice.moderate` (server-mute, move, kick from
-voice), and per net: `net.monitor`, `net.transmit`. Admin presets gain them.
+`voice.video`, `voice.share`, `voice.moderate` (server-mute, deafen, move,
+disconnect from voice; done, migration 0048), and per net: `net.monitor`,
+`net.transmit`. New communities' Admin preset holds them all and the
+Moderator preset `voice.moderate`; existing communities' roles are not
+changed (owners grant them), as with every permission added so far.
 
 ### Radio nets
 
