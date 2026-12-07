@@ -2111,7 +2111,9 @@ async fn community_roles_hierarchy_and_membership() {
             "voice.connect",
             "voice.speak",
             "voice.whisper",
-            "voice.broadcast"
+            "voice.broadcast",
+            "net.monitor",
+            "net.transmit"
         ])
     );
     let id = created["id"].as_str().unwrap().to_owned();
@@ -2169,7 +2171,9 @@ async fn community_roles_hierarchy_and_membership() {
                 "messages.send",
                 "messages.react",
                 "voice.connect",
-                "voice.speak"
+                "voice.speak",
+                "net.monitor",
+                "net.transmit"
             ])
         );
     }
@@ -2217,7 +2221,7 @@ async fn community_roles_hierarchy_and_membership() {
         })
         .collect();
     let all: Vec<_> = presets[0].2.as_array().unwrap().clone();
-    assert_eq!(all.len(), 20, "Admin holds every permission");
+    assert_eq!(all.len(), 22, "Admin holds every permission");
     assert_eq!(
         presets
             .iter()
@@ -2252,7 +2256,9 @@ async fn community_roles_hierarchy_and_membership() {
                     "messages.send",
                     "messages.react",
                     "voice.connect",
-                    "voice.speak"
+                    "voice.speak",
+                    "net.monitor",
+                    "net.transmit"
                 ])
             ),
         ]
@@ -2706,7 +2712,7 @@ async fn community_roles_hierarchy_and_membership() {
         .call(Method::GET, &base, Some(&moderator_token), None)
         .await;
     assert_eq!(now["isOwner"], true);
-    assert_eq!(now["permissions"].as_array().unwrap().len(), 20);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 22);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
         .await;
@@ -2900,7 +2906,9 @@ async fn instance_admin_community_powers_are_minimal() {
             "messages.send",
             "messages.react",
             "voice.connect",
-            "voice.speak"
+            "voice.speak",
+            "net.monitor",
+            "net.transmit"
         ])
     );
 
@@ -14657,7 +14665,9 @@ async fn discord_template_import() {
             "messages.send",
             "messages.react",
             "voice.connect",
-            "voice.speak"
+            "voice.speak",
+            "net.monitor",
+            "net.transmit"
         ])
     );
 
@@ -19475,6 +19485,269 @@ async fn voice_whisper_and_broadcast() {
     assert_eq!(status, StatusCode::OK);
     sync().await;
     assert_eq!(hearing_owner(), vec![bob.0]);
+    assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_radio_nets() {
+    use muster_server::voice::{self, Settings};
+    let _serial = serial().await;
+    let (fake, url) = FakeLiveKit::start().await;
+    let settings = Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let mut h = Harness::build_with([127, 0, 1, 103], "", None, move |state| {
+        state.with_voice(Some(settings)).unwrap()
+    })
+    .await;
+    let (owner_id, owner) = h.account("vnet_owner", false).await;
+    let owner = h.login(&owner).await;
+    let (_, stranger) = h.account("vnet_stranger", false).await;
+    let stranger = h.login(&stranger).await;
+    let id = community(&h, &owner, "Voice Nets").await;
+    let base = format!("/api/v1/communities/{id}");
+    let mut people = vec![(owner_id, owner.clone())];
+    for name in ["vnet_alice", "vnet_bob", "vnet_carol", "vnet_dave"] {
+        let (user, token) = h.account(name, false).await;
+        let token = h.login(&token).await;
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        people.push((user, token));
+    }
+    let [owner, alice, bob, carol, dave] = [0, 1, 2, 3, 4].map(|i| people[i].clone());
+    let post = |path: String, body: Value| {
+        let (h, token) = (&h, owner.1.clone());
+        async move {
+            let (status, _, made) = h.call(Method::POST, &path, Some(&token), Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{made}");
+            made["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let channel = |kind: &'static str, name: &'static str| {
+        post(
+            format!("{base}/channels"),
+            json!({ "type": kind, "name": name }),
+        )
+    };
+    let command = channel("voice", "Command").await;
+    let squad_a = channel("voice", "Squad A").await;
+    let squad_b = channel("voice", "Squad B").await;
+    let net_1 = channel("net", "Net 1").await;
+    let net_2 = channel("net", "Net 2").await;
+    let command_net = channel("net", "Command Net").await;
+    let everyone = role_id(&roles(&h, &owner.1, &id).await, "everyone");
+    let override_on = |channel: String, role: String, deny: Value| {
+        let (h, base, token) = (&h, base.clone(), owner.1.clone());
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::PUT,
+                    &format!("{base}/channels/{channel}/overrides"),
+                    Some(&token),
+                    Some(json!({ "roleId": role, "deny": deny })),
+                )
+                .await;
+            assert!(status.is_success(), "{body}");
+        }
+    };
+    override_on(
+        command_net.clone(),
+        everyone.clone(),
+        json!(["channels.view"]),
+    )
+    .await;
+    for (who, channel) in [
+        (&owner, &command),
+        (&alice, &squad_a),
+        (&bob, &squad_b),
+        (&carol, &squad_b),
+    ] {
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                &format!("/api/v1/voice/channels/{channel}/join"),
+                Some(&who.1),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let monitor = |who: &(Uuid, String), net: &str, method: Method| {
+        let (h, token, path) = (
+            &h,
+            who.1.clone(),
+            format!("/api/v1/voice/nets/{net}/monitor"),
+        );
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), None).await;
+            (status, body)
+        }
+    };
+    for (who, net) in [
+        (&alice, &net_1),
+        (&bob, &net_1),
+        (&dave, &net_1),
+        (&carol, &net_2),
+    ] {
+        let (status, body) = monitor(who, net, Method::PUT).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    // Twice is fine.
+    let (status, _) = monitor(&alice, &net_1, Method::PUT).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    {
+        let present: Vec<String> = people.iter().map(|(user, _)| user.to_string()).collect();
+        fake.rooms
+            .lock()
+            .unwrap()
+            .insert(id.clone(), present.clone());
+        fake.publishing.lock().unwrap().extend(present);
+    }
+    let community_id = Uuid::parse_str(&id).unwrap();
+    let sync = || async { voice::sync(&h.state, community_id).await.unwrap() };
+    let transmit = |who: &(Uuid, String), net: &str| {
+        let (h, token, net) = (&h, who.1.clone(), net.to_owned());
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    "/api/v1/voice/transmit",
+                    Some(&token),
+                    Some(json!({ "target": { "type": "net", "netId": net } })),
+                )
+                .await;
+            (status, body)
+        }
+    };
+    let hearing = |speaker: &Uuid| {
+        let mut heard: Vec<Uuid> = [owner.0, alice.0, bob.0, carol.0, dave.0]
+            .into_iter()
+            .filter(|user| fake.hears(user).contains(&speaker.to_string()))
+            .collect();
+        heard.sort();
+        heard
+    };
+    let sorted = |mut users: Vec<Uuid>| {
+        users.sort();
+        users
+    };
+
+    // On a net: everyone monitoring it and in voice hears, from any channel;
+    // Dave monitors but is not in voice.
+    let (status, body) = transmit(&owner, &net_1).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    sync().await;
+    assert_eq!(hearing(&owner.0), sorted(vec![alice.0, bob.0]));
+    // Bob on the net: his squad-mate Carol does not hear it (she monitors
+    // another net); Alice does.
+    let (status, _) = transmit(&bob, &net_1).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    sync().await;
+    assert_eq!(hearing(&bob.0), vec![alice.0]);
+    let (status, _) = transmit(&carol, &net_2).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    sync().await;
+    assert!(hearing(&carol.0).is_empty(), "nobody else on net 2");
+
+    // Losing net.monitor mid-transmission: Bob stops hearing net 1.
+    let (status, _, quiet) = h
+        .call(
+            Method::POST,
+            &format!("{base}/roles"),
+            Some(&owner.1),
+            Some(json!({ "name": "Radio silence", "permissions": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{quiet}");
+    let quiet = quiet["id"].as_str().unwrap().to_owned();
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/members/{}/roles/{quiet}", bob.0),
+            Some(&owner.1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    override_on(net_1.clone(), quiet.clone(), json!(["net.monitor"])).await;
+    sync().await;
+    assert_eq!(hearing(&owner.0), vec![alice.0]);
+
+    // Without net.transmit on a net, no transmitting on it.
+    override_on(net_2.clone(), everyone.clone(), json!(["net.transmit"])).await;
+    let (status, body) = transmit(&carol, &net_2).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    sync().await;
+    assert!(
+        fake.hears(&bob.0).contains(&carol.0.to_string()),
+        "Carol is back in her own channel"
+    );
+
+    // Only nets one can see: not a voice channel, a hidden net, or another
+    // community's.
+    for (who, net) in [(&alice, squad_a.as_str()), (&alice, command_net.as_str())] {
+        let (status, body) = monitor(who, net, Method::PUT).await;
+        assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+        let (status, body) = transmit(who, net).await;
+        assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    }
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("/api/v1/voice/nets/{net_1}/monitor"),
+            Some(&stranger),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    // Nets are not joined.
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/voice/channels/{net_1}/join"),
+            Some(&alice.1),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+
+    // Listing and leaving a net.
+    let (status, _, listed) = h
+        .call(
+            Method::GET,
+            "/api/v1/voice/nets/monitoring",
+            Some(&alice.1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        listed,
+        json!({ "items": [{ "communityId": id, "netId": net_1 }] })
+    );
+    let (status, _) = monitor(&alice, &net_1, Method::DELETE).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = monitor(&alice, &net_1, Method::DELETE).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = transmit(&owner, &net_1).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    sync().await;
+    assert!(hearing(&owner.0).is_empty());
     assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
     h.cleanup().await;
 }

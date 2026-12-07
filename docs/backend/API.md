@@ -539,12 +539,12 @@ description and `channelScoped`: `community.manage`, `roles.manage`,
 `members.invite`, `members.kick`, `members.ban`, `members.nick`, `applications.review`,
 `audit.view`, `emotes.manage`, and the channel-scoped `channels.view`, `channels.manage`,
 `messages.send`, `messages.react`, `messages.manage`, `documents.edit` and `events.manage`, and
-`voice.connect` (community-wide), and `voice.speak`, `voice.whisper` and
-`voice.broadcast` (channel-scoped). Later
+`voice.connect` (community-wide), and `voice.speak`, `voice.whisper`,
+`voice.broadcast`, `net.monitor` and `net.transmit` (channel-scoped). Later
 increments add more. New communities give the default role `members.invite`,
-`channels.view`, `messages.send`, `messages.react`, `voice.connect` and
-`voice.speak` (migrations 0017, 0018, 0044 and 0046 added the last four to
-existing default roles). The
+`channels.view`, `messages.send`, `messages.react`, `voice.connect`,
+`voice.speak`, `net.monitor` and `net.transmit` (migrations 0017, 0018,
+0044, 0046 and 0047 added the last six to existing default roles). The
 owner holds everything everywhere; for everyone else, see "Permission model"
 in ARCHITECTURE.md: community-wide roles, plus group roles inside their group,
 adjusted by group and channel overrides.
@@ -687,7 +687,7 @@ Messages, and Notifications).
 
 `type` is one of `text`, `announcement`, `forum`, `voice`, `stream`, `welcome`,
 `rules`, `calendar`, `scheduling`, `application`, `form`, `poll`, `blog`,
-`media`, `list`, `documents` (direct messages are not community channels).
+`media`, `list`, `documents`, `net` (a radio net, see Voice; direct messages are not community channels).
 `type` and `groupId` are fixed at creation; `PUT …/channels/{channelId}`
 replaces `name`, `topic`, `categoryId`, `position` and `archived`. A channel's
 category must be in the channel's group. `GET …/channels` lists only channels
@@ -1204,7 +1204,7 @@ who has `voice.speak` there (channel-scoped, so an override can take it
 away). A member without it still hears the channel. Routing is worked out
 again after every join, leave or move, after every role, member-role or
 override change, on every LiveKit event that concerns the room, and on every
-room check (every 15 seconds), which catches anything else. Radio nets come next.
+room check (every 15 seconds), which catches anything else.
 
 **Whispers and commander broadcast.** While a key is held, a member can send
 their microphone somewhere other than their channel:
@@ -1220,6 +1220,7 @@ Targets:
 | `{ "type": "channels", "channelIds": [...] }` | everyone in those voice channels (1–20) |
 | `{ "type": "role", "roleId" }` | everyone in voice holding the role |
 | `{ "type": "broadcast", "groupId" }` | everyone in the voice channels of that channel group |
+| `{ "type": "net", "netId" }` | everyone monitoring that radio net (below) |
 
 The first four need `voice.whisper`, a broadcast `voice.broadcast`, both in
 the channel the speaker is in (so a Command channel can grant them and a
@@ -1231,6 +1232,23 @@ right, or the target, ends the transmission and the speaker is heard in
 their channel again. `409` when not in a voice channel, `403` without the
 permission, `404` for a target that does not exist or is out of sight,
 `400` for a malformed one; at most 240 starts and stops a minute.
+
+**Radio nets.** A channel of type `net` is a radio net: nobody joins it.
+Members monitor it to hear it, from whatever voice channel they are in, and
+transmit on it with `{ "type": "net", "netId" }` as the transmit target.
+
+- `PUT /api/v1/voice/nets/{id}/monitor` starts monitoring (needs
+  `net.monitor` on the net; `404` for anything that is not a net the caller
+  can view), `DELETE` stops; both `204` and idempotent. Monitoring is kept
+  while out of voice, as a radio keeps its frequencies, and heard only while
+  in a voice channel of the net's community.
+- `GET /api/v1/voice/nets/monitoring` lists `{ items: [{ communityId, netId }] }`.
+- Transmitting on a net needs `net.transmit` on the net (not on the
+  speaker's channel). As with whispers, the speaker's own channel does not
+  hear the transmission.
+- `net.monitor` and `net.transmit` are on the default role (migration 0047
+  adds them to existing ones); overrides on a net restrict them. Both are
+  checked again whenever routing is worked out.
 
 `POST /api/v1/voice/livekit/events` receives LiveKit's webhooks. Each must
 carry LiveKit's token in `Authorization`, signed with Muster's API key and
@@ -1842,6 +1860,8 @@ was created with: editing the message does not change it.
 | `POST /api/v1/voice/leave` | signed in | Backend 12 |
 | `POST /api/v1/voice/transmit` | `voice.whisper` or `voice.broadcast` in the caller's voice channel | Backend 12 |
 | `DELETE /api/v1/voice/transmit` | signed in | Backend 12 |
+| `PUT/DELETE /api/v1/voice/nets/{id}/monitor` | `net.monitor` on the net | Backend 13 |
+| `GET /api/v1/voice/nets/monitoring` | signed in | Backend 13 |
 | `POST /api/v1/voice/livekit/events` | LiveKit's signed webhook | Backend 12 |
 | `GET /api/v1/voice/communities/{id}/states` | member (lists viewable channels) | Backend 12 |
 | `POST /api/v1/auth/logout` | session | foundation |

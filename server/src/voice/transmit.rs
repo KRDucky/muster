@@ -13,9 +13,11 @@
 //! - `{ type: "role", roleId }`: everyone in voice holding the role.
 //! - `{ type: "broadcast", groupId }`: everyone in the voice channels of a
 //!   channel group (commander broadcast).
+//! - `{ type: "net", netId }`: everyone monitoring a radio net (`nets`).
 //!
-//! The first four need `voice.whisper`, a broadcast `voice.broadcast`, both
-//! in the channel the speaker is in, so a Command channel can grant them
+//! A net needs `net.transmit` on the net. The first four need
+//! `voice.whisper`, a broadcast `voice.broadcast`, both in the channel the
+//! speaker is in, so a Command channel can grant them
 //! and a squad channel not. While transmitting, the speaker's own channel
 //! does not hear them (a whisper is private). Everything is checked again
 //! on every routing pass: a speaker who loses the right, or a target that
@@ -64,6 +66,8 @@ pub(super) enum Target {
     Role { role_id: Uuid },
     #[serde(rename_all = "camelCase")]
     Broadcast { group_id: Uuid },
+    #[serde(rename_all = "camelCase")]
+    Net { net_id: Uuid },
 }
 
 /// A transmission in progress.
@@ -208,6 +212,28 @@ pub(super) async fn check(
     channel: Uuid,
     target: &Target,
 ) -> Result<Checked> {
+    // A net is entered with `net.transmit` on the net itself, wherever the
+    // speaker sits; it must be a net of this community they can view.
+    if let Target::Net { net_id } = target {
+        let net: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM channels
+             WHERE community_id = $1 AND id = $2 AND type = 'net')",
+        )
+        .bind(community)
+        .bind(net_id)
+        .fetch_one(&state.db)
+        .await?;
+        if !net || !allowed(state, community, speaker, *net_id, Permission::ChannelsView).await? {
+            return Ok(Checked::NotFound);
+        }
+        return Ok(
+            if allowed(state, community, speaker, *net_id, Permission::NetTransmit).await? {
+                Checked::Allowed
+            } else {
+                Checked::Forbidden
+            },
+        );
+    }
     let needed = match target {
         Target::Broadcast { .. } => Permission::VoiceBroadcast,
         _ => Permission::VoiceWhisper,
@@ -246,6 +272,8 @@ pub(super) async fn check(
             .fetch_one(&state.db)
             .await?
         }
+        // Checked above.
+        Target::Net { .. } => true,
         Target::Broadcast { group_id } => {
             sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS (SELECT 1 FROM community_groups
@@ -339,6 +367,18 @@ pub(super) async fn audience(
                 .filter(|(_, channel)| in_group.contains(channel))
                 .map(|(user, _)| *user)
                 .collect()
+        }
+        // Those monitoring the net, in voice, who may still monitor it.
+        Target::Net { net_id } => {
+            let mut heard = HashSet::new();
+            for user in super::nets::monitors(state, *net_id).await? {
+                if channels.contains_key(&user)
+                    && allowed(state, community, user, *net_id, Permission::NetMonitor).await?
+                {
+                    heard.insert(user);
+                }
+            }
+            heard
         }
     };
     heard.remove(&speaker);
