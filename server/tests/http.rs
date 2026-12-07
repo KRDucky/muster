@@ -20086,6 +20086,38 @@ async fn voice_moderation() {
     let (status, _, body) = moderate(&moderator, json!({ "muted": true }), carol.0).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 
+    // A member who moves while a moderator acts is checked where they end
+    // up: here Alice moves into Bravo, where the moderator may not mute,
+    // after the request has read where she was but before it holds the
+    // community lock (an in-flight join holds it shared, as here).
+    let mut join_tx = h.state.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM communities WHERE id = $1 FOR SHARE")
+        .bind(Uuid::parse_str(&id).unwrap())
+        .execute(&mut *join_tx)
+        .await
+        .unwrap();
+    let race = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        sqlx::query(
+            "UPDATE voice_states SET channel_id = $2, joined_at = now() WHERE user_id = $1",
+        )
+        .bind(alice.0)
+        .bind(Uuid::parse_str(&bravo).unwrap())
+        .execute(&mut *join_tx)
+        .await
+        .unwrap();
+        join_tx.commit().await.unwrap();
+    };
+    let ((status, _, body), ()) = tokio::join!(
+        moderate(&moderator, json!({ "muted": true }), alice.0),
+        race
+    );
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, _, body) = moderate(&moderator, json!({ "muted": true }), alice.0).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(state_of(alice.0).await.unwrap()["muted"], false);
+    join(&alice, &alpha).await;
+
     // Disconnecting takes a member out of voice; again is a no-op.
     let disconnect = |who: &(Uuid, String), user: Uuid| {
         let (h, token, path) = (&h, who.1.clone(), format!("{}/disconnect", member(user)));

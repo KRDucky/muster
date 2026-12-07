@@ -67,8 +67,6 @@ struct MoveRequest {
 }
 
 /// Where `user` is in voice in `community`, with their mute and deafen.
-/// Read before authorization (which locks the community), so the change
-/// that follows is conditional on them still being there.
 async fn located(
     conn: &mut PgConnection,
     community: Uuid,
@@ -84,15 +82,24 @@ async fn located(
     .await
 }
 
-/// Requires `actor` to hold `voice.moderate` in `scope` and to outrank
-/// `target` (or be them).
+/// Requires `actor` to hold `voice.moderate` where `target` is in voice
+/// (in the community when they are not) and to outrank them (or be them).
+/// Returns where `target` is, as of holding the community lock.
+///
+/// Where they are is read before authorization, which takes the lock, and
+/// again after: joins wait on that lock, so the second read holds for the
+/// rest of the transaction. If they moved in between, the check was for
+/// the wrong channel, and the caller is told to try again.
 async fn authorize(
     conn: &mut PgConnection,
     community: Uuid,
     actor: Uuid,
     target: Uuid,
-    scope: Scope,
-) -> ApiResult<()> {
+) -> ApiResult<Option<VoiceState>> {
+    let seen = located(conn, community, target).await?;
+    let scope = seen
+        .as_ref()
+        .map_or(Scope::Community, |voice| Scope::Channel(voice.channel_id));
     let me = permissions::check_in(
         conn,
         community,
@@ -101,11 +108,13 @@ async fn authorize(
         Need::Permission(Permission::VoiceModerate),
     )
     .await?;
-    require_actionable(conn, &me, target).await
-}
-
-fn scope_of(seen: Option<&VoiceState>) -> Scope {
-    seen.map_or(Scope::Community, |voice| Scope::Channel(voice.channel_id))
+    require_actionable(conn, &me, target).await?;
+    let now = located(conn, community, target).await?;
+    let place = |voice: &Option<VoiceState>| voice.as_ref().map(|v| (v.channel_id, v.joined_at));
+    if place(&now) != place(&seen) {
+        return Err(ApiError::conflict("They moved meanwhile; try again"));
+    }
+    Ok(now)
 }
 
 /// `PATCH /api/v1/voice/communities/{id}/members/{user_id}
@@ -120,15 +129,7 @@ async fn update(
         return Err(ApiError::invalid_request("Set muted or deafened"));
     }
     let mut tx = state.db.begin().await?;
-    let seen = located(&mut tx, id, target).await?;
-    authorize(
-        &mut tx,
-        id,
-        session.user_id,
-        target,
-        scope_of(seen.as_ref()),
-    )
-    .await?;
+    authorize(&mut tx, id, session.user_id, target).await?;
     let set: Moderation = sqlx::query_as(
         "INSERT INTO voice_moderation (community_id, user_id, muted, deafened)
          VALUES ($1, $2, coalesce($3, false), coalesce($4, false))
@@ -176,15 +177,7 @@ async fn move_member(
     Json(input): Json<MoveRequest>,
 ) -> ApiResult<Json<VoiceState>> {
     let mut tx = state.db.begin().await?;
-    let seen = located(&mut tx, id, target).await?;
-    authorize(
-        &mut tx,
-        id,
-        session.user_id,
-        target,
-        scope_of(seen.as_ref()),
-    )
-    .await?;
+    let seen = authorize(&mut tx, id, session.user_id, target).await?;
     let Some(seen) = seen else {
         return Err(ApiError::conflict("They are not in a voice channel"));
     };
@@ -267,15 +260,7 @@ async fn disconnect(
     Path((id, target)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
     let mut tx = state.db.begin().await?;
-    let seen = located(&mut tx, id, target).await?;
-    authorize(
-        &mut tx,
-        id,
-        session.user_id,
-        target,
-        scope_of(seen.as_ref()),
-    )
-    .await?;
+    let seen = authorize(&mut tx, id, session.user_id, target).await?;
     let Some(seen) = seen else {
         return Ok(StatusCode::NO_CONTENT);
     };
