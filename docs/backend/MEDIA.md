@@ -220,10 +220,24 @@ Muster's routing plus LiveKit's subscription, without network delay.
   received the commander's track, not even briefly.
 - **Resources:** LiveKit used about 62 MB of memory and 1 % CPU with four
   participants and one audio publisher.
+- **Load** (`lk perf load-test`, audio only, every subscriber receiving
+  every publisher, clients on the same 2-vCPU VM as the server):
 
-Still to measure: behaviour under packet loss, LiveKit under load (`lk perf
-load-test`), the Mumble comparison, and everything on a real network and by
-ear (Discord, TeamSpeak 6), which needs your hardware.
+  | Publishers × subscribers | Tracks received | Loss | LiveKit memory | LiveKit CPU (one core) |
+  | --- | --- | --- | --- | --- |
+  | 5 × 10 | 50 / 50, ~99 kbps each | 0 % | 166 MB | 7–10 % |
+  | 10 × 40 | 222 / 400, 3 tester errors | 0 % | 184 MB | 19–30 % |
+  | 10 × 90 | (run did not finish) | | 250–260 MB | 20–40 % |
+
+  At 10 × 40 the simulated clients, not LiveKit, ran out of machine: 50
+  WebRTC clients on two vCPUs, while LiveKit itself stayed under a third of
+  one core. A meaningful capacity number needs the clients on other
+  machines; until then these are lower bounds on what LiveKit can carry.
+
+Still to measure: audio under packet loss (needs a client that records
+what it receives, so with the desktop client), capacity with clients on
+separate machines, the Mumble comparison, and everything on a real network
+and by ear (Discord, TeamSpeak 6), which needs your hardware.
 
 **How to rerun:** start a LiveKit server whose keys include
 `muster-test: voice-test-secret-0123456789abcdef` and whose webhooks go to
