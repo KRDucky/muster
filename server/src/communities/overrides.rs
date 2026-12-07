@@ -232,6 +232,8 @@ async fn set(
     )
     .await?;
     tx.commit().await?;
+    // Permissions changed: voice routing follows now, not at the next check.
+    crate::voice::nudge(&state);
     Ok(StatusCode::NO_CONTENT)
 }
 

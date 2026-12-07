@@ -446,6 +446,8 @@ pub(super) async fn update(
     record(&mut tx, id, user.user_id, "role.update", Some(role_id)).await?;
     let updated = load(&mut tx, id, role_id).await?;
     tx.commit().await?;
+    // Permissions changed: voice routing follows now, not at the next check.
+    crate::voice::nudge(&state);
     Ok(Json(updated))
 }
 
@@ -522,5 +524,7 @@ pub(super) async fn remove(
     .await?;
     record(&mut tx, id, user.user_id, "role.delete", Some(role_id)).await?;
     tx.commit().await?;
+    // Permissions changed: voice routing follows now, not at the next check.
+    crate::voice::nudge(&state);
     Ok(StatusCode::NO_CONTENT)
 }

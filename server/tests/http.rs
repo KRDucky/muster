@@ -18905,6 +18905,28 @@ async fn voice_routing() {
     // Bob, muted, is still there; Carol is not.
     assert_eq!(in_channels, names(&[&owner.0, &bob.0]));
 
+    // While running, a permission change re-routes without waiting for the
+    // next regular pass: giving Bob his voice back lets the owner hear him.
+    let task = tokio::spawn(voice::run(h.state.clone()));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(fake.hears(&owner.0).is_empty());
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{alpha}/overrides"),
+            Some(&owner.1),
+            Some(json!({ "roleId": muted, "deny": [] })),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    for _ in 0..30 {
+        if !fake.hears(&owner.0).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    task.abort();
+    assert_eq!(fake.hears(&owner.0), names(&[&bob.0]));
     assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
     h.cleanup().await;
 }

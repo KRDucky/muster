@@ -1201,9 +1201,9 @@ connect and join in either order.
 may hear, through LiveKit's server API: everyone in the same voice channel
 who has `voice.speak` there (channel-scoped, so an override can take it
 away). A member without it still hears the channel. Routing is worked out
-again after every join, leave or move, on every LiveKit event that concerns
-the room, and on every room check, so permission changes apply within
-15 seconds. Whispers, broadcasts and radio nets come next.
+again after every join, leave or move, after every role, member-role or
+override change, on every LiveKit event that concerns the room, and on every
+room check (every 15 seconds), which catches anything else. Whispers, broadcasts and radio nets come next.
 
 `POST /api/v1/voice/livekit/events` receives LiveKit's webhooks. Each must
 carry LiveKit's token in `Authorization`, signed with Muster's API key and
