@@ -28,7 +28,7 @@ use axum::{
     Router,
     extract::State,
     http::StatusCode,
-    routing::{delete, post},
+    routing::{delete, get, post},
 };
 use mediasoup::prelude::*;
 use mediasoup::worker::WorkerLogLevel;
@@ -270,8 +270,8 @@ impl MemberTransport {
 struct Peer {
     transports: HashMap<Direction, MemberTransport>,
     producers: HashMap<Source, Producer>,
-    /// What the member receives, on its receiving transport.
-    consumers: HashMap<ConsumerId, Consumer>,
+    /// What the member receives, on its receiving transport, by producer.
+    consumers: HashMap<ProducerId, Consumer>,
     /// What the member's client can receive, given with its receiving
     /// transport.
     rtp_capabilities: Option<RtpCapabilities>,
@@ -500,7 +500,8 @@ impl Media {
     }
 
     /// Closes `user`'s transport `id`, with its producers and consumers.
-    pub async fn close_transport(&self, id: TransportId, user: Uuid) -> ApiResult<()> {
+    /// Returns its community.
+    pub async fn close_transport(&self, id: TransportId, user: Uuid) -> ApiResult<Uuid> {
         let mut rooms = self.rooms.lock().await;
         let &(community, owner) = rooms.owners.get(&id).ok_or_else(ApiError::not_found)?;
         if owner != user {
@@ -523,7 +524,7 @@ impl Media {
             // Dropping the router closes it.
             rooms.by_community.remove(&community);
         }
-        Ok(())
+        Ok(community)
     }
 
     /// A producer of `source` on `user`'s sending transport `id`. The caller
@@ -570,76 +571,269 @@ impl Media {
         Ok(id)
     }
 
-    /// A paused consumer of `producer` for `listener`, on the listener's
-    /// receiving transport, kept by the engine. `None` when the listener has
-    /// no receiving transport or cannot decode the producer's codec.
-    pub async fn consume(
-        &self,
-        community: Uuid,
-        listener: Uuid,
-        producer: ProducerId,
-    ) -> Result<Option<Consumed>> {
-        let mut rooms = self.rooms.lock().await;
-        let Some(room) = rooms.by_community.get_mut(&community) else {
-            return Ok(None);
-        };
-        let can_consume =
-            |capabilities: &RtpCapabilities| room.router.can_consume(&producer, capabilities);
-        let Some(peer) = room.peers.get_mut(&listener) else {
-            return Ok(None);
-        };
-        let (Some(transport), Some(capabilities)) = (
-            peer.transports.get(&Direction::Recv),
-            peer.rtp_capabilities.clone(),
-        ) else {
-            return Ok(None);
-        };
-        if !can_consume(&capabilities) {
-            return Ok(None);
-        }
-        let mut options = ConsumerOptions::new(producer, capabilities);
-        options.paused = true;
-        let consumer = transport.consume(options).await?;
-        // A consumer closes with its producer; forget those.
-        peer.consumers.retain(|_, consumer| !consumer.closed());
-        let consumed = Consumed {
-            id: consumer.id(),
-            producer_id: producer,
-            kind: consumer.kind(),
-            rtp_parameters: consumer.rtp_parameters().clone(),
-        };
-        peer.consumers.insert(consumer.id(), consumer);
-        Ok(Some(consumed))
+    /// Communities with a router.
+    pub async fn communities(&self) -> Vec<Uuid> {
+        self.rooms
+            .lock()
+            .await
+            .by_community
+            .keys()
+            .copied()
+            .collect()
     }
 
-    /// Pauses or resumes `listener`'s consumer `id`. `false` when it no
-    /// longer exists.
-    pub async fn set_paused(
+    /// Members with a transport in `community`.
+    pub async fn members(&self, community: Uuid) -> Vec<Uuid> {
+        let rooms = self.rooms.lock().await;
+        rooms
+            .by_community
+            .get(&community)
+            .map(|room| room.peers.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Members sending a microphone in `community`.
+    pub async fn speakers(&self, community: Uuid) -> Vec<Uuid> {
+        let rooms = self.rooms.lock().await;
+        rooms
+            .by_community
+            .get(&community)
+            .map(|room| {
+                room.peers
+                    .iter()
+                    .filter(|(_, peer)| peer.producers.contains_key(&Source::Microphone))
+                    .map(|(user, _)| *user)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Closes all of `user`'s transports in `community`, with everything on
+    /// them. `false` when they had none.
+    pub async fn close_member(&self, community: Uuid, user: Uuid) -> bool {
+        let mut rooms = self.rooms.lock().await;
+        let rooms = &mut *rooms;
+        let Some(room) = rooms.by_community.get_mut(&community) else {
+            return false;
+        };
+        let Some(peer) = room.peers.remove(&user) else {
+            return false;
+        };
+        for transport in peer.transports.values() {
+            rooms.owners.remove(&transport.id());
+        }
+        if room.peers.is_empty() {
+            rooms.by_community.remove(&community);
+        }
+        true
+    }
+
+    /// Applies `community`'s routing: every member with a receiving
+    /// transport gets a consumer of every other member's microphone,
+    /// created paused, and `hears(listener, speaker)` decides which run.
+    /// Consumers are paused before any is resumed, so a listener never
+    /// hears an old and a new audience at once. A listener whose pause
+    /// fails is cut off (its receiving transport closed) rather than left
+    /// hearing someone it may not; the pass then reports the failure.
+    pub async fn route(
         &self,
         community: Uuid,
-        listener: Uuid,
-        id: ConsumerId,
-        paused: bool,
-    ) -> Result<bool> {
-        let consumer = {
-            let rooms = self.rooms.lock().await;
-            let consumer = rooms
-                .by_community
-                .get(&community)
-                .and_then(|room| room.peers.get(&listener))
-                .and_then(|peer| peer.consumers.get(&id))
-                .filter(|consumer| !consumer.closed());
-            match consumer {
-                Some(consumer) => consumer.clone(),
-                None => return Ok(false),
-            }
+        hears: impl Fn(Uuid, Uuid) -> bool,
+    ) -> Result<Routed> {
+        let mut routed = Routed::default();
+        let mut rooms = self.rooms.lock().await;
+        let rooms = &mut *rooms;
+        let Some(room) = rooms.by_community.get_mut(&community) else {
+            return Ok(routed);
         };
-        if paused {
-            consumer.pause().await?;
-        } else {
-            consumer.resume().await?;
+        let microphones: Vec<(Uuid, ProducerId)> = room
+            .peers
+            .iter()
+            .filter_map(|(user, peer)| {
+                let producer = peer.producers.get(&Source::Microphone)?;
+                Some((*user, producer.id()))
+            })
+            .collect();
+        let speaker_of: HashMap<ProducerId, Uuid> = microphones
+            .iter()
+            .map(|(speaker, producer)| (*producer, *speaker))
+            .collect();
+        let mut failure = None;
+        // Consumers of producers that are gone closed with them; forget
+        // them, and make the missing ones, paused.
+        for (&listener, peer) in &mut room.peers {
+            let closed: Vec<ProducerId> = peer
+                .consumers
+                .iter()
+                .filter(|(_, consumer)| consumer.closed())
+                .map(|(producer, _)| *producer)
+                .collect();
+            for producer in closed {
+                if let Some(consumer) = peer.consumers.remove(&producer) {
+                    routed.closed.push((listener, consumer.id()));
+                }
+            }
+            let (Some(transport), Some(capabilities)) = (
+                peer.transports.get(&Direction::Recv),
+                peer.rtp_capabilities.as_ref(),
+            ) else {
+                continue;
+            };
+            for &(speaker, producer) in &microphones {
+                if speaker == listener
+                    || peer.consumers.contains_key(&producer)
+                    || !room.router.can_consume(&producer, capabilities)
+                {
+                    continue;
+                }
+                let mut options = ConsumerOptions::new(producer, capabilities.clone());
+                options.paused = true;
+                match transport.consume(options).await {
+                    Ok(consumer) => {
+                        routed.created.push((
+                            listener,
+                            speaker,
+                            Consumed {
+                                id: consumer.id(),
+                                producer_id: producer,
+                                kind: consumer.kind(),
+                                rtp_parameters: consumer.rtp_parameters().clone(),
+                            },
+                        ));
+                        peer.consumers.insert(producer, consumer);
+                    }
+                    Err(error) => {
+                        failure.get_or_insert(anyhow::Error::from(error));
+                    }
+                }
+            }
         }
-        Ok(true)
+        // Pause first.
+        for (&listener, peer) in &room.peers {
+            for (producer, consumer) in &peer.consumers {
+                let wanted = speaker_of
+                    .get(producer)
+                    .is_some_and(|&speaker| hears(listener, speaker));
+                if !wanted
+                    && !consumer.paused()
+                    && let Err(error) = consumer.pause().await
+                {
+                    routed.cut_off.push(listener);
+                    failure.get_or_insert(error.into());
+                    break;
+                }
+            }
+        }
+        for &listener in &routed.cut_off {
+            let peer = room.peers.get_mut(&listener).expect("listed");
+            if let Some(transport) = peer.transports.remove(&Direction::Recv) {
+                rooms.owners.remove(&transport.id());
+            }
+            for (_, consumer) in peer.consumers.drain() {
+                routed.closed.push((listener, consumer.id()));
+            }
+        }
+        // Then resume.
+        for (&listener, peer) in &room.peers {
+            for (producer, consumer) in &peer.consumers {
+                let wanted = speaker_of
+                    .get(producer)
+                    .is_some_and(|&speaker| hears(listener, speaker));
+                if wanted
+                    && consumer.paused()
+                    && let Err(error) = consumer.resume().await
+                {
+                    failure.get_or_insert(error.into());
+                }
+            }
+        }
+        // Reported once the room is done, so the next pass retries.
+        match failure {
+            None => Ok(routed),
+            Some(error) => Err(error.context(RouteFailed(routed))),
+        }
+    }
+
+    /// The speakers `listener` hears in `community` now: those whose
+    /// consumer runs.
+    pub async fn hearing(&self, community: Uuid, listener: Uuid) -> Vec<Uuid> {
+        let rooms = self.rooms.lock().await;
+        let Some(room) = rooms.by_community.get(&community) else {
+            return Vec::new();
+        };
+        let Some(peer) = room.peers.get(&listener) else {
+            return Vec::new();
+        };
+        let mut heard: Vec<Uuid> = room
+            .peers
+            .iter()
+            .filter(|(_, speaker)| {
+                speaker
+                    .producers
+                    .get(&Source::Microphone)
+                    .and_then(|producer| peer.consumers.get(&producer.id()))
+                    .is_some_and(|consumer| !consumer.closed() && !consumer.paused())
+            })
+            .map(|(speaker, _)| *speaker)
+            .collect();
+        heard.sort_unstable();
+        heard
+    }
+
+    /// `listener`'s consumers in `community`, with whose microphone each
+    /// carries.
+    pub async fn consumers(&self, community: Uuid, listener: Uuid) -> Vec<(Uuid, Consumed)> {
+        let rooms = self.rooms.lock().await;
+        let Some(room) = rooms.by_community.get(&community) else {
+            return Vec::new();
+        };
+        let Some(peer) = room.peers.get(&listener) else {
+            return Vec::new();
+        };
+        room.peers
+            .iter()
+            .filter_map(|(speaker, theirs)| {
+                let producer = theirs.producers.get(&Source::Microphone)?;
+                let consumer = peer.consumers.get(&producer.id())?;
+                (!consumer.closed()).then(|| {
+                    (
+                        *speaker,
+                        Consumed {
+                            id: consumer.id(),
+                            producer_id: producer.id(),
+                            kind: consumer.kind(),
+                            rtp_parameters: consumer.rtp_parameters().clone(),
+                        },
+                    )
+                })
+            })
+            .collect()
+    }
+}
+
+/// What a routing pass changed for clients.
+#[derive(Debug, Default)]
+pub struct Routed {
+    /// New consumers: listener, speaker, consumer.
+    pub created: Vec<(Uuid, Uuid, Consumed)>,
+    /// Consumers gone: listener, consumer.
+    pub closed: Vec<(Uuid, ConsumerId)>,
+    /// Listeners cut off after a failed pause.
+    pub cut_off: Vec<Uuid>,
+}
+
+/// A failed routing pass, carrying what it changed before failing so
+/// clients can still be told.
+#[derive(Debug)]
+pub struct RouteFailed(pub Routed);
+
+impl std::fmt::Display for RouteFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "media routing failed; {} listeners cut off",
+            self.0.cut_off.len()
+        )
     }
 }
 
@@ -657,6 +851,7 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/media/capabilities", post(capabilities))
         .route("/api/v1/media/transports", post(create_transport))
+        .route("/api/v1/media/communities/{id}/consumers", get(consumers))
         .route("/api/v1/media/transports/{id}", delete(close_transport))
         .route("/api/v1/media/transports/{id}/connect", post(connect))
         .route("/api/v1/media/transports/{id}/produce", post(produce))
@@ -682,7 +877,7 @@ fn media_rejected(cause: impl std::fmt::Display) -> ApiError {
 
 /// The media engine, after checking `user` may connect in `community`.
 async fn allowed(state: &AppState, community: Uuid, user: Uuid) -> ApiResult<&Media> {
-    let media = state.media.as_deref().ok_or_else(media_unavailable)?;
+    let media = state.media().ok_or_else(media_unavailable)?;
     let mut conn = state.db.acquire().await?;
     permissions::check_in_shared(
         &mut conn,
@@ -715,6 +910,42 @@ async fn capabilities(
 ) -> ApiResult<Json<RtpCapabilitiesFinalized>> {
     let media = allowed(&state, input.community_id, session.user_id).await?;
     Ok(Json(media.capabilities(input.community_id).await?))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Received {
+    /// Whose microphone it carries.
+    user_id: Uuid,
+    source: Source,
+    consumer: Consumed,
+}
+
+#[derive(Serialize)]
+struct Items<T> {
+    items: Vec<T>,
+}
+
+/// `GET /api/v1/media/communities/{id}/consumers`: the caller's consumers
+/// there, paused or not, as `media.consumer.created` events describe them.
+/// For a client catching up after reconnecting. Needs `voice.connect`.
+async fn consumers(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Items<Received>>> {
+    let media = allowed(&state, id, session.user_id).await?;
+    let items = media
+        .consumers(id, session.user_id)
+        .await
+        .into_iter()
+        .map(|(user_id, consumer)| Received {
+            user_id,
+            source: Source::Microphone,
+            consumer,
+        })
+        .collect();
+    Ok(Json(Items { items }))
 }
 
 #[derive(Deserialize)]
@@ -769,6 +1000,9 @@ async fn create_transport(
             input.rtp_capabilities,
         )
         .await?;
+    // A new receiving transport gets consumers; a new sending one ends the
+    // old one's microphone.
+    crate::voice::resync(&state, input.community_id);
     Ok((
         StatusCode::CREATED,
         Json(TransportDescriptor {
@@ -788,10 +1022,12 @@ async fn close_transport(
     session: Authenticated,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    let media = state.media.as_deref().ok_or_else(media_unavailable)?;
-    media
+    let media = state.media().ok_or_else(media_unavailable)?;
+    let community = media
         .close_transport(transport_id(id), session.user_id)
         .await?;
+    // Others' consumers of what it carried are gone; tell them.
+    crate::voice::resync(&state, community);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -809,7 +1045,7 @@ async fn connect(
     Path(id): Path<Uuid>,
     Json(input): Json<ConnectRequest>,
 ) -> ApiResult<StatusCode> {
-    let media = state.media.as_deref().ok_or_else(media_unavailable)?;
+    let media = state.media().ok_or_else(media_unavailable)?;
     let (community, _, transport) = media.owned(transport_id(id), session.user_id).await?;
     let MemberTransport::WebRtc(transport) = transport else {
         return Err(ApiError::conflict("Not a WebRTC transport"));
@@ -846,7 +1082,7 @@ async fn produce(
     Path(id): Path<Uuid>,
     Json(input): Json<ProduceRequest>,
 ) -> ApiResult<(StatusCode, Json<Produced>)> {
-    let media = state.media.as_deref().ok_or_else(media_unavailable)?;
+    let media = state.media().ok_or_else(media_unavailable)?;
     let id = transport_id(id);
     let (community, direction, _) = media.owned(id, session.user_id).await?;
     if direction != Direction::Send {
@@ -864,6 +1100,7 @@ async fn produce(
     let producer = media
         .produce(id, session.user_id, input.source, input.rtp_parameters)
         .await?;
+    crate::voice::resync(&state, community);
     Ok((StatusCode::CREATED, Json(Produced { id: producer })))
 }
 
@@ -984,10 +1221,10 @@ mod tests {
         consumer.rtp_parameters.encodings[0].ssrc.expect("SSRC")
     }
 
-    /// Real Opus RTP through a worker: a paused consumer delivers nothing,
-    /// a resumed one delivers what was sent, a listener never given a
-    /// running consumer receives nothing, and closing a transport closes
-    /// its consumers.
+    /// Real Opus RTP through a worker, routed: a paused consumer delivers
+    /// nothing, a resumed one delivers what was sent, a listener routing
+    /// never lets hear receives nothing, and closing a transport closes its
+    /// consumers.
     #[tokio::test]
     async fn real_media_through_plain_transports() {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
@@ -1048,16 +1285,21 @@ mod tests {
             StatusCode::NOT_FOUND
         );
 
-        let to_bob = media
-            .consume(community, bob, producer)
-            .await
-            .unwrap()
-            .unwrap();
-        let to_bravo = media
-            .consume(community, bravo, producer)
-            .await
-            .unwrap()
-            .unwrap();
+        // Routing with nobody heard: every listener with a receiving
+        // transport gets a paused consumer of alice's microphone; alice gets
+        // none of her own.
+        let routed = media.route(community, |_, _| false).await.unwrap();
+        let consumer_of = |listener: Uuid| {
+            routed
+                .created
+                .iter()
+                .find(|(to, from, _)| *to == listener && *from == alice)
+                .map(|(_, _, consumer)| consumer.clone())
+        };
+        let (to_bob, to_bravo) = (consumer_of(bob).unwrap(), consumer_of(bravo).unwrap());
+        assert_eq!(routed.created.len(), 2, "{routed:?}");
+        assert_eq!(to_bob.producer_id, producer);
+        assert!(media.hearing(community, bob).await.is_empty());
         // The listener gets the sender's FEC request.
         assert_eq!(
             to_bob.rtp_parameters.codecs[0]
@@ -1065,22 +1307,9 @@ mod tests {
                 .get("useinbandfec"),
             Some(&1_u32.into())
         );
-        // Nobody in another community, and nobody without a receiving
-        // transport.
-        assert!(
-            media
-                .consume(Uuid::now_v7(), bob, producer)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            media
-                .consume(community, alice, producer)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        // A second pass makes nothing new.
+        let again = media.route(community, |_, _| false).await.unwrap();
+        assert!(again.created.is_empty() && again.closed.is_empty());
 
         let alice_socket = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
         let target = SocketAddr::new(ip, send.tuple().local_port());
@@ -1096,12 +1325,11 @@ mod tests {
             "paused delivered"
         );
 
-        assert!(
-            media
-                .set_paused(community, bob, to_bob.id, false)
-                .await
-                .unwrap()
-        );
+        // Bob hears alice; bravo hears nobody.
+        let hears = |listener: Uuid, speaker: Uuid| listener == bob && speaker == alice;
+        media.route(community, hears).await.unwrap();
+        assert_eq!(media.hearing(community, bob).await, vec![alice]);
+        assert!(media.hearing(community, bravo).await.is_empty());
         for seq in 20..50_u16 {
             alice_socket
                 .send_to(&rtp(seq, b"resumed"), target)
@@ -1140,11 +1368,16 @@ mod tests {
             received(&bob_socket, ssrc(&to_bob), wait).await.is_empty(),
             "closed delivered"
         );
+        assert!(media.hearing(community, bob).await.is_empty());
+        assert!(media.consumers(community, bob).await.is_empty());
+        // Routing him again makes nothing: he has no receiving transport.
         assert!(
-            !media
-                .set_paused(community, bob, to_bob.id, false)
+            media
+                .route(community, hears)
                 .await
                 .unwrap()
+                .created
+                .is_empty()
         );
         assert_eq!(
             media
@@ -1153,6 +1386,77 @@ mod tests {
                 .unwrap_err()
                 .status(),
             StatusCode::NOT_FOUND
+        );
+    }
+
+    /// A pass that moves a listener from one speaker to another pauses the
+    /// old consumer before resuming the new one, so they never hear both.
+    #[tokio::test]
+    async fn route_pauses_before_resuming() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let media = Media::start(Settings::new(ip, None, 45100..=45199, 1).unwrap())
+            .await
+            .unwrap();
+        let community = Uuid::now_v7();
+        let (alice, carol, bob) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        drop(
+            media
+                .plain_transport(community, bob, Some("127.0.0.1:9".parse().unwrap()))
+                .await
+                .unwrap(),
+        );
+        for (speaker, ssrc) in [(alice, 1111), (carol, 2222)] {
+            let send = media
+                .plain_transport(community, speaker, None)
+                .await
+                .unwrap();
+            let parameters: RtpParameters = serde_json::from_value(serde_json::json!({
+                "codecs": [{
+                    "mimeType": "audio/opus", "payloadType": 100, "clockRate": 48000,
+                    "channels": 2, "parameters": {}, "rtcpFeedback": []
+                }],
+                "headerExtensions": [],
+                "encodings": [{ "ssrc": ssrc }],
+                "rtcp": { "cname": "", "reducedSize": true }
+            }))
+            .unwrap();
+            media
+                .produce(send.id(), speaker, Source::Microphone, parameters)
+                .await
+                .unwrap();
+        }
+        media
+            .route(community, |_, speaker| speaker == alice)
+            .await
+            .unwrap();
+        assert_eq!(media.hearing(community, bob).await, vec![alice]);
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _handlers: Vec<_> = {
+            let rooms = media.rooms.lock().await;
+            let room = &rooms.by_community[&community];
+            let peer = &room.peers[&bob];
+            [alice, carol]
+                .into_iter()
+                .flat_map(|speaker| {
+                    let producer = room.peers[&speaker].producers[&Source::Microphone].id();
+                    let consumer = &peer.consumers[&producer];
+                    let (paused, resumed) = (order.clone(), order.clone());
+                    [
+                        consumer.on_pause(move || paused.lock().unwrap().push(("pause", speaker))),
+                        consumer
+                            .on_resume(move || resumed.lock().unwrap().push(("resume", speaker))),
+                    ]
+                })
+                .collect()
+        };
+        media
+            .route(community, |_, speaker| speaker == carol)
+            .await
+            .unwrap();
+        assert_eq!(media.hearing(community, bob).await, vec![carol]);
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![("pause", alice), ("resume", carol)]
         );
     }
 }

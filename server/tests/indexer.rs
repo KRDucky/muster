@@ -186,7 +186,6 @@ async fn instance() -> (String, PgPool) {
         public_url: None,
         discord_templates: None,
         outbound_allow_local: false,
-        voice: None,
         media: None,
     })
     .await

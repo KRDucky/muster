@@ -7,13 +7,13 @@ const modules = (on: boolean, overrides: Partial<Record<ServerModule, boolean>> 
   ({ ...Object.fromEntries(SERVER_MODULES.map((k) => [k, on])), ...overrides }) as Record<ServerModule, boolean>;
 
 export const capabilities: Record<string, ServerCapabilities> = {
-  opsnet: { serverVersion: '0.9.2', profile: 'full', registration: 'application', collaborativeEditing: false, mediaBackend: 'livekit', modules: modules(true),
+  opsnet: { serverVersion: '0.9.2', profile: 'full', registration: 'application', collaborativeEditing: false, mediaBackend: 'mediasoup', modules: modules(true),
     limits: { uploadMb: 100, voiceRoomCapacity: 64, maxAudioKbps: 256, maxVideoHeight: 2160, maxFps: 60, streamKbps: 12000, screenShareViewers: 50, obsIngest: true, sfuGroupVideo: true } },
-  frontier: { serverVersion: '0.9.1', profile: 'plus', registration: 'open', collaborativeEditing: false, mediaBackend: 'mumble', modules: modules(true, { streaming: false, documents: false, blog: false, lists: false }),
+  frontier: { serverVersion: '0.9.1', profile: 'plus', registration: 'open', collaborativeEditing: false, mediaBackend: 'mediasoup', modules: modules(true, { streaming: false, documents: false, blog: false, lists: false }),
     limits: { uploadMb: 25, voiceRoomCapacity: 24, maxAudioKbps: 128, maxVideoHeight: 1080, maxFps: 30, streamKbps: 0, screenShareViewers: 10, obsIngest: false, sfuGroupVideo: false } },
-  home: { serverVersion: '0.9.2', profile: 'core', registration: 'invite', collaborativeEditing: false, mediaBackend: 'livekit', modules: modules(false, { chat: true, voice: true, video: true }),
+  home: { serverVersion: '0.9.2', profile: 'core', registration: 'invite', collaborativeEditing: false, mediaBackend: 'mediasoup', modules: modules(false, { chat: true, voice: true, video: true }),
     limits: { uploadMb: 8, voiceRoomCapacity: 8, maxAudioKbps: 96, maxVideoHeight: 1080, maxFps: 30, streamKbps: 0, screenShareViewers: 4, obsIngest: false, sfuGroupVideo: false } },
-  milsim: { serverVersion: '0.9.0', profile: 'plus', registration: 'application', collaborativeEditing: false, mediaBackend: 'mumble', modules: modules(true, { streaming: false }),
+  milsim: { serverVersion: '0.9.0', profile: 'plus', registration: 'application', collaborativeEditing: false, mediaBackend: 'mediasoup', modules: modules(true, { streaming: false }),
     limits: { uploadMb: 50, voiceRoomCapacity: 48, maxAudioKbps: 128, maxVideoHeight: 1440, maxFps: 60, streamKbps: 0, screenShareViewers: 20, obsIngest: false, sfuGroupVideo: true } },
 };
 

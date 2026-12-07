@@ -21,7 +21,6 @@ use crate::{
 const API_VERSIONS: &[&str] = &["v1"];
 
 /// Features present only when the administrator configured what they need.
-const VOICE_FEATURES: &[&str] = &["voice.connect"];
 const MEDIA_FEATURES: &[&str] = &["media.webrtc"];
 
 /// Features with routes mounted in this build. A module adds its entry in the
@@ -81,13 +80,9 @@ pub struct Capabilities {
     sign_in: steam::Methods,
 }
 
-/// `FEATURES`, with the voice ones when a voice server is configured and the
-/// media ones when the media engine runs.
-fn features(voice: bool, media: bool) -> Vec<&'static str> {
+/// `FEATURES`, with the media ones when the media engine runs.
+fn features(media: bool) -> Vec<&'static str> {
     let mut features = FEATURES.to_vec();
-    if voice {
-        features.extend_from_slice(VOICE_FEATURES);
-    }
     if media {
         features.extend_from_slice(MEDIA_FEATURES);
     }
@@ -101,7 +96,7 @@ pub(crate) async fn capabilities(State(state): State<AppState>) -> ApiResult<Jso
         version: env!("CARGO_PKG_VERSION"),
         instance_id: state.instance_id,
         api_versions: API_VERSIONS,
-        features: features(state.voice.is_some(), state.media.is_some()),
+        features: features(state.voice.is_some()),
         instance: instance::identity(&state.db).await?,
         registration: registration::policy(&state.db).await?,
         sign_in: steam::methods(&state).await?,

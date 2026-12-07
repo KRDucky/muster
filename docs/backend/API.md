@@ -1164,7 +1164,7 @@ Changes are recorded as `automation.create`, `automation.update` and
 ## Media — In progress (Backend 13)
 
 Muster's own media engine: mediasoup, run in-process (`docs/backend/MEDIA.md`
-§9). It replaces LiveKit over the next increments; until then both exist.
+§9). It replaced LiveKit (Backend 12's first engine) on 2026-12-07.
 Present when the `media.webrtc` capability is advertised; otherwise these
 endpoints answer `503` `media_unavailable`. Clients use mediasoup's
 parameter shapes (as mediasoup-client or a libwebrtc client speaking the
@@ -1193,58 +1193,59 @@ same parameters); every body uses camelCase.
   its producers and consumers.
 
 Another member's transport, or one that no longer exists, is `404`.
-Strangers and unknown communities are `404` alike. Clients never create
-consumers: the server makes them, paused, for the listeners routing decides
-on, and resumes and pauses them (next increment, with the events that tell
-clients about them).
+Strangers and unknown communities are `404` alike.
+
+**Consumers.** Clients never create consumers. Every member with a receiving
+transport gets one per other member's microphone in the community, created
+paused; routing (Voice, below) resumes exactly the ones they may hear and
+pauses the rest, pausing before it resumes so nobody hears an old and a new
+audience at once.
+
+- `media.consumer.created`
+  `{ communityId, userId, source, consumer: { id, producerId, kind, rtpParameters } }`
+  is sent to the listener for each new consumer; `userId` is whose
+  microphone it carries. The client consumes it on its receiving transport
+  as it is (mediasoup-client `transport.consume`). Paused consumers send
+  nothing, so a client may keep every one running.
+- `media.consumer.closed` `{ communityId, consumerId }` is sent when one
+  goes (its producer or transport closed, or the listener was cut off).
+- `GET /api/v1/media/communities/{id}/consumers` lists the caller's
+  consumers there, `{ items: [{ userId, source, consumer }] }`, for a client
+  catching up after reconnecting. Needs `voice.connect`.
+
+Producing, creating a transport and closing one route the community again
+at once.
 
 ## Voice — In progress (Backend 12)
 
-Design and decisions: `docs/backend/MEDIA.md`. Muster is the control plane
-for a LiveKit server; it never carries audio or video. Each community has one
-LiveKit room, named by the community id.
-
-`POST /api/v1/voice/connect` `{ communityId }` needs `voice.connect` and
-returns what a client needs to join:
-
-```json
-{
-  "provider": "livekit",
-  "url": "wss://voice.example.org/",
-  "room": "01a23631-…",
-  "identity": "01a23632-…",
-  "token": "eyJhbGciOiJIUzI1NiJ9…",
-  "expiresAt": "2026-12-06T21:05:00Z"
-}
-```
-
-- The token is valid for five minutes, long enough to join; LiveKit refreshes
-  it for a connected participant. `identity` is the caller's user id.
-- The token lets a client publish its microphone and nothing else, never
-  subscribe to anything itself, and never send data messages: who hears whom
-  is decided by the server (below).
+Design and decisions: `docs/backend/MEDIA.md`. Media flows through Muster's
+media engine (Media, above): a member is connected to a community's voice
+while they have a media transport there. There is no separate connect
+step and no token: the media API authenticates with the member's session.
+(`POST /api/v1/voice/connect`, which issued LiveKit tokens, is gone with
+LiveKit.)
 
 **Voice channels.** After connecting, a member joins a voice channel with
 `POST /api/v1/voice/channels/{id}/join` (needs `voice.connect` and a channel
 they can view; `404` otherwise, `400` for a channel that is not `voice`,
-`409` when archived, `503` without a voice server). It returns
+`409` when archived, `503` without the media engine). It returns
 `{ userId, communityId, channelId, joinedAt, muted, deafened }`. An account is in one voice
 channel at a time: joining another, in any community, moves it.
 `POST /api/v1/voice/leave` leaves (`204`, also when not in one).
 `GET /api/v1/voice/communities/{id}/states` lists `{ items: [...] }` in the
 same shape for the channels the caller can view. Joins and leaves are sent as
 `voice.joined` and `voice.left` events; at most 20 per account per minute.
-Someone in a voice channel but not connected to the community's voice room
-is taken out of it, 30 seconds after joining at the earliest, so clients may
+Someone in a voice channel without a media transport in the community is
+taken out of it, 30 seconds after joining at the earliest, so clients may
 connect and join in either order.
 
-**Who hears whom.** Muster subscribes each listener to the microphones they
-may hear, through LiveKit's server API: everyone in the same voice channel
-who has `voice.speak` there (channel-scoped, so an override can take it
-away). A member without it still hears the channel. Routing is worked out
+**Who hears whom.** Muster resumes, for each listener, the consumers of the
+microphones they may hear (Media, Consumers): everyone in the same voice
+channel who has `voice.speak` there (channel-scoped, so an override can take
+it away). A member without it still hears the channel. Routing is worked out
 again after every join, leave or move, after every role, member-role or
-override change, on every LiveKit event that concerns the room, and on every
-room check (every 15 seconds), which catches anything else.
+override change, when a transport or microphone appears or goes, and on
+every check (every 15 seconds), which catches anything else.
 
 **Whispers and commander broadcast.** While a key is held, a member can send
 their microphone somewhere other than their channel:
@@ -1309,25 +1310,20 @@ audit log.
   could not join it themselves, or when they are not in voice. Returns their
   voice state; viewers get `voice.left` and `voice.joined`.
 - `POST /api/v1/voice/communities/{id}/members/{userId}/disconnect` takes a
-  member out of their voice channel (`204`, also when not in one). They stay
-  connected to the voice server, hearing nobody, and may join again.
+  member out of their voice channel (`204`, also when not in one). Their
+  media transports stay, hearing nobody, and they may join again.
 - Voice states (`join`, `GET …/states`) carry `muted` and `deafened`.
 
-`POST /api/v1/voice/livekit/events` receives LiveKit's webhooks. Each must
-carry LiveKit's token in `Authorization`, signed with Muster's API key and
-secret and holding the SHA-256 of the body; anything else is `401`. Events
-only prompt Muster to look again: what it does is decided from LiveKit's and
-its own state.
-
 - Anyone who may no longer connect (kicked, banned, left, lost
-  `voice.connect`, community suspended or being deleted, account gone) is
-  disconnected from the voice server: at once after a kick, ban, leave,
-  suspension or deletion, and otherwise within 15 seconds, when the server
-  next checks every room's participants.
-- `503 voice_unavailable` when the server has no voice server configured (the
-  `voice.connect` feature is then absent from `/api/capabilities`); `404` for
-  non-members and unknown communities; `403` without `voice.connect`.
-- `GET /health/ready` reports `"voice": "ok"`, `"unavailable"` or `"off"`.
+  `voice.connect`, community suspended or being deleted, account gone) has
+  their media transports closed, with everything on them: at once after a
+  kick, ban, leave, suspension or deletion, and otherwise within 15
+  seconds, when the server next checks every member with media.
+- `503 voice_unavailable` when the server has no media engine configured
+  (the `media.webrtc` feature is then absent from `/api/capabilities`);
+  `404` for non-members and unknown communities; `403` without
+  `voice.connect`.
+- `GET /health/ready` reports `"media": "ok"`, `"unavailable"` or `"off"`.
   Voice is optional, so it never makes the server unready.
 
 ## Direct messages — Implemented (Backend 06)
@@ -1918,10 +1914,10 @@ was created with: editing the message does not change it.
 | `GET /.well-known/muster` (only when listing is on) | none | Backend 04 |
 | Indexer: `GET`, `POST /api/v1/directory/instances` | none | Backend 11 |
 | `POST /api/v1/auth/login` | none | foundation |
-| `POST /api/v1/voice/connect` | `voice.connect` | Backend 12 |
 | `POST /api/v1/media/capabilities`, `POST /api/v1/media/transports` | `voice.connect` | Backend 13 |
 | `POST /api/v1/media/transports/{id}/connect`, `POST …/produce` | own transport, `voice.connect` | Backend 13 |
 | `DELETE /api/v1/media/transports/{id}` | own transport | Backend 13 |
+| `GET /api/v1/media/communities/{id}/consumers` | `voice.connect` | Backend 13 |
 | `POST /api/v1/voice/channels/{id}/join` | `voice.connect`, can view the channel | Backend 12 |
 | `POST /api/v1/voice/leave` | signed in | Backend 12 |
 | `POST /api/v1/voice/transmit` | `voice.whisper` or `voice.broadcast` in the caller's voice channel | Backend 12 |
@@ -1929,7 +1925,6 @@ was created with: editing the message does not change it.
 | `PUT/DELETE /api/v1/voice/nets/{id}/monitor` | `net.monitor` on the net | Backend 13 |
 | `GET /api/v1/voice/nets/monitoring` | signed in | Backend 13 |
 | `PATCH /api/v1/voice/communities/{id}/members/{userId}`, `POST …/move`, `POST …/disconnect` | `voice.moderate` where the member is (and in a move's destination), outranking them | Backend 13 |
-| `POST /api/v1/voice/livekit/events` | LiveKit's signed webhook | Backend 12 |
 | `GET /api/v1/voice/communities/{id}/states` | member (lists viewable channels) | Backend 12 |
 | `POST /api/v1/auth/logout` | session | foundation |
 | `GET /api/v1/auth/me` | session | foundation |
@@ -2036,7 +2031,7 @@ differ, for Codex to reconcile when wiring `createHttpServices`:
 | Frontend today | Server contract | Notes |
 | --- | --- | --- |
 | `FederationService`, `Instance.federation`, `Instance.trust`, "federated instances relay through the home instance" | Muster does not federate. | Accounts live on one instance. Cross-server discovery is the optional, independent indexer (Backend 11) plus direct connection by URL. Multi-server use means one session per server in the client. |
-| `MediaService` implemented by Jitsi (`app/docs/INTEGRATION.md`) | Backend not yet selected. | LiveKit is the primary candidate, pending the Backend 12 benchmark. Keep `MediaService` backend-neutral. |
+| `MediaService` implemented by Jitsi (`app/docs/INTEGRATION.md`) | Superseded. | The media engine is mediasoup inside the Muster server (Backend 13; LiveKit replaced 2026-12-07). The client adapter speaks the media API. |
 | `Rsvp` is `going`/`maybe`/`declined`/`null`; `setRsvp(eventId, rsvp)` answers the whole series | Answers are per occurrence (`PUT …/rsvp` with `occurrence`); `myRsvp` adds `waitlisted` with `myWaitlistPosition`; counts add `waitlistCount`. | Pass the occurrence start; show the waitlist position. |
 | `CalendarEvent.recurrence` is `none`/`weekly`/`monthly`; the client expands occurrences; `calendar` is a name | Recurrence is an object (adds `daily`, `interval`, `until`, `count`) with an IANA `timeZone`; `GET /api/v1/events` returns expanded occurrences; events belong to a calendar channel or are personal (`channelId: null`). | Render the server's occurrences instead of `expandOccurrences`; use the channel name as the calendar label. |
 | `listPolls(channelId)`, `vote(pollId, optionIndex)` with an index or `null` | `GET …/polls` is paginated (`{ items, nextCursor }`); `vote` returns the updated poll; polls add `authorId`, `totalVotes`, `createdAt`. | Read `items`; no change needed for voting. |

@@ -58,7 +58,6 @@ async fn main() -> Result<()> {
         .await?
         .with_public_url(config.public_url.clone())
         .with_discord_templates(config.discord_templates.clone())
-        .with_voice(config.voice.clone())?
         .with_media(match config.media.clone() {
             Some(settings) => Some(Arc::new(
                 muster_server::media::Media::start(settings).await?,

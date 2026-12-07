@@ -18,9 +18,6 @@ pub struct Config {
     /// Lets requests to addresses others chose reach `http://` and private
     /// addresses (`MUSTER_OUTBOUND_ALLOW_LOCAL`). Development only.
     pub outbound_allow_local: bool,
-    /// The media server (`MUSTER_LIVEKIT_URL`, `_API_KEY`, `_API_SECRET`);
-    /// `None` when voice is off.
-    pub voice: Option<crate::voice::Settings>,
     /// The media engine (`MUSTER_MEDIA_*`); `None` when off.
     pub media: Option<crate::media::Settings>,
 }
@@ -50,7 +47,6 @@ impl Config {
                 "MUSTER_OUTBOUND_ALLOW_LOCAL",
                 env::var("MUSTER_OUTBOUND_ALLOW_LOCAL").ok().as_deref(),
             )?,
-            voice: crate::voice::Settings::from_env(|name| env::var(name).ok())?,
             media: crate::media::Settings::from_env(|name| env::var(name).ok())?,
         })
     }

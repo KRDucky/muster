@@ -1,8 +1,15 @@
 # Media: plan for Backends 12 and 13
 
-Status: **approved plan** (decisions M1–M5 settled by Ian on 2026-12-06; see
-§7). Nothing here is built yet. The rest follows from those decisions and
-from the media boundary in `ARCHITECTURE.md`.
+Status: **superseded in part.** On 2026-12-07 Ian chose mediasoup, run
+in-process from the Rust crate, as Muster's one media engine for voice,
+video and screen share, replacing LiveKit (Weft decision "Media engine:
+mediasoup with Rust control for voice, video and screen share"; benchmark
+write-up in §9 once merged). The LiveKit design below (§4–§7, decisions
+M1–M5 of 2026-12-06) shipped in PRs #72–#80 and is kept as history; what
+carries over is the audience logic (channels, `voice.speak`, whispers,
+broadcasts, nets, moderation), one router per community as M1's one room
+per community, and server-decided routing. How it runs now: §10 and
+`ARCHITECTURE.md` (Media engine).
 
 ## 1. What has to work
 
@@ -267,18 +274,9 @@ what it receives, so with the desktop client), capacity with clients on
 separate machines, and everything on a real network and by ear (Discord,
 TeamSpeak 6), which needs your hardware.
 
-**How to rerun:** start a LiveKit server whose keys include
-`muster-test: voice-test-secret-0123456789abcdef` and whose webhooks go to
-`http://127.0.0.1:7998/api/v1/voice/livekit/events`, then:
-
-```sh
-MUSTER_TEST_LIVEKIT_URL=ws://127.0.0.1:7880 MUSTER_TEST_LK=/path/to/lk \
-MUSTER_TEST_TONE=tone.ogg MUSTER_TEST_MUSTER_ADDR=127.0.0.1:7998 \
-MUSTER_TEST_ROUNDS=100 MUSTER_TEST_HOLD_MS=300 \
-cargo test --test http voice_measure_routing -- --ignored --nocapture
-```
-
-`tone.ogg`: `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=48000:duration=600 -ac 1 -c:a libopus -b:a 64k tone.ogg`.
+**How to rerun** (the LiveKit runs above used the LiveKit version of
+`voice_measure_routing`, removed with LiveKit; see git history before
+Backend 13): the mediasoup version is in §10.
 
 ## 6. Increments
 
@@ -305,3 +303,49 @@ Each a small PR, in order:
 | M3 | Radio nets as a channel type or as tags | New channel type |
 | M4 | Meaning of server-based streaming | The server forwards streams and screen shares to viewers; only 1:1 DM calls are peer-to-peer (TURN fallback). Large-audience egress/MediaMTX stays an owner opt-in. |
 | M5 | LiveKit as primary, Mumble only as the measured comparison | Yes |
+
+## 10. Routing on mediasoup (Backend 13)
+
+Muster owns the media path, so routing needs no external server, token or
+webhook:
+
+- **Transports.** Each member has at most one sending and one receiving
+  WebRTC transport per community, made through the media API
+  (`API.md`, Media). Having one is being connected to the community's
+  voice.
+- **Consumers, paused.** Every listener gets a consumer of every other
+  member's microphone, made by the server, paused, and announced with
+  `media.consumer.created`. `voice::sync` works out the audiences exactly
+  as before (§4) and `media::Media::route` applies them: it pauses every
+  consumer that should not run, then resumes every one that should, so a
+  switch never lets anyone hear an old and a new audience at once. A
+  listener whose pause fails has its receiving transport closed (fail
+  closed), and the pass reports the failure.
+- **Removal.** `voice::rooms::run` checks every member with media every
+  15 seconds, and at once after a kick, ban, leave, suspension or deletion,
+  and closes the transports of whoever may not connect.
+- **Re-routing** happens on every join, leave, move, transmit, moderation
+  action and permission change as before, and when a transport or
+  microphone appears or goes.
+
+**Measured** (`voice_measure_routing`, real Opus RTP through a mediasoup
+worker over plain RTP, Muster and PostgreSQL 16 on one host, the same
+Command, Squad A and Squad B scenario as §5, 20 rounds of 300 ms holds,
+the speaker sending a packet every 20 ms):
+
+| | p50 | p95 | max |
+| --- | --- | --- | --- |
+| Key down → whisper target receiving | 17 ms | 18 ms | 19 ms |
+| Key up → own channel receiving again | 17 ms | 36 ms | 37 ms |
+| Key up → whisper target's last packet | 0 ms | 18 ms | 20 ms |
+
+Producing to first packet in the speaker's own channel took 43 ms. Bravo
+(never a target) received no packet at all, and the Command channel
+received none during any whisper; the test fails on either. With one
+packet every 20 ms, a switch can only be seen at the next packet, so
+these are within one packet of Mumble's per-packet routing (§5). This is
+the evidence Backend 12 waited for.
+
+**How to rerun:** with `DATABASE_URL` set,
+`MUSTER_TEST_ROUNDS=100 MUSTER_TEST_HOLD_MS=300 cargo test --test http voice_measure_routing -- --ignored --nocapture`.
+It needs no other server; CI runs it with the ignored tests.

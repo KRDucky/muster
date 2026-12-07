@@ -1,5 +1,5 @@
-"""Whisper switching on Mumble, measured like `voice_measure_routing` on
-LiveKit (server/tests/http.rs): a commander in Command whispers to Alpha
+"""Whisper switching on Mumble, measured like `voice_measure_routing`
+(server/tests/http.rs; on LiveKit then, on mediasoup since Backend 13): a commander in Command whispers to Alpha
 (Squad A) and releases back to Command, while Bravo (Squad B) must never
 hear the whisper. Times are from the call that changes the whisper target
 to the first audio from the commander at the listener.

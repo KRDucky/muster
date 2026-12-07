@@ -1,6 +1,6 @@
-//! Who hears whom. Clients cannot subscribe to anything themselves (their
-//! tokens say so); Muster subscribes each listener to exactly the
-//! microphones they may hear, through LiveKit's `UpdateSubscriptions`.
+//! Who hears whom. Clients never choose what they receive: the media
+//! engine gives every listener a consumer of every other member's
+//! microphone, paused, and Muster resumes exactly the ones they may hear.
 //!
 //! A speaker is heard by their channel when they have `voice.speak` there,
 //! or by their transmission's target (`transmit`). A moderator's server
@@ -8,24 +8,25 @@
 //! (`moderation`).
 //!
 //! A community's routing is worked out again whenever it may have changed:
-//! a join, leave or move, a LiveKit event (someone connected, disconnected,
-//! published or unpublished a track), and on every room check, which also
-//! catches permission changes.
+//! a join, leave or move, a transport or microphone appearing or going, and
+//! on every regular check, which also catches permission changes.
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+use serde_json::json;
 use uuid::Uuid;
 
-use super::{Server, rooms::Source, transmit};
+use super::transmit;
 use crate::{
     AppState,
+    media::{RouteFailed, Routed},
     permissions::{self, Need, Permission, Scope},
 };
 
 /// Works out `community`'s routing again in the background, logging a
-/// failure; the next room check retries it.
-pub(super) fn resync(state: &AppState, community: Uuid) {
+/// failure; the next regular check retries it.
+pub(crate) fn resync(state: &AppState, community: Uuid) {
     if state.voice.is_none() {
         return;
     }
@@ -37,21 +38,16 @@ pub(super) fn resync(state: &AppState, community: Uuid) {
     });
 }
 
-/// Subscribes everyone in `community`'s voice room to the microphones they
-/// may hear, and unsubscribes them from every other one.
+/// Resumes, for everyone with media in `community`, the microphones they
+/// may hear, and pauses every other one.
 pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
     let Some(server) = &state.voice else {
         return Ok(());
     };
     // One at a time: two passes interleaving could leave either's view.
     let _turn = server.routing.lock().await;
-    let room = community.to_string();
-    let participants = match server.participants(&room).await {
-        Ok(participants) => participants,
-        // No room: nobody is connected, so there is nothing to route.
-        Err(error) if error.downcast_ref::<super::rooms::NotFound>().is_some() => return Ok(()),
-        Err(error) => return Err(error),
-    };
+    let media = &server.media;
+    let speakers = media.speakers(community).await;
     // Where each account is, dropping (and taking out of their channel)
     // anyone who can no longer view it, so they stop hearing it at once.
     let mut channels = HashMap::new();
@@ -80,25 +76,11 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
     .into_iter()
     .map(|(user, muted, deafened)| (user, (muted, deafened)))
     .collect();
-    // Each participant's microphones, and who hears them: the target of
-    // their transmission if they are transmitting and still may, otherwise
-    // their channel if they may speak there.
-    let mut microphones: HashMap<Uuid, Vec<String>> = HashMap::new();
+    // Who hears each speaker: the target of their transmission if they are
+    // transmitting and still may, otherwise their channel if they may speak
+    // there.
     let mut audiences: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
-    for participant in &participants {
-        let Ok(user) = Uuid::parse_str(&participant.identity) else {
-            continue;
-        };
-        let tracks: Vec<String> = participant
-            .tracks
-            .iter()
-            .filter(|track| track.source == Source::Microphone)
-            .map(|track| track.sid.clone())
-            .collect();
-        if tracks.is_empty() {
-            continue;
-        }
-        microphones.insert(user, tracks);
+    for &user in &speakers {
         // Server-muted: heard by nobody, whatever they transmit to.
         if moderated.get(&user).is_some_and(|&(muted, _)| muted) {
             server.transmissions.end(user);
@@ -131,51 +113,54 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
             audiences.insert(user, heard);
         }
     }
-    let mut failed = None;
-    for participant in &participants {
-        let Ok(listener) = Uuid::parse_str(&participant.identity) else {
-            continue;
-        };
-        let mut wanted = Vec::new();
-        let mut unwanted = Vec::new();
+    let hears = |listener: Uuid, speaker: Uuid| {
         let deafened = moderated
             .get(&listener)
             .is_some_and(|&(_, deafened)| deafened);
-        for (speaker, tracks) in &microphones {
-            let hears = !deafened
-                && audiences
-                    .get(speaker)
-                    .is_some_and(|heard| heard.contains(&listener));
-            if hears {
-                wanted.extend(tracks.iter().cloned());
-            } else {
-                unwanted.extend(tracks.iter().cloned());
+        !deafened
+            && audiences
+                .get(&speaker)
+                .is_some_and(|heard| heard.contains(&listener))
+    };
+    match media.route(community, hears).await {
+        Ok(routed) => {
+            tell(state, community, &routed);
+            Ok(())
+        }
+        Err(error) => {
+            if let Some(RouteFailed(routed)) = error.downcast_ref::<RouteFailed>() {
+                tell(state, community, routed);
             }
-        }
-        // Unsubscribe first: a listener is never subscribed to an old and a
-        // new channel at once. If that fails they may still hear something
-        // they must not, so they are disconnected instead (their client
-        // reconnects and is routed afresh); other listeners carry on.
-        if let Err(error) = server
-            .update_subscriptions(&room, &participant.identity, &unwanted, false)
-            .await
-        {
-            server
-                .remove_participant(&room, &participant.identity)
-                .await
-                .with_context(|| format!("disconnecting after a failed unsubscribe: {error:#}"))?;
-            failed.get_or_insert(error);
-            continue;
-        }
-        if let Err(error) = server
-            .update_subscriptions(&room, &participant.identity, &wanted, true)
-            .await
-        {
-            failed.get_or_insert(error);
+            Err(error)
         }
     }
-    // Reported once the room is done, so the next pass retries.
-    failed.map_or(Ok(()), Err)
+}
+
+/// Tells listeners about consumers made or gone, so their clients can
+/// receive or drop them.
+fn tell(state: &AppState, community: Uuid, routed: &Routed) {
+    for (listener, speaker, consumer) in &routed.created {
+        state.realtime.send(
+            &[*listener],
+            &json!({
+                "type": "media.consumer.created",
+                "communityId": community,
+                "userId": speaker,
+                "source": "microphone",
+                "consumer": consumer,
+            }),
+        );
+    }
+    for (listener, consumer) in &routed.closed {
+        state.realtime.send(
+            &[*listener],
+            &json!({
+                "type": "media.consumer.closed",
+                "communityId": community,
+                "consumerId": consumer,
+            }),
+        );
+    }
 }
 
 /// Whether `user` has `permission` in `channel`. A refusal is `false`; a
@@ -200,35 +185,5 @@ pub(super) async fn allowed(
         Ok(_) => Ok(true),
         Err(error) if error.status().is_client_error() => Ok(false),
         Err(error) => anyhow::bail!("permission check failed: {}", error.message()),
-    }
-}
-
-impl Server {
-    /// Subscribes (or unsubscribes) `identity` to `tracks`. Nothing to do
-    /// for no tracks.
-    async fn update_subscriptions(
-        &self,
-        room: &str,
-        identity: &str,
-        tracks: &[String],
-        subscribe: bool,
-    ) -> Result<()> {
-        if tracks.is_empty() {
-            return Ok(());
-        }
-        let body = serde_json::json!({
-            "room": room,
-            "identity": identity,
-            "trackSids": tracks,
-            "subscribe": subscribe,
-        });
-        match self
-            .call::<serde_json::Value>("UpdateSubscriptions", super::rooms::admin(room), &body)
-            .await
-        {
-            // Gone since the list was taken: nothing to route for them.
-            Err(error) if error.downcast_ref::<super::rooms::NotFound>().is_some() => Ok(()),
-            other => other.map(|_| ()),
-        }
     }
 }

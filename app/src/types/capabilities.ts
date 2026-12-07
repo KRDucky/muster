@@ -60,7 +60,7 @@ export interface ServerCapabilities {
   collaborativeEditing: boolean;
   registration: RegistrationPolicy;
   /** Media backend chosen by the operator. The client never assumes one. */
-  mediaBackend: 'livekit' | 'mumble' | 'none';
+  mediaBackend: 'mediasoup' | 'none';
 }
 
 export const MIN_SERVER_VERSION = '0.8.0';

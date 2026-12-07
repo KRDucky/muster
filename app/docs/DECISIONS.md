@@ -20,7 +20,7 @@
 
 - **No federation.** Each server is independent with its own accounts, permissions and data. The client holds one connection and one account per server. Discovery uses optional, third-party indexers; direct connection by address never needs one.
 - **Capability negotiation.** Servers advertise modules, limits and media backend. Disabled modules disappear from navigation, and open panels explain why instead of failing. Mapping lives in `types/capabilities.ts`.
-- **Media backend independence.** `MediaService` stays backend-free. LiveKit is the primary candidate, Mumble the alternative voice backend, and P2P WebRTC the path for private calls. No premium audio tiers: every Opus profile is available up to the server's limit.
+- **Media backend independence.** `MediaService` stays SDK-free in the UI. The media engine is mediasoup inside the Muster server (decided 2026-12-07, replacing the earlier LiveKit and Mumble candidates; `docs/backend/MEDIA.md`), and P2P WebRTC the path for private calls. No premium audio tiers: every Opus profile is available up to the server's limit.
 - **Module metadata split from components** (`features/workspaces/modules.ts` vs `registry.tsx`). This removes the import cycle actions → layout → registry → panels → actions.
 - **Layout persistence is pinned to the loaded workspace** (`features/workspaces/persistence.ts`), so rapid switching can never save one workspace's layout into another.
 - **Document drafts are persisted** (`stores/documentDraftStore.ts`). A stale base revision raises a conflict instead of overwriting.
