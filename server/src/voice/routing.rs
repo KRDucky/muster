@@ -7,6 +7,12 @@
 //! mute silences them everywhere and a deafen leaves them hearing nobody
 //! (`moderation`).
 //!
+//! Cameras and screen shares are seen by the others in the publisher's
+//! channel. Publishing one needs `voice.video` or `voice.share` there: each
+//! pass sets what every participant may publish, and LiveKit takes down a
+//! track whose source is no longer allowed. Tokens allow a microphone
+//! only, so nothing else is published before the first pass allows it.
+//!
 //! A community's routing is worked out again whenever it may have changed:
 //! a join, leave or move, a LiveKit event (someone connected, disconnected,
 //! published or unpublished a track), and on every room check, which also
@@ -80,76 +86,120 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
     .into_iter()
     .map(|(user, muted, deafened)| (user, (muted, deafened)))
     .collect();
-    // Each participant's microphones, and who hears them: the target of
-    // their transmission if they are transmitting and still may, otherwise
-    // their channel if they may speak there.
-    let mut microphones: HashMap<Uuid, Vec<String>> = HashMap::new();
-    let mut audiences: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
+    let in_channel = |channel: Uuid, user: Uuid| -> HashSet<Uuid> {
+        channels
+            .iter()
+            .filter(|(other, theirs)| **theirs == channel && **other != user)
+            .map(|(other, _)| *other)
+            .collect()
+    };
+    // Every published track and who receives it, and what each participant
+    // may publish: a camera with `voice.video` and a screen with
+    // `voice.share` in their channel, a microphone always (who hears it is
+    // decided below).
+    let mut tracks: Vec<(&str, Source, HashSet<Uuid>)> = Vec::new();
+    let mut failed = None;
     for participant in &participants {
         let Ok(user) = Uuid::parse_str(&participant.identity) else {
             continue;
         };
-        let tracks: Vec<String> = participant
-            .tracks
-            .iter()
-            .filter(|track| track.source == Source::Microphone)
-            .map(|track| track.sid.clone())
-            .collect();
-        if tracks.is_empty() {
-            continue;
+        let channel = channels.get(&user).copied();
+        let mut video = false;
+        let mut share = false;
+        if let Some(channel) = channel {
+            video = allowed(state, community, user, channel, Permission::VoiceVideo).await?;
+            share = allowed(state, community, user, channel, Permission::VoiceShare).await?;
         }
-        microphones.insert(user, tracks);
-        // Server-muted: heard by nobody, whatever they transmit to.
-        if moderated.get(&user).is_some_and(|&(muted, _)| muted) {
-            server.transmissions.end(user);
-            continue;
+        let mut sources = vec![Source::Microphone];
+        if video {
+            sources.push(Source::Camera);
         }
-        let Some(&channel) = channels.get(&user) else {
-            continue;
-        };
-        if let Some(target) = server.transmissions.current(user, community) {
-            match transmit::check(state, community, user, channel, &target).await? {
-                transmit::Checked::Allowed => {
-                    let heard =
-                        transmit::audience(state, community, user, &target, &channels).await?;
-                    audiences.insert(user, heard);
+        if share {
+            sources.extend([Source::ScreenShare, Source::ScreenShareAudio]);
+        }
+        sources.sort();
+        let mut current = participant
+            .permission
+            .as_ref()
+            .map(|permission| permission.can_publish_sources.clone())
+            .unwrap_or_default();
+        current.sort();
+        current.dedup();
+        // LiveKit unpublishes tracks of sources taken away.
+        if current != sources
+            && let Err(error) = server
+                .update_permission(&room, &participant.identity, &sources)
+                .await
+        {
+            failed.get_or_insert(error);
+        }
+        let mut microphone = None;
+        for track in &participant.tracks {
+            let heard = match (track.source, channel) {
+                (Source::Microphone, _) => {
+                    microphone
+                        .get_or_insert_with(Vec::new)
+                        .push(track.sid.as_str());
                     continue;
                 }
-                // No longer allowed: the transmission ends, and they are
-                // heard (or not) as anyone in their channel is.
-                _ => {
-                    server.transmissions.end(user);
+                (Source::Camera, Some(channel)) if video => in_channel(channel, user),
+                (Source::ScreenShare | Source::ScreenShareAudio, Some(channel)) if share => {
+                    in_channel(channel, user)
+                }
+                _ => HashSet::new(),
+            };
+            tracks.push((track.sid.as_str(), track.source, heard));
+        }
+        let Some(microphone) = microphone else {
+            continue;
+        };
+        // Who hears the microphone: nobody when server-muted; the target
+        // of their transmission if they are transmitting and still may;
+        // otherwise their channel if they may speak there.
+        let mut heard = HashSet::new();
+        if moderated.get(&user).is_some_and(|&(muted, _)| muted) {
+            server.transmissions.end(user);
+        } else if let Some(channel) = channel {
+            let mut transmitting = false;
+            if let Some(target) = server.transmissions.current(user, community) {
+                match transmit::check(state, community, user, channel, &target).await? {
+                    transmit::Checked::Allowed => {
+                        heard =
+                            transmit::audience(state, community, user, &target, &channels).await?;
+                        transmitting = true;
+                    }
+                    // No longer allowed: the transmission ends, and they
+                    // are heard (or not) as anyone in their channel is.
+                    _ => {
+                        server.transmissions.end(user);
+                    }
                 }
             }
+            if !transmitting
+                && allowed(state, community, user, channel, Permission::VoiceSpeak).await?
+            {
+                heard = in_channel(channel, user);
+            }
         }
-        if allowed(state, community, user, channel, Permission::VoiceSpeak).await? {
-            let heard = channels
-                .iter()
-                .filter(|(other, theirs)| **theirs == channel && **other != user)
-                .map(|(other, _)| *other)
-                .collect();
-            audiences.insert(user, heard);
+        for sid in microphone {
+            tracks.push((sid, Source::Microphone, heard.clone()));
         }
     }
-    let mut failed = None;
     for participant in &participants {
         let Ok(listener) = Uuid::parse_str(&participant.identity) else {
             continue;
         };
-        let mut wanted = Vec::new();
-        let mut unwanted = Vec::new();
         let deafened = moderated
             .get(&listener)
             .is_some_and(|&(_, deafened)| deafened);
-        for (speaker, tracks) in &microphones {
-            let hears = !deafened
-                && audiences
-                    .get(speaker)
-                    .is_some_and(|heard| heard.contains(&listener));
-            if hears {
-                wanted.extend(tracks.iter().cloned());
+        let mut wanted = Vec::new();
+        let mut unwanted = Vec::new();
+        for (sid, source, heard) in &tracks {
+            let sid = (*sid).to_owned();
+            if heard.contains(&listener) && !(deafened && source.is_audio()) {
+                wanted.push(sid);
             } else {
-                unwanted.extend(tracks.iter().cloned());
+                unwanted.push(sid);
             }
         }
         // Unsubscribe first: a listener is never subscribed to an old and a
@@ -204,6 +254,34 @@ pub(super) async fn allowed(
 }
 
 impl Server {
+    /// Sets what `identity` may publish to `sources`, keeping everything
+    /// else its token denies denied. Gone already is success.
+    async fn update_permission(
+        &self,
+        room: &str,
+        identity: &str,
+        sources: &[Source],
+    ) -> Result<()> {
+        let body = serde_json::json!({
+            "room": room,
+            "identity": identity,
+            "permission": {
+                "canSubscribe": false,
+                "canPublish": true,
+                "canPublishData": false,
+                "canUpdateMetadata": false,
+                "canPublishSources": sources.iter().map(|source| source.name()).collect::<Vec<_>>(),
+            },
+        });
+        match self
+            .call::<serde_json::Value>("UpdateParticipant", super::rooms::admin(room), &body)
+            .await
+        {
+            Err(error) if error.downcast_ref::<super::rooms::NotFound>().is_some() => Ok(()),
+            other => other.map(|_| ()),
+        }
+    }
+
     /// Subscribes (or unsubscribes) `identity` to `tracks`. Nothing to do
     /// for no tracks.
     async fn update_subscriptions(

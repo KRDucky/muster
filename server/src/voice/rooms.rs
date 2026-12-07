@@ -158,6 +158,16 @@ pub(super) struct Participant {
     pub(super) identity: String,
     #[serde(default)]
     pub(super) tracks: Vec<Track>,
+    #[serde(default)]
+    pub(super) permission: Option<ParticipantPermission>,
+}
+
+/// What a participant may do now. LiveKit answers in protobuf field names
+/// (`can_publish_sources`); the JSON names are accepted too.
+#[derive(Deserialize)]
+pub(super) struct ParticipantPermission {
+    #[serde(default, alias = "canPublishSources")]
+    pub(super) can_publish_sources: Vec<Source>,
 }
 
 /// A published track.
@@ -170,20 +180,50 @@ pub(super) struct Track {
 
 /// Where a track comes from. LiveKit's JSON names the enum
 /// (`"MICROPHONE"`); its number (`2`) is accepted too.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum Source {
+    Camera,
     Microphone,
+    ScreenShare,
+    ScreenShareAudio,
     #[default]
     Other,
 }
 
+impl Source {
+    const NAMED: [(Source, &'static str, u64); 4] = [
+        (Source::Camera, "CAMERA", 1),
+        (Source::Microphone, "MICROPHONE", 2),
+        (Source::ScreenShare, "SCREEN_SHARE", 3),
+        (Source::ScreenShareAudio, "SCREEN_SHARE_AUDIO", 4),
+    ];
+
+    /// LiveKit's name for the source.
+    pub(super) fn name(self) -> &'static str {
+        Self::NAMED
+            .iter()
+            .find(|(source, _, _)| *source == self)
+            .map_or("UNKNOWN", |(_, name, _)| name)
+    }
+
+    /// Whether the track carries sound, which a deafened listener is not
+    /// sent.
+    pub(super) fn is_audio(self) -> bool {
+        matches!(self, Self::Microphone | Self::ScreenShareAudio)
+    }
+}
+
 impl<'de> Deserialize<'de> for Source {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(match serde_json::Value::deserialize(deserializer)? {
-            serde_json::Value::String(name) if name == "MICROPHONE" => Self::Microphone,
-            serde_json::Value::Number(number) if number.as_u64() == Some(2) => Self::Microphone,
-            _ => Self::Other,
-        })
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self::NAMED
+            .iter()
+            .find(|(_, name, number)| match &value {
+                serde_json::Value::String(given) => given == name,
+                serde_json::Value::Number(given) => given.as_u64() == Some(*number),
+                _ => false,
+            })
+            .map_or(Self::Other, |(source, _, _)| *source))
     }
 }
 

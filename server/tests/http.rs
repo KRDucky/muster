@@ -17853,8 +17853,15 @@ struct FakeLiveKit {
     /// Participants left out of `ListParticipants`, as if reconnecting at
     /// that moment, but found by `GetParticipant`.
     reconnecting: Arc<std::sync::Mutex<Vec<String>>>,
-    /// Participants publishing a microphone, as track `MIC_<identity>`.
+    /// Participants publishing a microphone (`MIC_<identity>`), camera
+    /// (`CAM_`), screen (`SCR_`) and screen audio (`SCA_`). Listed whatever
+    /// they may publish, as a client might try.
     publishing: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    /// What each participant may publish, as `UpdateParticipant` last set
+    /// it; a microphone until then, as Muster's tokens allow.
+    permitted: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>>>,
+    /// How many `UpdateParticipant` calls were made.
+    permission_updates: Arc<AtomicUsize>,
     /// The tracks each participant is subscribed to.
     subscribed: Arc<
         std::sync::Mutex<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
@@ -17919,6 +17926,7 @@ impl FakeLiveKit {
                     };
                     let reconnecting = fake.reconnecting.lock().unwrap();
                     let publishing = fake.publishing.lock().unwrap();
+                    let permitted = fake.permitted.lock().unwrap();
                     json!({
                         "participants": list
                             .iter()
@@ -17928,11 +17936,22 @@ impl FakeLiveKit {
                                     vec![
                                         json!({ "sid": format!("MIC_{id}"), "type": "AUDIO", "source": "MICROPHONE" }),
                                         json!({ "sid": format!("CAM_{id}"), "type": "VIDEO", "source": "CAMERA" }),
+                                        json!({ "sid": format!("SCR_{id}"), "type": "VIDEO", "source": "SCREEN_SHARE" }),
+                                        json!({ "sid": format!("SCA_{id}"), "type": "AUDIO", "source": "SCREEN_SHARE_AUDIO" }),
                                     ]
                                 } else {
                                     Vec::new()
                                 };
-                                json!({ "identity": id, "tracks": tracks })
+                                // LiveKit answers in protobuf field names.
+                                let sources = permitted
+                                    .get(id)
+                                    .cloned()
+                                    .unwrap_or_else(|| vec!["MICROPHONE".to_owned()]);
+                                json!({
+                                    "identity": id,
+                                    "tracks": tracks,
+                                    "permission": { "can_subscribe": false, "can_publish_sources": sources },
+                                })
                             })
                             .collect::<Vec<_>>()
                     })
@@ -17965,6 +17984,32 @@ impl FakeLiveKit {
                         }
                     }
                     json!({})
+                }
+                "UpdateParticipant" => {
+                    let identity = body["identity"].as_str().unwrap().to_owned();
+                    if !rooms
+                        .get(room.as_deref().unwrap())
+                        .is_some_and(|list| list.contains(&identity))
+                    {
+                        return (StatusCode::NOT_FOUND, "{}".into());
+                    }
+                    let permission = &body["permission"];
+                    // Muster must never let a client subscribe itself.
+                    assert_eq!(permission["canSubscribe"], false, "{permission}");
+                    assert_eq!(permission["canPublishData"], false, "{permission}");
+                    let mut sources: Vec<String> = permission["canPublishSources"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|source| source.as_str().unwrap().to_owned())
+                        .collect();
+                    sources.sort();
+                    fake.permitted
+                        .lock()
+                        .unwrap()
+                        .insert(identity.clone(), sources);
+                    fake.permission_updates.fetch_add(1, Ordering::SeqCst);
+                    json!({ "identity": identity })
                 }
                 "GetParticipant" => {
                     let identity = body["identity"].as_str().unwrap();
@@ -18004,7 +18049,8 @@ impl FakeLiveKit {
         (fake, format!("ws://{address}"))
     }
 
-    /// The microphones `identity` is subscribed to, by speaker.
+    /// The microphones `identity` is subscribed to, by speaker (cameras and
+    /// screens are left out: see `receives`).
     fn hears(&self, identity: &Uuid) -> Vec<String> {
         self.subscribed
             .lock()
@@ -18013,10 +18059,30 @@ impl FakeLiveKit {
             .map(|tracks| {
                 tracks
                     .iter()
-                    .map(|sid| sid.strip_prefix("MIC_").unwrap_or(sid).to_owned())
+                    .filter_map(|sid| sid.strip_prefix("MIC_").map(str::to_owned))
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Every track `identity` is subscribed to, sorted.
+    fn receives(&self, identity: &Uuid) -> Vec<String> {
+        self.subscribed
+            .lock()
+            .unwrap()
+            .get(&identity.to_string())
+            .map(|tracks| tracks.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// What `identity` may publish now.
+    fn may_publish(&self, identity: &Uuid) -> Vec<String> {
+        self.permitted
+            .lock()
+            .unwrap()
+            .get(&identity.to_string())
+            .cloned()
+            .unwrap_or_else(|| vec!["MICROPHONE".to_owned()])
     }
 
     fn take_removed(&self) -> Vec<(String, String)> {
@@ -18753,7 +18819,7 @@ async fn voice_routing() {
     };
 
     // Everyone in a channel hears the others there who may speak, and no
-    // one else; cameras are never routed.
+    // one else (`hears` counts microphones; cameras are `voice_video`'s).
     join(&owner, &alpha).await;
     join(&alice, &alpha).await;
     join(&bob, &alpha).await;
@@ -19843,6 +19909,188 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_video() {
+    use muster_server::voice::{self, Settings};
+    let _serial = serial().await;
+    let (fake, url) = FakeLiveKit::start().await;
+    let settings = Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let mut h = Harness::build_with([127, 0, 1, 106], "", None, move |state| {
+        state.with_voice(Some(settings)).unwrap()
+    })
+    .await;
+    let (owner_id, owner) = h.account("vvi_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Voice Video").await;
+    let base = format!("/api/v1/communities/{id}");
+    let mut people = vec![(owner_id, owner.clone())];
+    for name in ["vvi_alice", "vvi_bob", "vvi_carol"] {
+        let (user, token) = h.account(name, false).await;
+        let token = h.login(&token).await;
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        people.push((user, token));
+    }
+    let [owner, alice, bob, carol] = [0, 1, 2, 3].map(|i| people[i].clone());
+    let everyone_role = role_id(&roles(&h, &owner.1, &id).await, "everyone");
+    let voice_channel = |name: &'static str| {
+        let (h, base, token) = (&h, base.clone(), owner.1.clone());
+        async move {
+            let (status, _, made) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(&token),
+                    Some(json!({ "type": "voice", "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{made}");
+            made["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let alpha = voice_channel("Alpha").await;
+    let bravo = voice_channel("Bravo").await;
+    {
+        let everyone: Vec<String> = people.iter().map(|(user, _)| user.to_string()).collect();
+        fake.rooms
+            .lock()
+            .unwrap()
+            .insert(id.clone(), everyone.clone());
+        fake.publishing.lock().unwrap().extend(everyone);
+    }
+    let join = |who: &(Uuid, String), channel: &str| {
+        let (h, token, path) = (
+            &h,
+            who.1.clone(),
+            format!("/api/v1/voice/channels/{channel}/join"),
+        );
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    let sync = || async {
+        voice::sync(&h.state, Uuid::parse_str(&id).unwrap())
+            .await
+            .unwrap()
+    };
+    let tracks = |kinds: &[&str], who: &Uuid| -> Vec<String> {
+        let mut tracks: Vec<String> = kinds.iter().map(|kind| format!("{kind}_{who}")).collect();
+        tracks.sort();
+        tracks
+    };
+    let override_everyone = |channel: &str, deny: Value| {
+        let (h, token) = (&h, owner.1.clone());
+        let path = format!("{base}/channels/{channel}/overrides");
+        let body = json!({ "roleId": everyone_role, "deny": deny });
+        async move {
+            let (status, _, body) = h.call(Method::PUT, &path, Some(&token), Some(body)).await;
+            assert!(status.is_success(), "{body}");
+        }
+    };
+    let all = ["CAMERA", "MICROPHONE", "SCREEN_SHARE", "SCREEN_SHARE_AUDIO"].map(str::to_owned);
+
+    // Nothing but a microphone until in a voice channel that allows more.
+    sync().await;
+    for who in [&owner, &alice, &bob, &carol] {
+        assert_eq!(fake.may_publish(&who.0), ["MICROPHONE"]);
+    }
+    join(&alice, &alpha).await;
+    join(&bob, &alpha).await;
+    join(&carol, &bravo).await;
+    sync().await;
+    assert_eq!(fake.may_publish(&alice.0), all);
+    assert_eq!(fake.may_publish(&carol.0), all);
+    assert_eq!(fake.may_publish(&owner.0), ["MICROPHONE"]);
+    // Cameras and screens are seen by the others in the channel only.
+    assert_eq!(
+        fake.receives(&bob.0),
+        tracks(&["CAM", "MIC", "SCA", "SCR"], &alice.0)
+    );
+    assert_eq!(
+        fake.receives(&alice.0),
+        tracks(&["CAM", "MIC", "SCA", "SCR"], &bob.0)
+    );
+    assert!(fake.receives(&carol.0).is_empty());
+    assert!(fake.receives(&owner.0).is_empty());
+    // Permissions are only sent when they change.
+    let updates = fake.permission_updates.load(Ordering::SeqCst);
+    sync().await;
+    assert_eq!(fake.permission_updates.load(Ordering::SeqCst), updates);
+
+    // A deafened member gets no sound, screen audio included; still video.
+    let (status, _, body) = h
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/voice/communities/{id}/members/{}", bob.0),
+            Some(&owner.1),
+            Some(json!({ "deafened": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    sync().await;
+    assert_eq!(fake.receives(&bob.0), tracks(&["CAM", "SCR"], &alice.0));
+    let (status, _, body) = h
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/voice/communities/{id}/members/{}", bob.0),
+            Some(&owner.1),
+            Some(json!({ "deafened": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Without voice.share there, screens may not be published, and one
+    // published anyway reaches nobody.
+    override_everyone(&alpha, json!(["voice.share"])).await;
+    sync().await;
+    assert_eq!(fake.may_publish(&alice.0), ["CAMERA", "MICROPHONE"]);
+    assert_eq!(fake.receives(&bob.0), tracks(&["CAM", "MIC"], &alice.0));
+    assert_eq!(fake.may_publish(&carol.0), all, "Bravo is unaffected");
+    // Likewise cameras without voice.video.
+    override_everyone(&alpha, json!(["voice.share", "voice.video"])).await;
+    sync().await;
+    assert_eq!(fake.may_publish(&alice.0), ["MICROPHONE"]);
+    assert_eq!(fake.receives(&bob.0), tracks(&["MIC"], &alice.0));
+
+    // Moving follows the channel's rules: in Bravo, Alice may share again
+    // and Carol sees her; Bob no longer does.
+    join(&alice, &bravo).await;
+    sync().await;
+    assert_eq!(fake.may_publish(&alice.0), all);
+    assert_eq!(
+        fake.receives(&carol.0),
+        tracks(&["CAM", "MIC", "SCA", "SCR"], &alice.0)
+    );
+    assert!(fake.receives(&bob.0).is_empty());
+    // Out of voice, a microphone only again.
+    let (status, _, _) = h
+        .call(Method::POST, "/api/v1/voice/leave", Some(&alice.1), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    sync().await;
+    assert_eq!(fake.may_publish(&alice.0), ["MICROPHONE"]);
+    assert!(fake.receives(&carol.0).is_empty());
+    assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
 async fn voice_moderation() {
     use muster_server::voice::{self, Settings};
     let _serial = serial().await;
@@ -20304,6 +20552,54 @@ async fn voice_measure_routing() {
         "join to heard in own channel (connect, publish, webhook, route): {} ms",
         (first - started).whole_milliseconds()
     );
+    // Muster set what each participant may publish, and LiveKit holds it:
+    // in a channel with voice.video and voice.share, everything; never
+    // subscribing themselves.
+    voice::sync(&h.state, Uuid::parse_str(&id).unwrap())
+        .await
+        .unwrap();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let admin = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &json!({ "iss": LIVEKIT_KEY, "nbf": now, "exp": now + 60,
+                 "video": { "roomAdmin": true, "room": id } }),
+        &jsonwebtoken::EncodingKey::from_secret(LIVEKIT_SECRET.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    let listed = reqwest::Client::new()
+        .post(format!(
+            "{}/twirp/livekit.RoomService/ListParticipants",
+            url.replacen("ws", "http", 1)
+        ))
+        .bearer_auth(&admin)
+        .header(header::CONTENT_TYPE.as_str(), "application/json")
+        .body(json!({ "room": id }).to_string())
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    let speaker = listed["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|participant| participant["identity"] == commander.to_string())
+        .expect("the commander in LiveKit's room");
+    let mut sources: Vec<&str> = speaker["permission"]["can_publish_sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|source| source.as_str().unwrap())
+        .collect();
+    sources.sort_unstable();
+    assert_eq!(
+        sources,
+        ["CAMERA", "MICROPHONE", "SCREEN_SHARE", "SCREEN_SHARE_AUDIO"],
+        "{speaker}"
+    );
+    assert_eq!(speaker["permission"]["can_subscribe"], false, "{speaker}");
 
     let mut press = Vec::new();
     let mut release = Vec::new();
