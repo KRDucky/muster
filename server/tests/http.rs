@@ -19755,69 +19755,90 @@ async fn voice_radio_nets() {
     h.cleanup().await;
 }
 
-/// A LiveKit participant run by the `lk` CLI, logging to a file.
-struct LkParticipant {
+/// A voice participant run by `scripts/voice/participant.py` (LiveKit's
+/// Python SDK), joining with the token Muster issued it: exactly a Muster
+/// client's grants, so it cannot subscribe itself. Logs JSON lines to a file.
+struct VoiceClient {
     /// Killed when dropped.
     _child: tokio::process::Child,
     log: std::path::PathBuf,
 }
 
-impl LkParticipant {
-    async fn join(lk: &str, url: &str, room: &str, identity: Uuid, publish: Option<&str>) -> Self {
-        let log = std::env::temp_dir().join(format!("muster-lk-{identity}.log"));
+impl VoiceClient {
+    /// Connects `user` (their Muster session `session`) to `community`'s
+    /// voice room through `POST /api/v1/voice/connect`, publishing a tone
+    /// when `speaks`.
+    async fn join(
+        h: &Harness,
+        python: &str,
+        community: &str,
+        user: Uuid,
+        session: &str,
+        speaks: bool,
+    ) -> Self {
+        let (status, _, descriptor) = h
+            .call(
+                Method::POST,
+                "/api/v1/voice/connect",
+                Some(session),
+                Some(json!({ "communityId": community })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{descriptor}");
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../scripts/voice/participant.py");
+        let log = std::env::temp_dir().join(format!("muster-voice-{user}.log"));
         let file = std::fs::File::create(&log).unwrap();
-        let mut command = tokio::process::Command::new(lk);
+        let mut command = tokio::process::Command::new(python);
         command
-            .args(["room", "join", "--identity", &identity.to_string()])
-            .env("LIVEKIT_URL", url.replacen("ws", "http", 1))
-            .env("LIVEKIT_API_KEY", LIVEKIT_KEY)
-            .env("LIVEKIT_API_SECRET", LIVEKIT_SECRET)
-            .env("LK_NO_SKILLS_PROMPT", "1")
-            .stdout(file.try_clone().unwrap())
-            .stderr(file)
+            .arg("-I")
+            .arg(script)
+            .args(["--url", descriptor["url"].as_str().unwrap()])
+            .args(["--token", descriptor["token"].as_str().unwrap()])
+            .stdout(file)
+            .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        if let Some(file) = publish {
-            command.args(["--publish", file]);
+        if speaks {
+            command.arg("--tone");
         }
-        command.arg(room);
         Self {
             _child: command.spawn().unwrap(),
             log,
         }
     }
 
-    /// When this participant last started or stopped receiving `speaker`'s
-    /// track, from its own log: `(subscribed, at)`, in order.
+    /// When this participant started or stopped receiving `speaker`'s audio,
+    /// from its log: `(receiving, at)`, in order.
     fn track_events(&self, speaker: Uuid) -> Vec<(bool, OffsetDateTime)> {
-        let format = time::format_description::parse_borrowed::<2>(
-            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond][offset_hour][offset_minute]",
-        )
-        .unwrap();
-        let speaker = format!("\"participant\": \"{speaker}\"");
+        let speaker = speaker.to_string();
         std::fs::read_to_string(&self.log)
             .unwrap_or_default()
             .lines()
-            .filter(|line| line.contains("lk/room.go") && line.contains(&speaker))
             .filter_map(|line| {
-                let subscribed = if line.contains("track subscribed") {
-                    true
-                } else if line.contains("track unsubscribed") {
-                    false
-                } else {
+                let event: Value = serde_json::from_str(line).ok()?;
+                if event["speaker"] != speaker.as_str() {
                     return None;
+                }
+                let receiving = match event["event"].as_str()? {
+                    "receiving" => true,
+                    "silent" => false,
+                    _ => return None,
                 };
-                let at = OffsetDateTime::parse(line.split('\t').next()?, &format).ok()?;
-                Some((subscribed, at))
+                let nanos = (event["at"].as_f64()? * 1e9) as i128;
+                Some((
+                    receiving,
+                    OffsetDateTime::from_unix_timestamp_nanos(nanos).ok()?,
+                ))
             })
             .collect()
     }
 
-    /// Waits up to `limit` for this participant to be (un)subscribed to
-    /// `speaker` after `since`; when it happened.
+    /// Waits up to `limit` for this participant to start (or stop)
+    /// receiving `speaker` after `since`; when it happened.
     async fn wait_for(
         &self,
         speaker: Uuid,
-        subscribed: bool,
+        receiving: bool,
         since: OffsetDateTime,
         limit: std::time::Duration,
     ) -> Option<OffsetDateTime> {
@@ -19826,7 +19847,7 @@ impl LkParticipant {
             if let Some((_, at)) = self
                 .track_events(speaker)
                 .into_iter()
-                .find(|(state, at)| *state == subscribed && *at >= since)
+                .find(|(state, at)| *state == receiving && *at >= since)
             {
                 return Some(at);
             }
@@ -20177,21 +20198,21 @@ async fn voice_moderation() {
     h.cleanup().await;
 }
 
-/// The proof of concept's measurement, against a real LiveKit server with
-/// `lk` participants publishing real Opus audio: how long Muster takes to
+/// The proof of concept's measurement, against a real LiveKit server (built
+/// with `deploy/livekit`'s patch) with participants holding the tokens
+/// Muster issues and publishing real Opus audio: how long Muster takes to
 /// route a push-to-talk whisper and its release, and that nobody else ever
-/// receives it. Needs `MUSTER_TEST_LIVEKIT_URL`, `MUSTER_TEST_LK` (the `lk`
-/// binary), `MUSTER_TEST_TONE` (an Opus `.ogg`) and
+/// receives it. Needs `MUSTER_TEST_LIVEKIT_URL`, `MUSTER_TEST_PYTHON` (a
+/// Python with LiveKit's SDK: `pip install livekit`) and
 /// `MUSTER_TEST_MUSTER_ADDR`, where LiveKit's webhooks are sent
 /// (`/api/v1/voice/livekit/events`). Prints the results.
 #[tokio::test]
-#[ignore = "requires PostgreSQL, a LiveKit server and the lk CLI"]
+#[ignore = "requires PostgreSQL, a LiveKit server and LiveKit's Python SDK"]
 async fn voice_measure_routing() {
     use muster_server::voice::{self, Settings};
-    let (Ok(url), Ok(lk), Ok(tone), Ok(address)) = (
+    let (Ok(url), Ok(python), Ok(address)) = (
         std::env::var("MUSTER_TEST_LIVEKIT_URL"),
-        std::env::var("MUSTER_TEST_LK"),
-        std::env::var("MUSTER_TEST_TONE"),
+        std::env::var("MUSTER_TEST_PYTHON"),
         std::env::var("MUSTER_TEST_MUSTER_ADDR"),
     ) else {
         eprintln!("measurement environment not set: skipped");
@@ -20288,14 +20309,14 @@ async fn voice_measure_routing() {
     // Real participants: the commander publishes a tone; the others listen
     // and subscribe to nothing themselves.
     let listeners = [
-        LkParticipant::join(&lk, &url, &id, staff.0, None).await,
-        LkParticipant::join(&lk, &url, &id, alpha.0, None).await,
-        LkParticipant::join(&lk, &url, &id, bravo.0, None).await,
+        VoiceClient::join(&h, &python, &id, staff.0, &staff.1, false).await,
+        VoiceClient::join(&h, &python, &id, alpha.0, &alpha.1, false).await,
+        VoiceClient::join(&h, &python, &id, bravo.0, &bravo.1, false).await,
     ];
     let [in_command, in_alpha, in_bravo] = &listeners;
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     let started = OffsetDateTime::now_utc();
-    let _speaker = LkParticipant::join(&lk, &url, &id, commander, Some(&tone)).await;
+    let _speaker = VoiceClient::join(&h, &python, &id, commander, &owner, true).await;
     let first = in_command
         .wait_for(commander, true, started, std::time::Duration::from_secs(20))
         .await

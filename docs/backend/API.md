@@ -1165,7 +1165,10 @@ Changes are recorded as `automation.create`, `automation.update` and
 
 Design and decisions: `docs/backend/MEDIA.md`. Muster is the control plane
 for a LiveKit server; it never carries audio or video. Each community has one
-LiveKit room, named by the community id.
+LiveKit room, named by the community id. The LiveKit server must be built with
+Muster's patch (`deploy/livekit/`): stock LiveKit ignores Muster's
+subscriptions for clients that may not subscribe themselves, so nobody would
+hear anyone.
 
 `POST /api/v1/voice/connect` `{ communityId }` needs `voice.connect` and
 returns what a client needs to join:

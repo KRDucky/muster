@@ -1,0 +1,253 @@
+From: Muster <https://github.com/KRDucky/muster>
+Subject: [PATCH] rtc: let server subscriptions bypass canSubscribe
+
+RoomService UpdateSubscriptions (roomAdmin) is documented to "subscribe a
+participant to a track even if they do not have canSubscribe permission"
+(livekit/livekit#215). In v1.9.11 it goes through the same check as a
+participant's own request and is dropped. Server-routed applications,
+whose participants must not choose what they receive, then cannot route
+at all.
+
+Subscriptions added through RoomService are marked as the server's. They
+pass the canSubscribe check; a participant's own requests still need it.
+Unsubscribing clears the mark, so a participant cannot take over a
+subscription the server withdrew. Revoking canSubscribe removes only the
+participant's own subscriptions.
+
+Apache-2.0, as LiveKit.
+
+diff --git a/pkg/rtc/participant.go b/pkg/rtc/participant.go
+index a436098..29501f7 100644
+--- a/pkg/rtc/participant.go
++++ b/pkg/rtc/participant.go
+@@ -802,8 +802,9 @@ func (p *ParticipantImpl) SetPermission(permission *livekit.ParticipantPermissio
+ 		// reconcile everything
+ 		p.SubscriptionManager.ReconcileAll()
+ 	} else {
+-		// revoke all subscriptions
+-		for _, st := range p.SubscriptionManager.GetSubscribedTracks() {
++		// revoke all subscriptions the participant made itself; the
++		// server's (SubscribeToTrackByServer) do not need canSubscribe
++		for _, st := range p.SubscriptionManager.GetParticipantSubscribedTracks() {
+ 			st.MediaTrack().RemoveSubscriber(p.ID(), false)
+ 		}
+ 	}
+diff --git a/pkg/rtc/room.go b/pkg/rtc/room.go
+index 3a094c3..9d8012f 100644
+--- a/pkg/rtc/room.go
++++ b/pkg/rtc/room.go
+@@ -1358,6 +1358,27 @@ func (r *Room) UpdateSubscriptions(
+ 	}
+ }
+ 
++// UpdateSubscriptionsByServer is UpdateSubscriptions on the server's behalf
++// (RoomService): subscriptions it adds do not need the participant's
++// canSubscribe permission.
++func (r *Room) UpdateSubscriptionsByServer(
++	participant types.LocalParticipant,
++	trackIDs []livekit.TrackID,
++	participantTracks []*livekit.ParticipantTracks,
++	subscribe bool,
++) {
++	for _, pt := range participantTracks {
++		trackIDs = append(trackIDs, livekit.StringsAsIDs[livekit.TrackID](pt.TrackSids)...)
++	}
++	for _, trackID := range trackIDs {
++		if subscribe {
++			participant.SubscribeToTrackByServer(trackID)
++		} else {
++			participant.UnsubscribeFromTrack(trackID)
++		}
++	}
++}
++
+ func (r *Room) onUpdateDataSubscriptions(participant types.LocalParticipant, req *livekit.UpdateDataSubscription) {
+ 	for _, update := range req.Updates {
+ 		trackID := livekit.TrackID(update.TrackSid)
+diff --git a/pkg/rtc/subscriptionmanager.go b/pkg/rtc/subscriptionmanager.go
+index 8a5d070..470d5ff 100644
+--- a/pkg/rtc/subscriptionmanager.go
++++ b/pkg/rtc/subscriptionmanager.go
+@@ -170,7 +170,19 @@ func (m *SubscriptionManager) SubscribeToTrack(trackID livekit.TrackID, isSync b
+ 		m.subscribeSynchronous(trackID)
+ 		return
+ 	}
++	m.subscribeToTrack(trackID, false)
++}
++
++// SubscribeToTrackByServer subscribes the participant to a track on the
++// server's behalf (RoomService UpdateSubscriptions, which needs roomAdmin).
++// Unlike a subscription the participant asks for, it does not need the
++// participant's canSubscribe permission: a server can route media to
++// participants who may not choose what they receive.
++func (m *SubscriptionManager) SubscribeToTrackByServer(trackID livekit.TrackID) {
++	m.subscribeToTrack(trackID, true)
++}
+ 
++func (m *SubscriptionManager) subscribeToTrack(trackID livekit.TrackID, byServer bool) {
+ 	sub, desireChanged := m.setDesired(trackID, true)
+ 	if sub == nil {
+ 		sLogger := m.params.Logger.WithValues(
+@@ -184,8 +196,11 @@ func (m *SubscriptionManager) SubscribeToTrack(trackID livekit.TrackID, isSync b
+ 
+ 		sub, desireChanged = m.setDesired(trackID, true)
+ 	}
++	if byServer {
++		sub.byServer.Store(true)
++	}
+ 	if desireChanged {
+-		sub.logger.Debugw("subscribing to track")
++		sub.logger.Debugw("subscribing to track", "byServer", byServer)
+ 	}
+ 
+ 	// always reconcile, since SubscribeToTrack could be called when the track is ready
+@@ -199,6 +214,11 @@ func (m *SubscriptionManager) UnsubscribeFromTrack(trackID livekit.TrackID) {
+ 	}
+ 
+ 	sub, desireChanged := m.setDesired(trackID, false)
++	if sub != nil {
++		// Whoever unsubscribes, a later subscription must be allowed afresh:
++		// a participant may not take over one the server has withdrawn.
++		sub.byServer.Store(false)
++	}
+ 	if sub == nil || !desireChanged {
+ 		return
+ 	}
+@@ -285,6 +305,26 @@ func (m *SubscriptionManager) GetSubscribedTracks() []types.SubscribedTrack {
+ 	return tracks
+ }
+ 
++// GetParticipantSubscribedTracks is GetSubscribedTracks without the tracks
++// the server subscribed the participant to (SubscribeToTrackByServer): the
++// ones revoked when the participant loses canSubscribe.
++func (m *SubscriptionManager) GetParticipantSubscribedTracks() []types.SubscribedTrack {
++	m.lock.RLock()
++	defer m.lock.RUnlock()
++
++	tracks := make([]types.SubscribedTrack, 0, len(m.subscriptions))
++	for _, t := range m.subscriptions {
++		if t.byServer.Load() {
++			continue
++		}
++		st := t.getSubscribedTrack()
++		if st != nil {
++			tracks = append(tracks, st)
++		}
++	}
++	return tracks
++}
++
+ func (m *SubscriptionManager) IsTrackNameSubscribed(publisherIdentity livekit.ParticipantIdentity, trackName string) bool {
+ 	m.lock.RLock()
+ 	defer m.lock.RUnlock()
+@@ -719,7 +759,7 @@ func (m *SubscriptionManager) hasCapacityForSubscription(kind livekit.TrackType)
+ func (m *SubscriptionManager) subscribe(sub *mediaTrackSubscription) error {
+ 	sub.logger.Debugw("executing subscribe")
+ 
+-	if !m.params.Participant.CanSubscribe() {
++	if !m.params.Participant.CanSubscribe() && !sub.byServer.Load() {
+ 		return ErrNoSubscribePermission
+ 	}
+ 
+@@ -1336,6 +1376,9 @@ type mediaTrackSubscription struct {
+ 	subscribedTrack          types.SubscribedTrack
+ 	eventSent                atomic.Bool
+ 	bound                    bool
++	// byServer is set while the subscription is the server's doing
++	// (SubscribeToTrackByServer), which canSubscribe does not restrict.
++	byServer atomic.Bool
+ 	kind                     atomic.Pointer[livekit.TrackType]
+ 
+ 	succRecordCounter atomic.Int32
+diff --git a/pkg/rtc/subscriptionmanager_test.go b/pkg/rtc/subscriptionmanager_test.go
+index af7fce8..29a675f 100644
+--- a/pkg/rtc/subscriptionmanager_test.go
++++ b/pkg/rtc/subscriptionmanager_test.go
+@@ -545,3 +545,51 @@ func setTestSubscribedTrackClosed(t *testing.T, st types.SubscribedTrack, isExpe
+ 
+ 	fst.OnCloseArgsForCall(0)(isExpectedToResume)
+ }
++
++// A participant without canSubscribe cannot subscribe itself, but the
++// server (RoomService UpdateSubscriptions) can subscribe it; a subscription
++// the server withdraws cannot be taken over by the participant, and
++// revoking canSubscribe keeps the server's subscriptions.
++func TestSubscribeByServer(t *testing.T) {
++	sm := newTestSubscriptionManager()
++	defer sm.Close(false)
++	sm.params.Participant.(*typesfakes.FakeLocalParticipant).CanSubscribeReturns(false)
++	resolver := newTestResolver(true, true, "pub", "pubID")
++	sm.params.TrackResolver = resolver.Resolve
++	subCount := atomic.Int32{}
++	sm.params.OnTrackSubscribed = func(subTrack types.SubscribedTrack) {
++		subCount.Add(1)
++	}
++
++	// The participant asks: refused.
++	sm.SubscribeToTrack("track", false)
++	time.Sleep(notFoundTimeout)
++	require.Equal(t, int32(0), subCount.Load(), "subscribed without canSubscribe")
++	require.Empty(t, sm.GetSubscribedTracks())
++	sm.UnsubscribeFromTrack("track")
++
++	// The server subscribes it: allowed.
++	sm.SubscribeToTrackByServer("track")
++	require.Eventually(t, func() bool {
++		return subCount.Load() == 1
++	}, subSettleTimeout, subCheckInterval, "server subscription was refused")
++	require.Len(t, sm.GetSubscribedTracks(), 1)
++	// Kept when canSubscribe is revoked: only the participant's own go.
++	require.Empty(t, sm.GetParticipantSubscribedTracks())
++
++	// The server withdraws it; the participant cannot take it back.
++	sm.lock.RLock()
++	sub := sm.subscriptions["track"]
++	sm.lock.RUnlock()
++	st := sub.getSubscribedTrack()
++	sm.UnsubscribeFromTrack("track")
++	require.False(t, sub.byServer.Load())
++	setTestSubscribedTrackClosed(t, st, false)
++	require.Eventually(t, func() bool {
++		return len(sm.GetSubscribedTracks()) == 0
++	}, subSettleTimeout, subCheckInterval, "track was not unsubscribed")
++	sm.SubscribeToTrack("track", false)
++	time.Sleep(notFoundTimeout)
++	require.Empty(t, sm.GetSubscribedTracks(), "participant took over a withdrawn server subscription")
++	require.Equal(t, int32(1), subCount.Load())
++}
+diff --git a/pkg/rtc/types/interfaces.go b/pkg/rtc/types/interfaces.go
+index ec8b00e..8e30144 100644
+--- a/pkg/rtc/types/interfaces.go
++++ b/pkg/rtc/types/interfaces.go
+@@ -443,6 +443,7 @@ type LocalParticipant interface {
+ 
+ 	// subscriptions
+ 	SubscribeToTrack(trackID livekit.TrackID, isSync bool)
++	SubscribeToTrackByServer(trackID livekit.TrackID)
+ 	UnsubscribeFromTrack(trackID livekit.TrackID)
+ 	UpdateSubscribedTrackSettings(trackID livekit.TrackID, settings *livekit.UpdateTrackSettings)
+ 	GetSubscribedTracks() []SubscribedTrack
+diff --git a/pkg/rtc/types/typesfakes/fake_local_participant.go b/pkg/rtc/types/typesfakes/fake_local_participant.go
+index 494d685..c68c38a 100644
+--- a/pkg/rtc/types/typesfakes/fake_local_participant.go
++++ b/pkg/rtc/types/typesfakes/fake_local_participant.go
+@@ -9466,3 +9466,6 @@ func (fake *FakeLocalParticipant) recordInvocation(key string, args []interface{
+ }
+ 
+ var _ types.LocalParticipant = new(FakeLocalParticipant)
++
++// SubscribeToTrackByServer is a no-op stub (added by Muster's patch).
++func (fake *FakeLocalParticipant) SubscribeToTrackByServer(arg1 livekit.TrackID) {}
+diff --git a/pkg/service/roommanager.go b/pkg/service/roommanager.go
+index df269ac..c8dbf3f 100644
+--- a/pkg/service/roommanager.go
++++ b/pkg/service/roommanager.go
+@@ -885,7 +885,7 @@ func (r *RoomManager) UpdateSubscriptions(ctx context.Context, req *livekit.Upda
+ 	}
+ 
+ 	participant.GetLogger().Debugw("updating participant subscriptions")
+-	room.UpdateSubscriptions(
++	room.UpdateSubscriptionsByServer(
+ 		participant,
+ 		livekit.StringsAsIDs[livekit.TrackID](req.TrackSids),
+ 		req.ParticipantTracks,

@@ -192,39 +192,71 @@ What this sandbox cannot do honestly: real-network latency and loss across
 the internet (only loopback and simulated loss here) and subjective audio
 quality. Those numbers come from a run on your hardware.
 
-### Results so far (2026-12-07, loopback)
+### Stock LiveKit cannot route Muster's clients (found 2026-12-07)
 
-Setup: LiveKit server 1.9.11 and Muster on one 2-vCPU Xeon VM (2.3 GHz),
-PostgreSQL 16, participants run by LiveKit's CLI (`lk` 2.19.3) publishing a
-64 kbps Opus tone. Listeners subscribe to nothing themselves; Muster routes
-everything. Measured by `voice_measure_routing` (below), from the HTTP call
-to the moment the listener's client reports the track subscribed, i.e.
-Muster's routing plus LiveKit's subscription, without network delay.
+Muster's client tokens have `canSubscribe: false`, so that clients cannot
+choose what they hear, and Muster subscribes them through RoomService
+`UpdateSubscriptions`. LiveKit documents that an admin may do that "even if
+they do not have canSubscribe permission", but **v1.9.11 drops those
+subscriptions**: the call answers 200 and nothing is delivered (checked with
+LiveKit's Python SDK and Muster's exact grants; the same client with
+`canSubscribe: true` is subscribed at once; livekit/livekit#215). Publisher
+side track permissions block Muster's subscriptions too, so they cannot
+stand in.
+
+The first round of results below missed this: its participants were run
+by LiveKit's `lk` CLI, which signs its own tokens with every permission,
+`canSubscribe` included.
+
+**Decision (Ian, 2026-12-07):** Muster carries a small patch to LiveKit,
+`deploy/livekit/` (Apache-2.0, offered upstream), under which RoomService
+subscriptions do not need `canSubscribe` while a participant's own requests
+still do, a client cannot take over a subscription Muster withdrew, and
+revoking `canSubscribe` keeps Muster's subscriptions. **Muster's voice needs
+that build**; with stock LiveKit nobody hears anyone. The measurement now
+runs clients that join with the token `POST /voice/connect` issues them, so
+it fails on stock LiveKit and passes on the patched build.
+
+### Results (2026-12-07, loopback, patched LiveKit, Muster's own tokens)
+
+Setup: LiveKit server 1.9.11 with `deploy/livekit`'s patch and Muster on one
+2-vCPU Xeon VM (2.3 GHz), PostgreSQL 16. Each participant is
+`scripts/voice/participant.py` (LiveKit's Python SDK 1.3.0) joining with the
+token Muster issued it, the speaker publishing a 440 Hz tone. Listeners
+cannot subscribe themselves; Muster routes everything. Measured by
+`voice_measure_routing` (below), from the HTTP call to the first (or last)
+decoded audio frame at the listener: Muster's routing, LiveKit's
+subscription and the client's decoding, without network delay.
 
 | Measurement | p50 | p95 | max |
 | --- | --- | --- | --- |
-| Join and publish → own channel hears (connect, webhook, route) | 114–165 ms (one sample per run) | | |
-| Key down → whisper target receiving (100 rounds, 300 ms holds) | 36 ms | 177 ms | 180 ms |
-| Key up → own channel receiving again (100 rounds, 300 ms holds) | 174 ms | 178 ms | 338 ms |
-| Key down (15 rounds, 1 s holds) | 35 ms | 96 ms | 875 ms |
-| Key up (15 rounds, 1 s holds) | 36 ms | 38 ms | 55 ms |
-| Key down (15 rounds, 3 s holds) | 35 ms | 52 ms | 57 ms |
-| Key up (15 rounds, 3 s holds) | 35 ms | 38 ms | 38 ms |
+| Join and publish → own channel hears (connect, webhook, route) | 295–329 ms (one sample per run) | | |
+| Key down → whisper target receiving (100 rounds, 300 ms holds) | 53 ms | 69 ms | 193 ms |
+| Key up → own channel receiving again (100 rounds, 300 ms holds) | 185 ms | 197 ms | 220 ms |
+| Key down (15 rounds, 1 s holds) | 44 ms | 52 ms | 56 ms |
+| Key up (15 rounds, 1 s holds) | 45 ms | 48 ms | 48 ms |
+| Key down (15 rounds, 3 s holds) | 46 ms | 57 ms | 59 ms |
+| Key up (15 rounds, 3 s holds) | 44 ms | 48 ms | 62 ms |
+
+These include decoding the first frame, which the first round (which
+timed the client's "subscribed" log line, about 35 ms) did not.
 
 - **Muster's own part is about 3 ms** per routing pass (timed separately:
   each `UpdateSubscriptions` call takes about 1 ms on loopback).
 - **Re-subscribing within about 300 ms of an unsubscribe costs about
-  175 ms**, which is LiveKit's: with holds of a second or more both
-  directions settle at about 35 ms. Quick taps under a third of a second
-  would clip about the first 175 ms. This is the case M2's alternative
+  185 ms**, which is LiveKit's: with holds of a second or more both
+  directions settle at about 45 ms. Quick taps under a third of a second
+  would clip about the first 185 ms. This is the case M2's alternative
   (standing tracks per target, muted and unmuted by the client) avoids; it
   needs the desktop client to measure, so it is measured there.
 - **No leaks:** across all runs, the listener who was never a target never
-  received the commander's track, not even briefly.
+  received a single audio frame from the commander.
 - **Resources:** LiveKit used about 62 MB of memory and 1 % CPU with four
   participants and one audio publisher.
 - **Load** (`lk perf load-test`, audio only, every subscriber receiving
-  every publisher, clients on the same 2-vCPU VM as the server):
+  every publisher, clients on the same 2-vCPU VM as the server; these
+  clients subscribe themselves, which measures LiveKit's forwarding, not
+  Muster's routing):
 
   | Publishers × subscribers | Tracks received | Loss | LiveKit memory | LiveKit CPU (one core) |
   | --- | --- | --- | --- | --- |
@@ -252,7 +284,7 @@ Muster's routing plus LiveKit's subscription, without network delay.
   packet: the client marks each voice packet with its target and the
   server checks the whisper permission as it forwards, so switching costs
   nothing but the next packet. LiveKit routes by subscription, so a switch
-  is a subscription change: about 35 ms, and about 175 ms on a quick
+  is a subscription change: about 45 ms, and about 185 ms on a quick
   re-tap.
 
 **Reading so far:** both are well inside push-to-talk's budget for normal
@@ -267,18 +299,21 @@ what it receives, so with the desktop client), capacity with clients on
 separate machines, and everything on a real network and by ear (Discord,
 TeamSpeak 6), which needs your hardware.
 
-**How to rerun:** start a LiveKit server whose keys include
-`muster-test: voice-test-secret-0123456789abcdef` and whose webhooks go to
-`http://127.0.0.1:7998/api/v1/voice/livekit/events`, then:
+**How to rerun:** start a LiveKit server built with `deploy/livekit`'s patch,
+whose keys include `muster-test: voice-test-secret-0123456789abcdef` and
+whose webhooks go to `http://127.0.0.1:7998/api/v1/voice/livekit/events`;
+install LiveKit's Python SDK (`python3 -m venv venv && venv/bin/pip install
+livekit`); then:
 
 ```sh
-MUSTER_TEST_LIVEKIT_URL=ws://127.0.0.1:7880 MUSTER_TEST_LK=/path/to/lk \
-MUSTER_TEST_TONE=tone.ogg MUSTER_TEST_MUSTER_ADDR=127.0.0.1:7998 \
+MUSTER_TEST_LIVEKIT_URL=ws://127.0.0.1:7880 MUSTER_TEST_PYTHON=venv/bin/python \
+MUSTER_TEST_MUSTER_ADDR=127.0.0.1:7998 \
 MUSTER_TEST_ROUNDS=100 MUSTER_TEST_HOLD_MS=300 \
 cargo test --test http voice_measure_routing -- --ignored --nocapture
 ```
 
-`tone.ogg`: `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=48000:duration=600 -ac 1 -c:a libopus -b:a 64k tone.ogg`.
+Against stock LiveKit it fails: the Command channel never hears the
+commander.
 
 ## 6. Increments
 

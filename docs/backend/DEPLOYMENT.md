@@ -45,7 +45,9 @@ proxy's address.
    internal services.
 10. **Voice** is optional. To turn it on, run a
    [LiveKit](https://docs.livekit.io/home/self-hosting/) server (Apache-2.0)
-   and set all three of `MUSTER_LIVEKIT_URL` (the `wss://` address clients
+   **built with Muster's patch** (`deploy/livekit/`: `docker build -t
+   muster-livekit:v1.9.11 deploy/livekit`; stock LiveKit connects members
+   but nobody hears anyone, see its README) and set all three of `MUSTER_LIVEKIT_URL` (the `wss://` address clients
    reach it at; `ws://` only on a loopback address, for development),
    `MUSTER_LIVEKIT_API_KEY` and `MUSTER_LIVEKIT_API_SECRET` (at least 32
    characters; the same pair as in LiveKit's `keys` setting). Keep the secret
