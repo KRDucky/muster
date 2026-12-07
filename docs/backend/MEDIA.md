@@ -234,10 +234,35 @@ Muster's routing plus LiveKit's subscription, without network delay.
   one core. A meaningful capacity number needs the clients on other
   machines; until then these are lower bounds on what LiveKit can carry.
 
+- **Mumble comparison** (Mumble server 1.5.517 on the same VM, clients
+  from pymumble 1.6.1 sending 10 ms frames continuously; the same Command,
+  Squad A and Squad B scenario, `scripts/voice/mumble_whisper.py`):
+
+  | | p50 | p95 | max |
+  | --- | --- | --- | --- |
+  | Key down → whisper target receiving (50 rounds, 300 ms holds) | 18 ms | 20 ms | 21 ms |
+  | Key up → own channel receiving again (50 rounds, 300 ms holds) | 17 ms | 19 ms | 20 ms |
+  | Key down (15 rounds, 1 s holds) | 18 ms | 20 ms | 20 ms |
+  | Key up (15 rounds, 1 s holds) | 13 ms | 18 ms | 19 ms |
+
+  No leaks on Mumble either. Mumble is faster because it routes per
+  packet: the client marks each voice packet with its target and the
+  server checks the whisper permission as it forwards, so switching costs
+  nothing but the next packet. LiveKit routes by subscription, so a switch
+  is a subscription change: about 35 ms, and about 175 ms on a quick
+  re-tap.
+
+**Reading so far:** both are well inside push-to-talk's budget for normal
+use, and LiveKit stays the choice (M5) for voice, video and screen share in
+one system. Mumble shows what switching can cost at best, about one packet;
+M2's alternative (standing tracks per target, muted and unmuted by the
+client, so a switch needs no subscription change) is how Muster can get
+there on LiveKit, and is measured with the desktop client.
+
 Still to measure: audio under packet loss (needs a client that records
 what it receives, so with the desktop client), capacity with clients on
-separate machines, the Mumble comparison, and everything on a real network
-and by ear (Discord, TeamSpeak 6), which needs your hardware.
+separate machines, and everything on a real network and by ear (Discord,
+TeamSpeak 6), which needs your hardware.
 
 **How to rerun:** start a LiveKit server whose keys include
 `muster-test: voice-test-secret-0123456789abcdef` and whose webhooks go to

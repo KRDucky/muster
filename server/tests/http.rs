@@ -19862,6 +19862,7 @@ async fn voice_measure_routing() {
         .ok()
         .and_then(|rounds| rounds.parse().ok())
         .unwrap_or(20);
+    assert!(rounds > 0, "MUSTER_TEST_ROUNDS must be at least 1");
     // How long the key is held, and released, in each round.
     let hold = std::time::Duration::from_millis(
         std::env::var("MUSTER_TEST_HOLD_MS")
