@@ -23,6 +23,7 @@
 //! connecting answers `503`.
 
 mod events;
+mod nets;
 mod rooms;
 mod routing;
 mod states;
@@ -277,6 +278,7 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/voice/livekit/events", post(events::receive))
         .merge(states::router())
         .merge(transmit::router())
+        .merge(nets::router())
 }
 
 #[derive(Deserialize)]

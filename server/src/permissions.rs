@@ -98,6 +98,8 @@ permissions! {
     VoiceSpeak => "voice.speak", true, "Be heard in voice channels";
     VoiceWhisper => "voice.whisper", true, "Whisper from this channel to a person, channels or a role";
     VoiceBroadcast => "voice.broadcast", true, "Broadcast from this channel to every voice channel of a group";
+    NetMonitor => "net.monitor", true, "Hear this radio net while in voice";
+    NetTransmit => "net.transmit", true, "Transmit on this radio net";
 }
 
 /// Permissions the default role starts with in a new community.
@@ -108,6 +110,8 @@ pub const DEFAULT_ROLE_PERMISSIONS: &[Permission] = &[
     Permission::MessagesReact,
     Permission::VoiceConnect,
     Permission::VoiceSpeak,
+    Permission::NetMonitor,
+    Permission::NetTransmit,
 ];
 
 /// Roles a new community starts with above the default role, highest

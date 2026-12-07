@@ -39,6 +39,7 @@ const CHANNEL_TYPES: &[&str] = &[
     "media",
     "list",
     "documents",
+    "net",
 ];
 
 fn scope_of(group: Option<Uuid>) -> Scope {
