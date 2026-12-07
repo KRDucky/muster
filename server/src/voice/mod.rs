@@ -26,6 +26,7 @@ mod events;
 mod rooms;
 mod routing;
 mod states;
+mod transmit;
 
 use std::time::Duration;
 
@@ -222,6 +223,8 @@ pub(crate) struct Server {
     wake: tokio::sync::Notify,
     /// Held while routing is worked out, so passes do not interleave.
     routing: tokio::sync::Mutex<()>,
+    /// Whispers and broadcasts in progress.
+    transmissions: transmit::Transmissions,
 }
 
 impl Server {
@@ -235,6 +238,7 @@ impl Server {
             http,
             wake: tokio::sync::Notify::new(),
             routing: tokio::sync::Mutex::new(()),
+            transmissions: transmit::Transmissions::default(),
         })
     }
 }
@@ -272,6 +276,7 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/voice/connect", post(connect))
         .route("/api/v1/voice/livekit/events", post(events::receive))
         .merge(states::router())
+        .merge(transmit::router())
 }
 
 #[derive(Deserialize)]

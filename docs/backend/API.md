@@ -539,7 +539,8 @@ description and `channelScoped`: `community.manage`, `roles.manage`,
 `members.invite`, `members.kick`, `members.ban`, `members.nick`, `applications.review`,
 `audit.view`, `emotes.manage`, and the channel-scoped `channels.view`, `channels.manage`,
 `messages.send`, `messages.react`, `messages.manage`, `documents.edit` and `events.manage`, and
-`voice.connect` (community-wide) and `voice.speak` (channel-scoped). Later
+`voice.connect` (community-wide), and `voice.speak`, `voice.whisper` and
+`voice.broadcast` (channel-scoped). Later
 increments add more. New communities give the default role `members.invite`,
 `channels.view`, `messages.send`, `messages.react`, `voice.connect` and
 `voice.speak` (migrations 0017, 0018, 0044 and 0046 added the last four to
@@ -1203,7 +1204,33 @@ who has `voice.speak` there (channel-scoped, so an override can take it
 away). A member without it still hears the channel. Routing is worked out
 again after every join, leave or move, after every role, member-role or
 override change, on every LiveKit event that concerns the room, and on every
-room check (every 15 seconds), which catches anything else. Whispers, broadcasts and radio nets come next.
+room check (every 15 seconds), which catches anything else. Radio nets come next.
+
+**Whispers and commander broadcast.** While a key is held, a member can send
+their microphone somewhere other than their channel:
+`POST /api/v1/voice/transmit { "target": … }`, then `DELETE
+/api/v1/voice/transmit` on release (both `204`). Posting again renews it; it
+ends by itself after 10 minutes without renewal, and on a move or leave.
+Targets:
+
+| `target` | Who hears |
+| --- | --- |
+| `{ "type": "user", "userId" }` | that person, in whatever voice channel of the community they are |
+| `{ "type": "channel", "channelId" }` | everyone in that voice channel |
+| `{ "type": "channels", "channelIds": [...] }` | everyone in those voice channels (1–20) |
+| `{ "type": "role", "roleId" }` | everyone in voice holding the role |
+| `{ "type": "broadcast", "groupId" }` | everyone in the voice channels of that channel group |
+
+The first four need `voice.whisper`, a broadcast `voice.broadcast`, both in
+the channel the speaker is in (so a Command channel can grant them and a
+squad channel not); neither is on the default role. Target channels must be
+voice channels the speaker can view. While transmitting, the speaker's own
+channel does not hear them. Listeners keep hearing their own channel as
+well. Everything is checked again whenever routing is worked out: losing the
+right, or the target, ends the transmission and the speaker is heard in
+their channel again. `409` when not in a voice channel, `403` without the
+permission, `404` for a target that does not exist or is out of sight,
+`400` for a malformed one; at most 240 starts and stops a minute.
 
 `POST /api/v1/voice/livekit/events` receives LiveKit's webhooks. Each must
 carry LiveKit's token in `Authorization`, signed with Muster's API key and
@@ -1813,6 +1840,8 @@ was created with: editing the message does not change it.
 | `POST /api/v1/voice/connect` | `voice.connect` | Backend 12 |
 | `POST /api/v1/voice/channels/{id}/join` | `voice.connect`, can view the channel | Backend 12 |
 | `POST /api/v1/voice/leave` | signed in | Backend 12 |
+| `POST /api/v1/voice/transmit` | `voice.whisper` or `voice.broadcast` in the caller's voice channel | Backend 12 |
+| `DELETE /api/v1/voice/transmit` | signed in | Backend 12 |
 | `POST /api/v1/voice/livekit/events` | LiveKit's signed webhook | Backend 12 |
 | `GET /api/v1/voice/communities/{id}/states` | member (lists viewable channels) | Backend 12 |
 | `POST /api/v1/auth/logout` | session | foundation |

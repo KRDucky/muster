@@ -2109,7 +2109,9 @@ async fn community_roles_hierarchy_and_membership() {
             "documents.edit",
             "events.manage",
             "voice.connect",
-            "voice.speak"
+            "voice.speak",
+            "voice.whisper",
+            "voice.broadcast"
         ])
     );
     let id = created["id"].as_str().unwrap().to_owned();
@@ -2215,7 +2217,7 @@ async fn community_roles_hierarchy_and_membership() {
         })
         .collect();
     let all: Vec<_> = presets[0].2.as_array().unwrap().clone();
-    assert_eq!(all.len(), 18, "Admin holds every permission");
+    assert_eq!(all.len(), 20, "Admin holds every permission");
     assert_eq!(
         presets
             .iter()
@@ -2704,7 +2706,7 @@ async fn community_roles_hierarchy_and_membership() {
         .call(Method::GET, &base, Some(&moderator_token), None)
         .await;
     assert_eq!(now["isOwner"], true);
-    assert_eq!(now["permissions"].as_array().unwrap().len(), 18);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 20);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
         .await;
@@ -19215,5 +19217,264 @@ async fn voice_follows_automation_roles() {
     }
     task.abort();
     assert_eq!(fake.hears(&owner_id), vec![recruit_id.to_string()]);
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_whisper_and_broadcast() {
+    use muster_server::voice::{self, Settings};
+    let _serial = serial().await;
+    let (fake, url) = FakeLiveKit::start().await;
+    let settings = Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let mut h = Harness::build_with([127, 0, 1, 102], "", None, move |state| {
+        state.with_voice(Some(settings)).unwrap()
+    })
+    .await;
+    let (owner_id, owner) = h.account("vwh_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Voice Whisper").await;
+    let base = format!("/api/v1/communities/{id}");
+    let mut people = vec![(owner_id, owner.clone())];
+    for name in ["vwh_alice", "vwh_bob", "vwh_carol", "vwh_dave"] {
+        let (user, token) = h.account(name, false).await;
+        let token = h.login(&token).await;
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        people.push((user, token));
+    }
+    let [owner, alice, bob, carol, dave] = [0, 1, 2, 3, 4].map(|i| people[i].clone());
+    let post = |path: String, body: Value| {
+        let (h, token) = (&h, owner.1.clone());
+        async move {
+            let (status, _, made) = h.call(Method::POST, &path, Some(&token), Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{made}");
+            made["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let platoon = post(format!("{base}/groups"), json!({ "name": "Platoon" })).await;
+    let command = post(
+        format!("{base}/channels"),
+        json!({ "type": "voice", "name": "Command" }),
+    )
+    .await;
+    let squad_a = post(
+        format!("{base}/channels"),
+        json!({ "type": "voice", "name": "Squad A", "groupId": platoon }),
+    )
+    .await;
+    let squad_b = post(
+        format!("{base}/channels"),
+        json!({ "type": "voice", "name": "Squad B", "groupId": platoon }),
+    )
+    .await;
+    let text = post(
+        format!("{base}/channels"),
+        json!({ "type": "text", "name": "orders" }),
+    )
+    .await;
+    let medic = post(
+        format!("{base}/roles"),
+        json!({ "name": "Medic", "permissions": [] }),
+    )
+    .await;
+    let commander = post(
+        format!("{base}/roles"),
+        json!({ "name": "Commander", "permissions": ["voice.whisper", "voice.broadcast"] }),
+    )
+    .await;
+    let give = |user: Uuid, role: String| {
+        let (h, base, token) = (&h, base.clone(), owner.1.clone());
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::PUT,
+                    &format!("{base}/members/{user}/roles/{role}"),
+                    Some(&token),
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        }
+    };
+    give(carol.0, medic.clone()).await;
+    give(alice.0, commander.clone()).await;
+    for (who, channel) in [
+        (&owner, &command),
+        (&alice, &command),
+        (&bob, &squad_a),
+        (&carol, &squad_b),
+    ] {
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                &format!("/api/v1/voice/channels/{channel}/join"),
+                Some(&who.1),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    {
+        let present: Vec<String> = people.iter().map(|(user, _)| user.to_string()).collect();
+        fake.rooms
+            .lock()
+            .unwrap()
+            .insert(id.clone(), present.clone());
+        fake.publishing.lock().unwrap().extend(present);
+    }
+    let community_id = Uuid::parse_str(&id).unwrap();
+    let sync = || async { voice::sync(&h.state, community_id).await.unwrap() };
+    let transmit = |who: &(Uuid, String), target: Value| {
+        let (h, token) = (&h, who.1.clone());
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    "/api/v1/voice/transmit",
+                    Some(&token),
+                    Some(json!({ "target": target })),
+                )
+                .await;
+            (status, body)
+        }
+    };
+    // Who hears the owner, of everyone else.
+    let hearing_owner = || {
+        let mut heard: Vec<Uuid> = [alice.0, bob.0, carol.0, dave.0]
+            .into_iter()
+            .filter(|user| fake.hears(user).contains(&owner.0.to_string()))
+            .collect();
+        heard.sort();
+        heard
+    };
+    let sorted = |mut users: Vec<Uuid>| {
+        users.sort();
+        users
+    };
+
+    // In their own channel, everyone there hears them.
+    sync().await;
+    assert_eq!(hearing_owner(), vec![alice.0]);
+
+    // A whisper reaches only its target, wherever they are; the speaker's
+    // own channel no longer hears them.
+    let (status, body) = transmit(&owner, json!({ "type": "user", "userId": bob.0 })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    sync().await;
+    assert_eq!(hearing_owner(), vec![bob.0]);
+    // A listener in one channel hears another channel's whisper without
+    // joining it, and still hears their own channel.
+    let (status, _) = transmit(&owner, json!({ "type": "channel", "channelId": squad_b })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    sync().await;
+    assert_eq!(hearing_owner(), vec![carol.0]);
+    let (status, _) = transmit(
+        &owner,
+        json!({ "type": "channels", "channelIds": [squad_a, squad_b] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    sync().await;
+    assert_eq!(hearing_owner(), sorted(vec![bob.0, carol.0]));
+    let (status, _) = transmit(&owner, json!({ "type": "role", "roleId": medic })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    sync().await;
+    assert_eq!(hearing_owner(), vec![carol.0]);
+    // Commander broadcast: every voice channel of the group.
+    let (status, _) = transmit(&owner, json!({ "type": "broadcast", "groupId": platoon })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    sync().await;
+    assert_eq!(hearing_owner(), sorted(vec![bob.0, carol.0]));
+    // Dave is in no voice channel: a whisper to him reaches no one.
+    let (status, _) = transmit(&owner, json!({ "type": "user", "userId": dave.0 })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    sync().await;
+    assert!(hearing_owner().is_empty());
+
+    // Releasing the key: back to their own channel.
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            "/api/v1/voice/transmit",
+            Some(&owner.1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    sync().await;
+    assert_eq!(hearing_owner(), vec![alice.0]);
+
+    // Refusals: no voice.whisper where you are, a target out of reach, a
+    // bad target, or not in voice at all.
+    let (status, body) = transmit(&bob, json!({ "type": "user", "userId": carol.0 })).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    for target in [
+        json!({ "type": "channel", "channelId": text }),
+        json!({ "type": "channel", "channelId": Uuid::now_v7() }),
+        json!({ "type": "user", "userId": Uuid::now_v7() }),
+        json!({ "type": "role", "roleId": Uuid::now_v7() }),
+        json!({ "type": "broadcast", "groupId": Uuid::now_v7() }),
+    ] {
+        let (status, body) = transmit(&owner, target.clone()).await;
+        assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    }
+    let (status, body) = transmit(&owner, json!({ "type": "channels", "channelIds": [] })).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+    let (status, _) = transmit(&owner, json!({ "type": "everyone" })).await;
+    assert!(status.is_client_error());
+    let (status, body) = transmit(&dave, json!({ "type": "user", "userId": bob.0 })).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    // Losing the right mid-whisper ends it: Alice's whisper to Bob stops,
+    // and her own channel hears her again.
+    let (status, body) = transmit(&alice, json!({ "type": "user", "userId": bob.0 })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    sync().await;
+    assert!(fake.hears(&bob.0).contains(&alice.0.to_string()));
+    assert!(!fake.hears(&owner.0).contains(&alice.0.to_string()));
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/members/{}/roles/{commander}", alice.0),
+            Some(&owner.1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    sync().await;
+    assert!(!fake.hears(&bob.0).contains(&alice.0.to_string()));
+    assert!(fake.hears(&owner.0).contains(&alice.0.to_string()));
+
+    // Moving ends a whisper too.
+    let (status, _) = transmit(&owner, json!({ "type": "user", "userId": carol.0 })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/voice/channels/{squad_a}/join"),
+            Some(&owner.1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    sync().await;
+    assert_eq!(hearing_owner(), vec![bob.0]);
+    assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
     h.cleanup().await;
 }

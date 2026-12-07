@@ -11,12 +11,12 @@
 //! published or unpublished a track), and on every room check, which also
 //! catches permission changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
-use super::{Server, rooms::Source};
+use super::{Server, rooms::Source, transmit};
 use crate::{
     AppState,
     permissions::{self, Need, Permission, Scope},
@@ -69,10 +69,11 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
             super::states::take_out(state, &seen).await?;
         }
     }
-    // Each participant's microphones, and the channel they speak into when
-    // they may speak there.
+    // Each participant's microphones, and who hears them: the target of
+    // their transmission if they are transmitting and still may, otherwise
+    // their channel if they may speak there.
     let mut microphones: HashMap<Uuid, Vec<String>> = HashMap::new();
-    let mut speaking_in: HashMap<Uuid, Uuid> = HashMap::new();
+    let mut audiences: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
     for participant in &participants {
         let Ok(user) = Uuid::parse_str(&participant.identity) else {
             continue;
@@ -87,10 +88,31 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
             continue;
         }
         microphones.insert(user, tracks);
-        if let Some(&channel) = channels.get(&user)
-            && allowed(state, community, user, channel, Permission::VoiceSpeak).await?
-        {
-            speaking_in.insert(user, channel);
+        let Some(&channel) = channels.get(&user) else {
+            continue;
+        };
+        if let Some(target) = server.transmissions.current(user, community) {
+            match transmit::check(state, community, user, channel, &target).await? {
+                transmit::Checked::Allowed => {
+                    let heard =
+                        transmit::audience(state, community, user, &target, &channels).await?;
+                    audiences.insert(user, heard);
+                    continue;
+                }
+                // No longer allowed: the transmission ends, and they are
+                // heard (or not) as anyone in their channel is.
+                _ => {
+                    server.transmissions.end(user);
+                }
+            }
+        }
+        if allowed(state, community, user, channel, Permission::VoiceSpeak).await? {
+            let heard = channels
+                .iter()
+                .filter(|(other, theirs)| **theirs == channel && **other != user)
+                .map(|(other, _)| *other)
+                .collect();
+            audiences.insert(user, heard);
         }
     }
     let mut failed = None;
@@ -98,13 +120,12 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
         let Ok(listener) = Uuid::parse_str(&participant.identity) else {
             continue;
         };
-        let channel = channels.get(&listener).copied();
         let mut wanted = Vec::new();
         let mut unwanted = Vec::new();
         for (speaker, tracks) in &microphones {
-            let hears = *speaker != listener
-                && channel.is_some()
-                && speaking_in.get(speaker).copied() == channel;
+            let hears = audiences
+                .get(speaker)
+                .is_some_and(|heard| heard.contains(&listener));
             if hears {
                 wanted.extend(tracks.iter().cloned());
             } else {
@@ -139,7 +160,7 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
 
 /// Whether `user` has `permission` in `channel`. A refusal is `false`; a
 /// failure to decide is an error, so nobody is heard by mistake.
-async fn allowed(
+pub(super) async fn allowed(
     state: &AppState,
     community: Uuid,
     user: Uuid,
