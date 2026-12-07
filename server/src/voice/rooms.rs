@@ -12,7 +12,7 @@
 //! The calls are LiveKit's RoomService API: JSON over HTTP, authorized by a
 //! short-lived token with `roomList` or `roomAdmin` for one room.
 
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -26,6 +26,10 @@ use crate::{
 
 /// How often every room is checked without a nudge.
 const INTERVAL: Duration = Duration::from_secs(15);
+
+/// How long someone may be in a voice channel before connecting to the
+/// voice room, so a client can join both in either order.
+const GRACE: Duration = Duration::from_secs(30);
 
 /// How long the server's own RoomService tokens are valid.
 const ADMIN_TTL: Duration = Duration::from_secs(60);
@@ -47,13 +51,21 @@ pub async fn run(state: AppState) {
     }
 }
 
-/// One pass over every room: removes each participant who may not connect.
-/// Returns how many were removed.
+/// One pass over every room: removes each participant who may not connect,
+/// then takes everyone not in their community's room out of their voice
+/// channel. Returns how many participants were removed.
 pub async fn reconcile(state: &AppState) -> Result<usize> {
+    reconcile_with(state, GRACE).await
+}
+
+/// `reconcile`, with the grace after joining a voice channel as given.
+#[doc(hidden)]
+pub async fn reconcile_with(state: &AppState, grace: Duration) -> Result<usize> {
     let Some(server) = &state.voice else {
         return Ok(0);
     };
     let mut removed = 0;
+    let mut present = HashSet::new();
     for room in server.list_rooms().await? {
         // Rooms are named by community id; anything else is not Muster's.
         let Ok(community) = Uuid::parse_str(&room) else {
@@ -65,11 +77,28 @@ pub async fn reconcile(state: &AppState) -> Result<usize> {
                 // Muster issues every token with a user id as identity.
                 Err(_) => false,
             };
-            if !allowed {
+            if allowed {
+                present.insert((community, Uuid::parse_str(&identity)?));
+            } else {
                 server.remove_participant(&room, &identity).await?;
                 tracing::info!(%community, %identity, "removed from voice");
                 removed += 1;
             }
+        }
+    }
+    // Out of their channel: whoever was not in their community's room. The
+    // list above may be seconds old, and someone may have reconnected
+    // since, so each is asked about again before being taken out.
+    for seen in super::states::joined_before(state, grace).await? {
+        if present.contains(&(seen.community_id, seen.user_id)) {
+            continue;
+        }
+        let room = seen.community_id.to_string();
+        if !server
+            .has_participant(&room, &seen.user_id.to_string())
+            .await?
+        {
+            super::states::take_out(state, &seen).await?;
         }
     }
     Ok(removed)
@@ -153,6 +182,19 @@ impl Server {
             .into_iter()
             .map(|participant| participant.identity)
             .collect())
+    }
+
+    /// Whether `identity` is in `room` now.
+    async fn has_participant(&self, room: &str, identity: &str) -> Result<bool> {
+        let body = serde_json::json!({ "room": room, "identity": identity });
+        match self
+            .call::<serde_json::Value>("GetParticipant", admin(room), &body)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(error) if error.downcast_ref::<NotFound>().is_some() => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Disconnects `identity` from `room`. Already gone is success.

@@ -17831,6 +17831,9 @@ struct FakeLiveKit {
     up: Arc<std::sync::atomic::AtomicU16>,
     rooms: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>>>,
     removed: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// Participants left out of `ListParticipants`, as if reconnecting at
+    /// that moment, but found by `GetParticipant`.
+    reconnecting: Arc<std::sync::Mutex<Vec<String>>>,
     /// Calls whose token did not carry the grants they need.
     refused: Arc<AtomicUsize>,
 }
@@ -17884,9 +17887,24 @@ impl FakeLiveKit {
                     let Some(list) = rooms.get(room.as_deref().unwrap()) else {
                         return (StatusCode::NOT_FOUND, "{}".into());
                     };
+                    let reconnecting = fake.reconnecting.lock().unwrap();
                     json!({
-                        "participants": list.iter().map(|id| json!({ "identity": id })).collect::<Vec<_>>()
+                        "participants": list
+                            .iter()
+                            .filter(|id| !reconnecting.contains(id))
+                            .map(|id| json!({ "identity": id }))
+                            .collect::<Vec<_>>()
                     })
+                }
+                "GetParticipant" => {
+                    let identity = body["identity"].as_str().unwrap();
+                    let found = rooms
+                        .get(room.as_deref().unwrap())
+                        .is_some_and(|list| list.iter().any(|id| id == identity));
+                    if !found {
+                        return (StatusCode::NOT_FOUND, "{}".into());
+                    }
+                    json!({ "identity": identity })
                 }
                 "RemoveParticipant" => {
                     let room = room.unwrap();
@@ -18289,5 +18307,250 @@ async fn voice_removes_who_may_not_connect() {
     removed_soon(expected).await;
     task.abort();
     assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
+    h.cleanup().await;
+}
+
+/// The next `voice.*` event on `socket`, skipping others (presence).
+async fn next_voice_event(socket: &mut Socket) -> Value {
+    loop {
+        let event = next_event(socket).await;
+        if event["type"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("voice."))
+        {
+            return event;
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_channels() {
+    use muster_server::voice::{self, Settings};
+    let _serial = serial().await;
+    let (fake, url) = FakeLiveKit::start().await;
+    let settings = Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let mut h = Harness::build_with([127, 0, 1, 98], "", None, move |state| {
+        state.with_voice(Some(settings)).unwrap()
+    })
+    .await;
+    let (owner_id, owner) = h.account("vch_owner", false).await;
+    let (member_id, member) = h.account("vch_member", false).await;
+    let (_, stranger) = h.account("vch_stranger", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let stranger = h.login(&stranger).await;
+    let id = community(&h, &owner, "Voice Channels").await;
+    let base = format!("/api/v1/communities/{id}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let channel = |kind: &'static str, name: &'static str| {
+        let (h, base, owner) = (&h, base.clone(), owner.clone());
+        async move {
+            let (status, _, made) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(&owner),
+                    Some(json!({ "type": kind, "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{made}");
+            made["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let alpha = channel("voice", "Alpha").await;
+    let bravo = channel("voice", "Bravo").await;
+    let hidden = channel("voice", "Command").await;
+    let general = channel("text", "general").await;
+    let everyone = role_id(&roles(&h, &owner, &id).await, "everyone");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{hidden}/overrides"),
+            Some(&owner),
+            Some(json!({ "roleId": everyone, "deny": ["channels.view"] })),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    let join = |token: &str, channel: &str| {
+        let (h, token, path) = (
+            &h,
+            token.to_owned(),
+            format!("/api/v1/voice/channels/{channel}/join"),
+        );
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&token), None).await;
+            (status, body)
+        }
+    };
+    let states = |token: &str| {
+        let (h, token, path) = (
+            &h,
+            token.to_owned(),
+            format!("/api/v1/voice/communities/{id}/states"),
+        );
+        async move {
+            let (status, _, body) = h.call(Method::GET, &path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|state| {
+                    (
+                        state["userId"].as_str().unwrap().to_owned(),
+                        state["channelId"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    let address = serve_app(&h).await;
+    let (mut owner_ws, _) = signed_in_socket(address, &owner).await;
+    let (mut member_ws, _) = signed_in_socket(address, &member).await;
+
+    // Only voice channels the caller can view, in their own communities.
+    let (status, body) = join(&member, &general).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+    for channel in [hidden.clone(), Uuid::now_v7().to_string()] {
+        let (status, body) = join(&member, &channel).await;
+        assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    }
+    let (status, body) = join(&stranger, &alpha).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, _, body) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/voice/communities/{id}/states"),
+            Some(&stranger),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Joining announces it to those who can view the channel; joining
+    // another channel moves you.
+    let (status, joined) = join(&member, &alpha).await;
+    assert_eq!(status, StatusCode::OK, "{joined}");
+    assert_eq!(joined["userId"], member_id.to_string());
+    assert_eq!(joined["channelId"], alpha);
+    assert_eq!(joined["communityId"], id);
+    let event = json!({
+        "type": "voice.joined", "communityId": id, "channelId": alpha, "userId": member_id
+    });
+    assert_eq!(next_voice_event(&mut owner_ws).await, event);
+    assert_eq!(next_voice_event(&mut member_ws).await, event);
+    let (status, _) = join(&member, &bravo).await;
+    assert_eq!(status, StatusCode::OK);
+    for ws in [&mut owner_ws, &mut member_ws] {
+        assert_eq!(
+            next_voice_event(ws).await,
+            json!({ "type": "voice.left", "communityId": id, "channelId": alpha, "userId": member_id })
+        );
+        assert_eq!(
+            next_voice_event(ws).await,
+            json!({ "type": "voice.joined", "communityId": id, "channelId": bravo, "userId": member_id })
+        );
+    }
+
+    // A channel the member cannot view: they neither see it listed nor
+    // hear of it.
+    let (status, _) = join(&owner, &hidden).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        next_voice_event(&mut owner_ws).await,
+        json!({ "type": "voice.joined", "communityId": id, "channelId": hidden, "userId": owner_id })
+    );
+    let mut all = vec![
+        (member_id.to_string(), bravo.clone()),
+        (owner_id.to_string(), hidden.clone()),
+    ];
+    let mut listed = states(&owner).await;
+    listed.sort();
+    all.sort();
+    assert_eq!(listed, all);
+    assert_eq!(
+        states(&member).await,
+        vec![(member_id.to_string(), bravo.clone())]
+    );
+
+    // Leaving announces it; leaving again changes nothing.
+    let (status, _, _) = h
+        .call(Method::POST, "/api/v1/voice/leave", Some(&member), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let event = json!({
+        "type": "voice.left", "communityId": id, "channelId": bravo, "userId": member_id
+    });
+    // The member's next voice event is this one: the owner's join of the
+    // hidden channel was never sent to them.
+    assert_eq!(next_voice_event(&mut member_ws).await, event);
+    assert_eq!(next_voice_event(&mut owner_ws).await, event);
+    let (status, _, _) = h
+        .call(Method::POST, "/api/v1/voice/leave", Some(&member), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Someone in a channel but not in the community's voice room is taken
+    // out, after the grace for connecting.
+    let (status, _) = join(&member, &alpha).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        next_voice_event(&mut owner_ws).await["type"],
+        "voice.joined"
+    );
+    fake.rooms
+        .lock()
+        .unwrap()
+        .insert(id.clone(), vec![owner_id.to_string()]);
+    voice::reconcile(&h.state).await.unwrap();
+    assert_eq!(states(&owner).await.len(), 2, "still within the grace");
+    // Missing from the room's list but back by the time it is asked about
+    // again (a reconnect): stays in the channel.
+    fake.rooms.lock().unwrap().insert(
+        id.clone(),
+        vec![owner_id.to_string(), member_id.to_string()],
+    );
+    *fake.reconnecting.lock().unwrap() = vec![member_id.to_string()];
+    voice::reconcile_with(&h.state, std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(states(&owner).await.len(), 2, "reconnected");
+    fake.reconnecting.lock().unwrap().clear();
+    fake.rooms
+        .lock()
+        .unwrap()
+        .insert(id.clone(), vec![owner_id.to_string()]);
+    voice::reconcile_with(&h.state, std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        next_voice_event(&mut owner_ws).await,
+        json!({ "type": "voice.left", "communityId": id, "channelId": alpha, "userId": member_id })
+    );
+    assert_eq!(
+        states(&owner).await,
+        vec![(owner_id.to_string(), hidden.clone())]
+    );
+    assert!(fake.take_removed().is_empty());
+    assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
+    drop(owner_ws);
+    drop(member_ws);
     h.cleanup().await;
 }
