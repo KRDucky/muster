@@ -74,6 +74,31 @@ proxy's address.
 Check the result after signing in: `GET /api/v1/auth/sessions` should show your
 real public address as `ipAddress`, not the proxy's.
 
+## Docker Compose
+
+`deploy/compose.yml` runs PostgreSQL and the Muster server, built from
+`server/Dockerfile`. The image holds `muster-server` and `muster-indexer`;
+voice and video come with it, because the mediasoup worker runs inside the
+server process. No separate media container, keys or webhooks.
+
+```sh
+cp deploy/.env.example deploy/.env      # set the password, URL and media address
+docker compose -f deploy/compose.yml up -d --build
+docker compose -f deploy/compose.yml exec muster muster-server create-admin
+```
+
+- The Muster container uses the **host network**. Media takes one UDP port
+  per transport from `MUSTER_MEDIA_RTC_PORTS` (default `40000-40999`), and
+  publishing a range that size through Docker's port proxy costs a process
+  per port. Open that UDP range in the host firewall.
+- Muster listens on `127.0.0.1:8780`; put the TLS proxy on the same host
+  (Caddy or nginx below). `MUSTER_TRUSTED_PROXIES` defaults to loopback.
+- Set `MUSTER_MEDIA_ANNOUNCED_ADDRESS` to the public address or host name
+  clients reach. Set `MUSTER_MEDIA_LISTEN_IP=` (empty) to turn voice off.
+- PostgreSQL is published on `127.0.0.1:5432` only, for the server.
+- Files and uploads live in the `muster-data` volume
+  (`/var/lib/muster/media`); the database in `postgres-data`.
+
 ## Caddy
 
 ```caddyfile
