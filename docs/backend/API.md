@@ -1204,9 +1204,11 @@ same parameters); every body uses camelCase.
 - `POST /api/v1/media/consumers/{id}/layers` `{ spatialLayer, temporalLayer? }`
   → `204`: the highest simulcast or SVC layers the caller's consumer should
   receive, `0` the lowest; a client showing a stream small asks for less.
-  A consumer starts at the best its sender offers, and the server steps
-  lower on its own while the listener's bandwidth is short. A consumer
-  with one layer ignores it. Someone else's consumer is `404`.
+  A camera or screen consumer starts on its lowest layer, whose key frame
+  arrives at once, and is raised to the best its sender offers as soon as
+  it forwards, unless the viewer has asked for layers by then; the server
+  also steps lower on its own while the listener's bandwidth is short. A
+  consumer with one layer ignores it. Someone else's consumer is `404`.
 - `DELETE /api/v1/media/transports/{id}` → `204`: closes the transport with
   its producers and consumers.
 

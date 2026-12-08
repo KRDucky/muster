@@ -729,3 +729,66 @@ the evidence Backend 12 waited for.
 **How to rerun:** with `DATABASE_URL` set,
 `MUSTER_TEST_ROUNDS=100 MUSTER_TEST_HOLD_MS=300 cargo test --test http voice_measure_routing -- --ignored --nocapture`.
 It needs no other server; CI runs it with the ignored tests.
+
+## 11. Tuning video (Backend 13, step 4c, 2026-12-08, mediamouse)
+
+Step 4 asked for three things from §9 to be looked at before video is called
+done: join to first frame (p95 1.9 s), screen-share freezes on whole-picture
+changes, and AV1 screen latency. The §9 bench was rerun with its mediasoup
+server rebuilt on the crate Muster uses (0.36), the transport starting at
+Muster's 1 Mbit/s, VP8 simulcast or AV1 SVC (L3T3_KEY), 1080p30 "screen"
+source, 30 joins per row, host load 1–3 (one row 12).
+
+**Join.** Two things made up the time:
+
+- **Connecting the receiving transport.** mediasoup-client connects a
+  transport (ICE and DTLS) on its first consume. §9 timed a viewer whose
+  transport had never been used, which is where the 1.9 s p95 came from:
+  with the transport already connected, the same join was 484 / 577 ms
+  (p50 / p95) against 625 / 1714 ms. In Muster a member's receiving
+  transport is connected by the microphones they get when joining voice,
+  well before they open a stream. **Clients must keep it that way:**
+  create and connect the receiving transport when joining voice, not when
+  the first video is opened.
+- **The first key frame.** A viewer's first picture is a key frame, and at
+  1080p that frame is large: Chrome's send pacer on the publisher held it
+  for about 300 ms (the first frame's own latency was 317 ms, against 64 ms
+  once it flows). The starting bitrate changed nothing (1, 3 and
+  10 Mbit/s: 484–551 ms p50).
+
+**Fix (this step):** a camera or screen consumer starts on its lowest layer
+and is raised to the best the first time it forwards, unless its viewer
+chose layers by then (`media::LOWEST_LAYERS`). The small key frame arrives
+at once; mediasoup keeps forwarding the low layer until the higher one's key
+frame is there, so the raise costs no gap. Viewers still held 1920×1080
+for the whole of a 30 s steady window.
+
+| Join, transport connected (ms) | Starting on the best | Starting on the lowest |
+| --- | --- | --- |
+| VP8 simulcast, p50 / p95 | 530 / 624 | **272 / 325** |
+| AV1 SVC, p50 / p95 | 842 / 932 | **244 / 264** |
+| First frame's own latency, p50 (VP8 / AV1) | 321 / 648 | 63 / 31 |
+
+**Freezes on a whole-picture change** (§9 footnote 1) are not made by
+mediasoup. At every loop of the clip Chrome's encoder sent "huge" frames
+(`hugeFramesSent`) and its own pacer held the top layer's packets for
+170–360 ms on average in that second, while its upstream estimate stayed
+at 6–7 Mbit/s. Janus, with the same layer targets, scalability modes and
+estimate, got no huge frames and a 90 ms worst second; why the encoder
+behaves differently there was not found. Server settings do not reach it.
+**AV1 has none of it** (no freezes, pacer worst second 38 ms), and H.264
+had none in §9. Clients should prefer **AV1, then H.264, then VP8** for
+screens; VP8 stays the fallback. A real screen changes the whole picture
+on a window switch, so this is one hitch of about 300 ms there, not one
+every 6 s.
+
+**AV1 screen latency** was 68–85 ms p50 (p95 86–103 ms) with no freezes,
+not the 88–122 ms of §9; nothing needed changing.
+
+**Not covered:** a real network (all on one host), AV1 layer switching from
+a real browser beyond the join above, the desktop client.
+
+Evidence: `voice-bench/logs/*-4c-*.log` and `4c-*.json` in
+`/mnt/tank/claude-vms/artifacts/voice-bench/` on mediamouse; the bench
+changes (`warm=1`, `startLayer=`, `START_LOW=1`, pacer statistics) are
+in `voice-bench/video` and `4c-bench-changes.patch` there.
