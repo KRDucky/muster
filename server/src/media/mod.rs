@@ -1518,7 +1518,11 @@ mod tests {
             .await
             .unwrap();
         let routed = media
-            .route(community, |_, _| true, |_, _, source| source == Source::Camera)
+            .route(
+                community,
+                |_, _| true,
+                |_, _, source| source == Source::Camera,
+            )
             .await
             .unwrap();
         let [created] = &routed.created[..] else {
@@ -1538,7 +1542,10 @@ mod tests {
                     seq[layer] += 1;
                     let tag = format!("layer{layer}");
                     alice_socket
-                        .send_to(&vp8(*ssrc, seq[layer], picture, n == 0, tag.as_bytes()), target)
+                        .send_to(
+                            &vp8(*ssrc, seq[layer], picture, n == 0, tag.as_bytes()),
+                            target,
+                        )
                         .await
                         .unwrap();
                 }
@@ -1552,14 +1559,15 @@ mod tests {
             }
         };
         let layers_seen = async |socket: &tokio::net::UdpSocket| {
-            let mut seen: Vec<String> = received(socket, ssrc(&to_bob), std::time::Duration::from_millis(300))
-                .await
-                .iter()
-                .filter_map(|payload| {
-                    let tag = &payload[5..];
-                    std::str::from_utf8(tag).ok().map(str::to_owned)
-                })
-                .collect();
+            let mut seen: Vec<String> =
+                received(socket, ssrc(&to_bob), std::time::Duration::from_millis(300))
+                    .await
+                    .iter()
+                    .filter_map(|payload| {
+                        let tag = &payload[5..];
+                        std::str::from_utf8(tag).ok().map(str::to_owned)
+                    })
+                    .collect();
             seen.dedup();
             seen
         };
@@ -1568,7 +1576,11 @@ mod tests {
         send_pictures(10).await;
         layers_seen(&bob_socket).await;
         send_pictures(10).await;
-        assert_eq!(layers_seen(&bob_socket).await, ["layer2"], "the best by default");
+        assert_eq!(
+            layers_seen(&bob_socket).await,
+            ["layer2"],
+            "the best by default"
+        );
 
         let lowest = ConsumerLayers {
             spatial_layer: 0,
@@ -1585,7 +1597,10 @@ mod tests {
         );
         media.set_layers(to_bob.id, bob, lowest).await.unwrap();
         send_pictures(10).await;
-        assert_eq!(layers_seen(&bob_socket).await.last().map(String::as_str), Some("layer0"));
+        assert_eq!(
+            layers_seen(&bob_socket).await.last().map(String::as_str),
+            Some("layer0")
+        );
 
         media
             .set_layers(
@@ -1599,7 +1614,10 @@ mod tests {
             .await
             .unwrap();
         send_pictures(10).await;
-        assert_eq!(layers_seen(&bob_socket).await.last().map(String::as_str), Some("layer2"));
+        assert_eq!(
+            layers_seen(&bob_socket).await.last().map(String::as_str),
+            Some("layer2")
+        );
     }
 
     /// Real Opus RTP through a worker, routed: a paused consumer delivers

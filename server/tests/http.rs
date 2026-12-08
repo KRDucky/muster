@@ -20623,10 +20623,17 @@ async fn voice_video_follows_channel() {
         .call(Method::POST, &path, Some(&alice.1), Some(lowest.clone()))
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    let (status, _, body) = h.call(Method::POST, &path, Some(&bob.1), Some(lowest)).await;
+    let (status, _, body) = h
+        .call(Method::POST, &path, Some(&bob.1), Some(lowest))
+        .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     let (status, _, _) = h
-        .call(Method::POST, &path, Some(&bob.1), Some(json!({ "spatialLayer": -1 })))
+        .call(
+            Method::POST,
+            &path,
+            Some(&bob.1),
+            Some(json!({ "spatialLayer": -1 })),
+        )
         .await;
     assert!(status.is_client_error(), "{status}");
 
