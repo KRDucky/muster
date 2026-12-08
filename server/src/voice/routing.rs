@@ -1,6 +1,8 @@
 //! Who hears whom. Clients never choose what they receive: the media
-//! engine gives every listener a consumer of every other member's
-//! microphone, paused, and Muster resumes exactly the ones they may hear.
+//! engine gives every listener a paused consumer of each microphone in a
+//! channel they can view (and of anyone they hear through a whisper or a
+//! net, from the first time they do), and Muster resumes exactly the ones
+//! they may hear.
 //!
 //! A speaker is heard by their channel when they have `voice.speak` there,
 //! or by their transmission's target (`transmit`). A moderator's server
@@ -11,7 +13,7 @@
 //! a join, leave or move, a transport or microphone appearing or going, and
 //! on every regular check, which also catches permission changes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use anyhow::Result;
 use serde_json::json;
@@ -113,6 +115,32 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
             audiences.insert(user, heard);
         }
     }
+    // Who may know of each speaker: whoever can view the speaker's channel,
+    // as `voice.joined` already tells them. Only they get the speaker's
+    // consumer ahead of time; anyone else gets it when they first hear the
+    // speaker (a whisper or a net), so a consumer never reveals someone in
+    // a channel its listener cannot see.
+    let candidates: Vec<Uuid> = channels.keys().copied().collect();
+    let mut viewers: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
+    {
+        let mut conn = state.db.acquire().await?;
+        for speaker in &speakers {
+            let Some(&channel) = channels.get(speaker) else {
+                continue;
+            };
+            if let Entry::Vacant(slot) = viewers.entry(channel) {
+                let seen = permissions::channel_viewers(&mut conn, community, channel, &candidates)
+                    .await?;
+                slot.insert(seen.into_iter().collect());
+            }
+        }
+    }
+    let may_know = |listener: Uuid, speaker: Uuid| {
+        channels
+            .get(&speaker)
+            .and_then(|channel| viewers.get(channel))
+            .is_some_and(|seen| seen.contains(&listener))
+    };
     let hears = |listener: Uuid, speaker: Uuid| {
         let deafened = moderated
             .get(&listener)
@@ -122,7 +150,7 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
                 .get(&speaker)
                 .is_some_and(|heard| heard.contains(&listener))
     };
-    match media.route(community, hears).await {
+    match media.route(community, may_know, hears).await {
         Ok(routed) => {
             tell(state, community, &routed);
             Ok(())

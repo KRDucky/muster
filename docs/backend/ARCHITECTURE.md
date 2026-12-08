@@ -187,8 +187,9 @@ Backend 13.
 - `voice` decides who may connect, who is in which channel and who hears
   whom, using `permissions`; that logic never depended on the engine. It
   applies the result through `media::Media::route`: every listener has a
-  paused consumer of every microphone, and routing resumes exactly the
-  ones they may hear, pausing before resuming. Clients never create
+  paused consumer of every microphone in a channel they can view (and of
+  anyone they have heard by whisper or net), and routing resumes exactly
+  the ones they may hear, pausing before resuming. Clients never create
   consumers, so client-side selection is never authorization.
 - `voice::rooms::run` closes the transports of members who may no longer
   connect, every 15 seconds and at once when nudged.
