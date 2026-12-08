@@ -74,6 +74,7 @@ async fn main() -> Result<()> {
     }
     tokio::spawn(muster_server::webhooks::deliver::run(state.clone()));
     tokio::spawn(muster_server::voice::run(state.clone()));
+    tokio::spawn(muster_server::media::run(state.clone()));
     let app = muster_server::app(state);
 
     let listener = tokio::net::TcpListener::bind(config.bind)

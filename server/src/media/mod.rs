@@ -298,6 +298,8 @@ pub struct Media {
     workers: Vec<Worker>,
     next: AtomicUsize,
     rooms: Mutex<Rooms>,
+    /// Wakes `run` early, after a change that may remove someone.
+    wake: tokio::sync::Notify,
 }
 
 impl std::fmt::Debug for Media {
@@ -332,6 +334,7 @@ impl Media {
             workers,
             next: AtomicUsize::new(0),
             rooms: Mutex::new(Rooms::default()),
+            wake: tokio::sync::Notify::new(),
         })
     }
 
@@ -500,6 +503,47 @@ impl Media {
     }
 
     /// Closes `user`'s transport `id`, with its producers and consumers.
+    /// Communities with a router.
+    pub async fn communities(&self) -> Vec<Uuid> {
+        self.rooms
+            .lock()
+            .await
+            .by_community
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    /// Members with a transport in `community`.
+    pub async fn members(&self, community: Uuid) -> Vec<Uuid> {
+        let rooms = self.rooms.lock().await;
+        rooms
+            .by_community
+            .get(&community)
+            .map(|room| room.peers.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Closes all of `user`'s transports in `community`, with everything on
+    /// them. `false` when they had none.
+    pub async fn close_member(&self, community: Uuid, user: Uuid) -> bool {
+        let mut rooms = self.rooms.lock().await;
+        let rooms = &mut *rooms;
+        let Some(room) = rooms.by_community.get_mut(&community) else {
+            return false;
+        };
+        let Some(peer) = room.peers.remove(&user) else {
+            return false;
+        };
+        for transport in peer.transports.values() {
+            rooms.owners.remove(&transport.id());
+        }
+        if room.peers.is_empty() {
+            rooms.by_community.remove(&community);
+        }
+        true
+    }
+
     pub async fn close_transport(&self, id: TransportId, user: Uuid) -> ApiResult<()> {
         let mut rooms = self.rooms.lock().await;
         let &(community, owner) = rooms.owners.get(&id).ok_or_else(ApiError::not_found)?;
@@ -651,6 +695,73 @@ pub struct Consumed {
     pub producer_id: ProducerId,
     pub kind: MediaKind,
     pub rtp_parameters: RtpParameters,
+}
+
+/// How often every member with media is checked without a nudge.
+const INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Checks every member with media every `INTERVAL`, or sooner when nudged,
+/// until the process ends, closing the transports of whoever may no longer
+/// connect. Returns at once when media is off.
+pub async fn run(state: AppState) {
+    let Some(media) = state.media.clone() else {
+        return;
+    };
+    loop {
+        if let Err(error) = revoke(&state).await {
+            tracing::warn!(error = format!("{error:#}"), "media check failed");
+        }
+        tokio::select! {
+            () = tokio::time::sleep(INTERVAL) => {}
+            () = media.wake.notified() => {}
+        }
+    }
+}
+
+/// Asks `run` to check now rather than at the next regular pass. Call after
+/// committing a change that may stop someone connecting.
+pub(crate) fn nudge(state: &AppState) {
+    if let Some(media) = &state.media {
+        media.wake.notify_one();
+    }
+}
+
+/// One pass: closes the transports, with their producers and consumers, of
+/// every member who may no longer connect to their community's media
+/// (kicked, banned, left, lost `voice.connect`, community suspended or
+/// being deleted, account gone). Checking every member, rather than acting
+/// on each change, also covers role and override edits and anything a
+/// missed nudge would leave. Returns how many were disconnected; a failure
+/// to decide is an error, so nobody is removed by mistake.
+pub async fn revoke(state: &AppState) -> Result<usize> {
+    let Some(media) = state.media.as_deref() else {
+        return Ok(0);
+    };
+    let mut removed = 0;
+    for community in media.communities().await {
+        for user in media.members(community).await {
+            let mut conn = state.db.acquire().await?;
+            let decided = permissions::check_in_shared(
+                &mut conn,
+                community,
+                user,
+                Scope::Community,
+                Need::Permission(Permission::VoiceConnect),
+            )
+            .await;
+            match decided {
+                Ok(_) => {}
+                Err(error) if error.status().is_client_error() => {
+                    if media.close_member(community, user).await {
+                        tracing::info!(%community, %user, "removed from media");
+                        removed += 1;
+                    }
+                }
+                Err(error) => bail!("permission check failed: {}", error.message()),
+            }
+        }
+    }
+    Ok(removed)
 }
 
 pub(crate) fn router() -> Router<AppState> {

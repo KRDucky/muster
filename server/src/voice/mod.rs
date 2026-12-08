@@ -268,6 +268,7 @@ pub use routing::sync;
 /// Asks for participants who may no longer connect to be removed now rather
 /// than at the next regular pass. Call after committing such a change.
 pub(crate) fn nudge(state: &AppState) {
+    crate::media::nudge(state);
     if let Some(server) = &state.voice {
         server.wake.notify_one();
     }
