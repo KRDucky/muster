@@ -20439,6 +20439,7 @@ async fn voice_consumers_follow_visibility() {
     join(&alice, &hidden).await;
     sync().await;
     assert_eq!(consumers_of(bob.0).await, vec![owner.0]);
+    h.cleanup().await;
 }
 
 /// Cameras and screen shares: sending one needs `voice.video` or
