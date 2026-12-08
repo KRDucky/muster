@@ -2113,6 +2113,8 @@ async fn community_roles_hierarchy_and_membership() {
             "voice.speak",
             "voice.whisper",
             "voice.broadcast",
+            "voice.video",
+            "voice.share",
             "voice.moderate",
             "net.monitor",
             "net.transmit"
@@ -2174,6 +2176,8 @@ async fn community_roles_hierarchy_and_membership() {
                 "messages.react",
                 "voice.connect",
                 "voice.speak",
+                "voice.video",
+                "voice.share",
                 "net.monitor",
                 "net.transmit"
             ])
@@ -2223,7 +2227,7 @@ async fn community_roles_hierarchy_and_membership() {
         })
         .collect();
     let all: Vec<_> = presets[0].2.as_array().unwrap().clone();
-    assert_eq!(all.len(), 23, "Admin holds every permission");
+    assert_eq!(all.len(), 25, "Admin holds every permission");
     assert_eq!(
         presets
             .iter()
@@ -2260,6 +2264,8 @@ async fn community_roles_hierarchy_and_membership() {
                     "messages.react",
                     "voice.connect",
                     "voice.speak",
+                    "voice.video",
+                    "voice.share",
                     "net.monitor",
                     "net.transmit"
                 ])
@@ -2715,7 +2721,7 @@ async fn community_roles_hierarchy_and_membership() {
         .call(Method::GET, &base, Some(&moderator_token), None)
         .await;
     assert_eq!(now["isOwner"], true);
-    assert_eq!(now["permissions"].as_array().unwrap().len(), 23);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 25);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
         .await;
@@ -2910,6 +2916,8 @@ async fn instance_admin_community_powers_are_minimal() {
             "messages.react",
             "voice.connect",
             "voice.speak",
+            "voice.video",
+            "voice.share",
             "net.monitor",
             "net.transmit"
         ])
@@ -14669,6 +14677,8 @@ async fn discord_template_import() {
             "messages.react",
             "voice.connect",
             "voice.speak",
+            "voice.video",
+            "voice.share",
             "net.monitor",
             "net.transmit"
         ])
@@ -20088,7 +20098,7 @@ async fn media_signalling() {
     let (status, _) = produce(
         &member,
         &send_path,
-        json!({ "kind": "video", "source": "camera", "rtpParameters": opus_parameters(1) }),
+        json!({ "kind": "video", "source": "hologram", "rtpParameters": opus_parameters(1) }),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
