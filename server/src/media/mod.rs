@@ -664,6 +664,33 @@ impl Media {
         Err(ApiError::not_found())
     }
 
+    /// Caps which simulcast or SVC layers `user`'s consumer `id` receives:
+    /// a client showing a stream small asks for less. The engine still
+    /// steps lower on its own while the listener's bandwidth is short, and
+    /// a consumer with one layer ignores it.
+    pub async fn set_layers(
+        &self,
+        id: ConsumerId,
+        user: Uuid,
+        layers: ConsumerLayers,
+    ) -> ApiResult<()> {
+        let consumer = {
+            let rooms = self.rooms.lock().await;
+            rooms
+                .by_community
+                .values()
+                .filter_map(|room| room.peers.get(&user))
+                .flat_map(|peer| peer.consumers.values())
+                .find(|consumer| consumer.id() == id)
+                .cloned()
+        }
+        .ok_or_else(ApiError::not_found)?;
+        consumer
+            .set_preferred_layers(layers)
+            .await
+            .map_err(media_rejected)
+    }
+
     /// Closes all of `user`'s transports in `community`, with everything on
     /// them. `false` when they had none.
     pub async fn close_member(&self, community: Uuid, user: Uuid) -> bool {
@@ -1004,6 +1031,7 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/media/transports/{id}/connect", post(connect))
         .route("/api/v1/media/transports/{id}/produce", post(produce))
         .route("/api/v1/media/producers/{id}", delete(close_producer))
+        .route("/api/v1/media/consumers/{id}/layers", post(set_layers))
 }
 
 fn media_unavailable() -> ApiError {
@@ -1272,6 +1300,40 @@ async fn close_producer(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LayersRequest {
+    spatial_layer: u8,
+    #[serde(default)]
+    temporal_layer: Option<u8>,
+}
+
+/// `POST /api/v1/media/consumers/{id}/layers` `{ spatialLayer,
+/// temporalLayer? }`: the highest simulcast or SVC layers the caller's
+/// consumer should receive (`0` lowest). The server may send less while
+/// bandwidth is short.
+async fn set_layers(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<LayersRequest>,
+) -> ApiResult<StatusCode> {
+    let media = state.media().ok_or_else(media_unavailable)?;
+    // Only the textual form converts; a UUID's is always valid.
+    let id: ConsumerId = id.to_string().parse().expect("UUID");
+    media
+        .set_layers(
+            id,
+            session.user_id,
+            ConsumerLayers {
+                spatial_layer: input.spatial_layer,
+                temporal_layer: input.temporal_layer,
+            },
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1387,6 +1449,175 @@ mod tests {
 
     fn ssrc(consumer: &Consumed) -> u32 {
         consumer.rtp_parameters.encodings[0].ssrc.expect("SSRC")
+    }
+
+    /// A VP8 RTP packet (payload type 96) of one picture in one packet:
+    /// a key frame or not, tagged with `tag` so a receiver can tell which
+    /// simulcast stream it came from.
+    fn vp8(ssrc: u32, seq: u16, picture: u16, key: bool, tag: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0x80, 0x80 | 96];
+        packet.extend_from_slice(&seq.to_be_bytes());
+        packet.extend_from_slice(&(u32::from(seq) * 3000).to_be_bytes());
+        packet.extend_from_slice(&ssrc.to_be_bytes());
+        // Descriptor: extended, start of partition 0; a 15-bit picture id.
+        packet.extend_from_slice(&[0x90, 0x80]);
+        packet.extend_from_slice(&(0x8000 | (picture & 0x7fff)).to_be_bytes());
+        // VP8 payload header: the inverse key frame bit first.
+        packet.push(u8::from(!key));
+        packet.extend_from_slice(tag);
+        packet
+    }
+
+    /// An RTCP sender report for `ssrc`, as a browser sends one about every
+    /// second: mediasoup scores a stream when one arrives, and a simulcast
+    /// layer with no score is never chosen.
+    fn sender_report(ssrc: u32, packets: u32) -> Vec<u8> {
+        let mut report = vec![0x80, 200, 0, 6];
+        report.extend_from_slice(&ssrc.to_be_bytes());
+        report.extend_from_slice(&0xEA00_0000_u32.to_be_bytes()); // NTP seconds
+        report.extend_from_slice(&0_u32.to_be_bytes()); // NTP fraction
+        report.extend_from_slice(&(packets * 3000).to_be_bytes()); // RTP time
+        report.extend_from_slice(&packets.to_be_bytes());
+        report.extend_from_slice(&(packets * 20).to_be_bytes());
+        report
+    }
+
+    /// Simulcast end to end: a camera sent as three VP8 streams reaches a
+    /// viewer as one, the best by default; asking for the lowest layer
+    /// switches to it at its next key frame, and asking for the best again
+    /// switches back. Another member's consumer is not theirs to change.
+    #[tokio::test]
+    async fn simulcast_layers_follow_the_viewer() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let media = Media::start(Settings::new(ip, None, 45100..=45199, 1).unwrap())
+            .await
+            .unwrap();
+        let community = Uuid::now_v7();
+        let (alice, bob) = (Uuid::now_v7(), Uuid::now_v7());
+        let bob_socket = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+        drop(
+            media
+                .plain_transport(community, bob, Some(bob_socket.local_addr().unwrap()))
+                .await
+                .unwrap(),
+        );
+        let send = media.plain_transport(community, alice, None).await.unwrap();
+        let ssrcs = [2001_u32, 2002, 2003];
+        let parameters: RtpParameters = serde_json::from_value(serde_json::json!({
+            "codecs": [{
+                "mimeType": "video/VP8", "payloadType": 96, "clockRate": 90000,
+                "parameters": {}, "rtcpFeedback": []
+            }],
+            "headerExtensions": [],
+            "encodings": ssrcs.iter().map(|ssrc| serde_json::json!({ "ssrc": ssrc })).collect::<Vec<_>>(),
+            "rtcp": { "cname": "", "reducedSize": true }
+        }))
+        .unwrap();
+        media
+            .produce(send.id(), alice, Source::Camera, parameters)
+            .await
+            .unwrap();
+        let routed = media
+            .route(
+                community,
+                |_, _| true,
+                |_, _, source| source == Source::Camera,
+            )
+            .await
+            .unwrap();
+        let [created] = &routed.created[..] else {
+            panic!("one consumer: {routed:?}");
+        };
+        let to_bob = created.consumer.clone();
+        let target = SocketAddr::new(ip, send.tuple().local_port());
+        let alice_socket = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+        // Pictures on every stream, a key frame first; returns which
+        // streams' tags bob receives.
+        let mut seq = [0_u16; 3];
+        let mut picture = 0_u16;
+        let mut send_pictures = async |count: u16| {
+            for n in 0..count {
+                picture += 1;
+                for (layer, ssrc) in ssrcs.iter().enumerate() {
+                    seq[layer] += 1;
+                    let tag = format!("layer{layer}");
+                    alice_socket
+                        .send_to(
+                            &vp8(*ssrc, seq[layer], picture, n == 0, tag.as_bytes()),
+                            target,
+                        )
+                        .await
+                        .unwrap();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            for (layer, ssrc) in ssrcs.iter().enumerate() {
+                alice_socket
+                    .send_to(&sender_report(*ssrc, u32::from(seq[layer])), target)
+                    .await
+                    .unwrap();
+            }
+        };
+        let layers_seen = async |socket: &tokio::net::UdpSocket| {
+            let mut seen: Vec<String> =
+                received(socket, ssrc(&to_bob), std::time::Duration::from_millis(300))
+                    .await
+                    .iter()
+                    .filter_map(|payload| {
+                        let tag = &payload[5..];
+                        std::str::from_utf8(tag).ok().map(str::to_owned)
+                    })
+                    .collect();
+            seen.dedup();
+            seen
+        };
+
+        // Until its streams are scored no layer is chosen; then the best.
+        send_pictures(10).await;
+        layers_seen(&bob_socket).await;
+        send_pictures(10).await;
+        assert_eq!(
+            layers_seen(&bob_socket).await,
+            ["layer2"],
+            "the best by default"
+        );
+
+        let lowest = ConsumerLayers {
+            spatial_layer: 0,
+            temporal_layer: None,
+        };
+        // Not alice's to change.
+        assert_eq!(
+            media
+                .set_layers(to_bob.id, alice, lowest)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        media.set_layers(to_bob.id, bob, lowest).await.unwrap();
+        send_pictures(10).await;
+        assert_eq!(
+            layers_seen(&bob_socket).await.last().map(String::as_str),
+            Some("layer0")
+        );
+
+        media
+            .set_layers(
+                to_bob.id,
+                bob,
+                ConsumerLayers {
+                    spatial_layer: 2,
+                    temporal_layer: None,
+                },
+            )
+            .await
+            .unwrap();
+        send_pictures(10).await;
+        assert_eq!(
+            layers_seen(&bob_socket).await.last().map(String::as_str),
+            Some("layer2")
+        );
     }
 
     /// Real Opus RTP through a worker, routed: a paused consumer delivers
