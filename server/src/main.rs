@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use muster_server::{AppState, bootstrap, config, db, storage};
 use sqlx::postgres::PgPoolOptions;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -58,7 +58,13 @@ async fn main() -> Result<()> {
         .await?
         .with_public_url(config.public_url.clone())
         .with_discord_templates(config.discord_templates.clone())
-        .with_voice(config.voice.clone())?;
+        .with_voice(config.voice.clone())?
+        .with_media(match config.media.clone() {
+            Some(settings) => Some(Arc::new(
+                muster_server::media::Media::start(settings).await?,
+            )),
+            None => None,
+        });
     if config.outbound_allow_local {
         tracing::warn!(
             "MUSTER_OUTBOUND_ALLOW_LOCAL is on: http:// and private addresses can be requested. \
@@ -68,6 +74,7 @@ async fn main() -> Result<()> {
     }
     tokio::spawn(muster_server::webhooks::deliver::run(state.clone()));
     tokio::spawn(muster_server::voice::run(state.clone()));
+    tokio::spawn(muster_server::media::run(state.clone()));
     let app = muster_server::app(state);
 
     let listener = tokio::net::TcpListener::bind(config.bind)

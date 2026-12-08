@@ -1161,6 +1161,47 @@ with `actorKind: "automation"` and the creator as `actorId`.
 Changes are recorded as `automation.create`, `automation.update` and
 `automation.delete`.
 
+## Media — In progress (Backend 13)
+
+Muster's own media engine: mediasoup, run in-process (`docs/backend/MEDIA.md`
+§9). It replaces LiveKit over the next increments; until then both exist.
+Present when the `media.webrtc` capability is advertised; otherwise these
+endpoints answer `503` `media_unavailable`. Clients use mediasoup's
+parameter shapes (as mediasoup-client or a libwebrtc client speaking the
+same parameters); every body uses camelCase.
+
+- `POST /api/v1/media/capabilities` `{ communityId }` needs `voice.connect`
+  and returns the community router's RTP capabilities. Opus asks for
+  in-band FEC (`useinbandfec: 1`): a sender that enables it reaches every
+  listener with it. VP8, H.264 and AV1 are listed for video to come.
+- `POST /api/v1/media/transports` `{ communityId, direction, rtpCapabilities? }`
+  needs `voice.connect` and returns `201`
+  `{ id, direction, iceParameters, iceCandidates, dtlsParameters }`.
+  `direction` is `send` or `recv`; a receiving transport needs the client's
+  `rtpCapabilities` and a sending one takes none (`400` otherwise). A member
+  has at most one of each per community: creating another replaces it, and
+  closes what ran on the old one.
+- `POST /api/v1/media/transports/{id}/connect` `{ dtlsParameters }` → `204`.
+  Needs `voice.connect` again; `400` `media_rejected` when mediasoup refuses
+  the parameters (for example a second connect).
+- `POST /api/v1/media/transports/{id}/produce` `{ kind, source, rtpParameters }`
+  → `201 { id }`, on a sending transport (`409` otherwise). `source` is
+  `microphone` (`audio`); the server decides which sources a member may
+  send, and video sources come later. One producer per source (`409` for a
+  second). Needs `voice.connect` again. An empty RTCP CNAME is filled in.
+- `DELETE /api/v1/media/transports/{id}` → `204`: closes the transport with
+  its producers and consumers.
+
+Another member's transport, or one that no longer exists, is `404`.
+Strangers and unknown communities are `404` alike. A member who may no longer
+connect (kicked, banned, left, lost `voice.connect`, community suspended or
+being deleted) has their transports closed, with everything on them: at
+once after a kick, ban, leave, suspension or deletion, and otherwise within
+15 seconds. Clients never create
+consumers: the server makes them, paused, for the listeners routing decides
+on, and resumes and pauses them (next increment, with the events that tell
+clients about them).
+
 ## Voice — In progress (Backend 12)
 
 Design and decisions: `docs/backend/MEDIA.md`. Muster is the control plane
@@ -1882,6 +1923,9 @@ was created with: editing the message does not change it.
 | Indexer: `GET`, `POST /api/v1/directory/instances` | none | Backend 11 |
 | `POST /api/v1/auth/login` | none | foundation |
 | `POST /api/v1/voice/connect` | `voice.connect` | Backend 12 |
+| `POST /api/v1/media/capabilities`, `POST /api/v1/media/transports` | `voice.connect` | Backend 13 |
+| `POST /api/v1/media/transports/{id}/connect`, `POST …/produce` | own transport, `voice.connect` | Backend 13 |
+| `DELETE /api/v1/media/transports/{id}` | own transport | Backend 13 |
 | `POST /api/v1/voice/channels/{id}/join` | `voice.connect`, can view the channel | Backend 12 |
 | `POST /api/v1/voice/leave` | signed in | Backend 12 |
 | `POST /api/v1/voice/transmit` | `voice.whisper` or `voice.broadcast` in the caller's voice channel | Backend 12 |

@@ -47,6 +47,22 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup show
+      # mediasoup-sys builds the media worker (C++) with meson and ninja,
+      # which its build script installs with pip. The cache keeps that
+      # build, and every other dependency, between runs of the same lock file.
+      - name: Check the media worker's build tools
+        run: python3 -m pip --version && c++ --version
+      - name: Cache dependencies and build output
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            server/target
+          key: backend-${{ runner.os }}-${{ hashFiles('server/rust-toolchain.toml') }}-${{ hashFiles('server/Cargo.lock') }}
+          restore-keys: |
+            backend-${{ runner.os }}-${{ hashFiles('server/rust-toolchain.toml') }}-
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Compile

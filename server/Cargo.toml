@@ -34,6 +34,9 @@ ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"
 base64 = "0.22"
 hmac = "0.13"
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+# The media engine, in-process (MEDIA.md §9). ISC. Builds its C++ worker with
+# meson and ninja, which its build script fetches with pip.
+mediasoup = "0.36"
 
 [dev-dependencies]
 tokio-tungstenite = "0.29"
