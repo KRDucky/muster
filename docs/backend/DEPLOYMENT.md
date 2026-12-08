@@ -62,6 +62,76 @@ proxy's address.
 Check the result after signing in: `GET /api/v1/auth/sessions` should show your
 real public address as `ipAddress`, not the proxy's.
 
+## Installing a release
+
+Each release (`v*` tag) publishes:
+
+- the server image `ghcr.io/krducky/muster-server`, for amd64 and arm64,
+  tagged with the version (`1.2.0`), the minor version (`1.2`) and
+  `latest` (pre-releases get only their own tag);
+- bare-metal tarballs `muster-<version>-linux-x86_64.tar.gz` and
+  `-linux-aarch64.tar.gz`, each with a `.sha256`, on the GitHub release.
+
+Both carry `muster-server` and `muster-indexer` from the same build. Voice
+and video come with them: the mediasoup worker runs inside the server
+process, so there is no separate media server, keys or webhooks.
+
+### Docker Compose
+
+`deploy/compose.yml` runs PostgreSQL and the Muster image.
+
+```sh
+cp deploy/.env.example deploy/.env      # set the password, URL and media address
+docker compose -f deploy/compose.yml up -d
+docker compose -f deploy/compose.yml exec muster muster-server create-admin
+```
+
+- Set `MUSTER_VERSION` in `deploy/.env` to pin a release; it defaults to
+  `latest`. Upgrade with `docker compose -f deploy/compose.yml pull` and
+  `up -d`; migrations run when the server starts.
+- The Muster container uses the **host network**. Media takes one UDP port
+  per transport from `MUSTER_MEDIA_RTC_PORTS` (default `40000-40999`), and
+  publishing a range that size through Docker's port proxy costs a process
+  per port. Open that UDP range in the host firewall.
+- Muster listens on `127.0.0.1:8780`; put the TLS proxy on the same host
+  (Caddy or nginx below). `MUSTER_TRUSTED_PROXIES` defaults to loopback.
+- Set `MUSTER_MEDIA_ANNOUNCED_ADDRESS` to the public address or host name
+  clients reach. Set `MUSTER_MEDIA_LISTEN_IP=` (empty) to turn voice off.
+- PostgreSQL is published on `127.0.0.1:5432` only, for the server.
+- Files and uploads live in the `muster-data` volume
+  (`/var/lib/muster/media`); the database in `postgres-data`.
+- To run your own build: `docker build -t ghcr.io/krducky/muster-server:local server`
+  and `MUSTER_VERSION=local`.
+
+### Bare metal (Linux with systemd)
+
+**Supported:** Debian 12 and 13, Ubuntu 24.04, 26.04 and 26.10, and
+Fedora 44 and 45, on x86_64 and aarch64. Every release is tested on each
+of them (`deploy/test/install-matrix.sh`: install, start under systemd,
+sign in, upgrade). Other distributions with systemd and glibc 2.36 or newer
+will usually work but are not tested. You provide PostgreSQL (16 or newer) with a database
+and user for Muster, and a TLS proxy.
+
+```sh
+sha256sum -c muster-1.2.0-linux-x86_64.tar.gz.sha256
+tar xzf muster-1.2.0-linux-x86_64.tar.gz
+cd muster-1.2.0-linux-x86_64
+sudo ./install.sh
+sudoedit /etc/muster/muster.env          # database, public URL, media address
+sudo systemctl enable --now muster
+sudo -u muster sh -c 'set -a; . /etc/muster/muster.env; exec muster-server create-admin'
+```
+
+`install.sh` installs both binaries to `/usr/local/bin`, the service to
+`/etc/systemd/system/muster.service` (running as the `muster` system user,
+sandboxed to write only `/var/lib/muster`), and `/etc/muster/muster.env`
+from `muster.env.example` the first time only. Running it again from a
+newer tarball upgrades the binaries and restarts a running service; your
+settings and data are kept. Open UDP `MUSTER_MEDIA_RTC_PORTS` in the
+firewall. The discovery indexer (`muster-indexer`) is installed but not
+run; it is needed only by whoever operates a public directory
+(`INTERCONNECT.md`).
+
 ## Caddy
 
 ```caddyfile

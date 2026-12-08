@@ -1,0 +1,168 @@
+name: Release
+
+# Pushing a tag v* publishes the server image to
+# ghcr.io/krducky/muster-server (amd64 and arm64) and creates a draft GitHub
+# release with the bare-metal tarballs. Run by hand, or on a pull request
+# that changes the release files, it builds everything and publishes nothing.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - server/Dockerfile
+      - deploy/test/install-matrix.sh
+      - deploy/install.sh
+      - deploy/muster.service
+      - deploy/muster.env.example
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/krducky/muster-server
+  PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            target: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - name: Sign in to GHCR
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Native runners for both architectures: the media worker is C++ and
+      # far too slow to build under emulation.
+      - name: Build the binaries
+        uses: docker/build-push-action@v7
+        with:
+          context: server
+          target: binaries
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=local,dest=out
+          cache-from: type=gha,scope=release-${{ matrix.arch }}
+          cache-to: type=gha,scope=release-${{ matrix.arch }},mode=max
+      - name: Build the image (pushed by digest on a tag)
+        id: image
+        uses: docker/build-push-action@v7
+        with:
+          context: server
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
+          cache-from: type=gha,scope=release-${{ matrix.arch }}
+      - name: Package the tarball
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [ "$PUBLISH" = true ] || version="dev-${GITHUB_SHA::12}"
+          name="muster-${version}-linux-${{ matrix.target }}"
+          mkdir -p "dist/$name/bin"
+          install -m 0755 out/muster-server out/muster-indexer "dist/$name/bin/"
+          install -m 0755 deploy/install.sh "dist/$name/"
+          install -m 0644 deploy/muster.service deploy/muster.env.example LICENSE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+      # Every supported distribution, on this architecture: install, start
+      # under systemd, sign in, upgrade (DEPLOYMENT.md, "Bare metal").
+      - name: Test the installer on every supported distribution
+        run: deploy/test/install-matrix.sh dist/*.tar.gz
+      - name: Keep the image digest
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: mkdir -p digests && touch "digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tarball-${{ matrix.arch }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+      - if: env.PUBLISH == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+
+  image:
+    name: Publish the image
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          # Pre-releases (v1.2.0-rc.1) get their own tag only, never latest.
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+          flavor: latest=auto
+      - name: Join the architectures under the version tags
+        working-directory: digests
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "$IMAGE@sha256:%s " *)
+          docker buildx imagetools inspect "$IMAGE:$VERSION"
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+
+  release:
+    name: Draft the GitHub release
+    needs: [build, image]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: tarball-*
+          path: dist
+          merge-multiple: true
+      # A draft: a maintainer reads it and publishes it.
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=
+          case "$GITHUB_REF_NAME" in *-*) prerelease=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --draft $prerelease --generate-notes --title "Muster $GITHUB_REF_NAME" \
+            dist/*.tar.gz dist/*.sha256
