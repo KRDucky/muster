@@ -20673,4 +20673,5 @@ async fn voice_video_follows_channel() {
         owner_gets.contains(&(alice.0, Source::ScreenAudio)),
         "{owner_gets:?}"
     );
+    h.cleanup().await;
 }
