@@ -20609,6 +20609,26 @@ async fn voice_video_follows_channel() {
     // One camera at a time.
     let (status, _, _) = produce(&alice, "camera", 3005).await;
     assert_eq!(status, StatusCode::CONFLICT);
+    // Bob picks the layers of his consumer of it; it is not Alice's to pick.
+    let (_, _, bobs, _) = rig
+        .media
+        .consumers(community_id, bob.0)
+        .await
+        .into_iter()
+        .find(|(sender, source, _, _)| *sender == alice.0 && *source == Source::Camera)
+        .unwrap();
+    let path = format!("/api/v1/media/consumers/{}/layers", bobs.id);
+    let lowest = json!({ "spatialLayer": 0, "temporalLayer": 0 });
+    let (status, _, body) = h
+        .call(Method::POST, &path, Some(&alice.1), Some(lowest.clone()))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _, body) = h.call(Method::POST, &path, Some(&bob.1), Some(lowest)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _, _) = h
+        .call(Method::POST, &path, Some(&bob.1), Some(json!({ "spatialLayer": -1 })))
+        .await;
+    assert!(status.is_client_error(), "{status}");
 
     // Her screen and its sound; Carol sees them once she joins the Lobby,
     // and stops when she leaves for Side again.

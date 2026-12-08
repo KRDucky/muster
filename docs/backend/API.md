@@ -1201,6 +1201,12 @@ same parameters); every body uses camelCase.
 - `DELETE /api/v1/media/producers/{id}` → `204`: stops one of the caller's
   producers (a camera or share turned off), closing every consumer of it.
   Someone else's, or one that is gone, is `404`.
+- `POST /api/v1/media/consumers/{id}/layers` `{ spatialLayer, temporalLayer? }`
+  → `204`: the highest simulcast or SVC layers the caller's consumer should
+  receive, `0` the lowest; a client showing a stream small asks for less.
+  A consumer starts at the best its sender offers, and the server steps
+  lower on its own while the listener's bandwidth is short. A consumer
+  with one layer ignores it. Someone else's consumer is `404`.
 - `DELETE /api/v1/media/transports/{id}` → `204`: closes the transport with
   its producers and consumers.
 
@@ -1943,6 +1949,7 @@ was created with: editing the message does not change it.
 | `POST /api/v1/media/transports/{id}/connect`, `POST …/produce` | own transport, `voice.connect` | Backend 13 |
 | `DELETE /api/v1/media/transports/{id}` | own transport | Backend 13 |
 | `DELETE /api/v1/media/producers/{id}` | own producer | Backend 13 |
+| `POST /api/v1/media/consumers/{id}/layers` | own consumer | Backend 13 |
 | `GET /api/v1/media/communities/{id}/consumers` | `voice.connect` | Backend 13 |
 | `POST /api/v1/voice/channels/{id}/join` | `voice.connect`, can view the channel | Backend 12 |
 | `POST /api/v1/voice/leave` | signed in | Backend 12 |
