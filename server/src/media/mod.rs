@@ -826,12 +826,16 @@ impl Media {
                 if !wanted(listener, producer) {
                     continue;
                 }
-                peer.heard.insert(*producer);
+                // Heard only once it runs: a consumer whose resume failed
+                // has still never run, and closes like any other that has
+                // not once its speaker is out of sight.
                 if consumer.paused()
                     && let Err(error) = consumer.resume().await
                 {
                     failure.get_or_insert(error.into());
+                    continue;
                 }
+                peer.heard.insert(*producer);
             }
         }
         // Reported once the room is done, so the next pass retries.
