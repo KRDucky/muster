@@ -20246,3 +20246,172 @@ async fn media_signalling() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     h.cleanup().await;
 }
+
+/// Consumers reveal no one in a channel their listener cannot see (Graphify
+/// on #86): a listener is given, ahead of time, consumers only of speakers
+/// in channels they can view, gets a whisperer's consumer when the whisper
+/// first reaches them (and keeps it), and loses a consumer that never ran
+/// once its speaker moves out of sight.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_consumers_follow_visibility() {
+    use muster_server::voice;
+    let _serial = serial().await;
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
+    let mut h = Harness::build_with([127, 0, 1, 106], "", None, move |state| {
+        state.with_media(Some(media))
+    })
+    .await;
+    let (owner_id, owner) = h.account("vcv_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Voice Visibility").await;
+    let base = format!("/api/v1/communities/{id}");
+    let mut people = vec![(owner_id, owner.clone())];
+    for name in ["vcv_alice", "vcv_bob"] {
+        let (user, token) = h.account(name, false).await;
+        let token = h.login(&token).await;
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        people.push((user, token));
+    }
+    let [owner, alice, bob] = [0, 1, 2].map(|i| people[i].clone());
+    let channel = |name: &str| {
+        let (h, base, token) = (&h, base.clone(), owner.1.clone());
+        let name = name.to_owned();
+        async move {
+            let (status, _, made) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(&token),
+                    Some(json!({ "type": "voice", "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{made}");
+            made["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let lobby = channel("Lobby").await;
+    let hidden = channel("Staff").await;
+    // Staff is hidden from everyone but Alice (and the owner).
+    let everyone = role_id(&roles(&h, &owner.1, &id).await, "everyone");
+    for change in [
+        json!({ "roleId": everyone, "deny": ["channels.view"] }),
+        json!({ "userId": alice.0, "allow": ["channels.view"] }),
+    ] {
+        let (status, _, body) = h
+            .call(
+                Method::PUT,
+                &format!("{base}/channels/{hidden}/overrides"),
+                Some(&owner.1),
+                Some(change),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    let join = |who: &(Uuid, String), channel: &str| {
+        let (h, token) = (&h, who.1.clone());
+        let path = format!("/api/v1/voice/channels/{channel}/join");
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    join(&owner, &hidden).await;
+    join(&alice, &hidden).await;
+    join(&bob, &lobby).await;
+    rig.connect(&id, people.iter().map(|(user, _)| *user)).await;
+    rig.publish(&id, people.iter().map(|(user, _)| *user)).await;
+    let community_id = Uuid::parse_str(&id).unwrap();
+    let sync = || async { voice::sync(&h.state, community_id).await.unwrap() };
+    // Whose microphone each listener has a consumer of, as the reconnect
+    // endpoint would list them.
+    let consumers_of = |listener: Uuid| {
+        let media = rig.media.clone();
+        async move {
+            let mut speakers: Vec<Uuid> = media
+                .consumers(community_id, listener)
+                .await
+                .into_iter()
+                .map(|(speaker, _)| speaker)
+                .collect();
+            speakers.sort();
+            speakers
+        }
+    };
+    let sorted = |mut users: Vec<Uuid>| {
+        users.sort();
+        users
+    };
+    sync().await;
+
+    // Bob cannot see Staff: nothing of the owner's or Alice's microphone.
+    assert!(consumers_of(bob.0).await.is_empty());
+    // Those who can see where a speaker is have their consumer ready.
+    assert_eq!(consumers_of(owner.0).await, sorted(vec![alice.0, bob.0]));
+    assert_eq!(consumers_of(alice.0).await, sorted(vec![owner.0, bob.0]));
+
+    // A whisper from the owner reaches Bob: his consumer is made and runs.
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/voice/transmit",
+            Some(&owner.1),
+            Some(json!({ "target": { "type": "user", "userId": bob.0 } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    sync().await;
+    assert_eq!(consumers_of(bob.0).await, vec![owner.0]);
+    assert_eq!(rig.hears(&id, &bob.0).await, vec![owner.0.to_string()]);
+
+    // Released: Bob keeps the consumer, paused, for the next whisper.
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            "/api/v1/voice/transmit",
+            Some(&owner.1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    sync().await;
+    assert_eq!(consumers_of(bob.0).await, vec![owner.0]);
+    assert!(rig.hears(&id, &bob.0).await.is_empty());
+
+    // Alice may not speak in the Lobby, but there she is in Bob's sight:
+    // her consumer is made for him, and never runs.
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{lobby}/overrides"),
+            Some(&owner.1),
+            Some(json!({ "userId": alice.0, "deny": ["voice.speak"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    join(&alice, &lobby).await;
+    sync().await;
+    assert_eq!(consumers_of(bob.0).await, sorted(vec![owner.0, alice.0]));
+    assert!(rig.hears(&id, &bob.0).await.is_empty());
+    // Back out of his sight: a consumer that never ran is closed.
+    join(&alice, &hidden).await;
+    sync().await;
+    assert_eq!(consumers_of(bob.0).await, vec![owner.0]);
+}
