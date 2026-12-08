@@ -1,0 +1,36 @@
+[Unit]
+Description=Muster server
+Documentation=https://github.com/KRDucky/muster/blob/main/docs/backend/DEPLOYMENT.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=muster
+Group=muster
+EnvironmentFile=/etc/muster/muster.env
+WorkingDirectory=/var/lib/muster
+ExecStart=/usr/local/bin/muster-server
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+# Hardening. Muster writes only under /var/lib/muster.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/muster
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

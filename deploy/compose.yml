@@ -2,7 +2,7 @@
 # video included; the mediasoup worker runs inside the server).
 #
 #   cp deploy/.env.example deploy/.env   # then edit it
-#   docker compose -f deploy/compose.yml up -d --build
+#   docker compose -f deploy/compose.yml up -d
 #   docker compose -f deploy/compose.yml exec muster muster-server create-admin
 #
 # Put a TLS reverse proxy in front of 127.0.0.1:8780 (DEPLOYMENT.md).
@@ -28,8 +28,11 @@ services:
       retries: 10
 
   muster:
-    build: ../server
-    image: muster-server:local
+    # Published for amd64 and arm64. MUSTER_VERSION pins a release (1.2.0,
+    # or 1.2 for its latest patch); to run your own build instead:
+    #   docker build -t ghcr.io/krducky/muster-server:local server
+    #   and set MUSTER_VERSION=local.
+    image: ghcr.io/krducky/muster-server:${MUSTER_VERSION:-latest}
     restart: unless-stopped
     # Host network: media uses one UDP port per transport from
     # MUSTER_MEDIA_RTC_PORTS, and publishing a range that size through
