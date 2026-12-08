@@ -51,8 +51,8 @@ impl Server {
 }
 
 pub use rooms::{reconcile, reconcile_with, run};
-pub(crate) use routing::resync;
 pub use routing::sync;
+pub(crate) use routing::{may_send, resync};
 
 /// Asks for members who may no longer connect to be removed now rather
 /// than at the next regular pass. Call after committing such a change.
