@@ -43,33 +43,21 @@ proxy's address.
    for example to try a template mirror or webhook receiver on your own
    machine. **Development only**: it lets members make the server request
    internal services.
-10. **Voice** is optional. To turn it on, run a
-   [LiveKit](https://docs.livekit.io/home/self-hosting/) server (Apache-2.0)
-   and set all three of `MUSTER_LIVEKIT_URL` (the `wss://` address clients
-   reach it at; `ws://` only on a loopback address, for development),
-   `MUSTER_LIVEKIT_API_KEY` and `MUSTER_LIVEKIT_API_SECRET` (at least 32
-   characters; the same pair as in LiveKit's `keys` setting). Keep the secret
-   out of logs and version control: it signs every voice token. Muster checks
-   the LiveKit server's `/` from `/health/ready`, which reports it as
-   `voice` without failing readiness. Muster also calls LiveKit's RoomService
-   API (`/twirp/livekit.RoomService/…` on the same address) every 15 seconds
-   to disconnect anyone who may no longer connect, so that address must be
-   reachable from the Muster server too. Point LiveKit's webhooks at Muster
-   so routing follows connections within moments, in LiveKit's config:
-   `webhook: { api_key: <MUSTER_LIVEKIT_API_KEY>, urls: [https://<muster>/api/v1/voice/livekit/events] }`.
-   Without them, routing still follows within 15 seconds. LiveKit's built-in TURN covers most
-   restrictive networks; run coturn only if you need more.
-11. **Media engine** (replacing LiveKit; in progress, see `MEDIA.md` §9).
-   Muster runs mediasoup in-process. Set `MUSTER_MEDIA_LISTEN_IP` to the
-   address RTC sockets bind (for example the host's public address, or
+10. **Voice and video** are optional; Muster carries them itself, with
+   mediasoup run in-process (`MEDIA.md` §9). Set `MUSTER_MEDIA_LISTEN_IP` to
+   the address RTC sockets bind (for example the host's public address, or
    `0.0.0.0` together with `MUSTER_MEDIA_ANNOUNCED_ADDRESS`, the address or
    host name clients reach, behind NAT or in a container). Open the UDP
    port range `MUSTER_MEDIA_RTC_PORTS` (default `40000-40999`; from port
-   1024 up) to clients. `MUSTER_MEDIA_WORKERS` (default 1, at most 64) sets
-   how many worker threads carry media; one per spare core is the most that
-   helps. `/health/ready` reports `media` without failing readiness.
-   Building the server compiles mediasoup's C++ worker: the build needs a
-   C++ compiler and `python3` with `pip` (it fetches meson and ninja).
+   1024 up) to clients; in a container, publish the same range
+   (`40000-40999:40000-40999/udp`). `MUSTER_MEDIA_WORKERS` (default 1, at
+   most 64) sets how many worker threads carry media; one per spare core
+   is the most that helps. `/health/ready` reports `media` without failing
+   readiness. Building the server compiles mediasoup's C++ worker: the
+   build needs a C++ compiler and `python3` with `pip` (it fetches meson
+   and ninja). No separate media server, keys or webhooks are needed.
+   (Before Backend 13, voice needed a LiveKit server and the
+   `MUSTER_LIVEKIT_*` settings; they are no longer read.)
 
 Check the result after signing in: `GET /api/v1/auth/sessions` should show your
 real public address as `ipAddress`, not the proxy's.

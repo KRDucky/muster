@@ -1,17 +1,18 @@
 import type { Id } from '@/types/models';
 
 /**
- * Media transport abstraction. Backend-independent: the prototype ships MockMediaService;
- * candidates are a LiveKit adapter (primary: persistent voice/video channels, server-forwarded)
- * and a Mumble adapter (alternative voice backend). Private calls use P2P WebRTC with TURN
- * fallback. Nothing in the UI may import a backend SDK; adapters live behind this interface.
+ * Media transport abstraction: the prototype ships MockMediaService; the real adapter speaks
+ * to the Muster server's own media engine (mediasoup, server-forwarded) through the media API
+ * (docs/backend/API.md): it creates transports and sends its own tracks, and receives the
+ * consumers the server makes for it. Private calls use P2P WebRTC with TURN fallback. Nothing
+ * in the UI may import a media SDK; the adapter lives behind this interface.
  * Live microphone access, real screen capture and media transport are out of scope for the prototype.
  */
 
 export type Resolution = '720p' | '1080p' | '1440p' | '2160p';
 export type FrameRate = 15 | 30 | 60;
 export type ShareSourceKind = 'screen' | 'window' | 'application';
-export type VideoCodec = 'av1' | 'vp9' | 'h264';
+export type VideoCodec = 'av1' | 'vp8' | 'h264';
 
 export interface ShareSource { id: string; kind: ShareSourceKind; label: string; detail: string }
 export interface ShareOptions {

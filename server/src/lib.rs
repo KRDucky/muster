@@ -85,10 +85,8 @@ pub struct AppState {
     /// may reach local addresses (`MUSTER_OUTBOUND_ALLOW_LOCAL`).
     outbound: reqwest::Client,
     outbound_allow_local: bool,
-    /// The media server, when one is configured (`MUSTER_LIVEKIT_*`).
+    /// Voice and its media engine, when configured (`MUSTER_MEDIA_*`).
     voice: Option<Arc<voice::Server>>,
-    /// The media engine, when configured (`MUSTER_MEDIA_*`).
-    media: Option<Arc<media::Media>>,
 }
 
 impl AppState {
@@ -119,7 +117,6 @@ impl AppState {
             outbound: outbound::client(USER_AGENT, false)?,
             outbound_allow_local: false,
             voice: None,
-            media: None,
         })
     }
 
@@ -145,20 +142,16 @@ impl AppState {
         Ok(self)
     }
 
-    /// Sets the media server (`MUSTER_LIVEKIT_*`); `None` leaves voice off.
-    pub fn with_voice(mut self, settings: Option<voice::Settings>) -> anyhow::Result<Self> {
-        self.voice = match settings {
-            Some(settings) => Some(Arc::new(voice::Server::new(settings, USER_AGENT)?)),
-            None => None,
-        };
-        Ok(self)
+    /// Sets the media engine (`MUSTER_MEDIA_*`, started with
+    /// `media::Media::start`), which turns voice on; `None` leaves it off.
+    pub fn with_media(mut self, media: Option<Arc<media::Media>>) -> Self {
+        self.voice = media.map(|media| Arc::new(voice::Server::new(media)));
+        self
     }
 
-    /// Sets the media engine (`MUSTER_MEDIA_*`, started with
-    /// `media::Media::start`); `None` leaves media off.
-    pub fn with_media(mut self, media: Option<Arc<media::Media>>) -> Self {
-        self.media = media;
-        self
+    /// The media engine, when voice is on.
+    pub(crate) fn media(&self) -> Option<&media::Media> {
+        self.voice.as_deref().map(|server| &*server.media)
     }
 
     /// Points Steam sign-in at a stand-in OpenID provider. For tests only:

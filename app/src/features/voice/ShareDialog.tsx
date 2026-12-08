@@ -47,7 +47,7 @@ export function ShareDialog({ open, onOpenChange }: { open: boolean; onOpenChang
             <Segmented label="Frame rate" value={String(frameRate)} onChange={(v) => setFrameRate(Number(v) as FrameRate)} options={['15', '30', '60'].map((f) => ({ value: f, label: `${f} fps` }))} />
             <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}><input type="checkbox" checked={systemAudio} onChange={(e) => setSystemAudio(e.target.checked)} />Share system audio</label>
           </div>
-          <Segmented label="Codec" value={codec} onChange={setCodec} options={[{ value: 'av1', label: 'AV1' }, { value: 'vp9', label: 'VP9' }, { value: 'h264', label: 'H.264' }]} />
+          <Segmented label="Codec" value={codec} onChange={setCodec} options={[{ value: 'av1', label: 'AV1' }, { value: 'vp8', label: 'VP8' }, { value: 'h264', label: 'H.264' }]} />
           {resolution === '2160p' && <p style={{ margin: 0, fontSize: 12, color: 'var(--mu-text-3)' }}>4K60 needs a hardware encoder and about 25 Mbps upload.</p>}
           {clamp?.reduced && <p role="note" style={{ margin: 0, fontSize: 12, color: 'var(--mu-warn)' }}>This server allows up to {clamp.height}p{clamp.fps}. Your share will be sent at that quality.</p>}
           <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 }}><input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} />I understand everyone in this call or room can see what I share, including notifications.</label>

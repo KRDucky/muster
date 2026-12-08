@@ -33,7 +33,7 @@ Separately deployable components exist only where independence is the point:
 | PostgreSQL | yes | System of record. |
 | Object storage (filesystem or S3-compatible, via OpenDAL) | yes (filesystem by default) | Large binary objects stay out of the database. |
 | `muster-indexer` (Backend 11) | no | A second binary built from `server/`, with its own process and its own PostgreSQL database. Run by whoever operates a directory; instances work without it and never call it. It shares the `api` conventions, so it is not a separate crate. |
-| Media server (Backend 12 decides: LiveKit, Mumble) and coturn | no, only for voice/video | Media transport belongs in established FOSS servers, not in Muster. |
+| coturn | no, only for private P2P calls behind restrictive networks | Relays P2P calls (Backend 13). Voice and video channels go through the media engine inside `server/` (mediasoup, below). |
 | MediaMTX | no | Optional OBS ingest. |
 
 ## Module boundaries
@@ -171,27 +171,33 @@ This is the contract Backend 03 implements. It matches the frontend's
 - Uploads and downloads stream with bounded memory, enforce size limits and
   quotas before accepting bytes, and support HTTP range requests for media.
 
-## Media orchestration boundary (Backends 11–12)
+## Media engine (Backends 12–13)
 
-The Muster server never handles audio or video packets. It is the **control
-plane**:
+Media runs **inside the Muster server**: mediasoup's C++ workers, controlled
+in-process through the `mediasoup` Rust crate (`server/src/media`). Ian
+decided this on 2026-12-07 from the Backend 12 benchmarks (`MEDIA.md` §9),
+replacing the first design, in which Muster was only the control plane for
+a separate LiveKit server that it drove with tokens, its RoomService API
+and webhooks. That design shipped in PRs #72–#80 and was removed in
+Backend 13.
 
-- It decides who may join which room, speak, share a screen, whisper or
-  broadcast, using `permissions`.
-- It issues short-lived, narrowly scoped tokens for the media server, and
-  configures the media server's server-side subscription rules so that
-  restricted tracks (whispers, commander channels) are only forwarded to
-  authorized participants. Client-side selective subscription alone is
-  never treated as authorization.
-- It hands clients a small connection descriptor (`provider`, `url`, `token`,
-  `expiresAt`, TURN credentials) so the frontend `MediaService` stays
-  independent of which media server was chosen.
-- It publishes media health through `/health/ready` and capabilities.
+- `media` owns the workers, one router per community, every member's
+  transports, producers and consumers, and the signalling API. The engine
+  holds every handle, so closing a transport closes what runs on it.
+- `voice` decides who may connect, who is in which channel and who hears
+  whom, using `permissions`; that logic never depended on the engine. It
+  applies the result through `media::Media::route`: every listener has a
+  paused consumer of every microphone, and routing resumes exactly the
+  ones they may hear, pausing before resuming. Clients never create
+  consumers, so client-side selection is never authorization.
+- `voice::rooms::run` closes the transports of members who may no longer
+  connect, every 15 seconds and at once when nudged.
+- Media health is in `/health/ready` (`media`) and the `media.webrtc`
+  capability.
 
-Backend 12 selects the media server from measured results (LiveKit is the
-primary candidate, Mumble the comparison, TeamSpeak 6 the audio benchmark), and
-the result is recorded in Weft. Native capture, audio processing and hotkeys
-belong to the desktop client, not the server.
+Native capture, audio processing (Opus in-band FEC and the jitter buffer
+included) and hotkeys belong to the clients, not the server. Private 1:1
+calls go peer to peer with TURN (Backend 13).
 
 ## Milestone dependencies
 

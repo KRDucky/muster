@@ -28,7 +28,7 @@
 | Area | Current | Needed |
 | --- | --- | --- |
 | All server data | `mocks/mockServices.ts`, in memory, reset on reload | HTTP + WebSocket implementation of `Services` against the Rust backend |
-| Voice, calls, shares | `mocks/mockMedia.ts` emits fake speaking/quality/receiving/path events | LiveKit adapter (primary) or Mumble adapter (voice); P2P WebRTC + TURN for private calls. Transmit targets need server-side forwarding rules |
+| Voice, calls, shares | `mocks/mockMedia.ts` emits fake speaking/quality/receiving/path events | mediasoup adapter against the media API; P2P WebRTC + TURN for private calls. Transmit targets are routed by the server |
 | Global hotkeys | Browser bridge; no native registration | `tauri-plugin-global-shortcut` with key-down/up |
 | Steam | `mocks/mockServices.ts › steam` | Client-side OpenID + Steam Web API through Tauri |
 | External stream embeds | Twitch iframe URL in fixtures | Per-provider embed URL builders, `parent=` domain for Twitch, provider status webhooks |

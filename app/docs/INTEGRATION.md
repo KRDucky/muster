@@ -47,11 +47,10 @@ Implement `Services` (`src/services/types.ts`) as `createHttpServices(servers)` 
 
 Implement `MediaService` (`src/services/media.ts`) as an adapter. The UI never imports a media SDK.
 
-- **LiveKit (primary candidate):** persistent voice and video channels, server-forwarded (SFU). Voice room = LiveKit room; switching rooms keeps device tracks and joins the next room before leaving the last.
-- **Mumble (alternative voice backend):** servers that report `mediaBackend: 'mumble'`; map rooms to Mumble channels, whisper/shout to Mumble voice targets.
+- **mediasoup (the media engine):** persistent voice and video channels, server-forwarded (SFU), run inside the Muster server (`docs/backend/MEDIA.md`). The adapter uses mediasoup-client (ISC) or, on desktop, libwebrtc in the Tauri core, against the media API (`docs/backend/API.md`, Media): fetch the router capabilities, create a send and a receive transport, connect them, produce the microphone (Opus with in-band FEC), camera and screen. It never asks to consume: the server makes paused consumers for it, announces them with `media.consumer.created` / `media.consumer.closed`, and resumes exactly the ones the member may hear. `GET /media/communities/{id}/consumers` catches up after a reconnect.
 - **Private calls:** P2P WebRTC with TURN fallback (`MediaPath`: `p2p` / `turn`); `forceRelay` hides the peer address. Never surface IP addresses in the UI.
 - **Audio:** Opus at 48 kHz, profiles 24–256 kbps (`VOICE_PROFILES`), all free; clamp to `limits.maxAudioKbps`. Processing chain (`AudioProcessing`) runs in the adapter (WebRTC APM or an AudioWorklet).
-- **Tactical voice:** `beginTransmit(target)` / `endTransmit()` for room, room group, role and commander broadcast targets; emit `receiving` events for incoming whisper/broadcast. Needs server-side forwarding rules (LiveKit track subscriptions per target, or Mumble voice targets).
+- **Tactical voice:** `beginTransmit(target)` / `endTransmit()` for room, room group, role and commander broadcast targets; emit `receiving` events for incoming whisper/broadcast. The server applies them by pausing and resuming consumers; the client only calls the transmit API.
 - **Screen share:** up to 2160p60 where the server and encoder allow; return the negotiated `ShareResult` (height, fps, reduced, encoder). In Tauri, list sources via a Rust command because webviews do not expose a picker on all platforms.
 - **Quality:** report `ConnectionQuality` (RTT, jitter, loss, bitrate) and `path` events from adapter stats.
 

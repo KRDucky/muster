@@ -10,6 +10,7 @@ use axum::{
     extract::connect_info::MockConnectInfo,
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
+use mediasoup::prelude::Transport;
 use muster_server::{AppState, auth::hash_password, config::Config, db, storage};
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -93,7 +94,6 @@ impl Harness {
             public_url: None,
             discord_templates: None,
             outbound_allow_local: false,
-            voice: None,
             media: None,
         })
         .await
@@ -17841,381 +17841,162 @@ async fn automation_runs_lock_the_community_first() {
     h.cleanup().await;
 }
 
-const LIVEKIT_KEY: &str = "muster-test";
-const LIVEKIT_SECRET: &str = "voice-test-secret-0123456789abcdef";
+/// UDP ports the tests' media engines use.
+const TEST_RTC_PORTS: std::ops::RangeInclusive<u16> = 45200..=45999;
 
-/// A stand-in LiveKit server: `GET /` answers with `up`, and RoomService
-/// lists and removes participants of `rooms`, checking each call's token.
-#[derive(Clone, Default)]
-struct FakeLiveKit {
-    up: Arc<std::sync::atomic::AtomicU16>,
-    rooms: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>>>,
-    removed: Arc<std::sync::Mutex<Vec<(String, String)>>>,
-    /// Participants left out of `ListParticipants`, as if reconnecting at
-    /// that moment, but found by `GetParticipant`.
-    reconnecting: Arc<std::sync::Mutex<Vec<String>>>,
-    /// Participants publishing a microphone, as track `MIC_<identity>`.
-    publishing: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
-    /// The tracks each participant is subscribed to.
-    subscribed: Arc<
-        std::sync::Mutex<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
-    >,
-    /// Participants whose unsubscribe calls fail, as if LiveKit did not
-    /// process them.
-    failing_unsubscribe: Arc<std::sync::Mutex<Vec<String>>>,
-    /// Every `UpdateSubscriptions` call: (identity, subscribe).
-    updates: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
-    /// Calls whose token did not carry the grants they need.
-    refused: Arc<AtomicUsize>,
+/// A media engine for voice tests, with members connected to it directly
+/// over plain RTP, as clients would over WebRTC: `connect` gives a member a
+/// receiving transport, `publish` a microphone, and `hears` asks the engine
+/// whose consumers run for them.
+struct Rig {
+    media: Arc<muster_server::media::Media>,
+    /// Members the rig connected, to report which the server removed.
+    connected: std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
+    /// Each publishing member's sending transport.
+    sending: std::sync::Mutex<std::collections::BTreeMap<(String, String), String>>,
 }
 
-impl FakeLiveKit {
-    async fn start() -> (Self, String) {
-        let fake = FakeLiveKit::default();
-        fake.up.store(200, Ordering::SeqCst);
-        async fn root(axum::extract::State(fake): axum::extract::State<FakeLiveKit>) -> StatusCode {
-            StatusCode::from_u16(fake.up.load(Ordering::SeqCst)).unwrap()
+impl Rig {
+    async fn start() -> Self {
+        let settings = muster_server::media::Settings::new(
+            "127.0.0.1".parse().unwrap(),
+            None,
+            TEST_RTC_PORTS,
+            1,
+        )
+        .unwrap();
+        Self {
+            media: Arc::new(muster_server::media::Media::start(settings).await.unwrap()),
+            connected: Default::default(),
+            sending: Default::default(),
         }
-        async fn room_service(
-            axum::extract::State(fake): axum::extract::State<FakeLiveKit>,
-            uri: axum::http::Uri,
-            headers: HeaderMap,
-            body: String,
-        ) -> (StatusCode, String) {
-            let method = uri.path().rsplit('/').next().unwrap().to_owned();
-            let body: Value = serde_json::from_str(&body).unwrap();
-            let room = body["room"].as_str().map(str::to_owned);
-            let token = headers[header::AUTHORIZATION]
-                .to_str()
-                .unwrap()
-                .strip_prefix("Bearer ")
-                .unwrap();
-            let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
-            validation.set_issuer(&[LIVEKIT_KEY]);
-            validation.set_required_spec_claims(&["exp", "nbf", "iss"]);
-            let claims = jsonwebtoken::decode::<Value>(
-                token,
-                &jsonwebtoken::DecodingKey::from_secret(LIVEKIT_SECRET.as_bytes()).unwrap(),
-                &validation,
-            )
-            .unwrap()
-            .claims;
-            let video = &claims["video"];
-            let allowed = match method.as_str() {
-                "ListRooms" => video["roomList"] == true,
-                _ => video["roomAdmin"] == true && video["room"].as_str() == room.as_deref(),
-            };
-            if !allowed {
-                fake.refused.fetch_add(1, Ordering::SeqCst);
-                return (StatusCode::UNAUTHORIZED, "{}".into());
-            }
-            let mut rooms = fake.rooms.lock().unwrap();
-            let reply = match method.as_str() {
-                "ListRooms" => json!({
-                    "rooms": rooms.keys().map(|name| json!({ "name": name })).collect::<Vec<_>>()
-                }),
-                "ListParticipants" => {
-                    let Some(list) = rooms.get(room.as_deref().unwrap()) else {
-                        return (StatusCode::NOT_FOUND, "{}".into());
-                    };
-                    let reconnecting = fake.reconnecting.lock().unwrap();
-                    let publishing = fake.publishing.lock().unwrap();
-                    json!({
-                        "participants": list
-                            .iter()
-                            .filter(|id| !reconnecting.contains(id))
-                            .map(|id| {
-                                let tracks: Vec<Value> = if publishing.contains(id) {
-                                    vec![
-                                        json!({ "sid": format!("MIC_{id}"), "type": "AUDIO", "source": "MICROPHONE" }),
-                                        json!({ "sid": format!("CAM_{id}"), "type": "VIDEO", "source": "CAMERA" }),
-                                    ]
-                                } else {
-                                    Vec::new()
-                                };
-                                json!({ "identity": id, "tracks": tracks })
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                }
-                "UpdateSubscriptions" => {
-                    let identity = body["identity"].as_str().unwrap().to_owned();
-                    if !rooms
-                        .get(room.as_deref().unwrap())
-                        .is_some_and(|list| list.contains(&identity))
-                    {
-                        return (StatusCode::NOT_FOUND, "{}".into());
-                    }
-                    if body["subscribe"] == false
-                        && fake.failing_unsubscribe.lock().unwrap().contains(&identity)
-                    {
-                        return (StatusCode::SERVICE_UNAVAILABLE, "{}".into());
-                    }
-                    fake.updates
-                        .lock()
-                        .unwrap()
-                        .push((identity.clone(), body["subscribe"] == true));
-                    let mut subscribed = fake.subscribed.lock().unwrap();
-                    let tracks = subscribed.entry(identity).or_default();
-                    for sid in body["trackSids"].as_array().unwrap() {
-                        let sid = sid.as_str().unwrap().to_owned();
-                        if body["subscribe"] == true {
-                            tracks.insert(sid);
-                        } else {
-                            tracks.remove(&sid);
-                        }
-                    }
-                    json!({})
-                }
-                "GetParticipant" => {
-                    let identity = body["identity"].as_str().unwrap();
-                    let found = rooms
-                        .get(room.as_deref().unwrap())
-                        .is_some_and(|list| list.iter().any(|id| id == identity));
-                    if !found {
-                        return (StatusCode::NOT_FOUND, "{}".into());
-                    }
-                    json!({ "identity": identity })
-                }
-                "RemoveParticipant" => {
-                    let room = room.unwrap();
-                    let identity = body["identity"].as_str().unwrap().to_owned();
-                    let list = rooms.get_mut(&room).unwrap();
-                    let Some(at) = list.iter().position(|id| *id == identity) else {
-                        return (StatusCode::NOT_FOUND, "{}".into());
-                    };
-                    list.remove(at);
-                    fake.removed.lock().unwrap().push((room, identity));
-                    json!({})
-                }
-                _ => return (StatusCode::NOT_FOUND, "{}".into()),
-            };
-            (StatusCode::OK, reply.to_string())
-        }
-        let app = Router::new()
-            .route("/", axum::routing::get(root))
-            .route(
-                "/twirp/livekit.RoomService/{method}",
-                axum::routing::post(room_service),
-            )
-            .with_state(fake.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (fake, format!("ws://{address}"))
     }
 
-    /// The microphones `identity` is subscribed to, by speaker.
-    fn hears(&self, identity: &Uuid) -> Vec<String> {
-        self.subscribed
+    /// Gives each of `users` a receiving transport in `community`, sending
+    /// to a discard port.
+    async fn connect(&self, community: &str, users: impl IntoIterator<Item = Uuid>) {
+        let id = Uuid::parse_str(community).unwrap();
+        for user in users {
+            drop(
+                self.media
+                    .plain_transport(id, user, Some("127.0.0.1:9".parse().unwrap()))
+                    .await
+                    .unwrap(),
+            );
+            self.connected
+                .lock()
+                .unwrap()
+                .insert((community.to_owned(), user.to_string()));
+        }
+    }
+
+    /// Gives each of `users` a microphone in `community`.
+    async fn publish(&self, community: &str, users: impl IntoIterator<Item = Uuid>) {
+        use muster_server::media::Source;
+        let id = Uuid::parse_str(community).unwrap();
+        for user in users {
+            let transport = self.media.plain_transport(id, user, None).await.unwrap();
+            let parameters = serde_json::from_value(opus_parameters(1111)).unwrap();
+            self.media
+                .produce(
+                    Transport::id(&transport),
+                    user,
+                    Source::Microphone,
+                    parameters,
+                )
+                .await
+                .unwrap();
+            self.sending.lock().unwrap().insert(
+                (community.to_owned(), user.to_string()),
+                Transport::id(&transport).to_string(),
+            );
+            self.connected
+                .lock()
+                .unwrap()
+                .insert((community.to_owned(), user.to_string()));
+        }
+    }
+
+    /// Closes `user`'s microphone in `community`, as a client stopping it.
+    async fn unpublish(&self, community: &str, user: Uuid) {
+        let transport = self
+            .sending
             .lock()
             .unwrap()
-            .get(&identity.to_string())
-            .map(|tracks| {
-                tracks
-                    .iter()
-                    .map(|sid| sid.strip_prefix("MIC_").unwrap_or(sid).to_owned())
-                    .collect()
-            })
-            .unwrap_or_default()
+            .remove(&(community.to_owned(), user.to_string()))
+            .unwrap();
+        self.media
+            .close_transport(transport.parse().unwrap(), user)
+            .await
+            .unwrap();
     }
 
-    fn take_removed(&self) -> Vec<(String, String)> {
-        let mut removed: Vec<_> = self.removed.lock().unwrap().drain(..).collect();
-        removed.sort();
+    /// The speakers `user` hears in `community`, as sorted ids.
+    async fn hears(&self, community: &str, user: &Uuid) -> Vec<String> {
+        let id = Uuid::parse_str(community).unwrap();
+        let mut heard: Vec<String> = self
+            .media
+            .hearing(id, *user)
+            .await
+            .iter()
+            .map(Uuid::to_string)
+            .collect();
+        heard.sort();
+        heard
+    }
+
+    /// Which of `users` hear `speaker` in `community`, sorted.
+    async fn audience(
+        &self,
+        community: &str,
+        speaker: Uuid,
+        users: impl IntoIterator<Item = Uuid>,
+    ) -> Vec<Uuid> {
+        let mut heard = Vec::new();
+        for user in users {
+            if self
+                .hears(community, &user)
+                .await
+                .contains(&speaker.to_string())
+            {
+                heard.push(user);
+            }
+        }
+        heard.sort();
+        heard
+    }
+
+    /// The (community, user) pairs the rig connected that the server has
+    /// disconnected since the last call, sorted.
+    async fn take_removed(&self) -> Vec<(String, String)> {
+        let connected: Vec<_> = self.connected.lock().unwrap().iter().cloned().collect();
+        let mut removed = Vec::new();
+        for (community, user) in connected {
+            let members = self
+                .media
+                .members(Uuid::parse_str(&community).unwrap())
+                .await;
+            if !members.contains(&Uuid::parse_str(&user).unwrap()) {
+                self.connected
+                    .lock()
+                    .unwrap()
+                    .remove(&(community.clone(), user.clone()));
+                removed.push((community, user));
+            }
+        }
         removed
     }
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL (DATABASE_URL)"]
-async fn voice_connect() {
-    use muster_server::voice::Settings;
-    const KEY: &str = LIVEKIT_KEY;
-    const SECRET: &str = LIVEKIT_SECRET;
-    let _serial = serial().await;
-
-    // Without a voice server: not advertised, not connectable, not required.
-    let mut off = Harness::new([127, 0, 1, 96]).await;
-    let (_, owner) = off.account("vc_off_owner", false).await;
-    let owner = off.login(&owner).await;
-    let id = community(&off, &owner, "Voice Off").await;
-    let (_, _, caps) = off.call(Method::GET, "/api/capabilities", None, None).await;
-    assert!(
-        !caps["features"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("voice.connect"))
-    );
-    let (status, _, ready) = off.call(Method::GET, "/health/ready", None, None).await;
-    assert_eq!(status, StatusCode::OK, "{ready}");
-    assert_eq!(ready["voice"], "off");
-    let (status, _, body) = off
-        .call(
-            Method::POST,
-            "/api/v1/voice/connect",
-            Some(&owner),
-            Some(json!({ "communityId": id })),
-        )
-        .await;
-    assert_error(
-        status,
-        &body,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "voice_unavailable",
-    );
-    off.cleanup().await;
-
-    let (fake, url) = FakeLiveKit::start().await;
-    let up = fake.up.clone();
-    let settings = Settings::new(&url, KEY, SECRET).unwrap();
-    let mut h = Harness::build_with([127, 0, 1, 96], "", None, move |state| {
-        state.with_voice(Some(settings)).unwrap()
-    })
-    .await;
-    let (owner_id, owner) = h.account("vc_owner", false).await;
-    let (member_id, member) = h.account("vc_member", false).await;
-    let (_, stranger) = h.account("vc_stranger", false).await;
-    let owner = h.login(&owner).await;
-    let member = h.login(&member).await;
-    let stranger = h.login(&stranger).await;
-    let id = community(&h, &owner, "Voice Unit").await;
-    let base = format!("/api/v1/communities/{id}");
-    let (_, _, invite) = h
-        .call(
-            Method::POST,
-            &format!("{base}/invites"),
-            Some(&owner),
-            Some(json!({ "maxUses": 1 })),
-        )
-        .await;
-    let (status, _, body) = h
-        .call(
-            Method::POST,
-            "/api/v1/communities/join",
-            Some(&member),
-            Some(json!({ "code": invite["code"] })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let connect = |token: &str, body: Value| {
-        let (h, token) = (&h, token.to_owned());
-        async move {
-            let (status, _, body) = h
-                .call(
-                    Method::POST,
-                    "/api/v1/voice/connect",
-                    Some(&token),
-                    Some(body),
-                )
-                .await;
-            (status, body)
-        }
-    };
-
-    // Advertised, and probed without deciding readiness.
-    let (_, _, caps) = h.call(Method::GET, "/api/capabilities", None, None).await;
-    assert!(
-        caps["features"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("voice.connect"))
-    );
-    let (status, _, ready) = h.call(Method::GET, "/health/ready", None, None).await;
-    assert_eq!(status, StatusCode::OK, "{ready}");
-    assert_eq!(ready["voice"], "ok");
-    up.store(503, Ordering::SeqCst);
-    let (status, _, ready) = h.call(Method::GET, "/health/ready", None, None).await;
-    assert_eq!(status, StatusCode::OK, "{ready}");
-    assert_eq!(ready["status"], "ready");
-    assert_eq!(ready["voice"], "unavailable");
-    up.store(200, Ordering::SeqCst);
-
-    // Members get a token for their community's room that can publish a
-    // microphone but not subscribe or send data; the server decides who
-    // hears whom.
-    for (token, user) in [(&owner, &owner_id), (&member, &member_id)] {
-        let (status, descriptor) = connect(token, json!({ "communityId": id })).await;
-        assert_eq!(status, StatusCode::OK, "{descriptor}");
-        assert_eq!(descriptor["provider"], "livekit");
-        assert_eq!(descriptor["url"], format!("{url}/"));
-        assert_eq!(descriptor["room"], id);
-        assert_eq!(descriptor["identity"], user.to_string());
-        let expires =
-            OffsetDateTime::parse(descriptor["expiresAt"].as_str().unwrap(), &Rfc3339).unwrap();
-        let left = expires - OffsetDateTime::now_utc();
-        assert!(left > time::Duration::minutes(4) && left <= time::Duration::minutes(5));
-        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
-        validation.set_issuer(&[KEY]);
-        let claims = jsonwebtoken::decode::<Value>(
-            descriptor["token"].as_str().unwrap(),
-            &jsonwebtoken::DecodingKey::from_secret(SECRET.as_bytes()).unwrap(),
-            &validation,
-        )
-        .unwrap()
-        .claims;
-        assert_eq!(claims["sub"], user.to_string());
-        assert_eq!(
-            claims["video"],
-            json!({
-                "roomJoin": true,
-                "room": id,
-                "canSubscribe": false,
-                "canPublish": true,
-                "canPublishSources": ["microphone"],
-                "canPublishData": false,
-                "canUpdateOwnMetadata": false,
-            })
-        );
-    }
-
-    // Strangers and unknown communities look the same; bad bodies are refused.
-    for community in [id.clone(), Uuid::now_v7().to_string()] {
-        let (status, body) = connect(&stranger, json!({ "communityId": community })).await;
-        assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
-    }
-    let (status, _, body) = h
-        .call(
-            Method::POST,
-            "/api/v1/voice/connect",
-            None,
-            Some(json!({ "communityId": id })),
-        )
-        .await;
-    assert_error(status, &body, StatusCode::UNAUTHORIZED, "unauthorized");
-    let (status, _) = connect(&member, json!({ "communityId": id, "room": "other" })).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    // Without voice.connect, members cannot connect; the owner still can.
-    let everyone = role_id(&roles(&h, &owner, &id).await, "everyone");
-    let (status, _, body) = h
-        .call(
-            Method::PUT,
-            &format!("{base}/roles/{everyone}"),
-            Some(&owner),
-            Some(json!({
-                "name": "everyone",
-                "permissions": ["members.invite", "channels.view", "messages.send"]
-            })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = connect(&member, json!({ "communityId": id })).await;
-    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
-    let (status, body) = connect(&owner, json!({ "communityId": id })).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    h.cleanup().await;
-}
-
-#[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
 async fn voice_removes_who_may_not_connect() {
-    use muster_server::voice::{self, Settings};
+    use muster_server::voice;
     let _serial = serial().await;
-    let (fake, url) = FakeLiveKit::start().await;
-    let settings = Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
     let mut h = Harness::build_with([127, 0, 1, 97], "", None, move |state| {
-        state.with_voice(Some(settings)).unwrap()
+        state.with_media(Some(media))
     })
     .await;
     let (_, admin) = h.account("vr_admin", true).await;
@@ -18257,27 +18038,18 @@ async fn voice_removes_who_may_not_connect() {
     let (stranger, _) = h.account("vr_stranger", false).await;
     let ghost = Uuid::now_v7();
     let members = [owner_id, member.0, kicked.0, leaver.0, demoted.0, banned.0];
-    let names = |users: &[Uuid]| users.iter().map(Uuid::to_string).collect::<Vec<_>>();
 
-    // Everyone in the room may connect: nobody is removed.
-    fake.rooms
-        .lock()
-        .unwrap()
-        .insert(id.clone(), names(&members));
+    // Everyone with media may connect: nobody is removed.
+    rig.connect(&id, members).await;
     assert_eq!(voice::reconcile(&h.state).await.unwrap(), 0);
-    assert!(fake.take_removed().is_empty());
-    {
-        let mut rooms = fake.rooms.lock().unwrap();
-        let mut present = names(&members);
-        present.extend([stranger.to_string(), "egress-recorder".to_owned()]);
-        rooms.insert(id.clone(), present);
-        // A room for a community that does not exist, and one not Muster's.
-        rooms.insert(ghost.to_string(), vec![owner_id.to_string()]);
-        rooms.insert("not-a-community".into(), vec!["someone".into()]);
-    }
+    assert!(rig.take_removed().await.is_empty());
+    // Media for someone who was never a member, and for a community that
+    // does not exist.
+    rig.connect(&id, [stranger]).await;
+    rig.connect(&ghost.to_string(), [owner_id]).await;
 
-    // Kicked, left, lost voice.connect, never a member, not a Muster
-    // identity, or in a room whose community is gone: removed.
+    // Kicked, left, lost voice.connect, never a member, or in a community
+    // that is gone: disconnected.
     let (status, _, _) = h
         .call(
             Method::DELETE,
@@ -18332,32 +18104,27 @@ async fn voice_removes_who_may_not_connect() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(voice::reconcile(&h.state).await.unwrap(), 6);
+    assert_eq!(voice::reconcile(&h.state).await.unwrap(), 5);
     let mut expected = vec![
         (id.clone(), kicked.0.to_string()),
         (id.clone(), leaver.0.to_string()),
         (id.clone(), demoted.0.to_string()),
         (id.clone(), stranger.to_string()),
-        (id.clone(), "egress-recorder".to_owned()),
         (ghost.to_string(), owner_id.to_string()),
     ];
     expected.sort();
-    assert_eq!(fake.take_removed(), expected);
-    assert_eq!(
-        fake.rooms.lock().unwrap()["not-a-community"],
-        vec!["someone".to_owned()]
-    );
+    assert_eq!(rig.take_removed().await, expected);
     assert_eq!(voice::reconcile(&h.state).await.unwrap(), 0);
 
     // While running, a ban or a suspension removes people without waiting
     // for the next regular pass.
     let task = tokio::spawn(voice::run(h.state.clone()));
     let removed_soon = |expected: Vec<(String, String)>| {
-        let fake = fake.clone();
+        let rig = &rig;
         async move {
             let mut seen = Vec::new();
             for _ in 0..50 {
-                seen.extend(fake.take_removed());
+                seen.extend(rig.take_removed().await);
                 seen.sort();
                 if seen == expected {
                     return;
@@ -18394,7 +18161,6 @@ async fn voice_removes_who_may_not_connect() {
     expected.sort();
     removed_soon(expected).await;
     task.abort();
-    assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
     h.cleanup().await;
 }
 
@@ -18414,12 +18180,12 @@ async fn next_voice_event(socket: &mut Socket) -> Value {
 #[tokio::test]
 #[ignore = "requires PostgreSQL (DATABASE_URL)"]
 async fn voice_channels() {
-    use muster_server::voice::{self, Settings};
+    use muster_server::voice;
     let _serial = serial().await;
-    let (fake, url) = FakeLiveKit::start().await;
-    let settings = Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
     let mut h = Harness::build_with([127, 0, 1, 98], "", None, move |state| {
-        state.with_voice(Some(settings)).unwrap()
+        state.with_media(Some(media))
     })
     .await;
     let (owner_id, owner) = h.account("vch_owner", false).await;
@@ -18604,28 +18370,22 @@ async fn voice_channels() {
         next_voice_event(&mut owner_ws).await["type"],
         "voice.joined"
     );
-    fake.rooms
-        .lock()
-        .unwrap()
-        .insert(id.clone(), vec![owner_id.to_string()]);
+    rig.connect(&id, [owner_id]).await;
     voice::reconcile(&h.state).await.unwrap();
     assert_eq!(states(&owner).await.len(), 2, "still within the grace");
-    // Missing from the room's list but back by the time it is asked about
-    // again (a reconnect): stays in the channel.
-    fake.rooms.lock().unwrap().insert(
-        id.clone(),
-        vec![owner_id.to_string(), member_id.to_string()],
-    );
-    *fake.reconnecting.lock().unwrap() = vec![member_id.to_string()];
+    // With media, past the grace: stays in the channel.
+    rig.connect(&id, [member_id]).await;
     voice::reconcile_with(&h.state, std::time::Duration::ZERO)
         .await
         .unwrap();
-    assert_eq!(states(&owner).await.len(), 2, "reconnected");
-    fake.reconnecting.lock().unwrap().clear();
-    fake.rooms
-        .lock()
-        .unwrap()
-        .insert(id.clone(), vec![owner_id.to_string()]);
+    assert_eq!(states(&owner).await.len(), 2, "connected");
+    // Their media gone: out of the channel.
+    assert!(
+        rig.media
+            .close_member(Uuid::parse_str(&id).unwrap(), member_id)
+            .await
+    );
+    rig.take_removed().await;
     voice::reconcile_with(&h.state, std::time::Duration::ZERO)
         .await
         .unwrap();
@@ -18637,45 +18397,21 @@ async fn voice_channels() {
         states(&owner).await,
         vec![(owner_id.to_string(), hidden.clone())]
     );
-    assert!(fake.take_removed().is_empty());
-    assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
+    assert!(rig.take_removed().await.is_empty());
     drop(owner_ws);
     drop(member_ws);
     h.cleanup().await;
 }
 
-/// A LiveKit webhook delivery for `event`, signed as LiveKit signs them
-/// (or with `secret` instead, to forge one).
-fn livekit_webhook(event: &Value, secret: &str) -> (String, String) {
-    use base64::Engine;
-    use sha2::Digest;
-    let body = event.to_string();
-    let now = OffsetDateTime::now_utc().unix_timestamp();
-    let claims = json!({
-        "iss": LIVEKIT_KEY,
-        "nbf": now,
-        "exp": now + 300,
-        "sha256": base64::engine::general_purpose::STANDARD
-            .encode(sha2::Sha256::digest(body.as_bytes())),
-    });
-    let token = jsonwebtoken::encode(
-        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
-        &claims,
-        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()).unwrap(),
-    )
-    .unwrap();
-    (body, token)
-}
-
 #[tokio::test]
 #[ignore = "requires PostgreSQL (DATABASE_URL)"]
 async fn voice_routing() {
-    use muster_server::voice::{self, Settings};
+    use muster_server::voice;
     let _serial = serial().await;
-    let (fake, url) = FakeLiveKit::start().await;
-    let settings = Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
     let mut h = Harness::build_with([127, 0, 1, 99], "", None, move |state| {
-        state.with_voice(Some(settings)).unwrap()
+        state.with_media(Some(media))
     })
     .await;
     let (owner_id, owner) = h.account("vro_owner", false).await;
@@ -18723,14 +18459,8 @@ async fn voice_routing() {
     };
     let alpha = voice_channel("Alpha").await;
     let bravo = voice_channel("Bravo").await;
-    {
-        let everyone: Vec<String> = people.iter().map(|(user, _)| user.to_string()).collect();
-        fake.rooms
-            .lock()
-            .unwrap()
-            .insert(id.clone(), everyone.clone());
-        fake.publishing.lock().unwrap().extend(everyone);
-    }
+    rig.connect(&id, people.iter().map(|(user, _)| *user)).await;
+    rig.publish(&id, people.iter().map(|(user, _)| *user)).await;
     let join = |who: &(Uuid, String), channel: &str| {
         let (h, token, path) = (
             &h,
@@ -18760,10 +18490,10 @@ async fn voice_routing() {
     join(&bob, &alpha).await;
     join(&carol, &bravo).await;
     sync().await;
-    assert_eq!(fake.hears(&owner.0), names(&[&alice.0, &bob.0]));
-    assert_eq!(fake.hears(&alice.0), names(&[&owner.0, &bob.0]));
-    assert_eq!(fake.hears(&bob.0), names(&[&owner.0, &alice.0]));
-    assert!(fake.hears(&carol.0).is_empty());
+    assert_eq!(rig.hears(&id, &owner.0).await, names(&[&alice.0, &bob.0]));
+    assert_eq!(rig.hears(&id, &alice.0).await, names(&[&owner.0, &bob.0]));
+    assert_eq!(rig.hears(&id, &bob.0).await, names(&[&owner.0, &alice.0]));
+    assert!(rig.hears(&id, &carol.0).await.is_empty());
 
     // Without voice.speak in a channel, nobody there hears you; you still
     // hear them.
@@ -18796,89 +18526,43 @@ async fn voice_routing() {
         .await;
     assert!(status.is_success(), "{body}");
     sync().await;
-    assert_eq!(fake.hears(&owner.0), names(&[&alice.0]));
-    assert_eq!(fake.hears(&alice.0), names(&[&owner.0]));
-    assert_eq!(fake.hears(&bob.0), names(&[&owner.0, &alice.0]));
+    assert_eq!(rig.hears(&id, &owner.0).await, names(&[&alice.0]));
+    assert_eq!(rig.hears(&id, &alice.0).await, names(&[&owner.0]));
+    assert_eq!(rig.hears(&id, &bob.0).await, names(&[&owner.0, &alice.0]));
 
-    // Moving and leaving re-route. Each listener is unsubscribed from what
-    // they may no longer hear before being subscribed to anything new.
+    // Moving and leaving re-route. (That each listener's consumers are
+    // paused before any is resumed is shown with real media by
+    // media::tests::route_pauses_before_resuming.)
     join(&carol, &alpha).await;
     sync().await;
-    // Let the join's own background pass finish, then watch one pass.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    fake.updates.lock().unwrap().clear();
-    sync().await;
-    let updates = fake.updates.lock().unwrap().clone();
-    assert!(
-        updates.contains(&(owner.0.to_string(), false)),
-        "{updates:?}"
-    );
-    for (at, (identity, subscribe)) in updates.iter().enumerate() {
-        if *subscribe {
-            assert!(
-                !updates[at..].contains(&(identity.clone(), false)),
-                "{identity} subscribed before unsubscribing: {updates:?}"
-            );
-        }
-    }
-    assert_eq!(fake.hears(&carol.0), names(&[&owner.0, &alice.0]));
-    assert_eq!(fake.hears(&owner.0), names(&[&alice.0, &carol.0]));
+    assert_eq!(rig.hears(&id, &carol.0).await, names(&[&owner.0, &alice.0]));
+    assert_eq!(rig.hears(&id, &owner.0).await, names(&[&alice.0, &carol.0]));
     let (status, _, _) = h
         .call(Method::POST, "/api/v1/voice/leave", Some(&alice.1), None)
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     sync().await;
-    assert!(fake.hears(&alice.0).is_empty());
-    assert_eq!(fake.hears(&owner.0), names(&[&carol.0]));
-    assert_eq!(fake.hears(&carol.0), names(&[&owner.0]));
+    assert!(rig.hears(&id, &alice.0).await.is_empty());
+    assert_eq!(rig.hears(&id, &owner.0).await, names(&[&carol.0]));
+    assert_eq!(rig.hears(&id, &carol.0).await, names(&[&owner.0]));
 
-    // Carol stops publishing; LiveKit drops subscriptions to the track.
-    fake.publishing.lock().unwrap().remove(&carol.0.to_string());
-    for tracks in fake.subscribed.lock().unwrap().values_mut() {
-        tracks.remove(&format!("MIC_{}", carol.0));
-    }
+    // Carol stops her microphone: nobody hears her, and the next pass
+    // forgets the consumers of it.
+    rig.unpublish(&id, carol.0).await;
     sync().await;
-    assert!(fake.hears(&owner.0).is_empty());
-
-    // LiveKit's signed events re-route at once; forged ones are refused.
-    let deliver = |body: String, token: String| {
-        let app = h.app.clone();
-        async move {
-            app.oneshot(
-                Request::post("/api/v1/voice/livekit/events")
-                    .header(header::AUTHORIZATION, token)
-                    .header(header::CONTENT_TYPE, "application/webhook+json")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-            .status()
-        }
-    };
-    let event = json!({ "event": "track_published", "room": { "name": id } });
-    fake.publishing.lock().unwrap().insert(carol.0.to_string());
-    let (body, _) = livekit_webhook(&event, LIVEKIT_SECRET);
-    let (_, other_body_token) =
-        livekit_webhook(&json!({ "event": "room_finished" }), LIVEKIT_SECRET);
-    let (_, forged) = livekit_webhook(&event, "a-different-secret-0123456789abcdef");
-    for token in [forged, other_body_token, String::new()] {
-        assert_eq!(deliver(body.clone(), token).await, StatusCode::UNAUTHORIZED);
-    }
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(rig.hears(&id, &owner.0).await.is_empty());
+    let community_id = Uuid::parse_str(&id).unwrap();
     assert!(
-        fake.hears(&owner.0).is_empty(),
-        "refused events route nothing"
+        rig.media
+            .consumers(community_id, owner.0)
+            .await
+            .iter()
+            .all(|(speaker, _)| *speaker != carol.0)
     );
-    let (body, token) = livekit_webhook(&event, LIVEKIT_SECRET);
-    assert_eq!(deliver(body, token).await, StatusCode::OK);
-    for _ in 0..50 {
-        if !fake.hears(&owner.0).is_empty() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert_eq!(fake.hears(&owner.0), names(&[&carol.0]));
+    // A new microphone gets new consumers, and routes as before.
+    rig.publish(&id, [carol.0]).await;
+    sync().await;
+    assert_eq!(rig.hears(&id, &owner.0).await, names(&[&carol.0]));
     // Losing sight of the channel: out of it, and hearing no one there.
     let (status, _, blind) = h
         .call(
@@ -18909,8 +18593,8 @@ async fn voice_routing() {
         .await;
     assert!(status.is_success(), "{body}");
     sync().await;
-    assert!(fake.hears(&carol.0).is_empty());
-    assert!(fake.hears(&owner.0).is_empty());
+    assert!(rig.hears(&id, &carol.0).await.is_empty());
+    assert!(rig.hears(&id, &owner.0).await.is_empty());
     let (_, _, listed) = h
         .call(
             Method::GET,
@@ -18933,7 +18617,7 @@ async fn voice_routing() {
     // next regular pass: giving Bob his voice back lets the owner hear him.
     let task = tokio::spawn(voice::run(h.state.clone()));
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert!(fake.hears(&owner.0).is_empty());
+    assert!(rig.hears(&id, &owner.0).await.is_empty());
     let (status, _, body) = h
         .call(
             Method::PUT,
@@ -18944,17 +18628,15 @@ async fn voice_routing() {
         .await;
     assert!(status.is_success(), "{body}");
     for _ in 0..30 {
-        if !fake.hears(&owner.0).is_empty() {
+        if !rig.hears(&id, &owner.0).await.is_empty() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     task.abort();
-    assert_eq!(fake.hears(&owner.0), names(&[&bob.0]));
+    assert_eq!(rig.hears(&id, &owner.0).await, names(&[&bob.0]));
 
-    // An unsubscribe LiveKit does not process: the listener is disconnected
-    // rather than left hearing someone they may no longer hear, and the
-    // pass reports the failure.
+    // Taking it away again: the owner stops hearing him.
     let (status, _, body) = h
         .call(
             Method::PUT,
@@ -18964,153 +18646,9 @@ async fn voice_routing() {
         )
         .await;
     assert!(status.is_success(), "{body}");
-    fake.failing_unsubscribe
-        .lock()
-        .unwrap()
-        .push(owner.0.to_string());
-    assert!(fake.take_removed().is_empty());
-    assert!(
-        voice::sync(&h.state, Uuid::parse_str(&id).unwrap())
-            .await
-            .is_err()
-    );
-    assert_eq!(fake.take_removed(), vec![(id.clone(), owner.0.to_string())]);
-    assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
-    h.cleanup().await;
-}
-
-/// Muster against a real LiveKit server, when `MUSTER_TEST_LIVEKIT_URL`
-/// names one (`ws://127.0.0.1:7880`) whose keys include `LIVEKIT_KEY` with
-/// `LIVEKIT_SECRET`. Checks what a stand-in cannot: that LiveKit accepts
-/// Muster's tokens and that its RoomService answers parse.
-#[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL) and MUSTER_TEST_LIVEKIT_URL"]
-async fn voice_against_livekit() {
-    use muster_server::voice::{self, Settings};
-    let Ok(url) = std::env::var("MUSTER_TEST_LIVEKIT_URL") else {
-        eprintln!("MUSTER_TEST_LIVEKIT_URL not set: skipped");
-        return;
-    };
-    let _serial = serial().await;
-    let settings = Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
-    let mut h = Harness::build_with([127, 0, 1, 100], "", None, move |state| {
-        state.with_voice(Some(settings)).unwrap()
-    })
-    .await;
-    let (_, owner) = h.account("vlk_owner", false).await;
-    let owner = h.login(&owner).await;
-    let id = community(&h, &owner, "Voice LiveKit").await;
-    let http = url.replacen("ws", "http", 1);
-    let client = reqwest::Client::new();
-
-    // LiveKit accepts the join token Muster issues.
-    let (status, _, descriptor) = h
-        .call(
-            Method::POST,
-            "/api/v1/voice/connect",
-            Some(&owner),
-            Some(json!({ "communityId": id })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{descriptor}");
-    let validated = client
-        .get(format!(
-            "{http}/rtc/validate?access_token={}",
-            descriptor["token"].as_str().unwrap()
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(validated.status(), reqwest::StatusCode::OK);
-    let forged = client
-        .get(format!("{http}/rtc/validate?access_token=e30.e30.e30"))
-        .send()
-        .await
-        .unwrap();
-    assert_ne!(forged.status(), reqwest::StatusCode::OK);
-
-    // RoomService accepts the server's tokens, with and without the room.
-    let community_id = Uuid::parse_str(&id).unwrap();
-    voice::sync(&h.state, community_id).await.unwrap();
-    let now = OffsetDateTime::now_utc().unix_timestamp();
-    let admin = jsonwebtoken::encode(
-        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
-        &json!({ "iss": LIVEKIT_KEY, "nbf": now, "exp": now + 60, "video": { "roomCreate": true } }),
-        &jsonwebtoken::EncodingKey::from_secret(LIVEKIT_SECRET.as_bytes()).unwrap(),
-    )
-    .unwrap();
-    // When LiveKit's webhooks point at `MUSTER_TEST_LIVEKIT_WEBHOOK_ADDR`,
-    // catch the delivery creating the room causes, as LiveKit sent it.
-    let caught = std::env::var("MUSTER_TEST_LIVEKIT_WEBHOOK_ADDR")
-        .ok()
-        .map(|address| {
-            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
-            let catch = move |headers: HeaderMap, body: String| {
-                let sender = sender.clone();
-                async move {
-                    let token = headers[header::AUTHORIZATION].to_str().unwrap().to_owned();
-                    let _ = sender.send((token, body));
-                    StatusCode::OK
-                }
-            };
-            let app = Router::new().route("/hook", axum::routing::post(catch));
-            let listener = std::net::TcpListener::bind(&address).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            receiver
-        });
-    let created = client
-        .post(format!("{http}/twirp/livekit.RoomService/CreateRoom"))
-        .bearer_auth(&admin)
-        .header(header::CONTENT_TYPE.as_str(), "application/json")
-        .body(json!({ "name": id, "emptyTimeout": 60 }).to_string())
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        created.status().is_success(),
-        "{}",
-        created.text().await.unwrap()
-    );
-    assert_eq!(voice::reconcile(&h.state).await.unwrap(), 0);
-    voice::sync(&h.state, community_id).await.unwrap();
-    // A real delivery is accepted as LiveKit signed it; altered, refused.
-    if let Some(mut caught) = caught {
-        let (token, body) = tokio::time::timeout(std::time::Duration::from_secs(10), caught.recv())
-            .await
-            .expect("a webhook from LiveKit")
-            .unwrap();
-        let deliver = |token: String, body: String| {
-            let app = h.app.clone();
-            async move {
-                app.oneshot(
-                    Request::post("/api/v1/voice/livekit/events")
-                        .header(header::AUTHORIZATION, token)
-                        .header(header::CONTENT_TYPE, "application/webhook+json")
-                        .body(Body::from(body))
-                        .unwrap(),
-                )
-                .await
-                .unwrap()
-                .status()
-            }
-        };
-        assert_eq!(deliver(token.clone(), body.clone()).await, StatusCode::OK);
-        assert_eq!(
-            deliver(token, body.replacen('{', "{ ", 1)).await,
-            StatusCode::UNAUTHORIZED
-        );
-    }
-    let deleted = client
-        .post(format!("{http}/twirp/livekit.RoomService/DeleteRoom"))
-        .bearer_auth(&admin)
-        .header(header::CONTENT_TYPE.as_str(), "application/json")
-        .body(json!({ "room": id }).to_string())
-        .send()
-        .await
-        .unwrap();
-    assert!(deleted.status().is_success());
+    sync().await;
+    assert!(rig.hears(&id, &owner.0).await.is_empty());
+    assert!(rig.take_removed().await.is_empty());
     h.cleanup().await;
 }
 
@@ -19119,10 +18657,10 @@ async fn voice_against_livekit() {
 async fn voice_follows_automation_roles() {
     use muster_server::{automations::run_due, voice};
     let _serial = serial().await;
-    let (fake, url) = FakeLiveKit::start().await;
-    let settings = voice::Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
     let mut h = Harness::build_with([127, 0, 1, 101], "", None, move |state| {
-        state.with_voice(Some(settings)).unwrap()
+        state.with_media(Some(media))
     })
     .await;
     // Runs are instance-wide: start without what a failed run left.
@@ -19208,41 +18746,41 @@ async fn voice_follows_automation_roles() {
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
-    {
-        let present = vec![owner_id.to_string(), recruit_id.to_string()];
-        fake.rooms.lock().unwrap().insert(id.clone(), present);
-        fake.publishing
-            .lock()
-            .unwrap()
-            .insert(recruit_id.to_string());
-    }
+    rig.connect(&id, [owner_id, recruit_id]).await;
+    rig.publish(&id, [recruit_id]).await;
     let task = tokio::spawn(voice::run(h.state.clone()));
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert!(fake.hears(&owner_id).is_empty(), "not a speaker yet");
+    assert!(
+        rig.hears(&id, &owner_id).await.is_empty(),
+        "not a speaker yet"
+    );
 
     // The automation gives the role; routing follows without waiting for
     // the next regular pass.
     assert_eq!(run_due(&h.state).await.unwrap(), 1);
     for _ in 0..30 {
-        if !fake.hears(&owner_id).is_empty() {
+        if !rig.hears(&id, &owner_id).await.is_empty() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     task.abort();
-    assert_eq!(fake.hears(&owner_id), vec![recruit_id.to_string()]);
+    assert_eq!(
+        rig.hears(&id, &owner_id).await,
+        vec![recruit_id.to_string()]
+    );
     h.cleanup().await;
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL (DATABASE_URL)"]
 async fn voice_whisper_and_broadcast() {
-    use muster_server::voice::{self, Settings};
+    use muster_server::voice;
     let _serial = serial().await;
-    let (fake, url) = FakeLiveKit::start().await;
-    let settings = Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
     let mut h = Harness::build_with([127, 0, 1, 102], "", None, move |state| {
-        state.with_voice(Some(settings)).unwrap()
+        state.with_media(Some(media))
     })
     .await;
     let (owner_id, owner) = h.account("vwh_owner", false).await;
@@ -19344,14 +18882,8 @@ async fn voice_whisper_and_broadcast() {
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
-    {
-        let present: Vec<String> = people.iter().map(|(user, _)| user.to_string()).collect();
-        fake.rooms
-            .lock()
-            .unwrap()
-            .insert(id.clone(), present.clone());
-        fake.publishing.lock().unwrap().extend(present);
-    }
+    rig.connect(&id, people.iter().map(|(user, _)| *user)).await;
+    rig.publish(&id, people.iter().map(|(user, _)| *user)).await;
     let community_id = Uuid::parse_str(&id).unwrap();
     let sync = || async { voice::sync(&h.state, community_id).await.unwrap() };
     let transmit = |who: &(Uuid, String), target: Value| {
@@ -19369,14 +18901,7 @@ async fn voice_whisper_and_broadcast() {
         }
     };
     // Who hears the owner, of everyone else.
-    let hearing_owner = || {
-        let mut heard: Vec<Uuid> = [alice.0, bob.0, carol.0, dave.0]
-            .into_iter()
-            .filter(|user| fake.hears(user).contains(&owner.0.to_string()))
-            .collect();
-        heard.sort();
-        heard
-    };
+    let hearing_owner = || rig.audience(&id, owner.0, [alice.0, bob.0, carol.0, dave.0]);
     let sorted = |mut users: Vec<Uuid>| {
         users.sort();
         users
@@ -19384,20 +18909,20 @@ async fn voice_whisper_and_broadcast() {
 
     // In their own channel, everyone there hears them.
     sync().await;
-    assert_eq!(hearing_owner(), vec![alice.0]);
+    assert_eq!(hearing_owner().await, vec![alice.0]);
 
     // A whisper reaches only its target, wherever they are; the speaker's
     // own channel no longer hears them.
     let (status, body) = transmit(&owner, json!({ "type": "user", "userId": bob.0 })).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     sync().await;
-    assert_eq!(hearing_owner(), vec![bob.0]);
+    assert_eq!(hearing_owner().await, vec![bob.0]);
     // A listener in one channel hears another channel's whisper without
     // joining it, and still hears their own channel.
     let (status, _) = transmit(&owner, json!({ "type": "channel", "channelId": squad_b })).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     sync().await;
-    assert_eq!(hearing_owner(), vec![carol.0]);
+    assert_eq!(hearing_owner().await, vec![carol.0]);
     let (status, _) = transmit(
         &owner,
         json!({ "type": "channels", "channelIds": [squad_a, squad_b] }),
@@ -19405,21 +18930,21 @@ async fn voice_whisper_and_broadcast() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     sync().await;
-    assert_eq!(hearing_owner(), sorted(vec![bob.0, carol.0]));
+    assert_eq!(hearing_owner().await, sorted(vec![bob.0, carol.0]));
     let (status, _) = transmit(&owner, json!({ "type": "role", "roleId": medic })).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     sync().await;
-    assert_eq!(hearing_owner(), vec![carol.0]);
+    assert_eq!(hearing_owner().await, vec![carol.0]);
     // Commander broadcast: every voice channel of the group.
     let (status, _) = transmit(&owner, json!({ "type": "broadcast", "groupId": platoon })).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     sync().await;
-    assert_eq!(hearing_owner(), sorted(vec![bob.0, carol.0]));
+    assert_eq!(hearing_owner().await, sorted(vec![bob.0, carol.0]));
     // Dave is in no voice channel: a whisper to him reaches no one.
     let (status, _) = transmit(&owner, json!({ "type": "user", "userId": dave.0 })).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     sync().await;
-    assert!(hearing_owner().is_empty());
+    assert!(hearing_owner().await.is_empty());
 
     // Releasing the key: back to their own channel.
     let (status, _, _) = h
@@ -19432,7 +18957,7 @@ async fn voice_whisper_and_broadcast() {
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     sync().await;
-    assert_eq!(hearing_owner(), vec![alice.0]);
+    assert_eq!(hearing_owner().await, vec![alice.0]);
 
     // Refusals: no voice.whisper where you are, a target out of reach, a
     // bad target, or not in voice at all.
@@ -19460,8 +18985,12 @@ async fn voice_whisper_and_broadcast() {
     let (status, body) = transmit(&alice, json!({ "type": "user", "userId": bob.0 })).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     sync().await;
-    assert!(fake.hears(&bob.0).contains(&alice.0.to_string()));
-    assert!(!fake.hears(&owner.0).contains(&alice.0.to_string()));
+    assert!(rig.hears(&id, &bob.0).await.contains(&alice.0.to_string()));
+    assert!(
+        !rig.hears(&id, &owner.0)
+            .await
+            .contains(&alice.0.to_string())
+    );
     let (status, _, _) = h
         .call(
             Method::DELETE,
@@ -19472,8 +19001,12 @@ async fn voice_whisper_and_broadcast() {
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     sync().await;
-    assert!(!fake.hears(&bob.0).contains(&alice.0.to_string()));
-    assert!(fake.hears(&owner.0).contains(&alice.0.to_string()));
+    assert!(!rig.hears(&id, &bob.0).await.contains(&alice.0.to_string()));
+    assert!(
+        rig.hears(&id, &owner.0)
+            .await
+            .contains(&alice.0.to_string())
+    );
 
     // Moving ends a whisper too.
     let (status, _) = transmit(&owner, json!({ "type": "user", "userId": carol.0 })).await;
@@ -19488,20 +19021,19 @@ async fn voice_whisper_and_broadcast() {
         .await;
     assert_eq!(status, StatusCode::OK);
     sync().await;
-    assert_eq!(hearing_owner(), vec![bob.0]);
-    assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
+    assert_eq!(hearing_owner().await, vec![bob.0]);
     h.cleanup().await;
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL (DATABASE_URL)"]
 async fn voice_radio_nets() {
-    use muster_server::voice::{self, Settings};
+    use muster_server::voice;
     let _serial = serial().await;
-    let (fake, url) = FakeLiveKit::start().await;
-    let settings = Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
     let mut h = Harness::build_with([127, 0, 1, 103], "", None, move |state| {
-        state.with_voice(Some(settings)).unwrap()
+        state.with_media(Some(media))
     })
     .await;
     let (owner_id, owner) = h.account("vnet_owner", false).await;
@@ -19614,14 +19146,8 @@ async fn voice_radio_nets() {
     // Twice is fine.
     let (status, _) = monitor(&alice, &net_1, Method::PUT).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    {
-        let present: Vec<String> = people.iter().map(|(user, _)| user.to_string()).collect();
-        fake.rooms
-            .lock()
-            .unwrap()
-            .insert(id.clone(), present.clone());
-        fake.publishing.lock().unwrap().extend(present);
-    }
+    rig.connect(&id, people.iter().map(|(user, _)| *user)).await;
+    rig.publish(&id, people.iter().map(|(user, _)| *user)).await;
     let community_id = Uuid::parse_str(&id).unwrap();
     let sync = || async { voice::sync(&h.state, community_id).await.unwrap() };
     let transmit = |who: &(Uuid, String), net: &str| {
@@ -19638,14 +19164,8 @@ async fn voice_radio_nets() {
             (status, body)
         }
     };
-    let hearing = |speaker: &Uuid| {
-        let mut heard: Vec<Uuid> = [owner.0, alice.0, bob.0, carol.0, dave.0]
-            .into_iter()
-            .filter(|user| fake.hears(user).contains(&speaker.to_string()))
-            .collect();
-        heard.sort();
-        heard
-    };
+    let hearing =
+        |speaker: &Uuid| rig.audience(&id, *speaker, [owner.0, alice.0, bob.0, carol.0, dave.0]);
     let sorted = |mut users: Vec<Uuid>| {
         users.sort();
         users
@@ -19656,17 +19176,17 @@ async fn voice_radio_nets() {
     let (status, body) = transmit(&owner, &net_1).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     sync().await;
-    assert_eq!(hearing(&owner.0), sorted(vec![alice.0, bob.0]));
+    assert_eq!(hearing(&owner.0).await, sorted(vec![alice.0, bob.0]));
     // Bob on the net: his squad-mate Carol does not hear it (she monitors
     // another net); Alice does.
     let (status, _) = transmit(&bob, &net_1).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     sync().await;
-    assert_eq!(hearing(&bob.0), vec![alice.0]);
+    assert_eq!(hearing(&bob.0).await, vec![alice.0]);
     let (status, _) = transmit(&carol, &net_2).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     sync().await;
-    assert!(hearing(&carol.0).is_empty(), "nobody else on net 2");
+    assert!(hearing(&carol.0).await.is_empty(), "nobody else on net 2");
 
     // Losing net.monitor mid-transmission: Bob stops hearing net 1.
     let (status, _, quiet) = h
@@ -19690,7 +19210,7 @@ async fn voice_radio_nets() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     override_on(net_1.clone(), quiet.clone(), json!(["net.monitor"])).await;
     sync().await;
-    assert_eq!(hearing(&owner.0), vec![alice.0]);
+    assert_eq!(hearing(&owner.0).await, vec![alice.0]);
 
     // Without net.transmit on a net, no transmitting on it.
     override_on(net_2.clone(), everyone.clone(), json!(["net.transmit"])).await;
@@ -19698,7 +19218,7 @@ async fn voice_radio_nets() {
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
     sync().await;
     assert!(
-        fake.hears(&bob.0).contains(&carol.0.to_string()),
+        rig.hears(&id, &bob.0).await.contains(&carol.0.to_string()),
         "Carol is back in her own channel"
     );
 
@@ -19751,90 +19271,8 @@ async fn voice_radio_nets() {
     let (status, _) = transmit(&owner, &net_1).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     sync().await;
-    assert!(hearing(&owner.0).is_empty());
-    assert_eq!(fake.refused.load(Ordering::SeqCst), 0);
+    assert!(hearing(&owner.0).await.is_empty());
     h.cleanup().await;
-}
-
-/// A LiveKit participant run by the `lk` CLI, logging to a file.
-struct LkParticipant {
-    /// Killed when dropped.
-    _child: tokio::process::Child,
-    log: std::path::PathBuf,
-}
-
-impl LkParticipant {
-    async fn join(lk: &str, url: &str, room: &str, identity: Uuid, publish: Option<&str>) -> Self {
-        let log = std::env::temp_dir().join(format!("muster-lk-{identity}.log"));
-        let file = std::fs::File::create(&log).unwrap();
-        let mut command = tokio::process::Command::new(lk);
-        command
-            .args(["room", "join", "--identity", &identity.to_string()])
-            .env("LIVEKIT_URL", url.replacen("ws", "http", 1))
-            .env("LIVEKIT_API_KEY", LIVEKIT_KEY)
-            .env("LIVEKIT_API_SECRET", LIVEKIT_SECRET)
-            .env("LK_NO_SKILLS_PROMPT", "1")
-            .stdout(file.try_clone().unwrap())
-            .stderr(file)
-            .kill_on_drop(true);
-        if let Some(file) = publish {
-            command.args(["--publish", file]);
-        }
-        command.arg(room);
-        Self {
-            _child: command.spawn().unwrap(),
-            log,
-        }
-    }
-
-    /// When this participant last started or stopped receiving `speaker`'s
-    /// track, from its own log: `(subscribed, at)`, in order.
-    fn track_events(&self, speaker: Uuid) -> Vec<(bool, OffsetDateTime)> {
-        let format = time::format_description::parse_borrowed::<2>(
-            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond][offset_hour][offset_minute]",
-        )
-        .unwrap();
-        let speaker = format!("\"participant\": \"{speaker}\"");
-        std::fs::read_to_string(&self.log)
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| line.contains("lk/room.go") && line.contains(&speaker))
-            .filter_map(|line| {
-                let subscribed = if line.contains("track subscribed") {
-                    true
-                } else if line.contains("track unsubscribed") {
-                    false
-                } else {
-                    return None;
-                };
-                let at = OffsetDateTime::parse(line.split('\t').next()?, &format).ok()?;
-                Some((subscribed, at))
-            })
-            .collect()
-    }
-
-    /// Waits up to `limit` for this participant to be (un)subscribed to
-    /// `speaker` after `since`; when it happened.
-    async fn wait_for(
-        &self,
-        speaker: Uuid,
-        subscribed: bool,
-        since: OffsetDateTime,
-        limit: std::time::Duration,
-    ) -> Option<OffsetDateTime> {
-        let deadline = std::time::Instant::now() + limit;
-        while std::time::Instant::now() < deadline {
-            if let Some((_, at)) = self
-                .track_events(speaker)
-                .into_iter()
-                .find(|(state, at)| *state == subscribed && *at >= since)
-            {
-                return Some(at);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        None
-    }
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -19845,12 +19283,12 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 #[tokio::test]
 #[ignore = "requires PostgreSQL (DATABASE_URL)"]
 async fn voice_moderation() {
-    use muster_server::voice::{self, Settings};
+    use muster_server::voice;
     let _serial = serial().await;
-    let (fake, url) = FakeLiveKit::start().await;
-    let settings = Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
     let mut h = Harness::build_with([127, 0, 1, 105], "", None, move |state| {
-        state.with_voice(Some(settings)).unwrap()
+        state.with_media(Some(media))
     })
     .await;
     let (owner_id, owner) = h.account("vmo_owner", false).await;
@@ -19914,14 +19352,8 @@ async fn voice_moderation() {
     let bravo = channel("voice", "Bravo").await;
     let hidden = channel("voice", "Hidden").await;
     let chat = channel("text", "Chat").await;
-    {
-        let everyone: Vec<String> = people.iter().map(|(user, _)| user.to_string()).collect();
-        fake.rooms
-            .lock()
-            .unwrap()
-            .insert(id.clone(), everyone.clone());
-        fake.publishing.lock().unwrap().extend(everyone);
-    }
+    rig.connect(&id, people.iter().map(|(user, _)| *user)).await;
+    rig.publish(&id, people.iter().map(|(user, _)| *user)).await;
     let join = |who: &(Uuid, String), channel: &str| {
         let (h, token, path) = (
             &h,
@@ -19973,7 +19405,10 @@ async fn voice_moderation() {
     join(&bob, &alpha).await;
     join(&carol, &bravo).await;
     sync().await;
-    assert_eq!(fake.hears(&alice.0), names(&[&moderator.0, &bob.0]));
+    assert_eq!(
+        rig.hears(&id, &alice.0).await,
+        names(&[&moderator.0, &bob.0])
+    );
 
     // Muting needs voice.moderate.
     let (status, _, body) = moderate(&alice, json!({ "muted": true }), bob.0).await;
@@ -19992,9 +19427,12 @@ async fn voice_moderation() {
         json!({ "userId": bob.0, "muted": true, "deafened": false })
     );
     sync().await;
-    assert_eq!(fake.hears(&alice.0), names(&[&moderator.0]));
-    assert_eq!(fake.hears(&moderator.0), names(&[&alice.0]));
-    assert_eq!(fake.hears(&bob.0), names(&[&moderator.0, &alice.0]));
+    assert_eq!(rig.hears(&id, &alice.0).await, names(&[&moderator.0]));
+    assert_eq!(rig.hears(&id, &moderator.0).await, names(&[&alice.0]));
+    assert_eq!(
+        rig.hears(&id, &bob.0).await,
+        names(&[&moderator.0, &alice.0])
+    );
     let bob_state = state_of(bob.0).await.unwrap();
     assert_eq!(
         (bob_state["muted"].clone(), bob_state["deafened"].clone()),
@@ -20017,14 +19455,14 @@ async fn voice_moderation() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     join(&bob, &alpha).await;
     sync().await;
-    assert_eq!(fake.hears(&alice.0), names(&[&moderator.0]));
+    assert_eq!(rig.hears(&id, &alice.0).await, names(&[&moderator.0]));
 
     // A deafened member hears nobody, and is still heard.
     let (status, _, body) = moderate(&moderator, json!({ "deafened": true }), alice.0).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     sync().await;
-    assert!(fake.hears(&alice.0).is_empty());
-    assert_eq!(fake.hears(&moderator.0), names(&[&alice.0]));
+    assert!(rig.hears(&id, &alice.0).await.is_empty());
+    assert_eq!(rig.hears(&id, &moderator.0).await, names(&[&alice.0]));
 
     // Clearing them restores routing; each field is independent.
     let (status, _, body) = moderate(&moderator, json!({ "muted": false }), bob.0).await;
@@ -20036,7 +19474,10 @@ async fn voice_moderation() {
         json!({ "userId": alice.0, "muted": false, "deafened": false })
     );
     sync().await;
-    assert_eq!(fake.hears(&alice.0), names(&[&moderator.0, &bob.0]));
+    assert_eq!(
+        rig.hears(&id, &alice.0).await,
+        names(&[&moderator.0, &bob.0])
+    );
 
     // Moving: to voice channels only, that the member could join.
     let (status, _, body) = move_to(&alice, bob.0, &bravo).await;
@@ -20065,8 +19506,8 @@ async fn voice_moderation() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["channelId"], bravo);
     sync().await;
-    assert_eq!(fake.hears(&alice.0), names(&[&moderator.0]));
-    assert_eq!(fake.hears(&carol.0), names(&[&bob.0]));
+    assert_eq!(rig.hears(&id, &alice.0).await, names(&[&moderator.0]));
+    assert_eq!(rig.hears(&id, &carol.0).await, names(&[&bob.0]));
     assert_eq!(state_of(bob.0).await.unwrap()["channelId"], bravo);
 
     // voice.moderate is per channel: denied in Bravo, they cannot act there.
@@ -20129,7 +19570,7 @@ async fn voice_moderation() {
     assert!(state_of(carol.0).await.is_none());
     assert_eq!(disconnect(&owner, carol.0).await, StatusCode::NO_CONTENT);
     sync().await;
-    assert!(fake.hears(&bob.0).is_empty());
+    assert!(rig.hears(&id, &bob.0).await.is_empty());
 
     // Every action is in the audit log.
     let (_, _, audit) = h
@@ -20178,54 +19619,65 @@ async fn voice_moderation() {
     h.cleanup().await;
 }
 
-/// The proof of concept's measurement, against a real LiveKit server with
-/// `lk` participants publishing real Opus audio: how long Muster takes to
-/// route a push-to-talk whisper and its release, and that nobody else ever
-/// receives it. Needs `MUSTER_TEST_LIVEKIT_URL`, `MUSTER_TEST_LK` (the `lk`
-/// binary), `MUSTER_TEST_TONE` (an Opus `.ogg`) and
-/// `MUSTER_TEST_MUSTER_ADDR`, where LiveKit's webhooks are sent
-/// (`/api/v1/voice/livekit/events`). Prints the results.
+/// RTP packets with `ssrc` arriving on `socket`, by arrival time, until
+/// the task is aborted. Others (mediasoup's probes, RTCP) are skipped.
+fn arrivals(
+    socket: tokio::net::UdpSocket,
+    ssrc: u32,
+) -> (
+    Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let task = tokio::spawn({
+        let seen = seen.clone();
+        async move {
+            let mut buffer = [0_u8; 1500];
+            while let Ok(len) = socket.recv(&mut buffer).await {
+                if len >= 12 && buffer[8..12] == ssrc.to_be_bytes() {
+                    seen.lock().unwrap().push(std::time::Instant::now());
+                }
+            }
+        }
+    });
+    (seen, task)
+}
+
+/// The proof of concept's measurement, on Muster's own media engine with
+/// real Opus RTP: how long a push-to-talk whisper takes to reach its
+/// target, how long its release takes to cut the target off and give the
+/// speaker's channel back, and that nobody else ever receives a packet of
+/// it. `MUSTER_TEST_ROUNDS` (default 20) and `MUSTER_TEST_HOLD_MS` (300)
+/// shape it. Prints the results.
 #[tokio::test]
-#[ignore = "requires PostgreSQL, a LiveKit server and the lk CLI"]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
 async fn voice_measure_routing() {
-    use muster_server::voice::{self, Settings};
-    let (Ok(url), Ok(lk), Ok(tone), Ok(address)) = (
-        std::env::var("MUSTER_TEST_LIVEKIT_URL"),
-        std::env::var("MUSTER_TEST_LK"),
-        std::env::var("MUSTER_TEST_TONE"),
-        std::env::var("MUSTER_TEST_MUSTER_ADDR"),
-    ) else {
-        eprintln!("measurement environment not set: skipped");
-        return;
-    };
+    use muster_server::{media::Source, voice};
+    use std::time::{Duration, Instant};
     let rounds: usize = std::env::var("MUSTER_TEST_ROUNDS")
         .ok()
         .and_then(|rounds| rounds.parse().ok())
         .unwrap_or(20);
     assert!(rounds > 0, "MUSTER_TEST_ROUNDS must be at least 1");
     // How long the key is held, and released, in each round.
-    let hold = std::time::Duration::from_millis(
+    let hold = Duration::from_millis(
         std::env::var("MUSTER_TEST_HOLD_MS")
             .ok()
             .and_then(|hold| hold.parse().ok())
             .unwrap_or(300),
     );
     let _serial = serial().await;
-    let settings = Settings::new(&url, LIVEKIT_KEY, LIVEKIT_SECRET).unwrap();
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
     let mut h = Harness::build_with([127, 0, 1, 104], "", None, move |state| {
-        state.with_voice(Some(settings)).unwrap()
+        state.with_media(Some(media))
     })
     .await;
-    // LiveKit's webhooks reach this harness.
-    let listener = std::net::TcpListener::bind(&address).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-    let app = h.app.clone();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let (commander, owner) = h.account("vm_commander", false).await;
     let owner = h.login(&owner).await;
     let id = community(&h, &owner, "Voice Measure").await;
+    let community_id = Uuid::parse_str(&id).unwrap();
     let base = format!("/api/v1/communities/{id}");
     let mut people = Vec::new();
     for name in ["vm_staff", "vm_alpha", "vm_bravo"] {
@@ -20284,33 +19736,93 @@ async fn voice_measure_routing() {
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
-    let task = tokio::spawn(voice::run(h.state.clone()));
 
-    // Real participants: the commander publishes a tone; the others listen
-    // and subscribe to nothing themselves.
-    let listeners = [
-        LkParticipant::join(&lk, &url, &id, staff.0, None).await,
-        LkParticipant::join(&lk, &url, &id, alpha.0, None).await,
-        LkParticipant::join(&lk, &url, &id, bravo.0, None).await,
-    ];
-    let [in_command, in_alpha, in_bravo] = &listeners;
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    let started = OffsetDateTime::now_utc();
-    let _speaker = LkParticipant::join(&lk, &url, &id, commander, Some(&tone)).await;
-    let first = in_command
-        .wait_for(commander, true, started, std::time::Duration::from_secs(20))
+    // Listeners receive on their own UDP sockets; the commander sends a
+    // steady 20 ms Opus stream.
+    let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let mut sockets = Vec::new();
+    for user in [staff.0, alpha.0, bravo.0] {
+        let socket = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+        drop(
+            rig.media
+                .plain_transport(community_id, user, Some(socket.local_addr().unwrap()))
+                .await
+                .unwrap(),
+        );
+        sockets.push(socket);
+    }
+    let started = Instant::now();
+    let send = rig
+        .media
+        .plain_transport(community_id, commander, None)
         .await
-        .expect("the Command channel hears the commander");
+        .unwrap();
+    let target = std::net::SocketAddr::new(ip, send.tuple().local_port());
+    rig.media
+        .produce(
+            Transport::id(&send),
+            commander,
+            Source::Microphone,
+            serde_json::from_value(opus_parameters(1111)).unwrap(),
+        )
+        .await
+        .unwrap();
+    voice::sync(&h.state, community_id).await.unwrap();
+    let sender = tokio::spawn(async move {
+        let socket = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        let mut seq = 0_u16;
+        loop {
+            tick.tick().await;
+            seq = seq.wrapping_add(1);
+            let mut packet = vec![0x80, 111];
+            packet.extend_from_slice(&seq.to_be_bytes());
+            packet.extend_from_slice(&(u32::from(seq) * 960).to_be_bytes());
+            packet.extend_from_slice(&1111_u32.to_be_bytes());
+            packet.extend_from_slice(&[0xf8, 0xff, 0xfe]);
+            socket.send_to(&packet, target).await.unwrap();
+        }
+    });
+    // Every listener has a consumer of the commander, even bravo, whose is
+    // never resumed.
+    let mut tasks = Vec::new();
+    let mut heard = Vec::new();
+    for (user, socket) in [staff.0, alpha.0, bravo.0].into_iter().zip(sockets) {
+        let consumers = rig.media.consumers(community_id, user).await;
+        let (_, consumer) = consumers
+            .iter()
+            .find(|(speaker, _)| *speaker == commander)
+            .expect("a consumer of the commander");
+        let ssrc = consumer.rtp_parameters.encodings[0].ssrc.unwrap();
+        let (seen, task) = arrivals(socket, ssrc);
+        heard.push(seen);
+        tasks.push(task);
+    }
+    let [in_command, in_alpha, in_bravo] = [0, 1, 2].map(|i| heard[i].clone());
+    let first_after = |seen: &Arc<std::sync::Mutex<Vec<Instant>>>, after: Instant| {
+        seen.lock().unwrap().iter().copied().find(|at| *at >= after)
+    };
+    let wait_for = |seen: Arc<std::sync::Mutex<Vec<Instant>>>, after: Instant| async move {
+        for _ in 0..500 {
+            if let Some(at) = first_after(&seen, after) {
+                return at;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("nothing received");
+    };
+    let first = wait_for(in_command.clone(), started).await;
     eprintln!(
-        "join to heard in own channel (connect, publish, webhook, route): {} ms",
-        (first - started).whole_milliseconds()
+        "transport to heard in own channel (produce, route, first packet): {} ms",
+        (first - started).as_millis()
     );
 
     let mut press = Vec::new();
     let mut release = Vec::new();
+    let mut cut = Vec::new();
     for _ in 0..rounds {
         // Key down: whisper to Alpha.
-        let t0 = OffsetDateTime::now_utc();
+        let t0 = Instant::now();
         let (status, _, _) = h
             .call(
                 Method::POST,
@@ -20320,48 +19832,42 @@ async fn voice_measure_routing() {
             )
             .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let heard = in_alpha
-            .wait_for(commander, true, t0, std::time::Duration::from_secs(5))
-            .await
-            .expect("Alpha hears the whisper");
-        press.push((heard - t0).as_seconds_f64() * 1000.0);
+        let at = wait_for(in_alpha.clone(), t0).await;
+        press.push((at - t0).as_secs_f64() * 1000.0);
         tokio::time::sleep(hold).await;
-        // Key up: back to the Command channel.
-        let t1 = OffsetDateTime::now_utc();
+        // The Command channel was cut off for the whisper.
+        let quiet = Instant::now() - hold / 2;
+        assert!(
+            first_after(&in_command, quiet).is_none(),
+            "Command heard a whisper"
+        );
+        // Key up: back to the Command channel; Alpha stops.
+        let t1 = Instant::now();
         let (status, _, _) = h
             .call(Method::DELETE, "/api/v1/voice/transmit", Some(&owner), None)
             .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        // `lk` logs subscriptions, not their end: a fresh subscription after
-        // release shows the Command channel had been cut off during the
-        // whisper, and Alpha's fresh one on the next press that release
-        // cut Alpha off.
-        let back = in_command
-            .wait_for(commander, true, t1, std::time::Duration::from_secs(5))
-            .await
-            .expect("the Command channel hears the commander again");
-        release.push((back - t1).as_seconds_f64() * 1000.0);
+        let back = wait_for(in_command.clone(), t1).await;
+        release.push((back - t1).as_secs_f64() * 1000.0);
         tokio::time::sleep(hold).await;
+        let last = in_alpha.lock().unwrap().last().copied().unwrap();
+        assert!(last < t1 + hold / 2, "Alpha still hears after release");
+        cut.push(last.saturating_duration_since(t1).as_secs_f64() * 1000.0);
     }
-    task.abort();
+    sender.abort();
+    for task in tasks {
+        task.abort();
+    }
 
-    // Every press and release was a fresh subscription.
-    assert_eq!(
-        in_alpha
-            .track_events(commander)
-            .iter()
-            .filter(|(subscribed, _)| *subscribed)
-            .count(),
-        rounds
-    );
-    // Bravo was never the target: never subscribed, not even briefly.
+    // Bravo was never the target: not one packet, not even briefly.
     assert!(
-        in_bravo.track_events(commander).is_empty(),
+        in_bravo.lock().unwrap().is_empty(),
         "a whisper leaked to Bravo"
     );
     for (name, samples) in [
         ("key down → whisper target receiving", &mut press),
         ("key up → own channel receiving again", &mut release),
+        ("key up → whisper target's last packet", &mut cut),
     ] {
         samples.sort_by(f64::total_cmp);
         eprintln!(
@@ -20372,7 +19878,6 @@ async fn voice_measure_routing() {
             samples[samples.len() - 1],
         );
     }
-    drop(listeners);
     h.cleanup().await;
 }
 
@@ -20708,7 +20213,7 @@ async fn media_signalling() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let kicked_path = format!("/api/v1/media/transports/{}", body["id"].as_str().unwrap());
-    let task = tokio::spawn(media::run(h.state.clone()));
+    let task = tokio::spawn(muster_server::voice::run(h.state.clone()));
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let (status, _, _) = h
         .call(

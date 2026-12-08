@@ -58,7 +58,6 @@ async fn main() -> Result<()> {
         .await?
         .with_public_url(config.public_url.clone())
         .with_discord_templates(config.discord_templates.clone())
-        .with_voice(config.voice.clone())?
         .with_media(match config.media.clone() {
             Some(settings) => Some(Arc::new(
                 muster_server::media::Media::start(settings).await?,
@@ -74,7 +73,6 @@ async fn main() -> Result<()> {
     }
     tokio::spawn(muster_server::webhooks::deliver::run(state.clone()));
     tokio::spawn(muster_server::voice::run(state.clone()));
-    tokio::spawn(muster_server::media::run(state.clone()));
     let app = muster_server::app(state);
 
     let listener = tokio::net::TcpListener::bind(config.bind)

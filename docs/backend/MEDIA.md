@@ -1,10 +1,15 @@
 # Media: plan for Backends 12 and 13
 
-Status: **approved plan** (decisions M1–M5 settled by Ian on 2026-12-06; see
-§7). Nothing here is built yet. The rest follows from those decisions and
-from the media boundary in `ARCHITECTURE.md`. §8 (draft, 2026-12-07)
-benchmarks every realistic engine and proposes M6: mediasoup instead of
-LiveKit.
+Status: **superseded in part.** On 2026-12-07 Ian chose mediasoup, run
+in-process from the Rust crate, as Muster's one media engine for voice,
+video and screen share, replacing LiveKit (Weft decision "Media engine:
+mediasoup with Rust control for voice, video and screen share"; benchmark
+write-up in §8–§9). The LiveKit design below (§4–§7, decisions
+M1–M5 of 2026-12-06) shipped in PRs #72–#80 and is kept as history; what
+carries over is the audience logic (channels, `voice.speak`, whispers,
+broadcasts, nets, moderation), one router per community as M1's one room
+per community, and server-decided routing. How it runs now: §10 and
+`ARCHITECTURE.md` (Media engine).
 
 ## 1. What has to work
 
@@ -269,18 +274,9 @@ what it receives, so with the desktop client), capacity with clients on
 separate machines, and everything on a real network and by ear (Discord,
 TeamSpeak 6), which needs your hardware.
 
-**How to rerun:** start a LiveKit server whose keys include
-`muster-test: voice-test-secret-0123456789abcdef` and whose webhooks go to
-`http://127.0.0.1:7998/api/v1/voice/livekit/events`, then:
-
-```sh
-MUSTER_TEST_LIVEKIT_URL=ws://127.0.0.1:7880 MUSTER_TEST_LK=/path/to/lk \
-MUSTER_TEST_TONE=tone.ogg MUSTER_TEST_MUSTER_ADDR=127.0.0.1:7998 \
-MUSTER_TEST_ROUNDS=100 MUSTER_TEST_HOLD_MS=300 \
-cargo test --test http voice_measure_routing -- --ignored --nocapture
-```
-
-`tone.ogg`: `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=48000:duration=600 -ac 1 -c:a libopus -b:a 64k tone.ogg`.
+**How to rerun** (the LiveKit runs above used the LiveKit version of
+`voice_measure_routing`, removed with LiveKit; see git history before
+Backend 13): the mediasoup version is in §10.
 
 ## 6. Increments
 
@@ -620,3 +616,111 @@ parameters, which a Rust client can drive without mediasoup-client.
 
 The bench and its raw results live in `voice-bench/` on mediamouse. They move
 to `scripts/voice/bench/` once PR #81 is merged or superseded.
+
+## 10. Routing on mediasoup (Backend 13)
+
+### Why mediasoup (re-checked against stock LiveKit, 2026-12-08)
+
+The choice was re-tested against **stock LiveKit 1.13.11, with no fork**,
+on an idle desktop (Ryzen 5 9600X) and over a real link (listeners on a
+second host over Tailscale, about 40 ms round trip). The full write-up and
+the bench are in the voice-bench tree (`DECISION-BENCH.md`). The result:
+mediasoup stays, until LiveKit solves the problems below.
+
+**Routing.** Stock LiveKit can enforce Muster's routing in one way only:
+*rooms as audiences*. Each channel and net is a room, each listener has an
+inbox room for whispers, tokens decide who may join, publish and subscribe
+where, and the speaker keys a standing publish-only connection per target.
+The server then enforces deafen, server mute and removal on its own (5-15 ms
+over the real link). The other ways fail:
+
+- server-side `UpdateSubscriptions` for clients that may not subscribe is
+  still refused on 1.13.11 (it needs the PR #81 fork);
+- publisher track permissions switched with multi-second tails (p95 2 s);
+- `ForwardParticipant` and `MoveParticipant` are Cloud-only.
+
+**Why mediasoup won:**
+
+| | mediasoup | stock LiveKit |
+| --- | --- | --- |
+| whisper delivered, real link, p50/p95 | 38 / 71 ms | 60 / 77 ms (rooms) |
+| whisper to 25 people | one uplink, server fans out | 25 client connections: ~5 s to set up, 1.5-2 cores on the speaker |
+| viewer on an 800 kbit/s link | 28.6 fps, no freezes | 10 fps, 9 s frozen (send-side BWE; default is worse) |
+| viewer with 10 % loss | 16.7 fps | 7-11 fps |
+| join to first frame, p50 | 218 ms | ~300 ms |
+| server CPU / memory | about half / about a fifth | |
+
+Steady video without network trouble is the same on both. LiveKit has VP9,
+which Muster's router does not offer.
+
+**What the choice costs, and Muster now owns.** LiveKit's advantage is what
+it ships: Egress (track and room recording worked), Ingress (an RTMP stream
+was in the room 0.55 s after the push), built-in TURN, and a Rust SDK. On
+mediasoup:
+
+- **TURN:** coturn in the compose stack, with credentials from Muster
+  (tested: relay-only viewers join and play);
+- **recording:** a plain transport into ffmpeg or GStreamer;
+- **OBS ingest:** MediaMTX (WHIP and RTMP from OBS) into a plain transport;
+- **the native client:** there is no mediasoup Rust client. The Tauri
+  client starts with `mediasoup-client` in its web view; Linux's web view
+  (WebKitGTK) has the weakest WebRTC, so that is checked first;
+- **more than one host:** routers can be piped between hosts, but Muster
+  would build that. One host is enough for a community server.
+
+Revisit when LiveKit's open-source server can route per listener on the
+server (subscriptions for clients that may not subscribe, or
+`ForwardParticipant`) and matches mediasoup's congestion handling.
+
+**The process boundary (§2).** §8 proposed a separate `muster-media`
+process so the Muster server never touches packets; the build runs the
+workers in-process, as the migration plan specified. Whether §2 is a rule
+(then the workers move to their own process, driven over a local channel)
+or a preference (then §2 is amended) is Ian's decision, still open.
+
+Muster owns the media path, so routing needs no external server, token or
+webhook. The workers run inside the Muster server process (the crate starts
+them as threads), not as the separate `muster-media` process §8 proposed,
+so the §2 boundary no longer holds as written: the server process now
+carries packets, on the workers' own threads.
+
+- **Transports.** Each member has at most one sending and one receiving
+  WebRTC transport per community, made through the media API
+  (`API.md`, Media). Having one is being connected to the community's
+  voice.
+- **Consumers, paused.** Every listener gets a consumer of every other
+  member's microphone, made by the server, paused, and announced with
+  `media.consumer.created`. `voice::sync` works out the audiences exactly
+  as before (§4) and `media::Media::route` applies them: it pauses every
+  consumer that should not run, then resumes every one that should, so a
+  switch never lets anyone hear an old and a new audience at once. A
+  listener whose pause fails has its receiving transport closed (fail
+  closed), and the pass reports the failure.
+- **Removal.** `voice::rooms::run` checks every member with media every
+  15 seconds, and at once after a kick, ban, leave, suspension or deletion,
+  and closes the transports of whoever may not connect.
+- **Re-routing** happens on every join, leave, move, transmit, moderation
+  action and permission change as before, and when a transport or
+  microphone appears or goes.
+
+**Measured** (`voice_measure_routing`, real Opus RTP through a mediasoup
+worker over plain RTP, Muster and PostgreSQL 16 on one host, the same
+Command, Squad A and Squad B scenario as §5, 20 rounds of 300 ms holds,
+the speaker sending a packet every 20 ms):
+
+| | p50 | p95 | max |
+| --- | --- | --- | --- |
+| Key down → whisper target receiving | 17 ms | 18 ms | 19 ms |
+| Key up → own channel receiving again | 17 ms | 36 ms | 37 ms |
+| Key up → whisper target's last packet | 0 ms | 18 ms | 20 ms |
+
+Producing to first packet in the speaker's own channel took 43 ms. Bravo
+(never a target) received no packet at all, and the Command channel
+received none during any whisper; the test fails on either. With one
+packet every 20 ms, a switch can only be seen at the next packet, so
+these are within one packet of Mumble's per-packet routing (§5). This is
+the evidence Backend 12 waited for.
+
+**How to rerun:** with `DATABASE_URL` set,
+`MUSTER_TEST_ROUNDS=100 MUSTER_TEST_HOLD_MS=300 cargo test --test http voice_measure_routing -- --ignored --nocapture`.
+It needs no other server; CI runs it with the ignored tests.

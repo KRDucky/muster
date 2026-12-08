@@ -22,7 +22,7 @@ Licenses as published by each project at the time of writing; verify with `npx l
 | vitest, jsdom, @testing-library/* | Tests | MIT |
 | oxlint, oxfmt | Lint and format | MIT |
 
-Planned, not yet added: a media adapter behind `MediaService`: LiveKit client SDK (Apache-2.0, primary candidate) or a Mumble client (alternative voice backend); Tauri plugins listed in `INTEGRATION.md` (MIT/Apache-2.0).
+Planned, not yet added: a media adapter behind `MediaService`: mediasoup-client (ISC) for the Muster server's media engine; Tauri plugins listed in `INTEGRATION.md` (MIT/Apache-2.0).
 
 Fonts used by the design: Geist and Geist Mono (SIL OFL 1.1). Bundle them locally (`@fontsource/geist`, `@fontsource/geist-mono`) rather than loading from Google Fonts in a desktop app. The HTML prototype uses Material Symbols for icons; this codebase uses Lucide instead, as specified.
 

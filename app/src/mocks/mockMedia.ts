@@ -2,7 +2,7 @@ import type { MediaEvent, MediaService, ShareResult, WhisperTarget } from '@/ser
 
 /**
  * Simulated media adapter. Emits speaking/quality events on a timer so the UI can be built
- * without a media backend. Replace with a LiveKit or Mumble adapter (see docs/INTEGRATION.md).
+ * without a media server. Replace with the mediasoup adapter (see docs/INTEGRATION.md).
  * Nothing here touches the microphone, the camera or the screen.
  */
 export function createMockMediaService(participants: () => string[]): MediaService {
@@ -59,7 +59,7 @@ export function createMockMediaService(participants: () => string[]): MediaServi
     stopCamera() {},
     async startShare(o): Promise<ShareResult> {
       const height = Number.parseInt(o.resolution, 10);
-      return { height, fps: o.frameRate, reduced: false, encoder: { codec: o.codec ?? 'av1', hardware: o.codec !== 'vp9' } };
+      return { height, fps: o.frameRate, reduced: false, encoder: { codec: o.codec ?? 'av1', hardware: o.codec !== 'vp8' } };
     },
     stopShare() {},
     async startCall(_ids, _video, opts) {

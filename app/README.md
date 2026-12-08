@@ -17,7 +17,7 @@ Muster is a modular, self-hosted community workspace for gaming groups. Each ser
 | Icons | lucide-react |
 | Rich text | Tiptap 3 + official `@tiptap/markdown`; BBCode via @bbob; sanitising with DOMPurify |
 | Styling | Plain CSS on design tokens (`src/styles/tokens.css`). Tailwind was not added; see `docs/DECISIONS.md` |
-| Media | `MediaService` interface; mock adapter now; LiveKit (primary) or Mumble (voice) adapter later; P2P WebRTC for private calls |
+| Media | `MediaService` interface; mock adapter now; mediasoup adapter (Muster's own media engine) later; P2P WebRTC for private calls |
 | Lint / format | Oxlint, Oxfmt |
 
 ## Commands
