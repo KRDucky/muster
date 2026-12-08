@@ -619,6 +619,65 @@ to `scripts/voice/bench/` once PR #81 is merged or superseded.
 
 ## 10. Routing on mediasoup (Backend 13)
 
+### Why mediasoup (re-checked against stock LiveKit, 2026-12-08)
+
+The choice was re-tested against **stock LiveKit 1.13.11, with no fork**,
+on an idle desktop (Ryzen 5 9600X) and over a real link (listeners on a
+second host over Tailscale, about 40 ms round trip). The full write-up and
+the bench are in the voice-bench tree (`DECISION-BENCH.md`). The result:
+mediasoup stays, until LiveKit solves the problems below.
+
+**Routing.** Stock LiveKit can enforce Muster's routing in one way only:
+*rooms as audiences*. Each channel and net is a room, each listener has an
+inbox room for whispers, tokens decide who may join, publish and subscribe
+where, and the speaker keys a standing publish-only connection per target.
+The server then enforces deafen, server mute and removal on its own (5-15 ms
+over the real link). The other ways fail:
+
+- server-side `UpdateSubscriptions` for clients that may not subscribe is
+  still refused on 1.13.11 (it needs the PR #81 fork);
+- publisher track permissions switched with multi-second tails (p95 2 s);
+- `ForwardParticipant` and `MoveParticipant` are Cloud-only.
+
+**Why mediasoup won:**
+
+| | mediasoup | stock LiveKit |
+| --- | --- | --- |
+| whisper delivered, real link, p50/p95 | 38 / 71 ms | 60 / 77 ms (rooms) |
+| whisper to 25 people | one uplink, server fans out | 25 client connections: ~5 s to set up, 1.5-2 cores on the speaker |
+| viewer on an 800 kbit/s link | 28.6 fps, no freezes | 10 fps, 9 s frozen (send-side BWE; default is worse) |
+| viewer with 10 % loss | 16.7 fps | 7-11 fps |
+| join to first frame, p50 | 218 ms | ~300 ms |
+| server CPU / memory | about half / about a fifth | |
+
+Steady video without network trouble is the same on both. LiveKit has VP9,
+which Muster's router does not offer.
+
+**What the choice costs, and Muster now owns.** LiveKit's advantage is what
+it ships: Egress (track and room recording worked), Ingress (an RTMP stream
+was in the room 0.55 s after the push), built-in TURN, and a Rust SDK. On
+mediasoup:
+
+- **TURN:** coturn in the compose stack, with credentials from Muster
+  (tested: relay-only viewers join and play);
+- **recording:** a plain transport into ffmpeg or GStreamer;
+- **OBS ingest:** MediaMTX (WHIP and RTMP from OBS) into a plain transport;
+- **the native client:** there is no mediasoup Rust client. The Tauri
+  client starts with `mediasoup-client` in its web view; Linux's web view
+  (WebKitGTK) has the weakest WebRTC, so that is checked first;
+- **more than one host:** routers can be piped between hosts, but Muster
+  would build that. One host is enough for a community server.
+
+Revisit when LiveKit's open-source server can route per listener on the
+server (subscriptions for clients that may not subscribe, or
+`ForwardParticipant`) and matches mediasoup's congestion handling.
+
+**The process boundary (§2).** §8 proposed a separate `muster-media`
+process so the Muster server never touches packets; the build runs the
+workers in-process, as the migration plan specified. Whether §2 is a rule
+(then the workers move to their own process, driven over a local channel)
+or a preference (then §2 is amended) is Ian's decision, still open.
+
 Muster owns the media path, so routing needs no external server, token or
 webhook. The workers run inside the Muster server process (the crate starts
 them as threads), not as the separate `muster-media` process §8 proposed,
