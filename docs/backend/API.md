@@ -1200,10 +1200,14 @@ once after a kick, ban, leave, suspension or deletion, and otherwise within
 15 seconds.
 
 **Consumers.** Clients never create consumers. Every member with a receiving
-transport gets one per other member's microphone in the community, created
-paused; routing (Voice, below) resumes exactly the ones they may hear and
-pauses the rest, pausing before it resumes so nobody hears an old and a new
-audience at once.
+transport gets one, created paused, per microphone of a member in a voice
+channel they can view (the members `voice.joined` already tells them of),
+and one of anyone else the first time they hear them (a whisper or a net),
+which they then keep. Routing (Voice, below) resumes exactly the ones they
+may hear and pauses the rest, pausing before it resumes so nobody hears an
+old and a new audience at once. A consumer that has never run closes when
+its speaker moves out of the listener's sight, so consumers never reveal a
+member in a channel the listener cannot see.
 
 - `media.consumer.created`
   `{ communityId, userId, source, consumer: { id, producerId, kind, rtpParameters } }`
@@ -1212,7 +1216,8 @@ audience at once.
   as it is (mediasoup-client `transport.consume`). Paused consumers send
   nothing, so a client may keep every one running.
 - `media.consumer.closed` `{ communityId, consumerId }` is sent when one
-  goes (its producer or transport closed, or the listener was cut off).
+  goes (its producer or transport closed, its speaker moved out of sight
+  before ever being heard, or the listener was cut off).
 - `GET /api/v1/media/communities/{id}/consumers` lists the caller's
   consumers there, `{ items: [{ userId, source, consumer }] }`, for a client
   catching up after reconnecting. Needs `voice.connect`.

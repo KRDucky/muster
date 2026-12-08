@@ -688,9 +688,14 @@ carries packets, on the workers' own threads.
   WebRTC transport per community, made through the media API
   (`API.md`, Media). Having one is being connected to the community's
   voice.
-- **Consumers, paused.** Every listener gets a consumer of every other
-  member's microphone, made by the server, paused, and announced with
-  `media.consumer.created`. `voice::sync` works out the audiences exactly
+- **Consumers, paused.** Every listener gets a consumer, made by the
+  server, paused, and announced with `media.consumer.created`, of each
+  microphone in a channel they can view, so a press there is only a
+  resume. Anyone else's (a whisper or net from a channel they cannot see)
+  is made the first time it reaches them and kept; that first press costs
+  one consume more. A consumer that never ran is closed when its speaker
+  leaves the listener's sight. So a consumer tells a listener of nobody
+  `voice.joined` would not (Graphify on #86). `voice::sync` works out the audiences exactly
   as before (§4) and `media::Media::route` applies them: it pauses every
   consumer that should not run, then resumes every one that should, so a
   switch never lets anyone hear an old and a new audience at once. A

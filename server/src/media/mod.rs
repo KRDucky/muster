@@ -16,7 +16,7 @@
 //! `503`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     num::{NonZeroU8, NonZeroU32},
     ops::RangeInclusive,
@@ -272,6 +272,10 @@ struct Peer {
     producers: HashMap<Source, Producer>,
     /// What the member receives, on its receiving transport, by producer.
     consumers: HashMap<ProducerId, Consumer>,
+    /// The consumers among those that have run at least once (the member
+    /// has heard that speaker), kept when the member may no longer know of
+    /// the speaker otherwise.
+    heard: HashSet<ProducerId>,
     /// What the member's client can receive, given with its receiving
     /// transport.
     rtp_capabilities: Option<RtpCapabilities>,
@@ -629,8 +633,12 @@ impl Media {
     }
 
     /// Applies `community`'s routing: every member with a receiving
-    /// transport gets a consumer of every other member's microphone,
-    /// created paused, and `hears(listener, speaker)` decides which run.
+    /// transport gets a consumer, created paused, of each other member's
+    /// microphone it may know of (`may_know(listener, speaker)`: the
+    /// listener can see where the speaker is) or hears now, and
+    /// `hears(listener, speaker)` decides which run. A consumer that never
+    /// ran is closed once its listener may no longer know of the speaker,
+    /// so a consumer never tells anyone of a speaker they cannot see.
     /// Consumers are paused before any is resumed, so a listener never
     /// hears an old and a new audience at once. A listener whose pause
     /// fails is cut off (its receiving transport closed) rather than left
@@ -638,6 +646,7 @@ impl Media {
     pub async fn route(
         &self,
         community: Uuid,
+        may_know: impl Fn(Uuid, Uuid) -> bool,
         hears: impl Fn(Uuid, Uuid) -> bool,
     ) -> Result<Routed> {
         let mut routed = Routed::default();
@@ -673,6 +682,26 @@ impl Media {
                     routed.closed.push((listener, consumer.id()));
                 }
             }
+            // Never run and no longer theirs to know of: closed.
+            let unknown: Vec<ProducerId> = peer
+                .consumers
+                .keys()
+                .filter(|producer| {
+                    !peer.heard.contains(producer)
+                        && speaker_of.get(producer).is_none_or(|&speaker| {
+                            !may_know(listener, speaker) && !hears(listener, speaker)
+                        })
+                })
+                .copied()
+                .collect();
+            for producer in unknown {
+                if let Some(consumer) = peer.consumers.remove(&producer) {
+                    routed.closed.push((listener, consumer.id()));
+                }
+            }
+            let consumers = &peer.consumers;
+            peer.heard
+                .retain(|producer| consumers.contains_key(producer));
             let (Some(transport), Some(capabilities)) = (
                 peer.transports.get(&Direction::Recv),
                 peer.rtp_capabilities.as_ref(),
@@ -681,6 +710,7 @@ impl Media {
             };
             for &(speaker, producer) in &microphones {
                 if speaker == listener
+                    || !(may_know(listener, speaker) || hears(listener, speaker))
                     || peer.consumers.contains_key(&producer)
                     || !room.router.can_consume(&producer, capabilities)
                 {
@@ -734,17 +764,24 @@ impl Media {
             }
         }
         // Then resume.
-        for (&listener, peer) in &room.peers {
+        for (&listener, peer) in &mut room.peers {
             for (producer, consumer) in &peer.consumers {
                 let wanted = speaker_of
                     .get(producer)
                     .is_some_and(|&speaker| hears(listener, speaker));
-                if wanted
-                    && consumer.paused()
+                if !wanted {
+                    continue;
+                }
+                // Heard only once it runs: a consumer whose resume failed
+                // has still never run, and closes like any other that has
+                // not once its speaker is out of sight.
+                if consumer.paused()
                     && let Err(error) = consumer.resume().await
                 {
                     failure.get_or_insert(error.into());
+                    continue;
                 }
+                peer.heard.insert(*producer);
             }
         }
         // Reported once the room is done, so the next pass retries.
@@ -1326,7 +1363,10 @@ mod tests {
         // Routing with nobody heard: every listener with a receiving
         // transport gets a paused consumer of alice's microphone; alice gets
         // none of her own.
-        let routed = media.route(community, |_, _| false).await.unwrap();
+        let routed = media
+            .route(community, |_, _| true, |_, _| false)
+            .await
+            .unwrap();
         let consumer_of = |listener: Uuid| {
             routed
                 .created
@@ -1346,7 +1386,10 @@ mod tests {
             Some(&1_u32.into())
         );
         // A second pass makes nothing new.
-        let again = media.route(community, |_, _| false).await.unwrap();
+        let again = media
+            .route(community, |_, _| true, |_, _| false)
+            .await
+            .unwrap();
         assert!(again.created.is_empty() && again.closed.is_empty());
 
         let alice_socket = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
@@ -1365,7 +1408,7 @@ mod tests {
 
         // Bob hears alice; bravo hears nobody.
         let hears = |listener: Uuid, speaker: Uuid| listener == bob && speaker == alice;
-        media.route(community, hears).await.unwrap();
+        media.route(community, |_, _| true, hears).await.unwrap();
         assert_eq!(media.hearing(community, bob).await, vec![alice]);
         assert!(media.hearing(community, bravo).await.is_empty());
         for seq in 20..50_u16 {
@@ -1411,7 +1454,7 @@ mod tests {
         // Routing him again makes nothing: he has no receiving transport.
         assert!(
             media
-                .route(community, hears)
+                .route(community, |_, _| true, hears)
                 .await
                 .unwrap()
                 .created
@@ -1464,7 +1507,7 @@ mod tests {
                 .unwrap();
         }
         media
-            .route(community, |_, speaker| speaker == alice)
+            .route(community, |_, _| true, |_, speaker| speaker == alice)
             .await
             .unwrap();
         assert_eq!(media.hearing(community, bob).await, vec![alice]);
@@ -1488,7 +1531,7 @@ mod tests {
                 .collect()
         };
         media
-            .route(community, |_, speaker| speaker == carol)
+            .route(community, |_, _| true, |_, speaker| speaker == carol)
             .await
             .unwrap();
         assert_eq!(media.hearing(community, bob).await, vec![carol]);
