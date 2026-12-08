@@ -12,6 +12,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - server/Dockerfile
+      - deploy/test/install-matrix.sh
       - deploy/install.sh
       - deploy/muster.service
       - deploy/muster.env.example
@@ -83,6 +84,10 @@ jobs:
           install -m 0644 deploy/muster.service deploy/muster.env.example LICENSE "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+      # Every supported distribution, on this architecture: install, start
+      # under systemd, sign in, upgrade (DEPLOYMENT.md, "Bare metal").
+      - name: Test the installer on every supported distribution
+        run: deploy/test/install-matrix.sh dist/*.tar.gz
       - name: Keep the image digest
         if: env.PUBLISH == 'true'
         env:

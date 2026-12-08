@@ -117,8 +117,11 @@ docker compose -f deploy/compose.yml exec muster muster-server create-admin
 
 ### Bare metal (Linux with systemd)
 
-The tarballs need glibc 2.36 or newer: Debian 12, Ubuntu 24.04, Fedora 37,
-RHEL 10 or later. You provide PostgreSQL (16 or newer) with a database
+**Supported:** Debian 12 and 13, Ubuntu 24.04, 26.04 and 26.10, and
+Fedora 44 and 45, on x86_64 and aarch64. Every release is tested on each
+of them (`deploy/test/install-matrix.sh`: install, start under systemd,
+sign in, upgrade). Other distributions with systemd and glibc 2.36 or newer
+will usually work but are not tested. You provide PostgreSQL (16 or newer) with a database
 and user for Muster, and a TLS proxy.
 
 ```sh

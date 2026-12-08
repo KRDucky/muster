@@ -20,8 +20,8 @@ command -v systemctl >/dev/null || { echo "systemd is required" >&2; exit 1; }
 case "$(cd / && "$here/bin/muster-server" --installer-check 2>&1 || true)" in
     *"Usage: muster-server"*) ;;
     *)
-        echo "This muster-server does not run here: it needs glibc 2.36 or newer" \
-             "(Debian 12, Ubuntu 24.04, Fedora 37, RHEL 10 or later) on $(uname -m)." >&2
+        echo "This muster-server does not run on this system ($(uname -m)). Supported:" \
+             "Debian 12 and 13, Ubuntu 24.04, 26.04 and 26.10, Fedora 44 and 45." >&2
         exit 1
         ;;
 esac
