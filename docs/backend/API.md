@@ -1193,7 +1193,11 @@ same parameters); every body uses camelCase.
   its producers and consumers.
 
 Another member's transport, or one that no longer exists, is `404`.
-Strangers and unknown communities are `404` alike.
+Strangers and unknown communities are `404` alike. A member who may no longer
+connect (kicked, banned, left, lost `voice.connect`, community suspended or
+being deleted) has their transports closed, with everything on them: at
+once after a kick, ban, leave, suspension or deletion, and otherwise within
+15 seconds.
 
 **Consumers.** Clients never create consumers. Every member with a receiving
 transport gets one per other member's microphone in the community, created

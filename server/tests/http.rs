@@ -19900,7 +19900,7 @@ fn opus_parameters(ssrc: u32) -> Value {
 #[tokio::test]
 #[ignore = "requires PostgreSQL (DATABASE_URL)"]
 async fn media_signalling() {
-    use muster_server::media::{Media, Settings};
+    use muster_server::media::{self, Media, Settings};
     let _serial = serial().await;
 
     // Off: not advertised, reported off, and the endpoints refuse.
@@ -19927,12 +19927,13 @@ async fn media_signalling() {
 
     let settings = Settings::new("127.0.0.1".parse().unwrap(), None, 45100..=45199, 1).unwrap();
     let media = Arc::new(Media::start(settings).await.unwrap());
+    let engine = media.clone();
     let mut h = Harness::build_with([127, 0, 4, 21], "", None, move |state| {
         state.with_media(Some(media))
     })
     .await;
     let (_, owner) = h.account("md_owner", false).await;
-    let (_, member) = h.account("md_member", false).await;
+    let (member_id, member) = h.account("md_member", false).await;
     let (_, stranger) = h.account("md_stranger", false).await;
     let owner = h.login(&owner).await;
     let member = h.login(&member).await;
@@ -20165,5 +20166,83 @@ async fn media_signalling() {
         .call(Method::DELETE, &recv_path, Some(&member), None)
         .await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Transports already made do not outlive the right to connect: the
+    // check closes the member's sending transport, and only theirs.
+    let owners_transport = post(
+        &owner,
+        transports.clone(),
+        json!({ "communityId": id, "direction": "send" }),
+    )
+    .await;
+    assert_eq!(
+        owners_transport.0,
+        StatusCode::CREATED,
+        "{}",
+        owners_transport.1
+    );
+    assert_eq!(media::revoke(&h.state).await.unwrap(), 1);
+    let (status, _, body) = h
+        .call(Method::DELETE, &send_path, Some(&member), None)
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(media::revoke(&h.state).await.unwrap(), 0);
+    let owners_path = format!(
+        "/api/v1/media/transports/{}",
+        owners_transport.1["id"].as_str().unwrap()
+    );
+
+    // While running, a kick closes them at once.
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/roles/{everyone}"),
+            Some(&owner),
+            Some(json!({
+                "name": "everyone",
+                "permissions": ["members.invite", "channels.view", "messages.send", "voice.connect"]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post(
+        &member,
+        transports.clone(),
+        json!({ "communityId": id, "direction": "send" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let kicked_path = format!("/api/v1/media/transports/{}", body["id"].as_str().unwrap());
+    let task = tokio::spawn(muster_server::voice::run(h.state.clone()));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/members/{member_id}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // Watched without checking: well inside the regular 15 s interval.
+    let community_id = Uuid::parse_str(&id).unwrap();
+    let mut closed = false;
+    for _ in 0..30 {
+        if !engine.members(community_id).await.contains(&member_id) {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    task.abort();
+    assert!(closed, "the kicked member's transport stayed open");
+    let (status, _, body) = h
+        .call(Method::DELETE, &kicked_path, Some(&member), None)
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, _, _) = h
+        .call(Method::DELETE, &owners_path, Some(&owner), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     h.cleanup().await;
 }

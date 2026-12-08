@@ -8,15 +8,11 @@
 //! also covers role and override edits, account deletion and anything a
 //! missed nudge would leave behind.
 
-use std::{collections::HashSet, time::Duration};
+use std::time::Duration;
 
-use anyhow::{Result, bail};
-use uuid::Uuid;
+use anyhow::Result;
 
-use crate::{
-    AppState,
-    permissions::{self, Need, Permission, Scope},
-};
+use crate::AppState;
 
 /// How often every community is checked without a nudge.
 const INTERVAL: Duration = Duration::from_secs(15);
@@ -57,25 +53,9 @@ pub async fn reconcile_with(state: &AppState, grace: Duration) -> Result<usize> 
         return Ok(0);
     };
     let media = &server.media;
-    let mut removed = 0;
-    let mut present = HashSet::new();
-    let communities = media.communities().await;
-    for &community in &communities {
-        for user in media.members(community).await {
-            if may_connect(state, community, user).await? {
-                present.insert((community, user));
-            } else if media.close_member(community, user).await {
-                tracing::info!(%community, %user, "removed from voice");
-                removed += 1;
-            }
-        }
-    }
-    // Out of their channel: whoever has no media in their community. The
-    // list above may be moments old, so each is asked about again.
+    let removed = crate::media::revoke(state).await?;
+    // Out of their channel: whoever has no media in their community.
     for seen in super::states::joined_before(state, grace).await? {
-        if present.contains(&(seen.community_id, seen.user_id)) {
-            continue;
-        }
         if !media
             .members(seen.community_id)
             .await
@@ -85,28 +65,8 @@ pub async fn reconcile_with(state: &AppState, grace: Duration) -> Result<usize> 
         }
     }
     // And route everyone again, which catches permission changes.
-    for community in communities {
+    for community in media.communities().await {
         super::routing::sync(state, community).await?;
     }
     Ok(removed)
-}
-
-/// Whether `user` may connect to `community`'s voice now. Refusals
-/// (non-member, no `voice.connect`, suspended, being deleted, gone) are
-/// `false`; failures to decide are errors, so nobody is removed by mistake.
-async fn may_connect(state: &AppState, community: Uuid, user: Uuid) -> Result<bool> {
-    let mut conn = state.db.acquire().await?;
-    match permissions::check_in_shared(
-        &mut conn,
-        community,
-        user,
-        Scope::Community,
-        Need::Permission(Permission::VoiceConnect),
-    )
-    .await
-    {
-        Ok(_) => Ok(true),
-        Err(error) if error.status().is_client_error() => Ok(false),
-        Err(error) => bail!("permission check failed: {}", error.message()),
-    }
 }

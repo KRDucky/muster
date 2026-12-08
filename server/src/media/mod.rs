@@ -847,6 +847,44 @@ pub struct Consumed {
     pub rtp_parameters: RtpParameters,
 }
 
+/// One pass: closes the transports, with their producers and consumers, of
+/// every member who may no longer connect to their community's media
+/// (kicked, banned, left, lost `voice.connect`, community suspended or
+/// being deleted, account gone). Checking every member, rather than acting
+/// on each change, also covers role and override edits and anything a
+/// missed nudge would leave. Returns how many were disconnected; a failure
+/// to decide is an error, so nobody is removed by mistake.
+pub async fn revoke(state: &AppState) -> Result<usize> {
+    let Some(media) = state.media() else {
+        return Ok(0);
+    };
+    let mut removed = 0;
+    for community in media.communities().await {
+        for user in media.members(community).await {
+            let mut conn = state.db.acquire().await?;
+            let decided = permissions::check_in_shared(
+                &mut conn,
+                community,
+                user,
+                Scope::Community,
+                Need::Permission(Permission::VoiceConnect),
+            )
+            .await;
+            match decided {
+                Ok(_) => {}
+                Err(error) if error.status().is_client_error() => {
+                    if media.close_member(community, user).await {
+                        tracing::info!(%community, %user, "removed from media");
+                        removed += 1;
+                    }
+                }
+                Err(error) => bail!("permission check failed: {}", error.message()),
+            }
+        }
+    }
+    Ok(removed)
+}
+
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/media/capabilities", post(capabilities))
