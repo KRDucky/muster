@@ -2113,6 +2113,8 @@ async fn community_roles_hierarchy_and_membership() {
             "voice.speak",
             "voice.whisper",
             "voice.broadcast",
+            "voice.video",
+            "voice.share",
             "voice.moderate",
             "net.monitor",
             "net.transmit"
@@ -2174,6 +2176,8 @@ async fn community_roles_hierarchy_and_membership() {
                 "messages.react",
                 "voice.connect",
                 "voice.speak",
+                "voice.video",
+                "voice.share",
                 "net.monitor",
                 "net.transmit"
             ])
@@ -2223,7 +2227,7 @@ async fn community_roles_hierarchy_and_membership() {
         })
         .collect();
     let all: Vec<_> = presets[0].2.as_array().unwrap().clone();
-    assert_eq!(all.len(), 23, "Admin holds every permission");
+    assert_eq!(all.len(), 25, "Admin holds every permission");
     assert_eq!(
         presets
             .iter()
@@ -2260,6 +2264,8 @@ async fn community_roles_hierarchy_and_membership() {
                     "messages.react",
                     "voice.connect",
                     "voice.speak",
+                    "voice.video",
+                    "voice.share",
                     "net.monitor",
                     "net.transmit"
                 ])
@@ -2715,7 +2721,7 @@ async fn community_roles_hierarchy_and_membership() {
         .call(Method::GET, &base, Some(&moderator_token), None)
         .await;
     assert_eq!(now["isOwner"], true);
-    assert_eq!(now["permissions"].as_array().unwrap().len(), 23);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 25);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
         .await;
@@ -2910,6 +2916,8 @@ async fn instance_admin_community_powers_are_minimal() {
             "messages.react",
             "voice.connect",
             "voice.speak",
+            "voice.video",
+            "voice.share",
             "net.monitor",
             "net.transmit"
         ])
@@ -14669,6 +14677,8 @@ async fn discord_template_import() {
             "messages.react",
             "voice.connect",
             "voice.speak",
+            "voice.video",
+            "voice.share",
             "net.monitor",
             "net.transmit"
         ])
@@ -18557,7 +18567,7 @@ async fn voice_routing() {
             .consumers(community_id, owner.0)
             .await
             .iter()
-            .all(|(speaker, _)| *speaker != carol.0)
+            .all(|(speaker, _, _, _)| *speaker != carol.0)
     );
     // A new microphone gets new consumers, and routes as before.
     rig.publish(&id, [carol.0]).await;
@@ -19789,9 +19799,9 @@ async fn voice_measure_routing() {
     let mut heard = Vec::new();
     for (user, socket) in [staff.0, alpha.0, bravo.0].into_iter().zip(sockets) {
         let consumers = rig.media.consumers(community_id, user).await;
-        let (_, consumer) = consumers
+        let (_, _, consumer, _) = consumers
             .iter()
-            .find(|(speaker, _)| *speaker == commander)
+            .find(|(speaker, _, _, _)| *speaker == commander)
             .expect("a consumer of the commander");
         let ssrc = consumer.rtp_parameters.encodings[0].ssrc.unwrap();
         let (seen, task) = arrivals(socket, ssrc);
@@ -19883,6 +19893,21 @@ async fn voice_measure_routing() {
 
 /// Opus RTP parameters as a browser's mediasoup-client sends them, with an
 /// empty CNAME as Chrome leaves it.
+/// VP8 for a plain RTP sender: a camera or screen in tests.
+fn vp8_parameters(ssrc: u32) -> Value {
+    json!({
+        "mid": "1",
+        "codecs": [{
+            "mimeType": "video/VP8", "payloadType": 96, "clockRate": 90000,
+            "parameters": {},
+            "rtcpFeedback": [{ "type": "nack", "parameter": "" }]
+        }],
+        "headerExtensions": [],
+        "encodings": [{ "ssrc": ssrc }],
+        "rtcp": { "cname": "", "reducedSize": true }
+    })
+}
+
 fn opus_parameters(ssrc: u32) -> Value {
     json!({
         "mid": "0",
@@ -20073,7 +20098,7 @@ async fn media_signalling() {
     let (status, _) = produce(
         &member,
         &send_path,
-        json!({ "kind": "video", "source": "camera", "rtpParameters": opus_parameters(1) }),
+        json!({ "kind": "video", "source": "hologram", "rtpParameters": opus_parameters(1) }),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -20349,7 +20374,7 @@ async fn voice_consumers_follow_visibility() {
                 .consumers(community_id, listener)
                 .await
                 .into_iter()
-                .map(|(speaker, _)| speaker)
+                .map(|(speaker, _, _, _)| speaker)
                 .collect();
             speakers.sort();
             speakers
@@ -20414,5 +20439,239 @@ async fn voice_consumers_follow_visibility() {
     join(&alice, &hidden).await;
     sync().await;
     assert_eq!(consumers_of(bob.0).await, vec![owner.0]);
+    h.cleanup().await;
+}
+
+/// Cameras and screen shares: sending one needs `voice.video` or
+/// `voice.share` in the sender's voice channel, checked when it starts and
+/// on every routing pass; the others in that channel receive it, nobody
+/// else does; and a sender can stop it.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_video_follows_channel() {
+    use muster_server::media::Source;
+    use muster_server::voice;
+    let _serial = serial().await;
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
+    let mut h = Harness::build_with([127, 0, 1, 107], "", None, move |state| {
+        state.with_media(Some(media))
+    })
+    .await;
+    let (owner_id, owner) = h.account("vvf_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Voice Video").await;
+    let base = format!("/api/v1/communities/{id}");
+    let mut people = vec![(owner_id, owner.clone())];
+    for name in ["vvf_alice", "vvf_bob", "vvf_carol"] {
+        let (user, token) = h.account(name, false).await;
+        let token = h.login(&token).await;
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        people.push((user, token));
+    }
+    let [owner, alice, bob, carol] = [0, 1, 2, 3].map(|i| people[i].clone());
+    let channel = |name: &str| {
+        let (h, base, token) = (&h, base.clone(), owner.1.clone());
+        let name = name.to_owned();
+        async move {
+            let (status, _, made) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(&token),
+                    Some(json!({ "type": "voice", "name": name })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{made}");
+            made["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let lobby = channel("Lobby").await;
+    let side = channel("Side").await;
+    let set = |channel: &str, change: Value| {
+        let (h, token) = (&h, owner.1.clone());
+        let path = format!("{base}/channels/{channel}/overrides");
+        async move {
+            let (status, _, body) = h.call(Method::PUT, &path, Some(&token), Some(change)).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        }
+    };
+    // Bob may not turn on a camera in the Lobby.
+    set(&lobby, json!({ "userId": bob.0, "deny": ["voice.video"] })).await;
+    let join = |who: &(Uuid, String), channel: &str| {
+        let (h, token) = (&h, who.1.clone());
+        let path = format!("/api/v1/voice/channels/{channel}/join");
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    for who in [&owner, &alice, &bob] {
+        join(who, &lobby).await;
+    }
+    rig.connect(&id, people.iter().map(|(user, _)| *user)).await;
+    rig.publish(&id, people.iter().map(|(user, _)| *user)).await;
+    let community_id = Uuid::parse_str(&id).unwrap();
+    let sync = || async { voice::sync(&h.state, community_id).await.unwrap() };
+    // Starts `source` on `who`'s sending transport through the API.
+    let produce = |who: &(Uuid, String), source: &str, ssrc: u32| {
+        let (h, token) = (&h, who.1.clone());
+        let transport = rig.sending.lock().unwrap()[&(id.clone(), who.0.to_string())].clone();
+        let (kind, mut parameters) = match source {
+            "screenAudio" => ("audio", opus_parameters(ssrc)),
+            _ => ("video", vp8_parameters(ssrc)),
+        };
+        // A MID of its own on the transport.
+        parameters["mid"] = json!(ssrc.to_string());
+        let body = json!({ "kind": kind, "source": source, "rtpParameters": parameters });
+        async move {
+            h.call(
+                Method::POST,
+                &format!("/api/v1/media/transports/{transport}/produce"),
+                Some(&token),
+                Some(body),
+            )
+            .await
+        }
+    };
+    let receiving = |listener: Uuid| {
+        let media = rig.media.clone();
+        async move { media.receiving(community_id, listener).await }
+    };
+    let senders = || {
+        let media = rig.media.clone();
+        async move {
+            let mut sent = media.senders(community_id).await;
+            sent.retain(|(_, source)| *source != Source::Microphone);
+            sent.sort();
+            sent
+        }
+    };
+
+    // Refused: Bob without `voice.video`, Carol outside any voice channel.
+    let (status, _, body) = produce(&bob, "camera", 3001).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, _, body) = produce(&carol, "camera", 3002).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    // A kind that does not match its source.
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/media/transports/{}/produce",
+                rig.sending.lock().unwrap()[&(id.clone(), alice.0.to_string())]
+            ),
+            Some(&alice.1),
+            Some(json!({ "kind": "audio", "source": "camera", "rtpParameters": opus_parameters(3003) })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(senders().await.is_empty());
+
+    // Alice's camera: the others in the Lobby see it, Carol in Side does
+    // not, and has no consumer of it at all.
+    join(&carol, &side).await;
+    let (status, _, body) = produce(&alice, "camera", 3004).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    sync().await;
+    assert_eq!(senders().await, vec![(alice.0, Source::Camera)]);
+    for listener in [owner.0, bob.0] {
+        assert!(
+            receiving(listener)
+                .await
+                .contains(&(alice.0, Source::Camera)),
+            "{listener}"
+        );
+    }
+    assert!(
+        rig.media
+            .consumers(community_id, carol.0)
+            .await
+            .iter()
+            .all(|(sender, source, _, _)| !(*sender == alice.0 && *source == Source::Camera))
+    );
+    // One camera at a time.
+    let (status, _, _) = produce(&alice, "camera", 3005).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Her screen and its sound; Carol sees them once she joins the Lobby,
+    // and stops when she leaves for Side again.
+    let (status, _, screen) = produce(&alice, "screen", 3006).await;
+    assert_eq!(status, StatusCode::CREATED, "{screen}");
+    let (status, _, body) = produce(&alice, "screenAudio", 3007).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    sync().await;
+    assert!(
+        !receiving(carol.0)
+            .await
+            .contains(&(alice.0, Source::Screen))
+    );
+    join(&carol, &lobby).await;
+    sync().await;
+    let carol_gets = receiving(carol.0).await;
+    for source in [Source::Camera, Source::Screen, Source::ScreenAudio] {
+        assert!(carol_gets.contains(&(alice.0, source)), "{carol_gets:?}");
+    }
+    join(&carol, &side).await;
+    sync().await;
+    assert!(
+        receiving(carol.0)
+            .await
+            .iter()
+            .all(|(sender, _)| *sender != alice.0)
+    );
+
+    // Only the sender can stop it; then nobody receives it.
+    let screen = screen["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/v1/media/producers/{screen}");
+    let (status, _, _) = h.call(Method::DELETE, &path, Some(&bob.1), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = h.call(Method::DELETE, &path, Some(&alice.1), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    sync().await;
+    assert_eq!(
+        senders().await,
+        vec![(alice.0, Source::Camera), (alice.0, Source::ScreenAudio)]
+    );
+    assert!(
+        !receiving(owner.0)
+            .await
+            .contains(&(alice.0, Source::Screen))
+    );
+
+    // Losing `voice.video` takes her camera down on the next pass; her
+    // microphone and screen sound stay.
+    set(
+        &lobby,
+        json!({ "userId": alice.0, "deny": ["voice.video"] }),
+    )
+    .await;
+    sync().await;
+    assert_eq!(senders().await, vec![(alice.0, Source::ScreenAudio)]);
+    let owner_gets = receiving(owner.0).await;
+    assert!(
+        !owner_gets.contains(&(alice.0, Source::Camera)),
+        "{owner_gets:?}"
+    );
+    assert!(
+        owner_gets.contains(&(alice.0, Source::ScreenAudio)),
+        "{owner_gets:?}"
+    );
     h.cleanup().await;
 }

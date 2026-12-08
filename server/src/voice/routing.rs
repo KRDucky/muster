@@ -9,8 +9,14 @@
 //! mute silences them everywhere and a deafen leaves them hearing nobody
 //! (`moderation`).
 //!
+//! Cameras, screens and screen sound are for the others in the sender's
+//! voice channel only. Sending a camera needs `voice.video` there, and a
+//! screen or its sound `voice.share` (`may_send`); every pass checks again
+//! and takes down what its sender may no longer send. Screen sound follows
+//! the mute and deafen as speech does.
+//!
 //! A community's routing is worked out again whenever it may have changed:
-//! a join, leave or move, a transport or microphone appearing or going, and
+//! a join, leave or move, a transport or producer appearing or going, and
 //! on every regular check, which also catches permission changes.
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
@@ -22,7 +28,8 @@ use uuid::Uuid;
 use super::transmit;
 use crate::{
     AppState,
-    media::{RouteFailed, Routed},
+    api::{ApiError, ApiResult},
+    media::{RouteFailed, Routed, Source},
     permissions::{self, Need, Permission, Scope},
 };
 
@@ -40,8 +47,10 @@ pub(crate) fn resync(state: &AppState, community: Uuid) {
     });
 }
 
-/// Resumes, for everyone with media in `community`, the microphones they
-/// may hear, and pauses every other one.
+/// Resumes, for everyone with media in `community`, what they may receive
+/// (the microphones they may hear, and the cameras and screens in their
+/// channel), and pauses every other microphone. Takes down any camera or
+/// screen its sender may no longer send.
 pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
     let Some(server) = &state.voice else {
         return Ok(());
@@ -49,7 +58,12 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
     // One at a time: two passes interleaving could leave either's view.
     let _turn = server.routing.lock().await;
     let media = &server.media;
-    let speakers = media.speakers(community).await;
+    let senders = media.senders(community).await;
+    let speakers: Vec<Uuid> = senders
+        .iter()
+        .filter(|(_, source)| *source == Source::Microphone)
+        .map(|(user, _)| *user)
+        .collect();
     // Where each account is, dropping (and taking out of their channel)
     // anyone who can no longer view it, so they stop hearing it at once.
     let mut channels = HashMap::new();
@@ -141,16 +155,54 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
             .and_then(|channel| viewers.get(channel))
             .is_some_and(|seen| seen.contains(&listener))
     };
-    let hears = |listener: Uuid, speaker: Uuid| {
-        let deafened = moderated
+    // A camera or screen its sender may no longer send (out of a voice
+    // channel, or without `voice.video` or `voice.share` there) is taken
+    // down, and its sender told.
+    for &(user, source) in &senders {
+        let Some(permission) = needs(source) else {
+            continue;
+        };
+        let still = match channels.get(&user) {
+            Some(&channel) => allowed(state, community, user, channel, permission).await?,
+            None => false,
+        };
+        if !still && let Some(producer) = media.stop(community, user, source).await {
+            state.realtime.send(
+                &[user],
+                &json!({
+                    "type": "media.producer.closed",
+                    "communityId": community,
+                    "producerId": producer,
+                    "source": source,
+                }),
+            );
+        }
+    }
+    let deafened = |listener: Uuid| {
+        moderated
             .get(&listener)
-            .is_some_and(|&(_, deafened)| deafened);
-        !deafened
-            && audiences
-                .get(&speaker)
-                .is_some_and(|heard| heard.contains(&listener))
+            .is_some_and(|&(_, deafened)| deafened)
     };
-    match media.route(community, may_know, hears).await {
+    let muted = |speaker: Uuid| moderated.get(&speaker).is_some_and(|&(muted, _)| muted);
+    let together = |listener: Uuid, sender: Uuid| {
+        listener != sender
+            && channels
+                .get(&listener)
+                .is_some_and(|channel| channels.get(&sender) == Some(channel))
+    };
+    let receives = |listener: Uuid, sender: Uuid, source: Source| match source {
+        Source::Microphone => {
+            !deafened(listener)
+                && audiences
+                    .get(&sender)
+                    .is_some_and(|heard| heard.contains(&listener))
+        }
+        // A screen's sound is heard like speech in the channel: not by the
+        // deafened, and not from the server-muted.
+        Source::ScreenAudio => !deafened(listener) && !muted(sender) && together(listener, sender),
+        Source::Camera | Source::Screen => together(listener, sender),
+    };
+    match media.route(community, may_know, receives).await {
         Ok(routed) => {
             tell(state, community, &routed);
             Ok(())
@@ -167,15 +219,15 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
 /// Tells listeners about consumers made or gone, so their clients can
 /// receive or drop them.
 fn tell(state: &AppState, community: Uuid, routed: &Routed) {
-    for (listener, speaker, consumer) in &routed.created {
+    for created in &routed.created {
         state.realtime.send(
-            &[*listener],
+            &[created.listener],
             &json!({
                 "type": "media.consumer.created",
                 "communityId": community,
-                "userId": speaker,
-                "source": "microphone",
-                "consumer": consumer,
+                "userId": created.sender,
+                "source": created.source,
+                "consumer": created.consumer,
             }),
         );
     }
@@ -214,4 +266,48 @@ pub(super) async fn allowed(
         Err(error) if error.status().is_client_error() => Ok(false),
         Err(error) => anyhow::bail!("permission check failed: {}", error.message()),
     }
+}
+
+/// What sending `source` needs in the sender's voice channel, beyond
+/// `voice.connect`: a microphone nothing (who hears it is decided above).
+fn needs(source: Source) -> Option<Permission> {
+    match source {
+        Source::Microphone => None,
+        Source::Camera => Some(Permission::VoiceVideo),
+        Source::Screen | Source::ScreenAudio => Some(Permission::VoiceShare),
+    }
+}
+
+/// Refuses `source` to `user` unless they may send it now: a camera needs
+/// `voice.video` and a screen or its sound `voice.share`, in the voice
+/// channel they are in. Every routing pass checks again.
+pub(crate) async fn may_send(
+    state: &AppState,
+    community: Uuid,
+    user: Uuid,
+    source: Source,
+) -> ApiResult<()> {
+    let Some(permission) = needs(source) else {
+        return Ok(());
+    };
+    let channel: Option<Uuid> = sqlx::query_scalar(
+        "SELECT channel_id FROM voice_states WHERE user_id = $1 AND community_id = $2",
+    )
+    .bind(user)
+    .bind(community)
+    .fetch_optional(&state.db)
+    .await?;
+    let Some(channel) = channel else {
+        return Err(ApiError::conflict("Join a voice channel first"));
+    };
+    let mut conn = state.db.acquire().await?;
+    permissions::check_in_shared(
+        &mut conn,
+        community,
+        user,
+        Scope::Channel(channel),
+        Need::Permission(permission),
+    )
+    .await?;
+    Ok(())
 }

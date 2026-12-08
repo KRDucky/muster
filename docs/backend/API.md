@@ -540,11 +540,11 @@ description and `channelScoped`: `community.manage`, `roles.manage`,
 `audit.view`, `emotes.manage`, and the channel-scoped `channels.view`, `channels.manage`,
 `messages.send`, `messages.react`, `messages.manage`, `documents.edit` and `events.manage`, and
 `voice.connect` (community-wide), and `voice.speak`, `voice.whisper`,
-`voice.broadcast`, `voice.moderate`, `net.monitor` and `net.transmit` (channel-scoped). Later
-increments add more. New communities give the default role `members.invite`,
-`channels.view`, `messages.send`, `messages.react`, `voice.connect`,
-`voice.speak`, `net.monitor` and `net.transmit` (migrations 0017, 0018,
-0044, 0046 and 0047 added the last six to existing default roles). The
+`voice.broadcast`, `voice.video`, `voice.share`, `voice.moderate`, `net.monitor` and
+`net.transmit` (channel-scoped). Later increments add more. New communities give the default
+role `members.invite`, `channels.view`, `messages.send`, `messages.react`, `voice.connect`,
+`voice.speak`, `voice.video`, `voice.share`, `net.monitor` and `net.transmit` (migrations
+0017, 0018, 0044, 0046, 0047 and 0049 added the last eight to existing default roles). The
 owner holds everything everywhere; for everyone else, see "Permission model"
 in ARCHITECTURE.md: community-wide roles, plus group roles inside their group,
 adjusted by group and channel overrides.
@@ -1173,7 +1173,10 @@ same parameters); every body uses camelCase.
 - `POST /api/v1/media/capabilities` `{ communityId }` needs `voice.connect`
   and returns the community router's RTP capabilities. Opus asks for
   in-band FEC (`useinbandfec: 1`): a sender that enables it reaches every
-  listener with it. VP8, H.264 and AV1 are listed for video to come.
+  listener with it. Video is VP8, H.264 or AV1, forwarded as sent: the
+  server never re-encodes, so the codec costs the server about the same
+  whichever a client picks. Simulcast (VP8, H.264) and SVC (AV1) layers are
+  passed through.
 - `POST /api/v1/media/transports` `{ communityId, direction, rtpCapabilities? }`
   needs `voice.connect` and returns `201`
   `{ id, direction, iceParameters, iceCandidates, dtlsParameters }`.
@@ -1186,9 +1189,18 @@ same parameters); every body uses camelCase.
   the parameters (for example a second connect).
 - `POST /api/v1/media/transports/{id}/produce` `{ kind, source, rtpParameters }`
   → `201 { id }`, on a sending transport (`409` otherwise). `source` is
-  `microphone` (`audio`); the server decides which sources a member may
-  send, and video sources come later. One producer per source (`409` for a
-  second). Needs `voice.connect` again. An empty RTCP CNAME is filled in.
+  `microphone` or `screenAudio` (`audio`), or `camera` or `screen`
+  (`video`); a `kind` that does not match is `400`. One producer per source
+  (`409` for a second). Needs `voice.connect` again; a camera also needs
+  `voice.video`, and a screen or its sound `voice.share`, in the voice
+  channel the member is in (`403` without, `409` outside any voice
+  channel). Every routing pass checks again: a camera or screen whose
+  sender lost the permission or left voice is closed, and the sender gets
+  `media.producer.closed` `{ communityId, producerId, source }`. An empty
+  RTCP CNAME is filled in.
+- `DELETE /api/v1/media/producers/{id}` → `204`: stops one of the caller's
+  producers (a camera or share turned off), closing every consumer of it.
+  Someone else's, or one that is gone, is `404`.
 - `DELETE /api/v1/media/transports/{id}` → `204`: closes the transport with
   its producers and consumers.
 
@@ -1207,12 +1219,16 @@ which they then keep. Routing (Voice, below) resumes exactly the ones they
 may hear and pauses the rest, pausing before it resumes so nobody hears an
 old and a new audience at once. A consumer that has never run closes when
 its speaker moves out of the listener's sight, so consumers never reveal a
-member in a channel the listener cannot see.
+member in a channel the listener cannot see. Cameras, screens and screen
+sound are only for the others in the sender's voice channel: a consumer is
+made, running, when a member is there with the sender, and closed when
+either leaves. Screen sound, like speech, is not sent to the deafened, nor
+from the server-muted.
 
 - `media.consumer.created`
   `{ communityId, userId, source, consumer: { id, producerId, kind, rtpParameters } }`
-  is sent to the listener for each new consumer; `userId` is whose
-  microphone it carries. The client consumes it on its receiving transport
+  is sent to the listener for each new consumer; `userId` and `source` say
+  whose microphone, camera, screen or screen sound it carries. The client consumes it on its receiving transport
   as it is (mediasoup-client `transport.consume`). Paused consumers send
   nothing, so a client may keep every one running.
 - `media.consumer.closed` `{ communityId, consumerId }` is sent when one
@@ -1926,6 +1942,7 @@ was created with: editing the message does not change it.
 | `POST /api/v1/media/capabilities`, `POST /api/v1/media/transports` | `voice.connect` | Backend 13 |
 | `POST /api/v1/media/transports/{id}/connect`, `POST …/produce` | own transport, `voice.connect` | Backend 13 |
 | `DELETE /api/v1/media/transports/{id}` | own transport | Backend 13 |
+| `DELETE /api/v1/media/producers/{id}` | own producer | Backend 13 |
 | `GET /api/v1/media/communities/{id}/consumers` | `voice.connect` | Backend 13 |
 | `POST /api/v1/voice/channels/{id}/join` | `voice.connect`, can view the channel | Backend 12 |
 | `POST /api/v1/voice/leave` | signed in | Backend 12 |

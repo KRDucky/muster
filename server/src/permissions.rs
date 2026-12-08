@@ -98,6 +98,8 @@ permissions! {
     VoiceSpeak => "voice.speak", true, "Be heard in voice channels";
     VoiceWhisper => "voice.whisper", true, "Whisper from this channel to a person, channels or a role";
     VoiceBroadcast => "voice.broadcast", true, "Broadcast from this channel to every voice channel of a group";
+    VoiceVideo => "voice.video", true, "Turn on a camera in voice channels";
+    VoiceShare => "voice.share", true, "Share a screen, with its sound, in voice channels";
     VoiceModerate => "voice.moderate", true, "Server-mute, deafen, move and disconnect members in voice whose highest role is below yours";
     NetMonitor => "net.monitor", true, "Hear this radio net while in voice";
     NetTransmit => "net.transmit", true, "Transmit on this radio net";
@@ -111,6 +113,8 @@ pub const DEFAULT_ROLE_PERMISSIONS: &[Permission] = &[
     Permission::MessagesReact,
     Permission::VoiceConnect,
     Permission::VoiceSpeak,
+    Permission::VoiceVideo,
+    Permission::VoiceShare,
     Permission::NetMonitor,
     Permission::NetTransmit,
 ];
