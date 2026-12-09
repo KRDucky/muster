@@ -14,6 +14,9 @@
 //! Media is optional. Without `MUSTER_MEDIA_LISTEN_IP` no workers start, the
 //! `media.webrtc` capability is not advertised, and these endpoints answer
 //! `503`.
+//!
+//! OBS and other WHIP clients send a member's screen share through `whip`,
+//! when the instance's owner turns that on.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -35,6 +38,8 @@ use mediasoup::worker::WorkerLogLevel;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use uuid::Uuid;
+
+mod whip;
 
 use crate::{
     AppState,
@@ -131,12 +136,17 @@ pub struct Settings {
     /// UDP ports RTC sockets bind in.
     rtc_ports: RangeInclusive<u16>,
     workers: usize,
+    /// Whether OBS and other WHIP clients may send screen shares
+    /// (`MUSTER_MEDIA_OBS_INGEST`): the owner's opt-in, as a stream costs
+    /// the server what a screen share from the app does.
+    obs_ingest: bool,
 }
 
 impl Settings {
     /// Reads `MUSTER_MEDIA_LISTEN_IP` (required to turn media on),
     /// `MUSTER_MEDIA_ANNOUNCED_ADDRESS`, `MUSTER_MEDIA_RTC_PORTS`
-    /// (default `40000-40999`) and `MUSTER_MEDIA_WORKERS` (default 1).
+    /// (default `40000-40999`), `MUSTER_MEDIA_WORKERS` (default 1) and
+    /// `MUSTER_MEDIA_OBS_INGEST` (`true` or `false`, the default).
     pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
         let get = |name: &str| {
             var(name)
@@ -148,6 +158,7 @@ impl Settings {
                 "MUSTER_MEDIA_ANNOUNCED_ADDRESS",
                 "MUSTER_MEDIA_RTC_PORTS",
                 "MUSTER_MEDIA_WORKERS",
+                "MUSTER_MEDIA_OBS_INGEST",
             ] {
                 if get(name).is_some() {
                     bail!("{name} needs MUSTER_MEDIA_LISTEN_IP");
@@ -170,13 +181,24 @@ impl Settings {
                     format!("MUSTER_MEDIA_WORKERS must be a number from 1 to {MAX_WORKERS}")
                 })?,
         };
+        let obs_ingest = match get("MUSTER_MEDIA_OBS_INGEST").as_deref() {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => bail!("MUSTER_MEDIA_OBS_INGEST must be true or false"),
+        };
         Self::new(
             listen_ip,
             get("MUSTER_MEDIA_ANNOUNCED_ADDRESS"),
             rtc_ports,
             workers,
         )
-        .map(Some)
+        .map(|settings| Some(settings.with_obs_ingest(obs_ingest)))
+    }
+
+    /// Turns OBS ingest on or off.
+    pub fn with_obs_ingest(mut self, on: bool) -> Self {
+        self.obs_ingest = on;
+        self
     }
 
     pub fn new(
@@ -207,6 +229,7 @@ impl Settings {
             announced_address,
             rtc_ports,
             workers,
+            obs_ingest: false,
         })
     }
 
@@ -254,6 +277,16 @@ fn codecs() -> Vec<RtpCodecCapability> {
         parameters,
         rtcp_feedback: feedback.clone(),
     };
+    let h264 = |profile_level_id: &'static str| {
+        video(
+            MimeTypeVideo::H264,
+            RtpCodecParametersParameters::from([
+                ("packetization-mode", 1_u32.into()),
+                ("level-asymmetry-allowed", 1_u32.into()),
+                ("profile-level-id", profile_level_id.into()),
+            ]),
+        )
+    };
     vec![
         RtpCodecCapability::Audio {
             mime_type: MimeTypeAudio::Opus,
@@ -264,15 +297,13 @@ fn codecs() -> Vec<RtpCodecCapability> {
             rtcp_feedback: vec![RtcpFeedback::TransportCc],
         },
         video(MimeTypeVideo::Vp8, RtpCodecParametersParameters::default()),
-        video(
-            MimeTypeVideo::H264,
-            RtpCodecParametersParameters::from([
-                ("packetization-mode", 1_u32.into()),
-                ("level-asymmetry-allowed", 1_u32.into()),
-                ("profile-level-id", "42e01f".into()),
-            ]),
-        ),
+        h264("42e01f"),
         video(MimeTypeVideo::AV1, RtpCodecParametersParameters::default()),
+        // After the others, so browsers keep sending constrained baseline:
+        // OBS and FFmpeg may declare these (MEDIA.md §12).
+        h264("42001f"),
+        h264("4d001f"),
+        h264("64001f"),
     ]
 }
 
@@ -354,6 +385,43 @@ struct Peer {
     /// What the member's client can receive, given with its receiving
     /// transport.
     rtp_capabilities: Option<RtpCapabilities>,
+    /// A stream from OBS or another WHIP client: its own transport, which
+    /// the member's API calls cannot reach, and the sources it sends.
+    ingest: Option<Ingest>,
+}
+
+struct Ingest {
+    transport: WebRtcTransport,
+    sources: Vec<Source>,
+}
+
+impl Peer {
+    /// Ends the WHIP stream, with what it sends.
+    fn end_ingest(&mut self) -> bool {
+        let Some(ingest) = self.ingest.take() else {
+            return false;
+        };
+        for source in ingest.sources {
+            self.producers.remove(&source);
+        }
+        true
+    }
+
+    /// Ends the WHIP stream once none of what it sent remains.
+    fn end_empty_ingest(&mut self) {
+        if let Some(ingest) = &self.ingest
+            && !ingest
+                .sources
+                .iter()
+                .any(|source| self.producers.contains_key(source))
+        {
+            self.ingest = None;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.transports.is_empty() && self.ingest.is_none()
+    }
 }
 
 /// A community's router and the members using it.
@@ -367,6 +435,23 @@ struct Rooms {
     by_community: HashMap<Uuid, Room>,
     /// Transport id to its community and member.
     owners: HashMap<TransportId, (Uuid, Uuid)>,
+}
+
+impl Rooms {
+    /// Forgets `user` in `community` once they have nothing left there, and
+    /// the room once it has no one.
+    fn tidy(&mut self, community: Uuid, user: Uuid) {
+        let Some(room) = self.by_community.get_mut(&community) else {
+            return;
+        };
+        if room.peers.get(&user).is_some_and(Peer::is_empty) {
+            room.peers.remove(&user);
+        }
+        if room.peers.is_empty() {
+            // Dropping the router closes it.
+            self.by_community.remove(&community);
+        }
+    }
 }
 
 /// The running engine: its workers and every community's router.
@@ -549,7 +634,11 @@ impl Media {
         let old = peer.transports.insert(direction, transport);
         // Producers and consumers live on the transport they replace.
         match direction {
-            Direction::Send => peer.producers.clear(),
+            Direction::Send => {
+                let ingest = peer.ingest.as_ref().map(|i| i.sources.clone());
+                peer.producers
+                    .retain(|source, _| ingest.as_ref().is_some_and(|i| i.contains(source)));
+            }
             Direction::Recv => peer.consumers.clear(),
         }
         if let Some(old) = old {
@@ -591,12 +680,14 @@ impl Media {
         let peer = room.peers.get_mut(&user).expect("owned");
         peer.transports.retain(|_, transport| transport.id() != id);
         if !peer.transports.contains_key(&Direction::Send) {
-            peer.producers.clear();
+            let ingest = peer.ingest.as_ref().map(|i| i.sources.clone());
+            peer.producers
+                .retain(|source, _| ingest.as_ref().is_some_and(|i| i.contains(source)));
         }
         if !peer.transports.contains_key(&Direction::Recv) {
             peer.consumers.clear();
         }
-        if peer.transports.is_empty() {
+        if peer.is_empty() {
             room.peers.remove(&user);
         }
         if room.peers.is_empty() {
@@ -648,6 +739,117 @@ impl Media {
         let id = producer.id();
         peer.producers.insert(source, producer);
         Ok(id)
+    }
+
+    /// Whether OBS and other WHIP clients may send screen shares.
+    pub fn obs_ingest(&self) -> bool {
+        self.settings.obs_ingest
+    }
+
+    /// Starts `user`'s WHIP stream in `community` from `offer`, replacing
+    /// one they were sending: a transport of its own, connected with the
+    /// client's DTLS parameters, and a producer per section (the video as
+    /// their screen, the sound as its sound). The caller has checked they
+    /// may send a screen. `409` while they share one from the app; on any
+    /// failure nothing of it remains.
+    async fn ingest(
+        &self,
+        community: Uuid,
+        user: Uuid,
+        offer: &whip::Offer,
+    ) -> ApiResult<(WebRtcTransport, whip::Plan)> {
+        let mut rooms = self.rooms.lock().await;
+        let room = self.room(&mut rooms, community).await?;
+        let plan = offer.plan(&room.router.rtp_capabilities())?;
+        let peer = room.peers.entry(user).or_default();
+        peer.end_ingest();
+        if plan
+            .sections
+            .iter()
+            .any(|planned| peer.producers.contains_key(&planned.source))
+        {
+            if peer.is_empty() {
+                room.peers.remove(&user);
+            }
+            return Err(ApiError::conflict(
+                "A screen is already being shared from the app",
+            ));
+        }
+        let made = async {
+            let mut options = WebRtcTransportOptions::new(WebRtcTransportListenInfos::new(
+                self.settings.listen_info(),
+            ));
+            options.initial_available_outgoing_bitrate = INITIAL_OUTGOING_BITRATE;
+            let transport = room
+                .router
+                .create_webrtc_transport(options)
+                .await
+                .map_err(ApiError::internal)?;
+            transport
+                .connect(WebRtcTransportRemoteParameters {
+                    dtls_parameters: plan.remote.clone(),
+                })
+                .await
+                .map_err(media_rejected)?;
+            let mut producers = Vec::new();
+            for planned in &plan.sections {
+                let mut parameters = planned.parameters.clone();
+                if parameters.rtcp.cname.as_deref().is_none_or(str::is_empty) {
+                    parameters.rtcp.cname = Some(user.simple().to_string());
+                }
+                let producer = transport
+                    .produce(ProducerOptions::new(planned.source.kind(), parameters))
+                    .await
+                    .map_err(media_rejected)?;
+                producers.push((planned.source, producer));
+            }
+            ApiResult::Ok((transport, producers))
+        }
+        .await;
+        let peer = room.peers.entry(user).or_default();
+        let (transport, producers) = match made {
+            Ok(made) => made,
+            Err(error) => {
+                if peer.is_empty() {
+                    room.peers.remove(&user);
+                }
+                return Err(error);
+            }
+        };
+        let sources = producers.iter().map(|(source, _)| *source).collect();
+        peer.producers.extend(producers);
+        peer.ingest = Some(Ingest {
+            transport: transport.clone(),
+            sources,
+        });
+        Ok((transport, plan))
+    }
+
+    /// Ends `user`'s WHIP stream in `community` (only if it is on transport
+    /// `id`, when given), with what it sends. `false` when there was none.
+    pub(crate) async fn end_ingest(
+        &self,
+        community: Uuid,
+        user: Uuid,
+        id: Option<TransportId>,
+    ) -> bool {
+        let mut rooms = self.rooms.lock().await;
+        let Some(room) = rooms.by_community.get_mut(&community) else {
+            return false;
+        };
+        let Some(peer) = room.peers.get_mut(&user) else {
+            return false;
+        };
+        if id.is_some_and(|id| {
+            peer.ingest
+                .as_ref()
+                .is_none_or(|ingest| ingest.transport.id() != id)
+        }) {
+            return false;
+        }
+        let ended = peer.end_ingest();
+        rooms.tidy(community, user);
+        ended
     }
 
     /// Communities with a router.
@@ -709,13 +911,17 @@ impl Media {
             .peers
             .get_mut(&user)?;
         // Dropping the producer closes it, and its consumers with it.
-        peer.producers.remove(&source).map(|producer| producer.id())
+        let stopped = peer.producers.remove(&source).map(|producer| producer.id());
+        peer.end_empty_ingest();
+        rooms.tidy(community, user);
+        stopped
     }
 
     /// Closes `user`'s producer `id`, as their client stopping it. Returns
     /// its community and source.
     pub async fn close_producer(&self, id: ProducerId, user: Uuid) -> ApiResult<(Uuid, Source)> {
         let mut rooms = self.rooms.lock().await;
+        let mut closed = None;
         for (community, room) in &mut rooms.by_community {
             let Some(peer) = room.peers.get_mut(&user) else {
                 continue;
@@ -727,10 +933,14 @@ impl Media {
                 .map(|(source, _)| *source);
             if let Some(source) = found {
                 peer.producers.remove(&source);
-                return Ok((*community, source));
+                peer.end_empty_ingest();
+                closed = Some((*community, source));
+                break;
             }
         }
-        Err(ApiError::not_found())
+        let (community, source) = closed.ok_or_else(ApiError::not_found)?;
+        rooms.tidy(community, user);
+        Ok((community, source))
     }
 
     /// Caps which simulcast or SVC layers `user`'s consumer `id` receives:
@@ -1117,6 +1327,7 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/media/transports/{id}/produce", post(produce))
         .route("/api/v1/media/producers/{id}", delete(close_producer))
         .route("/api/v1/media/consumers/{id}/layers", post(set_layers))
+        .merge(whip::router())
 }
 
 fn media_unavailable() -> ApiError {
@@ -1441,6 +1652,15 @@ mod tests {
             .unwrap();
         assert_eq!(settings.rtc_ports, 40000..=40999);
         assert_eq!(settings.workers, 1);
+        assert!(!settings.obs_ingest, "OBS ingest is the owner's opt-in");
+        let settings = Settings::from_env(env(&[
+            ("MUSTER_MEDIA_LISTEN_IP", "127.0.0.1"),
+            ("MUSTER_MEDIA_OBS_INGEST", "true"),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(settings.obs_ingest);
+        assert!(Settings::from_env(env(&[("MUSTER_MEDIA_OBS_INGEST", "true")])).is_err());
         let settings = Settings::from_env(env(&[
             ("MUSTER_MEDIA_LISTEN_IP", "0.0.0.0"),
             ("MUSTER_MEDIA_ANNOUNCED_ADDRESS", "media.example.org"),
@@ -1481,6 +1701,10 @@ mod tests {
             &[
                 ("MUSTER_MEDIA_LISTEN_IP", "0.0.0.0"),
                 ("MUSTER_MEDIA_ANNOUNCED_ADDRESS", "a b"),
+            ],
+            &[
+                ("MUSTER_MEDIA_LISTEN_IP", "127.0.0.1"),
+                ("MUSTER_MEDIA_OBS_INGEST", "yes"),
             ],
         ] {
             assert!(Settings::from_env(env(bad)).is_err(), "{bad:?}");

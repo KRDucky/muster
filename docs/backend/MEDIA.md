@@ -792,3 +792,95 @@ Evidence: `voice-bench/logs/*-4c-*.log` and `4c-*.json` in
 `/mnt/tank/claude-vms/artifacts/voice-bench/` on mediamouse; the bench
 changes (`warm=1`, `startLayer=`, `START_LOW=1`, pacer statistics) are
 in `voice-bench/video` and `4c-bench-changes.patch` there.
+
+## 12. OBS ingest over WHIP (Backend 13, step 5, 2026-12-09)
+
+**What it does.** A member streams from OBS (or any WHIP client, RFC 9725)
+as their **screen share** in the voice channel they are in (Ian, 2026-12-09:
+screen share first, stream channels with OBS as one input later). The
+stream is routed, limited and taken down exactly like a screen shared from
+the app: the others in the channel receive it, `voice.share` is needed
+there and checked on every routing pass, and leaving voice ends it. The
+server forwards what OBS sends and never re-encodes.
+
+**Opt-in.** The instance owner turns it on with
+`MUSTER_MEDIA_OBS_INGEST=true` (off by default); `/api/capabilities` then
+lists `media.whip`. A stream costs the server what a screen share does.
+
+**Setting up OBS.** In Muster, make a stream key for the community
+(`POST /api/v1/media/communities/{id}/ingest`, API.md). In OBS: Settings ›
+Stream › Service **WHIP**, Server the returned `url`, Bearer Token the
+`streamKey`. Join a voice channel, then Start Streaming. A new key replaces
+the old one and ends a stream sent with it.
+
+**How the offer becomes producers** (`server/src/media/whip.rs`):
+mediasoup speaks RTP parameters, not SDP, so the server reads the offer
+itself and refuses rather than guesses:
+
+- one audio and one video section at most, bundled on one transport,
+  sending; the audio becomes the screen's sound, the video the screen;
+- the client's first codec the router takes: Opus; VP8, H.264 or AV1, with
+  RTX when offered. H.264 is matched by profile as mediasoup does, so the
+  router now also lists **baseline (42001f), main (4d001f) and high
+  (64001f)** after constrained baseline: FFmpeg declares baseline, and
+  encoders may declare main or high. Browsers still send constrained
+  baseline, listed first;
+- simulcast by `rid` (`a=simulcast:send`, needing the `rtp-stream-id`
+  header extension) or by SSRC (`a=ssrc-group:SIM`), up to four streams,
+  lowest first: by `max-width`/`max-height` when every rid has one,
+  otherwise in the client's order (browsers list the smallest first);
+- the DTLS role the client asks for: `actpass` or `active` makes the server
+  the DTLS server, `passive` (FFmpeg) makes it the client;
+- the answer is ICE-lite with every candidate (no trickle; `PATCH` is
+  `405`), `201` with `Location` for `DELETE`.
+
+**When a stream ends:** its `DELETE`; a new stream or a new key from the
+same member; removing the key; losing `voice.share` or leaving voice (on
+the next routing pass); losing `voice.connect`; and a client that vanishes
+without `DELETE`, when its DTLS session closes or, failing that, when ICE
+consent lapses after 30 seconds. It cannot start while the member shares a
+screen from the app (`409`), and a screen from the app cannot start while
+it runs.
+
+**Tests.**
+
+- Unit (`media::whip`): two real offers, FFmpeg 8.1's (one stream by SSRC,
+  RTX, baseline H.264, DTLS `passive`) and Chromium 159's (three `rid`
+  simulcast streams), become the expected producers on a real router and
+  answers; sized rids sort lowest first; 19 kinds of unreadable or
+  unusable offer are refused; replacing, ending and conflicting with an
+  app share leave nothing behind.
+- PostgreSQL (`whip_ingest_is_a_screen_share`): keys, every refusal
+  (`401`, `415`, `400`, `409`, `403`), the viewer receiving both sources,
+  `DELETE`, losing `voice.share`, key rotation and removal.
+- **Real client end to end** (`whip_client_reaches_viewers`, run locally;
+  CI has no WHIP client): headless Chromium 159 as a WHIP client
+  (`voice-bench/video/whip_client.mjs`) streamed an animated 1280×720
+  canvas as H.264 and a tone as Opus into the server; a member in the same
+  channel received, in 3 s:
+
+  | Client | Video packets | Audio packets | H.264 NAL types | Ended |
+  | --- | --- | --- | --- | --- |
+  | Simulcast q/h/f (320×180, 640×360, 1280×720) | 210 | 143 | 1, 5, 7, 8 | at `DELETE` |
+  | One stream (it settled at 640×360) | 121 | 150 | 1, 5, 7, 8 | at `DELETE` |
+  | Simulcast, closed without `DELETE` | 88 | 152 | 1, 5, 7, 8 | 29.6 s later (ICE consent) |
+
+**FFmpeg 8.1 from Linux distributions cannot connect, and Muster cannot fix
+that.** Ubuntu's and Debian's FFmpeg use GnuTLS, and FFmpeg 8.1's GnuTLS
+code makes its DTLS certificate on P-224 (`GNUTLS_SEC_PARAM_MEDIUM`).
+mediasoup's OpenSSL 3.5 does not accept P-224, so the handshake fails
+(`wrong curve`). Reproduced without Muster: `gnutls-serv` with such a key
+and `openssl s_client -dtls1_2` fail the same way, and succeed once the
+client allows P-224. FFmpeg's master branch uses P-256. FFmpeg built with
+OpenSSL is not affected (not run here: building it was not permitted in
+this session).
+
+**Not covered:** OBS itself (not available on mediamouse), so OBS's own
+offer is untested; a real network (all on one host). A plain-RTP test
+viewer of a Chromium simulcast stream stayed on its lowest layer although
+its preferred layers were raised to the top (accepted by mediasoup);
+browser viewers, which estimate bandwidth, held the top layer in §11. Why
+the plain viewer does not switch was not found.
+
+Evidence: `muster-whip-*-e2e.log` in `/mnt/tank/claude-vms/artifacts/`
+on mediamouse, and the client `voice-bench/whip_client.mjs` there.

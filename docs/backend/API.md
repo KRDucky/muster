@@ -1249,6 +1249,38 @@ from the server-muted.
 Producing, creating a transport and closing one route the community again
 at once.
 
+**OBS ingest (WHIP).** When the instance owner turns it on
+(`MUSTER_MEDIA_OBS_INGEST`), `/api/capabilities` lists `media.whip`, and a
+member can stream from OBS or any WHIP client (RFC 9725) as their screen
+share, with its sound as the screen's sound, in the voice channel they are
+in (MEDIA.md §12). It is routed and limited like a screen from the app.
+Off, the key endpoint answers `403` `ingest_disabled`.
+
+- `POST /api/v1/media/communities/{id}/ingest` → `201 { url, streamKey }`:
+  a new stream key for the caller in the community, replacing their old
+  one and ending a stream sent with it. `url` is where OBS sends it
+  (Settings › Stream › Service WHIP, Server); `streamKey` is OBS's Bearer
+  Token, shown once (only its hash is kept). Needs `voice.connect`.
+- `DELETE /api/v1/media/communities/{id}/ingest` → `204`: removes the key
+  and ends a stream sent with it; `404` without one.
+- `POST /api/v1/media/whip` with `Content-Type: application/sdp`, the
+  offer as body (at most 16 KiB) and `Authorization: Bearer <stream key>`
+  → `201` with the SDP answer (`application/sdp`) and in `Location` the
+  stream's resource. The key's owner must be in a voice channel (`409`
+  otherwise) with `voice.share` there (`403`), and not sharing a screen
+  from the app (`409`); a stream they were sending is replaced. One audio
+  and one video section at most, bundled and sending; Opus, and VP8, H.264
+  (constrained baseline, baseline, main or high) or AV1, with RTX and
+  simulcast by `rid` or SSRC passed through. Anything else is `400`
+  `offer_rejected` with the reason. An unknown key is `401`, another
+  content type `415`.
+- `DELETE /api/v1/media/whip/{id}` with the stream key → `200`: ends that
+  stream; `404` when it is not running (ended or replaced).
+
+A stream also ends when its member loses `voice.share` or leaves voice (on
+the next routing pass), loses `voice.connect`, or its client vanishes
+without `DELETE` (DTLS closed, or ICE consent lapsing after 30 seconds).
+
 ## Voice — In progress (Backend 12)
 
 Design and decisions: `docs/backend/MEDIA.md`. Media flows through Muster's
