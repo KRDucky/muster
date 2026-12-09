@@ -1175,8 +1175,9 @@ same parameters); every body uses camelCase.
   in-band FEC (`useinbandfec: 1`): a sender that enables it reaches every
   listener with it. Video is VP8, H.264 or AV1, forwarded as sent: the
   server never re-encodes, so the codec costs the server about the same
-  whichever a client picks. Simulcast (VP8, H.264) and SVC (AV1) layers are
-  passed through.
+  whichever a client picks. Simulcast (VP8) and SVC (AV1) layers are
+  passed through. H.264 is one stream: mediasoup cannot switch a viewer
+  between H.264 simulcast streams once it forwards one.
 - `POST /api/v1/media/transports` `{ communityId, direction, rtpCapabilities? }`
   needs `voice.connect` and returns `201`
   `{ id, direction, iceParameters, iceCandidates, dtlsParameters }`.
@@ -1197,7 +1198,8 @@ same parameters); every body uses camelCase.
   channel (`403` without, `409` outside any voice or stream channel). Every routing pass checks again: a camera or screen whose
   sender lost the permission or left voice is closed, and the sender gets
   `media.producer.closed` `{ communityId, producerId, source }`. An empty
-  RTCP CNAME is filled in.
+  RTCP CNAME is filled in. H.264 with more than one encoding is `400`
+  `validation_failed`: simulcast is VP8.
 - `DELETE /api/v1/media/producers/{id}` → `204`: stops one of the caller's
   producers (a camera or share turned off), closing every consumer of it.
   Someone else's, or one that is gone, is `404`.
@@ -1272,7 +1274,8 @@ Off, the key endpoint answers `403` `ingest_disabled`.
   from the app (`409`); a stream they were sending is replaced. One audio
   and one video section at most, bundled and sending; Opus, and VP8, H.264
   (constrained baseline, baseline, main or high) or AV1, with RTX and
-  simulcast by `rid` or SSRC passed through. Anything else is `400`
+  simulcast by `rid` or SSRC passed through. Of H.264 simulcast only the
+  largest stream is taken (and, by `rid`, answered). Anything else is `400`
   `offer_rejected` with the reason. An unknown key is `401`, another
   content type `415`.
 - `DELETE /api/v1/media/whip/{id}` with the stream key → `200`: ends that

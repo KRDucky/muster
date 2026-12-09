@@ -828,7 +828,14 @@ itself and refuses rather than guesses:
 - simulcast by `rid` (`a=simulcast:send`, needing the `rtp-stream-id`
   header extension) or by SSRC (`a=ssrc-group:SIM`), up to four streams,
   lowest first: by `max-width`/`max-height` when every rid has one,
-  otherwise in the client's order (browsers list the smallest first);
+  otherwise in the client's order (browsers list the smallest first).
+  **H.264 simulcast keeps only the largest stream** (by `rid`, the answer
+  names only it, so the client stops sending the others): mediasoup
+  (mediasoup-sys 0.27) cannot switch an H.264 consumer to another spatial
+  layer once it has forwarded one, while VP8 switches. Measured with
+  Chromium over WHIP: an H.264 HLS outlet stayed on the layer it started
+  on for the whole run, a VP8 one went 0 → 1 → 2. Simulcast is therefore
+  VP8, and `produce` refuses H.264 with more than one encoding;
 - the DTLS role the client asks for: `actpass` or `active` makes the server
   the DTLS server, `passive` (FFmpeg) makes it the client;
 - the answer is ICE-lite with every candidate (no trickle; `PATCH` is

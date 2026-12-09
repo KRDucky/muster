@@ -1870,7 +1870,7 @@ struct Produced {
 /// rtpParameters }`: a producer on the caller's sending transport, for a
 /// source the server allows. Needs `voice.connect`, checked again; a camera
 /// also `voice.video`, and a screen or its sound `voice.share`, in the
-/// caller's voice channel.
+/// caller's voice channel. H.264 video is one stream (no simulcast).
 async fn produce(
     State(state): State<AppState>,
     session: Authenticated,
@@ -1891,14 +1891,22 @@ async fn produce(
             "Does not match the source",
         )]));
     }
-    allowed(&state, community, session.user_id).await?;
-    crate::voice::may_send(&state, community, session.user_id, input.source).await?;
     let mime = input
         .rtp_parameters
         .codecs
         .first()
         .map(codec_mime)
         .unwrap_or_default();
+    // mediasoup cannot switch an H.264 consumer between simulcast streams
+    // once it forwards one: simulcast is VP8, layers otherwise AV1 SVC.
+    if mime.eq_ignore_ascii_case(crate::hls::H264) && input.rtp_parameters.encodings.len() > 1 {
+        return Err(ApiError::validation([(
+            "rtpParameters",
+            "H.264 is sent as one stream; simulcast is VP8",
+        )]));
+    }
+    allowed(&state, community, session.user_id).await?;
+    crate::voice::may_send(&state, community, session.user_id, input.source).await?;
     crate::hls::check_codec(&state, community, session.user_id, input.source, &mime).await?;
     let producer = media
         .produce(id, session.user_id, input.source, input.rtp_parameters)

@@ -20122,6 +20122,25 @@ async fn media_signalling() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    // H.264 is one stream: mediasoup cannot switch its simulcast layers.
+    let (status, body) = produce(
+        &member,
+        &send_path,
+        json!({ "kind": "video", "source": "camera", "rtpParameters": {
+            "mid": "1",
+            "codecs": [{
+                "mimeType": "video/H264", "payloadType": 108, "clockRate": 90000,
+                "parameters": { "packetization-mode": 1, "profile-level-id": "42e01f" },
+                "rtcpFeedback": []
+            }],
+            "headerExtensions": [],
+            "encodings": [{ "rid": "q" }, { "rid": "h" }, { "rid": "f" }],
+            "rtcp": { "cname": "", "reducedSize": true }
+        } }),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body.to_string().contains("simulcast is VP8"), "{body}");
     let (status, body) = produce(
         &member,
         &recv_path,

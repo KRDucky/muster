@@ -689,7 +689,10 @@ fn plan_section(section: &Section, capabilities: &RtpCapabilitiesFinalized) -> A
             "rtcpFeedback": [],
         }));
     }
-    let (encodings, rids) = encodings(section, rtx.is_some())?;
+    // mediasoup cannot switch an H.264 consumer between simulcast streams
+    // once it forwards one, so H.264 is taken as one stream: the largest.
+    let one_stream = section.kind == MediaKind::Video && rtpmap.name.eq_ignore_ascii_case("H264");
+    let (encodings, rids) = encodings(section, rtx.is_some(), one_stream)?;
     let cname = section
         .ssrcs
         .iter()
@@ -720,8 +723,13 @@ fn plan_section(section: &Section, capabilities: &RtpCapabilitiesFinalized) -> A
 
 /// A section's encodings, lowest first as mediasoup counts layers, and the
 /// `rid`s to answer: simulcast by `rid`, by SSRC (`a=ssrc-group:SIM`), or
-/// one stream by SSRC.
-fn encodings(section: &Section, rtx: bool) -> ApiResult<(Vec<Value>, Vec<String>)> {
+/// one stream by SSRC. With `one_stream`, only the top simulcast stream is
+/// taken (and answered, for `rid`s).
+fn encodings(
+    section: &Section,
+    rtx: bool,
+    one_stream: bool,
+) -> ApiResult<(Vec<Value>, Vec<String>)> {
     if let Some(list) = &section.simulcast {
         if section.kind != MediaKind::Video {
             return Err(unacceptable("Only video can be simulcast"));
@@ -752,6 +760,9 @@ fn encodings(section: &Section, rtx: bool) -> ApiResult<(Vec<Value>, Vec<String>
         {
             rids.sort_by_key(|rid| (rid.max_height, rid.max_width));
         }
+        if one_stream {
+            rids.drain(..rids.len() - 1);
+        }
         let ids: Vec<String> = rids.iter().map(|rid| rid.id.clone()).collect();
         return Ok((ids.iter().map(|id| json!({ "rid": id })).collect(), ids));
     }
@@ -774,6 +785,11 @@ fn encodings(section: &Section, rtx: bool) -> ApiResult<(Vec<Value>, Vec<String>
         if ssrcs.is_empty() || ssrcs.len() > 4 {
             return Err(unacceptable("Simulcast needs one to four streams"));
         }
+        let ssrcs = if one_stream {
+            &ssrcs[ssrcs.len() - 1..]
+        } else {
+            &ssrcs[..]
+        };
         return Ok((ssrcs.iter().copied().map(encoding).collect(), Vec::new()));
     }
     let first = section
@@ -1287,9 +1303,19 @@ mod tests {
         assert!(fresh.is_ok(), "the answer reads back as SDP");
     }
 
-    /// Chromium 159's offer for a WHIP publish with three simulcast streams
-    /// by rid: they become three encodings in the client's order, answered
-    /// with the same rids; Opus is chosen over the other audio codecs.
+    /// Chromium's offer as VP8, which mediasoup switches between simulcast
+    /// streams.
+    fn vp8(offer: &str) -> String {
+        offer.replace("H264/90000", "VP8/90000").replace(
+            "a=fmtp:108 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n",
+            "",
+        )
+    }
+
+    /// Chromium 159's offer for a WHIP publish with three H.264 simulcast
+    /// streams by rid: only the largest is taken and answered, as mediasoup
+    /// cannot switch an H.264 consumer between them; Opus is chosen over
+    /// the other audio codecs.
     #[tokio::test]
     async fn plans_chromium_simulcast() {
         let plan = Offer::parse(CHROMIUM)
@@ -1305,11 +1331,8 @@ mod tests {
             json!({ "minptime": 10, "useinbandfec": 1 })
         );
         assert_eq!((video.payload_type, video.rtx), (108, Some(109)));
-        assert_eq!(
-            encodings_of(video),
-            json!([{ "rid": "q" }, { "rid": "h" }, { "rid": "f" }])
-        );
-        assert_eq!(video.rids, ["q", "h", "f"]);
+        assert_eq!(encodings_of(video), json!([{ "rid": "f" }]));
+        assert_eq!(video.rids, ["f"]);
         assert_eq!(
             video.feedback,
             ["goog-remb", "transport-cc", "ccm fir", "nack", "nack pli"]
@@ -1345,27 +1368,82 @@ mod tests {
         );
         for expected in [
             "a=setup:passive\r\n",
-            "a=rid:q recv\r\na=rid:h recv\r\na=rid:f recv\r\na=simulcast:recv q;h;f\r\n",
+            "a=rid:f recv\r\na=simulcast:recv f\r\n",
             "a=rtcp-rsize\r\n",
         ] {
             assert!(sdp.contains(expected), "{expected} in\n{sdp}");
         }
+        assert!(!sdp.contains("a=rid:q"), "{sdp}");
+    }
+
+    /// VP8 simulcast streams by rid become encodings in the client's order,
+    /// answered with the same rids.
+    #[tokio::test]
+    async fn plans_vp8_simulcast() {
+        let plan = Offer::parse(&vp8(CHROMIUM))
+            .unwrap()
+            .plan(&capabilities().await)
+            .unwrap();
+        let video = &plan.sections[1];
+        assert_eq!(
+            serde_json::to_value(&video.parameters.codecs).unwrap()[0]["mimeType"],
+            "video/VP8"
+        );
+        assert_eq!(
+            encodings_of(video),
+            json!([{ "rid": "q" }, { "rid": "h" }, { "rid": "f" }])
+        );
+        assert_eq!(video.rids, ["q", "h", "f"]);
+    }
+
+    /// Simulcast by SSRC: every stream for VP8, the last (largest) with its
+    /// repair stream for H.264.
+    #[tokio::test]
+    async fn plans_simulcast_by_ssrc() {
+        let offer = FFMPEG.replace(
+            "a=ssrc-group:FID 879687758 879687759\r\n",
+            "a=ssrc-group:SIM 11 21 31\r\na=ssrc-group:FID 11 12\r\n\
+             a=ssrc-group:FID 21 22\r\na=ssrc-group:FID 31 32\r\n",
+        );
+        let capabilities = capabilities().await;
+        let plan = Offer::parse(&offer).unwrap().plan(&capabilities).unwrap();
+        assert_eq!(
+            encodings_of(&plan.sections[1]),
+            json!([{ "ssrc": 31, "rtx": { "ssrc": 32 } }])
+        );
+        let offer = offer.replace("H264/90000", "VP8/90000");
+        let plan = Offer::parse(&offer).unwrap().plan(&capabilities).unwrap();
+        assert_eq!(
+            encodings_of(&plan.sections[1]),
+            json!([
+                { "ssrc": 11, "rtx": { "ssrc": 12 } },
+                { "ssrc": 21, "rtx": { "ssrc": 22 } },
+                { "ssrc": 31, "rtx": { "ssrc": 32 } },
+            ])
+        );
     }
 
     /// Sized rids are put lowest first, whatever order the client lists
-    /// them in.
+    /// them in; for H.264 the largest is the one taken.
     #[tokio::test]
     async fn orders_sized_simulcast_lowest_first() {
-        let offer = CHROMIUM
+        let sized = CHROMIUM
             .replace("a=rid:q send", "a=rid:q send max-width=320;max-height=180")
             .replace("a=rid:h send", "a=rid:h send max-width=1280;max-height=720")
             .replace("a=rid:f send", "a=rid:f send max-width=640;max-height=360")
             .replace("a=simulcast:send q;h;f", "a=simulcast:send h;~f;q");
-        let plan = Offer::parse(&offer)
-            .unwrap()
-            .plan(&capabilities().await)
-            .unwrap();
-        assert_eq!(plan.sections[1].rids, ["q", "f", "h"]);
+        let capabilities = capabilities().await;
+        let rids = |offer: &str| {
+            Offer::parse(offer)
+                .unwrap()
+                .plan(&capabilities)
+                .unwrap()
+                .sections[1]
+                .rids
+                .clone()
+        };
+        assert_eq!(rids(&vp8(&sized)), ["q", "f", "h"]);
+        assert_eq!(rids(&sized), ["h"]);
     }
 
     #[tokio::test]
