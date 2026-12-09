@@ -34,7 +34,7 @@ Separately deployable components exist only where independence is the point:
 | Object storage (filesystem or S3-compatible, via OpenDAL) | yes (filesystem by default) | Large binary objects stay out of the database. |
 | `muster-indexer` (Backend 11) | no | A second binary built from `server/`, with its own process and its own PostgreSQL database. Run by whoever operates a directory; instances work without it and never call it. It shares the `api` conventions, so it is not a separate crate. |
 | coturn | no, only for private P2P calls behind restrictive networks | Relays P2P calls (Backend 13). Voice and video channels go through the media engine inside `server/` (mediasoup, below). |
-| MediaMTX | no | Optional OBS ingest. |
+| MediaMTX | no | Not needed for OBS: the server takes OBS over WHIP itself (`MEDIA.md` §12). Still a candidate for RTMP ingest or a large-audience tier. |
 
 ## Module boundaries
 
@@ -193,8 +193,12 @@ Backend 13.
   consumers, so client-side selection is never authorization.
 - `voice::rooms::run` closes the transports of members who may no longer
   connect, every 15 seconds and at once when nudged.
+- `media::whip` takes OBS and other WHIP clients, when the owner turns it
+  on: a member's stream key starts their screen share on a transport of
+  its own, which their API calls cannot reach, routed like one from the
+  app (`MEDIA.md` §12).
 - Media health is in `/health/ready` (`media`) and the `media.webrtc`
-  capability.
+  capability (`media.whip` with OBS ingest).
 
 Native capture, audio processing (Opus in-band FEC and the jitter buffer
 included) and hotkeys belong to the clients, not the server. Private 1:1

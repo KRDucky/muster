@@ -19999,6 +19999,22 @@ async fn media_signalling() {
     );
     let (_, _, ready) = h.call(Method::GET, "/health/ready", None, None).await;
     assert_eq!(ready["media"], "ok");
+    // OBS ingest is the owner's opt-in, off here.
+    assert!(
+        !caps["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("media.whip"))
+    );
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/media/communities/{id}/ingest"),
+            Some(&member),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "ingest_disabled");
 
     // The router's capabilities, with Opus asking for in-band FEC and the
     // video codecs to come.
@@ -20700,5 +20716,629 @@ async fn voice_video_follows_channel() {
         owner_gets.contains(&(alice.0, Source::ScreenAudio)),
         "{owner_gets:?}"
     );
+    h.cleanup().await;
+}
+
+/// An offer as FFmpeg 8.1's WHIP muxer sends it (Opus, H.264 with RTX).
+const WHIP_OFFER: &str = include_str!("fixtures/whip/ffmpeg-8.1.sdp");
+
+/// Posts a WHIP request: `body` as `content_type`, `key` as bearer token.
+/// Status, headers and the body as text.
+async fn whip(
+    h: &Harness,
+    method: Method,
+    uri: &str,
+    key: Option<&str>,
+    content_type: &str,
+    body: &str,
+) -> (StatusCode, HeaderMap, String) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, content_type);
+    if let Some(key) = key {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {key}"));
+    }
+    let response = h
+        .app
+        .clone()
+        .oneshot(request.body(Body::from(body.to_owned())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+/// OBS ingest over WHIP (MEDIA.md §12): a member's stream key starts their
+/// screen share, with its sound, in their voice channel, which the others
+/// there receive; it needs `voice.share` there (checked again on every
+/// routing pass), cannot run beside a screen shared from the app, and ends
+/// at its resource's `DELETE`, a new key, or the key's removal.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn whip_ingest_is_a_screen_share() {
+    use muster_server::media::{Media, Settings, Source};
+    use muster_server::voice;
+    let _serial = serial().await;
+    let settings = Settings::new("127.0.0.1".parse().unwrap(), None, TEST_RTC_PORTS, 1)
+        .unwrap()
+        .with_obs_ingest(true);
+    let media = Arc::new(Media::start(settings).await.unwrap());
+    let engine = media.clone();
+    let mut h = Harness::build_with([127, 0, 1, 108], "", None, move |state| {
+        state.with_media(Some(media))
+    })
+    .await;
+    let (_, caps) = {
+        let (status, _, caps) = h.call(Method::GET, "/api/capabilities", None, None).await;
+        (status, caps)
+    };
+    assert!(
+        caps["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("media.whip"))
+    );
+    let (owner_id, owner) = h.account("whip_owner", false).await;
+    let owner = h.login(&owner).await;
+    let (_, stranger) = h.account("whip_stranger", false).await;
+    let stranger = h.login(&stranger).await;
+    let id = community(&h, &owner, "Whip Ingest").await;
+    let community_id = Uuid::parse_str(&id).unwrap();
+    let base = format!("/api/v1/communities/{id}");
+    let mut people = vec![(owner_id, owner.clone())];
+    for name in ["whip_alice", "whip_bob"] {
+        let (user, token) = h.account(name, false).await;
+        let token = h.login(&token).await;
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        people.push((user, token));
+    }
+    let [owner, alice, bob] = [0, 1, 2].map(|i| people[i].clone());
+    let (status, _, lobby) = h
+        .call(
+            Method::POST,
+            &format!("{base}/channels"),
+            Some(&owner.1),
+            Some(json!({ "type": "voice", "name": "Lobby" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{lobby}");
+    let lobby = lobby["id"].as_str().unwrap().to_owned();
+    let overrides = format!("{base}/channels/{lobby}/overrides");
+    // Bob watches from the Lobby over a receiving transport.
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/voice/channels/{lobby}/join"),
+            Some(&bob.1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    drop(
+        engine
+            .plain_transport(community_id, bob.0, Some("127.0.0.1:9".parse().unwrap()))
+            .await
+            .unwrap(),
+    );
+    let sync = || async { voice::sync(&h.state, community_id).await.unwrap() };
+    let senders = || {
+        let engine = engine.clone();
+        async move {
+            let mut sent = engine.senders(community_id).await;
+            sent.sort();
+            sent
+        }
+    };
+    let keys = format!("/api/v1/media/communities/{id}/ingest");
+    let new_key = || {
+        let (h, keys, token) = (&h, keys.clone(), alice.1.clone());
+        async move {
+            let (status, _, body) = h.call(Method::POST, &keys, Some(&token), None).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            assert_eq!(body["url"], "/api/v1/media/whip");
+            body["streamKey"].as_str().unwrap().to_owned()
+        }
+    };
+    let publish = |key: &str| {
+        let (h, key) = (&h, key.to_owned());
+        async move {
+            whip(
+                h,
+                Method::POST,
+                "/api/v1/media/whip",
+                Some(&key),
+                "application/sdp",
+                WHIP_OFFER,
+            )
+            .await
+        }
+    };
+
+    // Keys are for members only.
+    let (status, _, _) = h.call(Method::POST, &keys, Some(&stranger), None).await;
+    assert!(status.is_client_error(), "{status}");
+    let (status, _, _) = h.call(Method::POST, &keys, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let key = new_key().await;
+    assert_eq!(key.len(), 64);
+
+    // Refused: an unknown key, no key, not SDP, unreadable SDP, and Alice
+    // outside any voice channel.
+    let unknown = "0".repeat(64);
+    assert_eq!(publish(&unknown).await.0, StatusCode::UNAUTHORIZED);
+    let (status, ..) = whip(
+        &h,
+        Method::POST,
+        "/api/v1/media/whip",
+        None,
+        "application/sdp",
+        WHIP_OFFER,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, ..) = whip(
+        &h,
+        Method::POST,
+        "/api/v1/media/whip",
+        Some(&key),
+        "application/json",
+        WHIP_OFFER,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let (status, ..) = whip(
+        &h,
+        Method::POST,
+        "/api/v1/media/whip",
+        Some(&key),
+        "application/sdp",
+        "v=0\r\n",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, body) = publish(&key).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(senders().await.is_empty());
+
+    // In the Lobby: her stream is her screen and its sound, and Bob gets
+    // both.
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/voice/channels/{lobby}/join"),
+            Some(&alice.1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, headers, answer) = publish(&key).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    assert_eq!(headers[header::CONTENT_TYPE], "application/sdp");
+    let location = headers[header::LOCATION].to_str().unwrap().to_owned();
+    assert!(location.starts_with("/api/v1/media/whip/"), "{location}");
+    assert!(answer.contains("a=setup:active\r\n"), "{answer}");
+    assert!(answer.contains("a=ice-lite\r\n"), "{answer}");
+    sync().await;
+    assert_eq!(
+        senders().await,
+        vec![(alice.0, Source::Screen), (alice.0, Source::ScreenAudio)]
+    );
+    let bob_gets = engine.receiving(community_id, bob.0).await;
+    for source in [Source::Screen, Source::ScreenAudio] {
+        assert!(bob_gets.contains(&(alice.0, source)), "{bob_gets:?}");
+    }
+
+    // A screen from the app cannot start beside it.
+    let app = engine
+        .plain_transport(community_id, alice.0, None)
+        .await
+        .unwrap();
+    let mut screen = vp8_parameters(3101);
+    screen["mid"] = json!("app");
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/media/transports/{}/produce", Transport::id(&app)),
+            Some(&alice.1),
+            Some(json!({ "kind": "video", "source": "screen", "rtpParameters": screen })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    drop(app);
+
+    // No trickle ICE: the answer has every candidate.
+    let (status, ..) = whip(
+        &h,
+        Method::PATCH,
+        &location,
+        Some(&key),
+        "application/trickle-ice-sdpfrag",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+
+    // Someone else's key cannot end it; hers can, once.
+    let (status, ..) = whip(
+        &h,
+        Method::DELETE,
+        &location,
+        Some(&unknown),
+        "application/sdp",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, ..) = whip(
+        &h,
+        Method::DELETE,
+        &location,
+        Some(&key),
+        "application/sdp",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, ..) = whip(
+        &h,
+        Method::DELETE,
+        &location,
+        Some(&key),
+        "application/sdp",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    sync().await;
+    assert!(senders().await.is_empty());
+    assert!(
+        engine
+            .receiving(community_id, bob.0)
+            .await
+            .iter()
+            .all(|(sender, _)| *sender != alice.0)
+    );
+
+    // Losing `voice.share` takes it down on the next routing pass, and a
+    // new stream is refused until it is back.
+    let (status, ..) = publish(&key).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &overrides,
+            Some(&owner.1),
+            Some(json!({ "userId": alice.0, "deny": ["voice.share"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    sync().await;
+    assert!(senders().await.is_empty());
+    let (status, _, body) = publish(&key).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &overrides,
+            Some(&owner.1),
+            Some(json!({ "userId": alice.0, "deny": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // A new key ends the stream sent with the old one, which stops working.
+    let (status, ..) = publish(&key).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let renewed = new_key().await;
+    assert_ne!(renewed, key);
+    assert!(senders().await.is_empty());
+    assert_eq!(publish(&key).await.0, StatusCode::UNAUTHORIZED);
+    // Publishing again replaces a running stream.
+    let (status, headers, _) = publish(&renewed).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let first = headers[header::LOCATION].to_str().unwrap().to_owned();
+    let (status, headers, _) = publish(&renewed).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_ne!(headers[header::LOCATION], first.as_str());
+    assert_eq!(senders().await.len(), 2);
+    let (status, ..) = whip(
+        &h,
+        Method::DELETE,
+        &first,
+        Some(&renewed),
+        "application/sdp",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the replaced stream is gone");
+
+    // A suspended account's key stops working.
+    sqlx::query("UPDATE users SET status = 'suspended' WHERE id = $1")
+        .bind(alice.0)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(publish(&renewed).await.0, StatusCode::UNAUTHORIZED);
+    sqlx::query("UPDATE users SET status = 'active' WHERE id = $1")
+        .bind(alice.0)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+    // Removing the key ends the stream too.
+    let (status, _, _) = h.call(Method::DELETE, &keys, Some(&alice.1), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(senders().await.is_empty());
+    assert_eq!(publish(&renewed).await.0, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = h.call(Method::DELETE, &keys, Some(&alice.1), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    h.cleanup().await;
+}
+
+/// Where an RTP packet's payload starts (after CSRCs and a header
+/// extension), or `None` for RTCP and runts.
+fn rtp_payload(packet: &[u8]) -> Option<&[u8]> {
+    if packet.len() < 12 || (200..=206).contains(&packet[1]) {
+        return None;
+    }
+    let mut offset = 12 + 4 * usize::from(packet[0] & 0x0f);
+    if packet[0] & 0x10 != 0 {
+        let words = u16::from_be_bytes([*packet.get(offset + 2)?, *packet.get(offset + 3)?]);
+        offset += 4 + 4 * usize::from(words);
+    }
+    packet.get(offset..)
+}
+
+/// H.264 NAL unit types an RTP payload carries (single, STAP-A or the
+/// start of an FU-A).
+fn h264_nal_types(payload: &[u8]) -> Vec<u8> {
+    let Some(&first) = payload.first() else {
+        return Vec::new();
+    };
+    match first & 0x1f {
+        24 => {
+            let mut types = Vec::new();
+            let mut rest = &payload[1..];
+            while rest.len() > 2 {
+                let size = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+                if let Some(&nal) = rest.get(2) {
+                    types.push(nal & 0x1f);
+                }
+                rest = rest.get(2 + size..).unwrap_or_default();
+            }
+            types
+        }
+        28 if payload.get(1).is_some_and(|fu| fu & 0x80 != 0) => vec![payload[1] & 0x1f],
+        28 => Vec::new(),
+        other => vec![other],
+    }
+}
+
+/// End to end with a real WHIP client, named by `MUSTER_TEST_WHIP_CLIENT`
+/// and run as `<client> <url> <stream key>`: it must stream H.264 video
+/// and Opus for about eight seconds, then `DELETE` its resource. A member
+/// watching in the same voice channel receives both, the video starting
+/// with H.264 parameter sets and a key frame, and the `DELETE` ends the
+/// stream. CI has no such client, so there the test only reports that it
+/// did not run; MEDIA.md §12 has the local runs and the clients used.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL) and MUSTER_TEST_WHIP_CLIENT"]
+async fn whip_client_reaches_viewers() {
+    use muster_server::media::{Media, Settings, Source};
+    use muster_server::voice;
+    use std::collections::HashMap;
+    use std::future::IntoFuture;
+    use std::time::Duration;
+    let Ok(client) = std::env::var("MUSTER_TEST_WHIP_CLIENT") else {
+        eprintln!("whip_client_reaches_viewers did not run: MUSTER_TEST_WHIP_CLIENT is not set");
+        return;
+    };
+    let _serial = serial().await;
+    let settings = Settings::new("127.0.0.1".parse().unwrap(), None, TEST_RTC_PORTS, 1)
+        .unwrap()
+        .with_obs_ingest(true);
+    let media = Arc::new(Media::start(settings).await.unwrap());
+    let engine = media.clone();
+    let mut h = Harness::build_with([127, 0, 1, 109], "", None, move |state| {
+        state.with_media(Some(media))
+    })
+    .await;
+    let (owner_id, owner) = h.account("whipc_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Whip Client").await;
+    let community_id = Uuid::parse_str(&id).unwrap();
+    let base = format!("/api/v1/communities/{id}");
+    let (bob, bob_token) = h.account("whipc_bob", false).await;
+    let bob_token = h.login(&bob_token).await;
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&bob_token),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, lobby) = h
+        .call(
+            Method::POST,
+            &format!("{base}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "voice", "name": "Lobby" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{lobby}");
+    let lobby = lobby["id"].as_str().unwrap().to_owned();
+    for token in [&owner, &bob_token] {
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                &format!("/api/v1/voice/channels/{lobby}/join"),
+                Some(token),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let viewer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    drop(
+        engine
+            .plain_transport(community_id, bob, Some(viewer.local_addr().unwrap()))
+            .await
+            .unwrap(),
+    );
+    let (status, _, key) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/media/communities/{id}/ingest"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{key}");
+    let key = key["streamKey"].as_str().unwrap().to_owned();
+
+    // The API on a real socket, for the client.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(
+        axum::serve(
+            listener,
+            h.app
+                .clone()
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
+    let client = tokio::process::Command::new(client)
+        .arg(format!("http://{address}/api/v1/media/whip"))
+        .arg(&key)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let senders = || {
+        let engine = engine.clone();
+        async move {
+            let mut sent = engine.senders(community_id).await;
+            sent.sort();
+            sent
+        }
+    };
+    let started = tokio::time::Instant::now();
+    while senders().await.is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the client never published"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        senders().await,
+        vec![(owner_id, Source::Screen), (owner_id, Source::ScreenAudio)]
+    );
+    voice::sync(&h.state, community_id).await.unwrap();
+    let mut ssrcs = HashMap::new();
+    for (sender, source, consumed, _) in engine.consumers(community_id, bob).await {
+        assert_eq!(sender, owner_id);
+        let ssrc = consumed.rtp_parameters.encodings[0].ssrc.unwrap();
+        ssrcs.insert(ssrc, source);
+    }
+    assert_eq!(ssrcs.len(), 2, "{ssrcs:?}");
+
+    // Three seconds of what Bob receives.
+    let mut packets: HashMap<Source, usize> = HashMap::new();
+    let mut nal_types = std::collections::BTreeSet::new();
+    let mut buffer = [0u8; 2048];
+    let until = tokio::time::Instant::now() + Duration::from_secs(3);
+    while let Ok(Ok(size)) = tokio::time::timeout_at(until, viewer.recv(&mut buffer)).await {
+        let packet = &buffer[..size];
+        let Some(payload) = rtp_payload(packet) else {
+            continue;
+        };
+        let ssrc = u32::from_be_bytes(packet[8..12].try_into().unwrap());
+        if let Some(&source) = ssrcs.get(&ssrc) {
+            *packets.entry(source).or_default() += 1;
+            if source == Source::Screen {
+                nal_types.extend(h264_nal_types(payload));
+            }
+        }
+    }
+    // The client sends DELETE when it finishes, which ends the stream.
+    let output = tokio::time::timeout(Duration::from_secs(30), client.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    eprintln!(
+        "client: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let video = packets.get(&Source::Screen).copied().unwrap_or_default();
+    let audio = packets
+        .get(&Source::ScreenAudio)
+        .copied()
+        .unwrap_or_default();
+    eprintln!(
+        "whip_client_reaches_viewers: in 3 s, {video} video and {audio} audio packets, NAL types {nal_types:?}"
+    );
+    // Video flowing (at least 20 packets a second, as the lowest simulcast
+    // stream at 30 frames a second gives), and 50 Opus packets a second.
+    assert!(video >= 60, "{video} video packets");
+    assert!(audio >= 120, "{audio} audio packets");
+    for nal in [5, 7, 8] {
+        assert!(nal_types.contains(&nal), "NAL type {nal} in {nal_types:?}");
+    }
+    assert!(output.status.success(), "the client failed");
+    // At once after a DELETE; a client that vanished without one is noticed
+    // when ICE consent lapses (30 seconds) or its DTLS session closes.
+    let stopped = tokio::time::Instant::now();
+    while !senders().await.is_empty() {
+        assert!(
+            stopped.elapsed() < Duration::from_secs(40),
+            "the stream outlived its client"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eprintln!(
+        "whip_client_reaches_viewers: ended {:?} after the client",
+        stopped.elapsed()
+    );
+    server.abort();
     h.cleanup().await;
 }

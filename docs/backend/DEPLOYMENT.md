@@ -53,7 +53,10 @@ proxy's address.
    (`40000-40999:40000-40999/udp`). `MUSTER_MEDIA_WORKERS` (default 1, at
    most 64) sets how many worker threads carry media; one per spare core
    is the most that helps. `/health/ready` reports `media` without failing
-   readiness. Building the server compiles mediasoup's C++ worker: the
+   readiness. `MUSTER_MEDIA_OBS_INGEST=true` (default `false`) lets
+   members stream from OBS over WHIP as their screen share (`MEDIA.md`
+   §12); each stream costs what a screen share from the app does.
+   Building the server compiles mediasoup's C++ worker: the
    build needs a C++ compiler and `python3` with `pip` (it fetches meson
    and ninja). No separate media server, keys or webhooks are needed.
    (Before Backend 13, voice needed a LiveKit server and the
