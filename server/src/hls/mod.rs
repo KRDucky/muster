@@ -347,26 +347,41 @@ fn track(outlet: &Outlet) -> Result<rtsp::Track> {
     })
 }
 
-/// What `user` broadcasts from `senders` (their sources): their screen,
-/// with its sound or else their microphone when `heard`, or else their
-/// camera with their microphone when `heard`. `None` without H.264 video.
+/// What `user` broadcasts from `senders` (their sources), as [`pick`]
+/// chooses; `None` without H.264 video.
 pub async fn sources(
     media: &Media,
     community: Uuid,
     user: Uuid,
     senders: &[(Uuid, Source)],
     heard: bool,
+    muted: bool,
 ) -> Option<(Source, Option<Source>)> {
-    let sends = |source: Source| senders.contains(&(user, source));
-    let video = [Source::Screen, Source::Camera]
-        .into_iter()
-        .find(|source| sends(*source))?;
+    let (video, sound) = pick(|source| senders.contains(&(user, source)), heard, muted)?;
     if !media
         .codec(community, user, video)
         .await
         .is_some_and(|codec| codec.eq_ignore_ascii_case(H264))
     {
         return None;
+    }
+    Some((video, sound))
+}
+
+/// The video and sound a broadcast carries from what its streamer `sends`:
+/// their screen, else their camera; with the screen's sound, else their
+/// microphone when it is `heard`. A server-muted streamer (`muted`) is
+/// broadcast without sound, as their channel hears none of it.
+fn pick(
+    sends: impl Fn(Source) -> bool,
+    heard: bool,
+    muted: bool,
+) -> Option<(Source, Option<Source>)> {
+    let video = [Source::Screen, Source::Camera]
+        .into_iter()
+        .find(|source| sends(*source))?;
+    if muted {
+        return Some((video, None));
     }
     let microphone = (heard && sends(Source::Microphone)).then_some(Source::Microphone);
     let sound = match video {
@@ -522,6 +537,30 @@ async fn turn_off(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_what_a_broadcast_carries() {
+        use Source::*;
+        let from = |sent: &'static [Source]| move |source: Source| sent.contains(&source);
+        let all = from(&[Screen, ScreenAudio, Camera, Microphone]);
+        assert_eq!(pick(all, true, false), Some((Screen, Some(ScreenAudio))));
+        assert_eq!(
+            pick(from(&[Screen, Microphone]), true, false),
+            Some((Screen, Some(Microphone)))
+        );
+        assert_eq!(
+            pick(from(&[Camera, Microphone]), true, false),
+            Some((Camera, Some(Microphone)))
+        );
+        // A microphone nobody may hear is not broadcast either.
+        assert_eq!(
+            pick(from(&[Camera, Microphone]), false, false),
+            Some((Camera, None))
+        );
+        // Server-muted: no sound at all, the screen's included.
+        assert_eq!(pick(all, true, true), Some((Screen, None)));
+        assert_eq!(pick(from(&[Microphone, ScreenAudio]), true, false), None);
+    }
 
     #[test]
     fn settings() {

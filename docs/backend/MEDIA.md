@@ -1046,7 +1046,8 @@ almost nothing where re-encoding costs about a core per 1080p stream).
 **How** (`server/src/hls/`). At the end of every routing pass, Muster
 works out who is live in a broadcast channel with H.264 video: their
 screen, else their camera, with the screen's sound or else their
-microphone when they are heard. For each it opens an outlet on the
+microphone when they are heard; a server-muted streamer is broadcast
+without sound, as their channel hears none. For each it opens an outlet on the
 streamer's router (a plain transport and a consumer, outside routing),
 publishes to MediaMTX with a minimal RTSP client (`ANNOUNCE`, `SETUP` over
 UDP, `RECORD`, with Basic authentication from `MUSTER_HLS_RTSP_URL`), and

@@ -235,7 +235,7 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
                 }
                 let heard = audiences.contains_key(&user);
                 if let Some(sources) =
-                    crate::hls::sources(media, community, user, &senders, heard).await
+                    crate::hls::sources(media, community, user, &senders, heard, muted(user)).await
                 {
                     wanted.push(crate::hls::Wanted {
                         user,
