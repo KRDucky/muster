@@ -902,3 +902,53 @@ channel's member list is its audience.
 Still to come: a large-audience tier (one streamer to more viewers than a
 worker carries, by piping the stream to more routers or workers), and
 viewers outside the community (embeds).
+
+## 14. Private calls (Backend 13, step 5, 2026-12-09)
+
+1:1 calls in direct conversations are **peer to peer** (M4): the two
+clients connect to each other, and the server is never on the media path,
+so a call costs the server nothing but a few signalling requests. The
+server (`server/src/calls.rs`):
+
+- rings the other participant (`call.ringing`), who accepts or declines;
+- relays each client's WebRTC description and ICE candidates to the other
+  (`call.signal`), as written, once the call is accepted; it never reads
+  them;
+- hands each participant the instance's STUN and TURN servers, with a
+  TURN credential in the TURN REST API form coturn checks with a shared
+  secret (`<expiry>:<account>`, `base64(HMAC-SHA1(secret, username))`),
+  valid 12 hours, and only for a call they are in;
+- ends a call on a hang-up, after 30 seconds unanswered, when a participant
+  has had no realtime connection for two checks 15 seconds apart, when a
+  new call starts in the same conversation, and when a participant may no
+  longer message the other (checked at their next call request).
+
+Calls are kept in memory, as the process is the only server. Who may call
+is who may message: the two share an active community and both accounts
+are active.
+
+**Privacy.** Peer to peer shows each the other's IP address. Clients can
+hide it by forcing the relay (`iceTransportPolicy: "relay"`) when the
+instance has TURN (`calls.turn`).
+
+**Tests.** Unit: settings, the TURN credential against Python's
+`hmac`/`hashlib` for the same input, ringing, missing, accepting,
+replacing and ending on disconnection (with paused time). PostgreSQL
+(`private_calls`): who may call, answer, signal and get credentials, the
+relayed messages and every event, size limits, declines, replacement, and
+a participant leaving their shared community.
+
+**End to end** (`private_call_connects`, run locally; CI has neither a
+browser nor coturn): two headless Chromium 159 peers
+(`voice-bench/video/call_client.mjs`) called each other through the call
+API and realtime events, with `iceTransportPolicy: "relay"`, through coturn
+4.7 (`use-auth-secret`) using the credentials Muster handed out. The call
+connected over relay candidates on both sides; in 4 s the callee decoded
+120 video frames and received 200 audio packets, and the hang-up reached it
+as `call.ended`. With a wrong secret coturn refused the credentials
+("Cannot find credentials of user") and the call never connected, so the
+pass was coturn checking Muster's credentials. **Not covered:** a real
+network (all on one host), the desktop client.
+
+Evidence: `muster-private-call-e2e*.log` in `/mnt/tank/claude-vms/artifacts/`
+on mediamouse, and the client `voice-bench/call_client.mjs` there.

@@ -1437,6 +1437,47 @@ The other participant learns of a new conversation from its first
 `message.created` event; clients that receive one for an unknown channel
 fetch `GET /api/v1/direct-channels`.
 
+### Private calls (Backend 13)
+
+Voice and video calls in a direct conversation go **peer to peer**: the
+server rings, relays the two clients' WebRTC signalling and hands out TURN
+credentials, and never carries the call's audio or video (MEDIA.md §14).
+Always available (`calls` in `/api/capabilities`; `calls.turn` when the
+instance has a TURN relay). Either participant may call while they may
+still message the other (as for posting, above): `403` otherwise, `404`
+for anyone else and for other channels. Calls are kept in memory; a server
+restart ends them.
+
+- `POST /api/v1/direct-channels/{id}/call` → `201`
+  `{ id, channelId, callerId, calleeId, state, startedAt }`, `state`
+  `ringing`. A call already in the conversation is replaced (ended with
+  reason `replaced`). At most 10 per account per minute.
+- `POST /api/v1/calls/{id}/accept` → `200` with the call, now `active`;
+  only by the person called (`409` for the caller or a second accept).
+- `POST /api/v1/calls/{id}/signal` `{ data }` → `204`: relays `data`, a JSON
+  object of at most 16 KiB (`400` otherwise; `413` for a body over 17 KiB),
+  to the other participant as it is, typically an
+  `RTCSessionDescriptionInit` or `RTCIceCandidateInit`. Only once accepted
+  (`409` while ringing). At most 600 per account per minute.
+- `GET /api/v1/calls/{id}/ice-servers` → `{ iceServers, expiresAt }`, for
+  `RTCPeerConnection`'s `iceServers`: the instance's STUN addresses, and its
+  TURN addresses with a credential for the caller valid 12 hours. Only for
+  a call's participants, so the relay serves calls and nothing else.
+- `DELETE /api/v1/calls/{id}` → `204`: hangs up (or declines, or cancels).
+- `GET /api/v1/calls` → `{ items }`: the caller's calls, for a client
+  catching up after reconnecting.
+
+Events, to both participants unless noted: `call.ringing { call }`,
+`call.accepted { call }`, `call.signal { callId, from, data }` (to the
+other one only) and `call.ended { callId, channelId, reason }`, `reason`
+being `declined`, `cancelled`, `ended`, `missed` (unanswered for 30
+seconds), `replaced` or `disconnected` (a participant without a realtime
+connection at two checks 15 seconds apart).
+
+**Privacy.** A direct connection shows each participant the other's IP
+address. A client that wants to hide it sets `iceTransportPolicy: "relay"`
+when `calls.turn` is advertised, so everything goes through the TURN relay.
+
 ## Forums — Implemented (Backend 06)
 
 Titled, tagged threads in `forum` channels. A thread is:
@@ -2060,6 +2101,7 @@ was created with: editing the message does not change it.
 | `POST /api/v1/channels/{id}/typing` | member who can post there | Backend 06 |
 | `GET /api/v1/notifications`; `POST /api/v1/notifications/read`; `PUT /api/v1/notifications/{id}/snooze` | signed in (own notifications) | Backend 06 |
 | `GET`, `POST /api/v1/direct-channels`; `GET`, `PUT /api/v1/account/direct-messages` | signed in | Backend 06 |
+| `POST /api/v1/direct-channels/{id}/call`; `GET /api/v1/calls`; `POST /api/v1/calls/{id}/accept`, `…/signal`; `GET …/ice-servers`; `DELETE /api/v1/calls/{id}` | a participant who may still message the other | Backend 13 |
 | `PATCH`, `DELETE /api/v1/messages/{id}`; `PUT /api/v1/messages/{id}/pin` | author, or `messages.manage` | Backend 06 |
 | `GET`, `POST /api/v1/channels/{id}/threads`; `GET`, `PATCH`, `DELETE /api/v1/threads/{id}`; `GET`, `POST /api/v1/threads/{id}/posts` | member who can view (+ `messages.send`; author or `messages.manage` to change) | Backend 06 |
 | `POST /api/v1/channels/{id}/files`; `GET /api/v1/files/{id}` | may post (upload); can read the channel, or the uploader before sending (download) | Backend 07 |

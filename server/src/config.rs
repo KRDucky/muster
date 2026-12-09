@@ -20,6 +20,8 @@ pub struct Config {
     pub outbound_allow_local: bool,
     /// The media engine (`MUSTER_MEDIA_*`); `None` when off.
     pub media: Option<crate::media::Settings>,
+    /// STUN and TURN for private calls (`MUSTER_STUN_URLS`, `MUSTER_TURN_*`).
+    pub calls: crate::calls::Settings,
 }
 
 impl Config {
@@ -48,6 +50,7 @@ impl Config {
                 env::var("MUSTER_OUTBOUND_ALLOW_LOCAL").ok().as_deref(),
             )?,
             media: crate::media::Settings::from_env(|name| env::var(name).ok())?,
+            calls: crate::calls::Settings::from_env(|name| env::var(name).ok())?,
         })
     }
 }

@@ -273,6 +273,33 @@ impl Access {
     }
 }
 
+/// The other participant of direct `channel`, if `user` is one and may
+/// still message them: `404` for any other channel or a stranger to it,
+/// `403` when they no longer may.
+pub(crate) async fn direct_peer(
+    conn: &mut PgConnection,
+    channel: Uuid,
+    user: Uuid,
+) -> ApiResult<Uuid> {
+    let (low, high): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT user_low, user_high FROM direct_channels WHERE channel_id = $1 FOR SHARE",
+    )
+    .bind(channel)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    let other = match user {
+        _ if user == low => high,
+        _ if user == high => low,
+        _ => return Err(ApiError::not_found()),
+    };
+    if may_message(conn, user, other).await? {
+        Ok(other)
+    } else {
+        Err(ApiError::forbidden())
+    }
+}
+
 /// Whether `user` may message `other` directly: they share an active
 /// community and `other`'s account is active. Takes the shared lock on the
 /// communities they share, as community channels do, and checks under it:

@@ -19,6 +19,7 @@ mod typing;
 mod unread;
 mod webhooks;
 
+pub(crate) use access::direct_peer;
 pub(crate) use unread::unread_counts;
 
 use std::{

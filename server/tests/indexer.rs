@@ -187,6 +187,7 @@ async fn instance() -> (String, PgPool) {
         discord_templates: None,
         outbound_allow_local: false,
         media: None,
+        calls: Default::default(),
     })
     .await
     .unwrap();
