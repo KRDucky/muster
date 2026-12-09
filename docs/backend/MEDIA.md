@@ -958,3 +958,30 @@ network (all on one host), the desktop client.
 
 Evidence: `muster-private-call-e2e*.log` in `/mnt/tank/claude-vms/artifacts/`
 on mediamouse, and the client `voice-bench/call_client.mjs` there.
+
+## 15. External streams and the embed allowlist (Backend 13, step 5, 2026-12-09)
+
+A stream channel shows two kinds of live stream: members live through the
+server (§13), and **external** ones, a member's stream on Twitch, YouTube,
+Kick or a self-hosted Owncast, shown through the platform's own player
+(`server/src/streams.rs`). `GET /api/v1/communities/{id}/streams` lists
+both for the stream channels the caller can view (the app's
+`StreamingService.listLive`).
+
+**The allowlist.** A player is embedded only from an allowed origin: the
+built-in `https://player.twitch.tv`, `https://www.youtube-nocookie.com` (no
+cookies until played) and `https://player.kick.com`, and the owner's own
+(`MUSTER_EMBED_ORIGINS`, provider `owncast`). The server checks the address
+when it is set (`https://`, no credentials, an allowed origin) and again
+whenever streams are listed, so removing an origin hides its streams at
+once; clients check it a third time before rendering the frame, as the app
+already does. Only members with `stream.live` in the channel may set one,
+and a stream is listed only while they keep it.
+
+**Public on its platform.** An external stream is public there whatever the
+channel's permissions; the channel only decides who sees it in Muster.
+Every external stream says so (`publicOnProvider: true`), and clients show
+it (the app does, HANDOFF.md).
+
+**Not here yet:** realtime events for streams starting and ending (clients
+poll), the platforms' viewer counts, and viewers outside the community.

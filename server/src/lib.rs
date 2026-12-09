@@ -42,6 +42,7 @@ pub mod realtime;
 pub mod registration;
 pub mod steam;
 pub mod storage;
+pub mod streams;
 mod tasks;
 pub mod users;
 pub mod voice;
@@ -90,6 +91,8 @@ pub struct AppState {
     voice: Option<Arc<voice::Server>>,
     /// Private 1:1 calls in progress, and the ICE servers they use.
     calls: Arc<calls::Calls>,
+    /// Where external stream players may be embedded from.
+    embed_origins: streams::EmbedOrigins,
 }
 
 impl AppState {
@@ -121,6 +124,7 @@ impl AppState {
             outbound_allow_local: false,
             voice: None,
             calls: Arc::default(),
+            embed_origins: streams::EmbedOrigins::default(),
         })
     }
 
@@ -157,6 +161,13 @@ impl AppState {
     /// (`MUSTER_STUN_URLS`, `MUSTER_TURN_URLS`, `MUSTER_TURN_SECRET`).
     pub fn with_calls(mut self, settings: calls::Settings) -> Self {
         self.calls = Arc::new(calls::Calls::new(settings));
+        self
+    }
+
+    /// Sets where external stream players may be embedded from
+    /// (`MUSTER_EMBED_ORIGINS`, besides the built-in players).
+    pub fn with_embed_origins(mut self, origins: streams::EmbedOrigins) -> Self {
+        self.embed_origins = origins;
         self
     }
 
@@ -205,6 +216,7 @@ pub fn app(state: AppState) -> Router {
         .merge(automations::router())
         .merge(voice::router())
         .merge(calls::router())
+        .merge(streams::router())
         .merge(media::router())
         .merge(interconnect::router())
         .merge(realtime::router())

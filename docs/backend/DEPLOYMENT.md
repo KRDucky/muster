@@ -72,6 +72,11 @@ proxy's address.
    `denied-peer-ip` for loopback and private ranges (`127.0.0.0/8`,
    `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7` and so on),
    or a caller could reach internal services through it.
+   **External streams** in stream channels embed only the platforms'
+   players (Twitch, YouTube without cookies, Kick). To allow your own
+   Owncast, set `MUSTER_EMBED_ORIGINS` to its `https://` origin
+   (comma-separated for several, scheme, host and port only). Removing an
+   origin hides its streams at once.
    Building the server compiles mediasoup's C++ worker: the
    build needs a C++ compiler and `python3` with `pip` (it fetches meson
    and ninja). No separate media server, keys or webhooks are needed.
