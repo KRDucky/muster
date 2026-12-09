@@ -9,6 +9,10 @@
 //! mute silences them everywhere and a deafen leaves them hearing nobody
 //! (`moderation`).
 //!
+//! A stream channel is joined like a voice channel, to watch it: only
+//! those with `stream.live` there are seen and heard, by everyone in it,
+//! and nobody else there may send a camera or screen. Nothing else differs.
+//!
 //! Cameras, screens and screen sound are for the others in the sender's
 //! voice channel only. Sending a camera needs `voice.video` there, and a
 //! screen or its sound `voice.share` (`may_send`); every pass checks again
@@ -82,6 +86,13 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
             super::states::take_out(state, &seen).await?;
         }
     }
+    let stages: HashSet<Uuid> =
+        sqlx::query_scalar("SELECT id FROM channels WHERE community_id = $1 AND type = 'stream'")
+            .bind(community)
+            .fetch_all(&state.db)
+            .await?
+            .into_iter()
+            .collect();
     let moderated: HashMap<Uuid, (bool, bool)> = sqlx::query_as::<_, (Uuid, bool, bool)>(
         "SELECT user_id, muted, deafened FROM voice_moderation
          WHERE community_id = $1 AND (muted OR deafened)",
@@ -120,7 +131,13 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
                 }
             }
         }
-        if allowed(state, community, user, channel, Permission::VoiceSpeak).await? {
+        // In a stream channel, only who is live is heard.
+        let speak = if stages.contains(&channel) {
+            Permission::StreamLive
+        } else {
+            Permission::VoiceSpeak
+        };
+        if allowed(state, community, user, channel, speak).await? {
             let heard = channels
                 .iter()
                 .filter(|(other, theirs)| **theirs == channel && **other != user)
@@ -159,12 +176,12 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
     // channel, or without `voice.video` or `voice.share` there) is taken
     // down, and its sender told.
     for &(user, source) in &senders {
-        let Some(permission) = needs(source) else {
-            continue;
-        };
         let still = match channels.get(&user) {
-            Some(&channel) => allowed(state, community, user, channel, permission).await?,
-            None => false,
+            Some(&channel) => match needs(source, stages.contains(&channel)) {
+                Some(permission) => allowed(state, community, user, channel, permission).await?,
+                None => continue,
+            },
+            None => needs(source, false).is_none(),
         };
         if !still && let Some(producer) = media.stop(community, user, source).await {
             state.realtime.send(
@@ -268,11 +285,13 @@ pub(super) async fn allowed(
     }
 }
 
-/// What sending `source` needs in the sender's voice channel, beyond
-/// `voice.connect`: a microphone nothing (who hears it is decided above).
-fn needs(source: Source) -> Option<Permission> {
+/// What sending `source` needs in the sender's channel, beyond
+/// `voice.connect`: a microphone nothing (who hears it is decided above);
+/// in a stream channel (`stage`) anything else `stream.live`.
+fn needs(source: Source, stage: bool) -> Option<Permission> {
     match source {
         Source::Microphone => None,
+        _ if stage => Some(Permission::StreamLive),
         Source::Camera => Some(Permission::VoiceVideo),
         Source::Screen | Source::ScreenAudio => Some(Permission::VoiceShare),
     }
@@ -280,25 +299,30 @@ fn needs(source: Source) -> Option<Permission> {
 
 /// Refuses `source` to `user` unless they may send it now: a camera needs
 /// `voice.video` and a screen or its sound `voice.share`, in the voice
-/// channel they are in. Every routing pass checks again.
+/// channel they are in, and either `stream.live` in a stream channel.
+/// Every routing pass checks again.
 pub(crate) async fn may_send(
     state: &AppState,
     community: Uuid,
     user: Uuid,
     source: Source,
 ) -> ApiResult<()> {
-    let Some(permission) = needs(source) else {
+    if needs(source, false).is_none() {
         return Ok(());
-    };
-    let channel: Option<Uuid> = sqlx::query_scalar(
-        "SELECT channel_id FROM voice_states WHERE user_id = $1 AND community_id = $2",
+    }
+    let channel: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT v.channel_id, c.type FROM voice_states v JOIN channels c ON c.id = v.channel_id
+         WHERE v.user_id = $1 AND v.community_id = $2",
     )
     .bind(user)
     .bind(community)
     .fetch_optional(&state.db)
     .await?;
-    let Some(channel) = channel else {
+    let Some((channel, kind)) = channel else {
         return Err(ApiError::conflict("Join a voice channel first"));
+    };
+    let Some(permission) = needs(source, kind == "stream") else {
+        return Ok(());
     };
     let mut conn = state.db.acquire().await?;
     permissions::check_in_shared(

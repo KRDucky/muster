@@ -199,9 +199,9 @@ async fn move_member(
         Need::Permission(Permission::VoiceModerate),
     )
     .await?;
-    if kind != "voice" {
+    if kind != "voice" && kind != "stream" {
         return Err(ApiError::invalid_request(
-            "Members can only be moved to voice channels",
+            "Members can only be moved to voice and stream channels",
         ));
     }
     if archived {
