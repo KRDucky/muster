@@ -60,6 +60,7 @@ const FEATURES: &[&str] = &[
     "notifications",
     "pages",
     "polls",
+    "streams",
     "tasks",
     "webhooks.incoming",
     "webhooks.outgoing",

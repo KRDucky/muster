@@ -1311,6 +1311,44 @@ the next routing pass. A streamer can go live from OBS (`media.whip`,
 above) by joining the stream channel first. Watchers are the channel's
 voice states, so the count is the same list.
 
+**What is live** (`streams` capability). `GET
+/api/v1/communities/{id}/streams` lists, newest first, what is live in the
+stream channels the caller can view, in the shape
+`{ id, title, broadcasterId, communityId, channelId, method, provider,
+publicOnProvider, embedUrl, viewerCount, startedAt }`:
+
+- members live through the server (`method` and `provider` `relay`, `id`
+  the streamer's account, `title` the channel's name, `viewerCount` the
+  others in the channel, `embedUrl` null);
+- external streams (`method` `external`), a member live on Twitch, YouTube,
+  Kick or a self-hosted Owncast, shown through the platform's player at
+  `embedUrl`. `publicOnProvider` is `true`: the stream is public on its
+  platform whatever the channel's permissions, and clients say so.
+  `viewerCount` is `null` (the platform's, not known here).
+
+Clients poll it; there are no events for it yet.
+
+- `GET /api/v1/streams/embed-origins` → `{ items: [{ origin, provider }] }`:
+  where players may come from: `https://player.twitch.tv`,
+  `https://www.youtube-nocookie.com`, `https://player.kick.com`, and the
+  owner's Owncast origins (`MUSTER_EMBED_ORIGINS`, provider `owncast`).
+- `PUT /api/v1/channels/{id}/external-stream` `{ embedUrl, title }` → `200`
+  with the stream: the caller's external stream in that stream channel,
+  replacing their earlier one there. Needs `stream.live` there (`403`),
+  a channel they can view (`404`), a stream channel (`400`), not archived
+  (`409`). `embedUrl` must be an `https://` address on one of those origins,
+  without credentials, at most 2048 bytes; `title` 1 to 100 characters
+  (`400` `validation_failed` otherwise). For Twitch the client sets the
+  player's `parent` parameter to its own host, as Twitch requires.
+- `DELETE /api/v1/channels/{id}/external-stream` → `204`: ends the
+  caller's; `404` without one.
+- `DELETE /api/v1/channels/{id}/external-streams/{userId}` → `204`: takes
+  someone's off the channel; needs `channels.manage` there.
+
+An external stream is listed only while its origin is still allowed and
+its streamer still has `stream.live` there; it is deleted with the channel
+or when its streamer leaves the community.
+
 Someone in a voice channel without a media transport in the community is
 taken out of it, 30 seconds after joining at the earliest, so clients may
 connect and join in either order.
@@ -2112,6 +2150,10 @@ was created with: editing the message does not change it.
 | `GET /api/v1/notifications`; `POST /api/v1/notifications/read`; `PUT /api/v1/notifications/{id}/snooze` | signed in (own notifications) | Backend 06 |
 | `GET`, `POST /api/v1/direct-channels`; `GET`, `PUT /api/v1/account/direct-messages` | signed in | Backend 06 |
 | `GET`, `PUT /api/v1/account/calls` | signed in | Backend 13 |
+| `GET /api/v1/streams/embed-origins` | signed in | Backend 13 |
+| `GET /api/v1/communities/{id}/streams` | member; lists stream channels they can view | Backend 13 |
+| `PUT`, `DELETE /api/v1/channels/{id}/external-stream` | `stream.live` there (to set) | Backend 13 |
+| `DELETE /api/v1/channels/{id}/external-streams/{userId}` | `channels.manage` there | Backend 13 |
 | `POST /api/v1/direct-channels/{id}/call`; `GET /api/v1/calls`; `POST /api/v1/calls/{id}/accept`, `…/signal`; `GET …/ice-servers`; `DELETE /api/v1/calls/{id}` | a participant who may still message the other | Backend 13 |
 | `PATCH`, `DELETE /api/v1/messages/{id}`; `PUT /api/v1/messages/{id}/pin` | author, or `messages.manage` | Backend 06 |
 | `GET`, `POST /api/v1/channels/{id}/threads`; `GET`, `PATCH`, `DELETE /api/v1/threads/{id}`; `GET`, `POST /api/v1/threads/{id}/posts` | member who can view (+ `messages.send`; author or `messages.manage` to change) | Backend 06 |

@@ -22,6 +22,9 @@ pub struct Config {
     pub media: Option<crate::media::Settings>,
     /// STUN and TURN for private calls (`MUSTER_STUN_URLS`, `MUSTER_TURN_*`).
     pub calls: crate::calls::Settings,
+    /// Owncast and other self-hosted players allowed in stream channels
+    /// (`MUSTER_EMBED_ORIGINS`), besides the built-in ones.
+    pub embed_origins: crate::streams::EmbedOrigins,
 }
 
 impl Config {
@@ -51,6 +54,9 @@ impl Config {
             )?,
             media: crate::media::Settings::from_env(|name| env::var(name).ok())?,
             calls: crate::calls::Settings::from_env(|name| env::var(name).ok())?,
+            embed_origins: crate::streams::EmbedOrigins::parse(
+                env::var("MUSTER_EMBED_ORIGINS").ok().as_deref(),
+            )?,
         })
     }
 }

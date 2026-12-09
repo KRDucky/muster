@@ -96,6 +96,7 @@ impl Harness {
             outbound_allow_local: false,
             media: None,
             calls: Default::default(),
+            embed_origins: Default::default(),
         })
         .await
         .expect("storage");
@@ -21967,5 +21968,244 @@ async fn private_call_connects() {
     assert!(result["audioPackets"].as_u64().unwrap() >= 100, "{result}");
     let ended: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     assert_eq!(ended["ended"], "ended");
+    h.cleanup().await;
+}
+
+/// Live streams in stream channels (MEDIA.md §15): external players only
+/// from allowed origins, set by members with `stream.live`, listed with the
+/// members live through the server to those who can view the channel, and
+/// dropped from the list when the streamer loses `stream.live`.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn streams_and_embeds() {
+    use muster_server::voice;
+    let _serial = serial().await;
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
+    let mut h = Harness::build_with([127, 0, 1, 113], "", None, move |state| {
+        state.with_media(Some(media)).with_embed_origins(
+            muster_server::streams::EmbedOrigins::parse(Some("https://watch.example.org")).unwrap(),
+        )
+    })
+    .await;
+    let (_, owner) = h.account("sae_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Streams And Embeds").await;
+    let base = format!("/api/v1/communities/{id}");
+    let mut people = Vec::new();
+    for name in ["sae_alice", "sae_bob", "sae_carol"] {
+        let (user, token) = h.account(name, false).await;
+        let token = h.login(&token).await;
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        people.push((user, token));
+    }
+    let [alice, bob, carol] = [0, 1, 2].map(|i| people[i].clone());
+    let channel = |kind: &str, name: &str| {
+        let (h, base, token) = (&h, base.clone(), owner.clone());
+        let body = json!({ "type": kind, "name": name });
+        async move {
+            let (status, _, made) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(&token),
+                    Some(body),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{made}");
+            made["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let stage = channel("stream", "Stage").await;
+    let text = channel("text", "Chat").await;
+    let set = |change: Value| {
+        let (h, token) = (&h, owner.clone());
+        let path = format!("{base}/channels/{stage}/overrides");
+        async move {
+            let (status, _, body) = h.call(Method::PUT, &path, Some(&token), Some(change)).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        }
+    };
+    set(json!({ "userId": alice.0, "allow": ["stream.live"] })).await;
+    set(json!({ "userId": carol.0, "deny": ["channels.view"] })).await;
+
+    // The allowed origins: the platforms' players and the owner's Owncast.
+    let (status, _, origins) = h
+        .call(
+            Method::GET,
+            "/api/v1/streams/embed-origins",
+            Some(&bob.1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{origins}");
+    for (origin, provider) in [
+        ("https://player.twitch.tv", "twitch"),
+        ("https://www.youtube-nocookie.com", "youtube"),
+        ("https://player.kick.com", "kick"),
+        ("https://watch.example.org", "owncast"),
+    ] {
+        assert!(
+            origins["items"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({ "origin": origin, "provider": provider })),
+            "{origin}"
+        );
+    }
+
+    let external = |who: &(Uuid, String), channel: &str, url: &str, title: &str| {
+        let (h, token) = (&h, who.1.clone());
+        let path = format!("/api/v1/channels/{channel}/external-stream");
+        let body = json!({ "embedUrl": url, "title": title });
+        async move { h.call(Method::PUT, &path, Some(&token), Some(body)).await }
+    };
+    let twitch = "https://player.twitch.tv/?channel=muster&parent=muster.example";
+    // Refused: a player not on the list, an empty title, a text channel,
+    // Bob without `stream.live`, Carol who cannot see the channel.
+    for url in [
+        "https://www.youtube.com/embed/abc",
+        "http://player.twitch.tv/?channel=muster",
+        "https://evil.example/player",
+    ] {
+        let (status, _, body) = external(&alice, &stage, url, "Live").await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    }
+    let (status, _, body) = external(&alice, &stage, twitch, "  ").await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, _, body) = external(&alice, &text, twitch, "Live").await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+    let (status, _, body) = external(&bob, &stage, twitch, "Live").await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, body) = external(&carol, &stage, twitch, "Live").await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Alice goes live on Twitch; a second one replaces it.
+    let (status, _, first) = external(&alice, &stage, twitch, "First").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["provider"], "twitch");
+    assert_eq!(first["method"], "external");
+    assert_eq!(first["publicOnProvider"], true);
+    assert_eq!(first["embedUrl"], twitch);
+    let owncast = "https://watch.example.org/embed/video";
+    let (status, _, stream) = external(&alice, &stage, owncast, "Speedrun").await;
+    assert_eq!(status, StatusCode::OK, "{stream}");
+    assert_eq!(stream["provider"], "owncast");
+    let streams = |who: &(Uuid, String)| {
+        let (h, token, path) = (&h, who.1.clone(), format!("{base}/streams"));
+        async move {
+            let (status, _, body) = h.call(Method::GET, &path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["items"].as_array().unwrap().clone()
+        }
+    };
+    let seen = streams(&bob).await;
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0]["title"], "Speedrun");
+    assert_eq!(seen[0]["broadcasterId"], json!(alice.0));
+    // Carol cannot see the channel, so not its streams either.
+    assert!(streams(&carol).await.is_empty());
+    // A stream whose origin is no longer allowed (as if the owner took it
+    // off `MUSTER_EMBED_ORIGINS`) is not listed.
+    sqlx::query(
+        "INSERT INTO external_streams (id, channel_id, community_id, user_id, embed_url, title)
+         VALUES ($1, $2, $3, $4, 'https://removed.example.org/embed/video', 'Gone')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(Uuid::parse_str(&stage).unwrap())
+    .bind(Uuid::parse_str(&id).unwrap())
+    .bind(bob.0)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    set(json!({ "userId": bob.0, "allow": ["stream.live"] })).await;
+    assert_eq!(streams(&bob).await.len(), 1);
+    set(json!({ "userId": bob.0, "allow": [] })).await;
+
+    // Alice also goes live through the server; Bob watching makes one viewer.
+    let join = |who: &(Uuid, String)| {
+        let (h, token) = (&h, who.1.clone());
+        let path = format!("/api/v1/voice/channels/{stage}/join");
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    join(&alice).await;
+    join(&bob).await;
+    rig.connect(&id, [alice.0, bob.0]).await;
+    rig.publish(&id, [alice.0]).await;
+    let transport = rig.sending.lock().unwrap()[&(id.clone(), alice.0.to_string())].clone();
+    let mut parameters = vp8_parameters(5001);
+    parameters["mid"] = json!("5001");
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/media/transports/{transport}/produce"),
+            Some(&alice.1),
+            Some(json!({ "kind": "video", "source": "screen", "rtpParameters": parameters })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let community_id = Uuid::parse_str(&id).unwrap();
+    voice::sync(&h.state, community_id).await.unwrap();
+    let seen = streams(&bob).await;
+    let relay = seen
+        .iter()
+        .find(|stream| stream["method"] == "relay")
+        .expect("the relayed stream");
+    assert_eq!(relay["broadcasterId"], json!(alice.0));
+    assert_eq!(relay["title"], "Stage");
+    assert_eq!(relay["viewerCount"], 1);
+    assert_eq!(relay["publicOnProvider"], false);
+    assert_eq!(seen.len(), 2);
+
+    // Without `stream.live` neither is listed any more.
+    set(json!({ "userId": alice.0, "deny": ["stream.live"] })).await;
+    voice::sync(&h.state, community_id).await.unwrap();
+    assert!(streams(&bob).await.is_empty());
+    set(json!({ "userId": alice.0, "allow": ["stream.live"] })).await;
+    assert_eq!(streams(&bob).await.len(), 1);
+
+    // Only someone with `channels.manage` takes another's stream off; then
+    // Alice has none to end.
+    let other = format!("/api/v1/channels/{stage}/external-streams/{}", alice.0);
+    let (status, _, body) = h.call(Method::DELETE, &other, Some(&bob.1), None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, _) = h.call(Method::DELETE, &other, Some(&owner), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let own = format!("/api/v1/channels/{stage}/external-stream");
+    let (status, _, _) = h.call(Method::DELETE, &own, Some(&alice.1), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Leaving the community takes her external stream with her.
+    let (status, _, body) = external(&alice, &stage, twitch, "Again").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = h
+        .call(Method::POST, &format!("{base}/leave"), Some(&alice.1), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM external_streams WHERE user_id = $1")
+        .bind(alice.0)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
     h.cleanup().await;
 }
