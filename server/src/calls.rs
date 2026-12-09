@@ -342,10 +342,10 @@ async fn start(
 ) -> ApiResult<(StatusCode, Json<Call>)> {
     let user = session.user_id;
     limited("start", START_LIMIT, user)?;
-    let callee = {
-        let mut tx = state.db.begin().await?;
-        crate::messages::direct_peer(&mut tx, channel, user).await?
-    };
+    // Held until the call rings: leaving or a ban takes the communities'
+    // lock exclusively, so none can commit between the check and the ring.
+    let mut tx = state.db.begin().await?;
+    let callee = crate::messages::direct_peer(&mut tx, channel, user).await?;
     let (call, old) = state.calls.start(channel, user, callee);
     if let Some(old) = old {
         ended(&state.realtime, &old, "replaced");
@@ -355,6 +355,7 @@ async fn start(
         &json!({ "type": "call.ringing", "call": call }),
     );
     tokio::spawn(watch(state.calls.clone(), state.realtime.clone(), call.id));
+    drop(tx);
     Ok((StatusCode::CREATED, Json(call)))
 }
 
@@ -364,9 +365,15 @@ async fn list(State(state): State<AppState>, session: Authenticated) -> Json<Val
 }
 
 /// One of `user`'s calls, still allowed: `404` for anyone else's or one
-/// that is over; a participant who may no longer message the other ends it
-/// (`403`).
-async fn open(state: &AppState, id: Uuid, user: Uuid) -> ApiResult<Call> {
+/// that is over. A participant refused because they may no longer message
+/// the other ends it (`403`); a failure to check leaves it running. The
+/// returned transaction holds the check's locks: the caller keeps it until
+/// its effect is done, so no membership change commits in between.
+async fn open(
+    state: &AppState,
+    id: Uuid,
+    user: Uuid,
+) -> ApiResult<(Call, sqlx::Transaction<'static, sqlx::Postgres>)> {
     let call = state
         .calls
         .get(id)
@@ -374,12 +381,14 @@ async fn open(state: &AppState, id: Uuid, user: Uuid) -> ApiResult<Call> {
         .ok_or_else(ApiError::not_found)?;
     let mut tx = state.db.begin().await?;
     if let Err(error) = crate::messages::direct_peer(&mut tx, call.channel_id, user).await {
-        if let Some(call) = state.calls.end(id, None) {
+        if error.status().is_client_error()
+            && let Some(call) = state.calls.end(id, None)
+        {
             ended(&state.realtime, &call, "ended");
         }
         return Err(error);
     }
-    Ok(call)
+    Ok((call, tx))
 }
 
 /// `POST /api/v1/calls/{id}/accept`: the person called answers.
@@ -388,12 +397,13 @@ async fn accept(
     session: Authenticated,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Call>> {
-    open(&state, id, session.user_id).await?;
+    let (_, held) = open(&state, id, session.user_id).await?;
     let call = state.calls.accept(id, session.user_id)?;
     state.realtime.send(
         &call.participants(),
         &json!({ "type": "call.accepted", "call": call }),
     );
+    drop(held);
     Ok(Json(call))
 }
 
@@ -442,7 +452,7 @@ async fn signal(
             "data must be a JSON object of at most 16 KiB",
         ));
     }
-    let call = open(&state, id, user).await?;
+    let (call, held) = open(&state, id, user).await?;
     if call.state != Stage::Active {
         return Err(ApiError::conflict("The call has not been accepted"));
     }
@@ -451,6 +461,7 @@ async fn signal(
         &[other],
         &json!({ "type": "call.signal", "callId": id, "from": user, "data": input.data }),
     );
+    drop(held);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -461,7 +472,8 @@ async fn ice_servers(
     session: Authenticated,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
-    open(&state, id, session.user_id).await?;
+    // Held to the end: no credential for someone just refused.
+    let (_, _held) = open(&state, id, session.user_id).await?;
     let expires = OffsetDateTime::now_utc() + TURN_TTL;
     Ok(Json(json!({
         "iceServers": state.calls.settings.ice_servers(session.user_id, expires.unix_timestamp()),
