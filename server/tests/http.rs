@@ -21107,6 +21107,30 @@ async fn whip_ingest_is_a_screen_share() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Offers past the usual 8 KiB body limit are read, up to 16 KiB (this
+    // one gets as far as Alice being outside voice); larger ones are 413.
+    let padded = |size: usize| {
+        let mut offer = WHIP_OFFER.to_owned();
+        while offer.len() < size {
+            offer.push_str("a=x-padding:0123456789abcdef0123456789abcdef\r\n");
+        }
+        offer
+    };
+    for (size, expected) in [
+        (12 * 1024, StatusCode::CONFLICT),
+        (20 * 1024, StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        let (status, _, body) = whip(
+            &h,
+            Method::POST,
+            "/api/v1/media/whip",
+            Some(&key),
+            "application/sdp",
+            &padded(size),
+        )
+        .await;
+        assert_eq!(status, expected, "{size}: {body}");
+    }
     let (status, _, body) = publish(&key).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(senders().await.is_empty());

@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 use axum::{
     Router,
     body::Bytes,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, post},
@@ -54,7 +54,12 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/v1/media/communities/{id}/ingest",
             post(create_key).delete(delete_key),
         )
-        .route(ENDPOINT, post(publish))
+        // An offer with many candidates outgrows the usual 8 KiB body limit;
+        // `publish` refuses anything over `MAX_OFFER_BYTES` itself.
+        .route(
+            ENDPOINT,
+            post(publish).layer(DefaultBodyLimit::max(MAX_OFFER_BYTES + 1)),
+        )
         .route("/api/v1/media/whip/{id}", delete(unpublish))
 }
 
