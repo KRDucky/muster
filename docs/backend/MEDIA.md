@@ -829,7 +829,8 @@ itself and refuses rather than guesses:
   header extension) or by SSRC (`a=ssrc-group:SIM`), up to four streams,
   lowest first: by `max-width`/`max-height` when every rid has one,
   otherwise in the client's order (browsers list the smallest first).
-  **H.264 simulcast keeps only the largest stream** (by `rid`, the answer
+  **H.264 simulcast keeps only the largest stream** (the largest not
+  offered paused, `~rid`, unless all are; by `rid`, the answer
   names only it, so the client stops sending the others): mediasoup
   (mediasoup-sys 0.27) cannot switch an H.264 consumer to another spatial
   layer once it has forwarded one, while VP8 switches. Measured with

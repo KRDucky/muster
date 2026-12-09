@@ -127,6 +127,8 @@ struct Section {
     rids: Vec<Rid>,
     /// The `send` list of `a=simulcast`.
     simulcast: Option<Vec<String>>,
+    /// The simulcast streams offered paused (`~rid`).
+    paused: Vec<String>,
     /// SSRC, attribute and value.
     ssrcs: Vec<(u32, String, String)>,
     /// Semantics and SSRCs.
@@ -241,6 +243,7 @@ impl Offer {
             extmap: Vec::new(),
             rids: Vec::new(),
             simulcast: None,
+            paused: Vec::new(),
             ssrcs: Vec::new(),
             groups: Vec::new(),
             rtcp_rsize: false,
@@ -361,10 +364,20 @@ impl Section {
                     let list = parts.next().unwrap_or_default();
                     if direction == "send" {
                         // `a;b,c;~d`: each stream's first alternative,
-                        // paused ones included.
+                        // paused ones included and noted.
+                        let first: Vec<&str> = list
+                            .split(';')
+                            .filter_map(|stream| stream.split(',').next())
+                            .collect();
+                        self.paused = first
+                            .iter()
+                            .filter_map(|rid| rid.strip_prefix('~'))
+                            .filter(|rid| !rid.is_empty())
+                            .map(str::to_owned)
+                            .collect();
                         self.simulcast = Some(
-                            list.split(';')
-                                .filter_map(|stream| stream.split(',').next())
+                            first
+                                .iter()
                                 .map(|rid| rid.trim_start_matches('~').to_owned())
                                 .filter(|rid| !rid.is_empty())
                                 .collect(),
@@ -724,7 +737,7 @@ fn plan_section(section: &Section, capabilities: &RtpCapabilitiesFinalized) -> A
 /// A section's encodings, lowest first as mediasoup counts layers, and the
 /// `rid`s to answer: simulcast by `rid`, by SSRC (`a=ssrc-group:SIM`), or
 /// one stream by SSRC. With `one_stream`, only the top simulcast stream is
-/// taken (and answered, for `rid`s).
+/// taken (and answered, for `rid`s): the top one not offered paused.
 fn encodings(
     section: &Section,
     rtx: bool,
@@ -761,7 +774,13 @@ fn encodings(
             rids.sort_by_key(|rid| (rid.max_height, rid.max_width));
         }
         if one_stream {
-            rids.drain(..rids.len() - 1);
+            // The largest stream the client sends from the start; a paused
+            // one only when every stream is.
+            let top = rids
+                .iter()
+                .rposition(|rid| !section.paused.contains(&rid.id))
+                .unwrap_or(rids.len() - 1);
+            rids = vec![rids[top]];
         }
         let ids: Vec<String> = rids.iter().map(|rid| rid.id.clone()).collect();
         return Ok((ids.iter().map(|id| json!({ "rid": id })).collect(), ids));
@@ -1444,6 +1463,13 @@ mod tests {
         };
         assert_eq!(rids(&vp8(&sized)), ["q", "f", "h"]);
         assert_eq!(rids(&sized), ["h"]);
+        // A paused largest stream is passed over for the largest sent;
+        // when every stream is paused, the largest stands.
+        let largest_paused = sized.replace("a=simulcast:send h;~f;q", "a=simulcast:send ~h;f;q");
+        assert_eq!(rids(&largest_paused), ["f"]);
+        assert_eq!(rids(&vp8(&largest_paused)), ["q", "f", "h"]);
+        let all_paused = sized.replace("a=simulcast:send h;~f;q", "a=simulcast:send ~h;~f;~q");
+        assert_eq!(rids(&all_paused), ["h"]);
     }
 
     #[tokio::test]
