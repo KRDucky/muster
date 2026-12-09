@@ -21636,9 +21636,23 @@ async fn private_calls() {
     assert_eq!(status, StatusCode::CREATED, "{dm}");
     let dm = dm["id"].as_str().unwrap().to_owned();
     let address = serve_app(&h).await;
+    // Carol first, so Alice's and Bob's presence announcements always
+    // reach her (an announcement goes to whoever is connected when it is
+    // looked up); she takes both before checking she hears no call.
+    let (mut carol_ws, _) = signed_in_socket(address, &carol.1).await;
     let (mut alice_ws, _) = signed_in_socket(address, &alice.1).await;
     let (mut bob_ws, _) = signed_in_socket(address, &bob.1).await;
-    let (mut carol_ws, _) = signed_in_socket(address, &carol.1).await;
+    let mut online = vec![
+        next_event(&mut carol_ws).await,
+        next_event(&mut carol_ws).await,
+    ];
+    online.sort_by_key(|event| event["userId"].as_str().map(str::to_owned));
+    let mut expected = vec![
+        presence_event(&alice.0, "online"),
+        presence_event(&bob.0, "online"),
+    ];
+    expected.sort_by_key(|event| event["userId"].as_str().map(str::to_owned));
+    assert_eq!(online, expected);
 
     // Only the conversation's participants can call in it.
     let ring = format!("/api/v1/direct-channels/{dm}/call");
