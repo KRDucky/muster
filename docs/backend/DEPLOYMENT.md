@@ -107,6 +107,16 @@ proxy's address.
    and ninja). No separate media server, keys or webhooks are needed.
    (Before Backend 13, voice needed a LiveKit server and the
    `MUSTER_LIVEKIT_*` settings; they are no longer read.)
+   **The web client** (optional): build `app/` (`npm ci && npm run build`
+   with `VITE_API_MODE=http`) and set `MUSTER_WEB_ROOT` to its `dist/`.
+   Muster then serves the client on every path the API does not use, on
+   the same origin as the API, so the proxy above needs no extra route and
+   browsers no CORS. Paths without a file extension get `index.html`
+   (client routes); `/assets/` (hashed names) are cached for a year and
+   everything else revalidated, so a new build shows on the next load. The
+   page carries a Content Security Policy: scripts from Muster only,
+   players from the embed allowlist above. Muster refuses to start if the
+   directory has no `index.html`.
 
 Check the result after signing in: `GET /api/v1/auth/sessions` should show your
 real public address as `ipAddress`, not the proxy's.

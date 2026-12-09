@@ -98,6 +98,7 @@ impl Harness {
             calls: Default::default(),
             embed_origins: Default::default(),
             hls: None,
+            web_root: None,
         })
         .await
         .expect("storage");
@@ -22617,5 +22618,88 @@ async fn hls_broadcast() {
         let (status, _, _) = h.call(Method::DELETE, &broadcast, Some(&owner), None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
     }
+    h.cleanup().await;
+}
+
+/// `MUSTER_WEB_ROOT`: the web client on every path the API does not take,
+/// client routes getting `index.html`, hashed assets cached for a year, and
+/// the API, missing assets and paths outside the directory still `404`.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn serves_the_web_client() {
+    let _serial = serial().await;
+    let root = std::env::temp_dir().join(format!("muster-web-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(root.join("assets")).unwrap();
+    std::fs::write(
+        root.join("index.html"),
+        "<!doctype html><title>Muster</title>",
+    )
+    .unwrap();
+    std::fs::write(root.join("assets/app-1a2b.js"), "console.log(1)").unwrap();
+    let web = muster_server::web::Web::open(&root).unwrap();
+    let h = Harness::build_with([127, 0, 1, 115], "", None, move |state| {
+        state.with_web(Some(web))
+    })
+    .await;
+
+    for path in ["/", "/channels/abc", "/c/one/two"] {
+        let (status, headers, body) = h.call_raw(path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(body.contains("<title>Muster</title>"), "{path}");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-cache", "{path}");
+        assert!(
+            headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/html")
+        );
+        let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(csp.contains("script-src 'self'"), "{csp}");
+        assert!(csp.contains("frame-src https://player.twitch.tv"), "{csp}");
+        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    }
+    let (status, headers, body) = h.call_raw("/assets/app-1a2b.js").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "console.log(1)");
+    assert_eq!(
+        headers[header::CACHE_CONTROL],
+        "public, max-age=31536000, immutable"
+    );
+    assert!(!headers.contains_key(header::CONTENT_SECURITY_POLICY));
+
+    // Missing files with an extension, the API and escapes stay JSON 404s.
+    for path in [
+        "/assets/gone.js",
+        "/favicon.ico",
+        "/api/v1/nothing-here",
+        "/api",
+    ] {
+        let (status, _, body) = h.call(Method::GET, path, None, None).await;
+        assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    }
+    // Nothing outside the directory is reachable.
+    let secret = format!("secret-{}.txt", Uuid::now_v7());
+    std::fs::write(root.parent().unwrap().join(&secret), "not for you").unwrap();
+    for path in [
+        format!("/../{secret}"),
+        format!("/assets/../../{secret}"),
+        format!("/%2e%2e/{secret}"),
+        format!("/assets/%2e%2e/%2e%2e/{secret}"),
+    ] {
+        let (status, _, body) = h.call_raw(&path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert!(!body.contains("not for you"), "{path}");
+    }
+    std::fs::remove_file(root.parent().unwrap().join(&secret)).unwrap();
+    let (status, _, body) = h.call(Method::POST, "/channels/abc", None, None).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{body}");
+    // The API is unchanged.
+    let (status, _, body) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A directory without index.html is refused at startup.
+    std::fs::remove_file(root.join("index.html")).unwrap();
+    assert!(muster_server::web::Web::open(&root).is_err());
+    std::fs::remove_dir_all(&root).unwrap();
     h.cleanup().await;
 }

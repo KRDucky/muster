@@ -61,6 +61,14 @@ async fn main() -> Result<()> {
         .with_calls(config.calls.clone())
         .with_embed_origins(config.embed_origins.clone())
         .with_hls(config.hls.clone())
+        .with_web(match &config.web_root {
+            Some(root) => {
+                let web = muster_server::web::Web::open(root)?;
+                tracing::info!(root = %root.display(), "Serving the web client");
+                Some(web)
+            }
+            None => None,
+        })
         .with_media(match config.media.clone() {
             Some(settings) => Some(Arc::new(
                 muster_server::media::Media::start(settings).await?,

@@ -62,6 +62,11 @@ impl Default for EmbedOrigins {
 }
 
 impl EmbedOrigins {
+    /// Every origin players may be embedded from.
+    pub(crate) fn origins(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(origin, _)| origin.as_str())
+    }
+
     /// The built-in origins and the owner's, from `value`: comma-separated
     /// `https://` origins (scheme, host and port only) of self-hosted
     /// Owncast players.
