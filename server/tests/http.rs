@@ -2116,6 +2116,7 @@ async fn community_roles_hierarchy_and_membership() {
             "voice.video",
             "voice.share",
             "voice.moderate",
+            "stream.live",
             "net.monitor",
             "net.transmit"
         ])
@@ -2227,7 +2228,7 @@ async fn community_roles_hierarchy_and_membership() {
         })
         .collect();
     let all: Vec<_> = presets[0].2.as_array().unwrap().clone();
-    assert_eq!(all.len(), 25, "Admin holds every permission");
+    assert_eq!(all.len(), 26, "Admin holds every permission");
     assert_eq!(
         presets
             .iter()
@@ -2721,7 +2722,7 @@ async fn community_roles_hierarchy_and_membership() {
         .call(Method::GET, &base, Some(&moderator_token), None)
         .await;
     assert_eq!(now["isOwner"], true);
-    assert_eq!(now["permissions"].as_array().unwrap().len(), 25);
+    assert_eq!(now["permissions"].as_array().unwrap().len(), 26);
     let (status, _, _) = h
         .call(Method::POST, &format!("{base}/leave"), Some(&owner), None)
         .await;
@@ -20716,6 +20717,190 @@ async fn voice_video_follows_channel() {
         owner_gets.contains(&(alice.0, Source::ScreenAudio)),
         "{owner_gets:?}"
     );
+    h.cleanup().await;
+}
+
+/// Stream channels: joined like voice channels, to watch. Only who has
+/// `stream.live` there is seen and heard, by everyone in it; the others
+/// there may send no camera or screen and are not heard. Losing
+/// `stream.live` takes the stream down on the next pass.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn stream_channels() {
+    use muster_server::media::Source;
+    use muster_server::voice;
+    let _serial = serial().await;
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
+    let mut h = Harness::build_with([127, 0, 1, 110], "", None, move |state| {
+        state.with_media(Some(media))
+    })
+    .await;
+    let (_, owner) = h.account("stc_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Stream Channels").await;
+    let base = format!("/api/v1/communities/{id}");
+    let mut people = Vec::new();
+    for name in ["stc_alice", "stc_bob", "stc_carol"] {
+        let (user, token) = h.account(name, false).await;
+        let token = h.login(&token).await;
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        people.push((user, token));
+    }
+    let [alice, bob, carol] = [0, 1, 2].map(|i| people[i].clone());
+    let channel = |kind: &str, name: &str| {
+        let (h, base, token) = (&h, base.clone(), owner.clone());
+        let body = json!({ "type": kind, "name": name });
+        async move {
+            let (status, _, made) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(&token),
+                    Some(body),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{made}");
+            made["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let stage = channel("stream", "Stage").await;
+    let lobby = channel("voice", "Lobby").await;
+    let text = channel("text", "Chat").await;
+    let set = |change: Value| {
+        let (h, token) = (&h, owner.clone());
+        let path = format!("{base}/channels/{stage}/overrides");
+        async move {
+            let (status, _, body) = h.call(Method::PUT, &path, Some(&token), Some(change)).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        }
+    };
+    // Nobody is live by default: the default role lacks `stream.live`.
+    set(json!({ "userId": alice.0, "allow": ["stream.live"] })).await;
+    let join = |who: &(Uuid, String), channel: &str| {
+        let (h, token) = (&h, who.1.clone());
+        let path = format!("/api/v1/voice/channels/{channel}/join");
+        async move { h.call(Method::POST, &path, Some(&token), None).await }
+    };
+    let (status, _, body) = join(&bob, &text).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+    for (who, channel) in [(&alice, &stage), (&bob, &stage), (&carol, &lobby)] {
+        let (status, _, body) = join(who, channel).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let users: Vec<Uuid> = people.iter().map(|(user, _)| *user).collect();
+    rig.connect(&id, users.clone()).await;
+    rig.publish(&id, users.clone()).await;
+    let community_id = Uuid::parse_str(&id).unwrap();
+    let sync = || async { voice::sync(&h.state, community_id).await.unwrap() };
+    let produce = |who: &(Uuid, String), source: &str, ssrc: u32| {
+        let (h, token) = (&h, who.1.clone());
+        let transport = rig.sending.lock().unwrap()[&(id.clone(), who.0.to_string())].clone();
+        let (kind, mut parameters) = match source {
+            "screenAudio" => ("audio", opus_parameters(ssrc)),
+            _ => ("video", vp8_parameters(ssrc)),
+        };
+        parameters["mid"] = json!(ssrc.to_string());
+        let body = json!({ "kind": kind, "source": source, "rtpParameters": parameters });
+        async move {
+            h.call(
+                Method::POST,
+                &format!("/api/v1/media/transports/{transport}/produce"),
+                Some(&token),
+                Some(body),
+            )
+            .await
+        }
+    };
+    let receiving = |listener: Uuid| {
+        let media = rig.media.clone();
+        async move { media.receiving(community_id, listener).await }
+    };
+
+    // Bob, watching, may not send a camera or screen there, though he has
+    // `voice.video` and `voice.share`; in the Lobby Carol may.
+    for source in ["camera", "screen", "screenAudio"] {
+        let (status, _, body) = produce(&bob, source, 4001).await;
+        assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    }
+    let (status, _, body) = produce(&carol, "camera", 4002).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Alice goes live: Bob sees and hears her; she does not hear him, and
+    // Carol, in the Lobby, gets none of it.
+    for (source, ssrc) in [("camera", 4003), ("screen", 4004), ("screenAudio", 4005)] {
+        let (status, _, body) = produce(&alice, source, ssrc).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    sync().await;
+    let bob_gets = receiving(bob.0).await;
+    for source in [Source::Camera, Source::Screen, Source::ScreenAudio] {
+        assert!(bob_gets.contains(&(alice.0, source)), "{bob_gets:?}");
+    }
+    assert_eq!(rig.audience(&id, alice.0, users.clone()).await, vec![bob.0]);
+    assert!(rig.audience(&id, bob.0, users.clone()).await.is_empty());
+    assert!(
+        receiving(carol.0)
+            .await
+            .iter()
+            .all(|(sender, _)| *sender != alice.0)
+    );
+    assert!(
+        receiving(alice.0)
+            .await
+            .iter()
+            .all(|(sender, _)| *sender != carol.0)
+    );
+
+    // Carol moves in to watch: she sees Alice, and her camera, which a
+    // viewer may not send, is taken down.
+    let (status, _, body) = join(&carol, &stage).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    sync().await;
+    assert!(
+        receiving(carol.0)
+            .await
+            .contains(&(alice.0, Source::Screen))
+    );
+    let mut sent = rig.media.senders(community_id).await;
+    sent.retain(|(_, source)| *source != Source::Microphone);
+    sent.sort();
+    let mut live = vec![
+        (alice.0, Source::Camera),
+        (alice.0, Source::Screen),
+        (alice.0, Source::ScreenAudio),
+    ];
+    live.sort();
+    assert_eq!(sent, live);
+
+    // Without `stream.live` Alice is taken down on the next pass and heard
+    // by nobody.
+    set(json!({ "userId": alice.0, "deny": ["stream.live"] })).await;
+    sync().await;
+    assert!(
+        rig.media
+            .senders(community_id)
+            .await
+            .iter()
+            .all(|(_, source)| *source == Source::Microphone)
+    );
+    assert!(rig.audience(&id, alice.0, users.clone()).await.is_empty());
     h.cleanup().await;
 }
 

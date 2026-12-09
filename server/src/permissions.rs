@@ -101,6 +101,7 @@ permissions! {
     VoiceVideo => "voice.video", true, "Turn on a camera in voice channels";
     VoiceShare => "voice.share", true, "Share a screen, with its sound, in voice channels";
     VoiceModerate => "voice.moderate", true, "Server-mute, deafen, move and disconnect members in voice whose highest role is below yours";
+    StreamLive => "stream.live", true, "Go live in stream channels: be seen and heard by everyone watching";
     NetMonitor => "net.monitor", true, "Hear this radio net while in voice";
     NetTransmit => "net.transmit", true, "Transmit on this radio net";
 }

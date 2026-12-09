@@ -127,9 +127,10 @@ async fn join(
         Need::Permission(Permission::VoiceConnect),
     )
     .await?;
-    if kind != "voice" {
+    // A stream channel is joined to watch it (`routing`).
+    if kind != "voice" && kind != "stream" {
         return Err(ApiError::invalid_request(
-            "Only voice channels can be joined",
+            "Only voice and stream channels can be joined",
         ));
     }
     if archived {

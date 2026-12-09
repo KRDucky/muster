@@ -884,3 +884,21 @@ the plain viewer does not switch was not found.
 
 Evidence: `muster-whip-*-e2e.log` in `/mnt/tank/claude-vms/artifacts/`
 on mediamouse, and the client `voice-bench/whip_client.mjs` there.
+
+## 13. Stream channels (Backend 13, step 5, 2026-12-09)
+
+Server-based streaming (M4): a `stream` channel is joined like a voice
+channel, to watch. Members with `stream.live` there (channel-scoped, not in
+the default role) are its streamers: everyone in the channel hears their
+microphone and receives their camera, screen and screen sound through the
+SFU, as in a voice channel. Everyone else there is a viewer, heard by
+nobody and allowed no camera or screen. A streamer can send from the app or
+from OBS (§12): the ingest lands in whatever channel its member is in, and
+needs `stream.live` in a stream channel instead of `voice.share`. Nothing
+else is new: the same transports, consumers, layers, moderation and
+take-down on every routing pass. Viewers count as voice states, so the
+channel's member list is its audience.
+
+Still to come: a large-audience tier (one streamer to more viewers than a
+worker carries, by piping the stream to more routers or workers), and
+viewers outside the community (embeds).

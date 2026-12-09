@@ -540,8 +540,8 @@ description and `channelScoped`: `community.manage`, `roles.manage`,
 `audit.view`, `emotes.manage`, and the channel-scoped `channels.view`, `channels.manage`,
 `messages.send`, `messages.react`, `messages.manage`, `documents.edit` and `events.manage`, and
 `voice.connect` (community-wide), and `voice.speak`, `voice.whisper`,
-`voice.broadcast`, `voice.video`, `voice.share`, `voice.moderate`, `net.monitor` and
-`net.transmit` (channel-scoped). Later increments add more. New communities give the default
+`voice.broadcast`, `voice.video`, `voice.share`, `voice.moderate`, `stream.live`,
+`net.monitor` and `net.transmit` (channel-scoped). Later increments add more. New communities give the default
 role `members.invite`, `channels.view`, `messages.send`, `messages.react`, `voice.connect`,
 `voice.speak`, `voice.video`, `voice.share`, `net.monitor` and `net.transmit` (migrations
 0017, 0018, 0044, 0046, 0047 and 0049 added the last eight to existing default roles). The
@@ -1193,8 +1193,8 @@ same parameters); every body uses camelCase.
   (`video`); a `kind` that does not match is `400`. One producer per source
   (`409` for a second). Needs `voice.connect` again; a camera also needs
   `voice.video`, and a screen or its sound `voice.share`, in the voice
-  channel the member is in (`403` without, `409` outside any voice
-  channel). Every routing pass checks again: a camera or screen whose
+  channel the member is in, and any of them `stream.live` in a stream
+  channel (`403` without, `409` outside any voice or stream channel). Every routing pass checks again: a camera or screen whose
   sender lost the permission or left voice is closed, and the sender gets
   `media.producer.closed` `{ communityId, producerId, source }`. An empty
   RTCP CNAME is filled in.
@@ -1266,8 +1266,9 @@ Off, the key endpoint answers `403` `ingest_disabled`.
 - `POST /api/v1/media/whip` with `Content-Type: application/sdp`, the
   offer as body (at most 16 KiB) and `Authorization: Bearer <stream key>`
   → `201` with the SDP answer (`application/sdp`) and in `Location` the
-  stream's resource. The key's owner must be in a voice channel (`409`
-  otherwise) with `voice.share` there (`403`), and not sharing a screen
+  stream's resource. The key's owner must be in a voice channel with
+  `voice.share` there, or a stream channel with `stream.live` (`403`
+  without, `409` in neither), and not sharing a screen
   from the app (`409`); a stream they were sending is replaced. One audio
   and one video section at most, bundled and sending; Opus, and VP8, H.264
   (constrained baseline, baseline, main or high) or AV1, with RTX and
@@ -1292,7 +1293,8 @@ LiveKit.)
 
 **Voice channels.** After connecting, a member joins a voice channel with
 `POST /api/v1/voice/channels/{id}/join` (needs `voice.connect` and a channel
-they can view; `404` otherwise, `400` for a channel that is not `voice`,
+they can view; `404` otherwise, `400` for a channel that is not `voice`
+or `stream`,
 `409` when archived, `503` without the media engine). It returns
 `{ userId, communityId, channelId, joinedAt, muted, deafened }`. An account is in one voice
 channel at a time: joining another, in any community, moves it.
@@ -1300,6 +1302,15 @@ channel at a time: joining another, in any community, moves it.
 `GET /api/v1/voice/communities/{id}/states` lists `{ items: [...] }` in the
 same shape for the channels the caller can view. Joins and leaves are sent as
 `voice.joined` and `voice.left` events; at most 20 per account per minute.
+**Stream channels** are joined the same way, to watch: there only members
+with `stream.live` (not in the default role) are heard, and they alone may
+send a camera, screen or screen sound, which everyone in the channel
+receives, as in a voice channel. Everyone else there is a viewer: not
+heard, sending nothing to see. Losing `stream.live` takes a stream down on
+the next routing pass. A streamer can go live from OBS (`media.whip`,
+above) by joining the stream channel first. Watchers are the channel's
+voice states, so the count is the same list.
+
 Someone in a voice channel without a media transport in the community is
 taken out of it, 30 seconds after joining at the earliest, so clients may
 connect and join in either order.
@@ -1369,9 +1380,9 @@ audit log.
   belong to the membership: they outlast leaving and rejoining voice, and go
   when the member leaves the community. Members in voice get `voice.updated`.
 - `POST /api/v1/voice/communities/{id}/members/{userId}/move { channelId }`
-  moves a member in voice to another voice channel, ending any transmission.
-  Also needs `voice.moderate` in the destination; `404` for one the caller
-  cannot view, `400` when not `voice`, `409` when archived, when the member
+  moves a member in voice to another voice or stream channel, ending any
+  transmission. Also needs `voice.moderate` in the destination; `404` for
+  one the caller cannot view, `400` when neither, `409` when archived, when the member
   could not join it themselves, or when they are not in voice. Returns their
   voice state; viewers get `voice.left` and `voice.joined`.
 - `POST /api/v1/voice/communities/{id}/members/{userId}/disconnect` takes a
