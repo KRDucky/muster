@@ -244,6 +244,7 @@ fn external_json(
         "provider": provider,
         "publicOnProvider": true,
         "embedUrl": url.as_str(),
+        "hlsUrl": null,
         "viewerCount": null,
         "startedAt": started_at.format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default(),
@@ -408,6 +409,10 @@ async fn list(
         .fetch_all(&mut *conn)
         .await?;
         for &(user, channel, joined) in states.iter().filter(|(user, ..)| live.contains(user)) {
+            let hls = match &state.hls {
+                Some(broadcasts) => broadcasts.url(community, user).await,
+                None => None,
+            };
             let watching = states.iter().filter(|(_, c, _)| *c == channel).count() - 1;
             let name = visible
                 .iter()
@@ -426,6 +431,7 @@ async fn list(
                     "provider": "relay",
                     "publicOnProvider": false,
                     "embedUrl": null,
+                    "hlsUrl": hls,
                     "viewerCount": watching,
                     "startedAt": joined.format(&time::format_description::well_known::Rfc3339)
                         .unwrap_or_default(),

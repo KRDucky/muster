@@ -97,6 +97,7 @@ impl Harness {
             media: None,
             calls: Default::default(),
             embed_origins: Default::default(),
+            hls: None,
         })
         .await
         .expect("storage");
@@ -22045,6 +22046,14 @@ async fn streams_and_embeds() {
     set(json!({ "userId": alice.0, "allow": ["stream.live"] })).await;
     set(json!({ "userId": carol.0, "deny": ["channels.view"] })).await;
 
+    // Without MediaMTX there is no broadcasting.
+    let broadcast = format!("/api/v1/channels/{stage}/broadcast");
+    let (status, _, body) = h.call(Method::GET, &broadcast, Some(&bob.1), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "broadcast": false, "available": false }));
+    let (status, _, body) = h.call(Method::PUT, &broadcast, Some(&owner), None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
     // The allowed origins: the platforms' players and the owner's Owncast.
     let (status, _, origins) = h
         .call(
@@ -22207,5 +22216,309 @@ async fn streams_and_embeds() {
         .await
         .unwrap();
     assert_eq!(left, 0);
+    h.cleanup().await;
+}
+
+/// HLS broadcast (MEDIA.md §17): only `channels.manage` turns it on, only
+/// in a stream channel; a broadcast channel refuses video other than
+/// H.264. With `MUSTER_TEST_MEDIAMTX_RTSP` (MediaMTX's RTSP address with a
+/// publishing account), `MUSTER_TEST_MEDIAMTX_HLS` (its HLS address) and
+/// `MUSTER_TEST_H264_CLIENT` (a command sending H.264 RTP, payload type
+/// 102, SSRC 4242, to 127.0.0.1 at the port it is given), a member live
+/// there reaches MediaMTX and an HLS playlist with segments comes out,
+/// which ends (within 3 s) when the channel stops broadcasting. Without them, MediaMTX
+/// is unreachable and the stream lists no HLS address.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL); MediaMTX optional"]
+async fn hls_broadcast() {
+    use muster_server::voice;
+    use std::time::{Duration, Instant};
+    let e2e = match (
+        std::env::var("MUSTER_TEST_MEDIAMTX_RTSP"),
+        std::env::var("MUSTER_TEST_MEDIAMTX_HLS"),
+        std::env::var("MUSTER_TEST_H264_CLIENT"),
+    ) {
+        (Ok(rtsp), Ok(hls), Ok(client)) => Some((rtsp, hls, client)),
+        _ => {
+            eprintln!("hls_broadcast: MediaMTX not set, so no HLS comes out");
+            None
+        }
+    };
+    let settings = match &e2e {
+        Some((rtsp, hls, _)) => muster_server::hls::Settings::new(rtsp, hls),
+        None => muster_server::hls::Settings::new("rtsp://127.0.0.1:9", "https://live.example.org"),
+    }
+    .unwrap();
+    let _serial = serial().await;
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
+    let mut h = Harness::build_with([127, 0, 1, 114], "", None, move |state| {
+        state.with_media(Some(media)).with_hls(Some(settings))
+    })
+    .await;
+    let (_, owner) = h.account("hls_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "HLS Broadcast").await;
+    let community_id = Uuid::parse_str(&id).unwrap();
+    let base = format!("/api/v1/communities/{id}");
+    let mut people = Vec::new();
+    for name in ["hls_alice", "hls_bob"] {
+        let (user, token) = h.account(name, false).await;
+        let token = h.login(&token).await;
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        people.push((user, token));
+    }
+    let [alice, bob] = [0, 1].map(|i| people[i].clone());
+    let mut made = Vec::new();
+    for (kind, name) in [("stream", "Stage"), ("text", "Chat")] {
+        let (status, _, channel) = h
+            .call(
+                Method::POST,
+                &format!("{base}/channels"),
+                Some(&owner),
+                Some(json!({ "type": kind, "name": name })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{channel}");
+        made.push(channel["id"].as_str().unwrap().to_owned());
+    }
+    let (stage, text) = (made[0].clone(), made[1].clone());
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{stage}/overrides"),
+            Some(&owner),
+            Some(json!({ "userId": alice.0, "allow": ["stream.live"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // Turning it on: stream channels only, `channels.manage` only.
+    let broadcast = format!("/api/v1/channels/{stage}/broadcast");
+    let (status, _, body) = h.call(Method::PUT, &broadcast, Some(&bob.1), None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("/api/v1/channels/{text}/broadcast"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+    let (status, _, body) = h.call(Method::PUT, &broadcast, Some(&owner), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _, body) = h.call(Method::GET, &broadcast, Some(&bob.1), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "broadcast": true, "available": true }));
+    let (_, _, capabilities) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert!(
+        capabilities["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("streams.hls")),
+        "{capabilities}"
+    );
+
+    // Alice goes live there: VP8 is refused, H.264 taken.
+    for who in [&alice, &bob] {
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                &format!("/api/v1/voice/channels/{stage}/join"),
+                Some(&who.1),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    rig.connect(&id, [bob.0]).await;
+    let send = rig
+        .media
+        .plain_transport(community_id, alice.0, None)
+        .await
+        .unwrap();
+    let produce = format!("/api/v1/media/transports/{}/produce", Transport::id(&send));
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &produce,
+            Some(&alice.1),
+            Some(json!({ "kind": "video", "source": "screen", "rtpParameters": vp8_parameters(4242) })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+    assert!(
+        body["message"].as_str().unwrap().contains("H.264"),
+        "{body}"
+    );
+    let h264 = json!({
+        "mid": "1",
+        "codecs": [{
+            "mimeType": "video/H264", "payloadType": 102, "clockRate": 90000,
+            "parameters": {
+                "packetization-mode": 1, "profile-level-id": "42e01f",
+                "level-asymmetry-allowed": 1
+            },
+            "rtcpFeedback": [{ "type": "nack", "parameter": "" }]
+        }],
+        "headerExtensions": [],
+        "encodings": [{ "ssrc": 4242 }],
+        "rtcp": { "cname": "alice", "reducedSize": true }
+    });
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &produce,
+            Some(&alice.1),
+            Some(json!({ "kind": "video", "source": "screen", "rtpParameters": h264 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // Her microphone too: heard there, so it goes with the screen.
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &produce,
+            Some(&alice.1),
+            Some(json!({ "kind": "audio", "source": "microphone", "rtpParameters": opus_parameters(4243) })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    voice::sync(&h.state, community_id).await.unwrap();
+    let hls_url = || {
+        let (h, token, path) = (&h, bob.1.clone(), format!("{base}/streams"));
+        async move {
+            let (status, _, body) = h.call(Method::GET, &path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let relay = body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["method"] == "relay")
+                .cloned()
+                .expect("Alice is live");
+            relay["hlsUrl"].as_str().map(str::to_owned)
+        }
+    };
+
+    if let Some((_, _, client)) = &e2e {
+        // One socket sends both to Muster, as a client would: FFmpeg's
+        // video, relayed, and 20 ms Opus frames.
+        let relay = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let target: std::net::SocketAddr = format!("127.0.0.1:{}", send.tuple().local_port())
+            .parse()
+            .unwrap();
+        let relaying = tokio::spawn({
+            let relay = relay.clone();
+            async move {
+                let mut buffer = [0_u8; 1500];
+                let mut tick = tokio::time::interval(Duration::from_millis(20));
+                let mut seq = 0_u16;
+                loop {
+                    tokio::select! {
+                        got = relay.recv(&mut buffer) => {
+                            let Ok(len) = got else { break };
+                            let _ = relay.send_to(&buffer[..len], target).await;
+                        }
+                        _ = tick.tick() => {
+                            seq = seq.wrapping_add(1);
+                            let mut packet = vec![0x80, 111];
+                            packet.extend_from_slice(&seq.to_be_bytes());
+                            packet.extend_from_slice(&(u32::from(seq) * 960).to_be_bytes());
+                            packet.extend_from_slice(&4243_u32.to_be_bytes());
+                            packet.extend_from_slice(&[0xf8, 0xff, 0xfe]);
+                            let _ = relay.send_to(&packet, target).await;
+                        }
+                    }
+                }
+            }
+        });
+        let mut sender = tokio::process::Command::new(client)
+            .arg(relay.local_addr().unwrap().port().to_string())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let http = reqwest::Client::new();
+        let deadline = Instant::now() + Duration::from_secs(40);
+        let mut found = None;
+        // The broadcast starts in the background; MediaMTX's playlist
+        // appears once it has segments.
+        while Instant::now() < deadline && found.is_none() {
+            voice::sync(&h.state, community_id).await.unwrap();
+            if let Some(url) = hls_url().await {
+                let playlist = http.get(&url).send().await.unwrap();
+                if playlist.status() == reqwest::StatusCode::OK {
+                    let text = playlist.text().await.unwrap();
+                    // The multivariant playlist names the video playlist,
+                    // which lists segments once there are some.
+                    if let Some(variant) = text
+                        .lines()
+                        .find(|line| !line.starts_with('#') && !line.is_empty())
+                    {
+                        let media_url = reqwest::Url::parse(&url).unwrap().join(variant).unwrap();
+                        let media = http.get(media_url).send().await.unwrap();
+                        if media.status() == reqwest::StatusCode::OK {
+                            let listed = media.text().await.unwrap();
+                            if listed.contains("#EXTINF") {
+                                found = Some((url, text, listed));
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let (url, multivariant, listed) = found.expect("an HLS playlist with segments");
+        assert!(url.contains("/muster/"), "{url}");
+        assert!(multivariant.contains("avc1"), "H.264 in {multivariant}");
+        assert!(multivariant.contains("opus"), "Opus in {multivariant}");
+        println!(
+            "{}",
+            json!({ "hlsUrl": url, "segments": listed.matches("#EXTINF").count() })
+        );
+        // Turned off, the broadcast ends and its playlist goes.
+        let (status, _, _) = h.call(Method::DELETE, &broadcast, Some(&owner), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        voice::sync(&h.state, community_id).await.unwrap();
+        assert_eq!(hls_url().await, None);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let status = http.get(&url).send().await.unwrap().status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the playlist outlived the broadcast: {status}"
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        sender.kill().await.ok();
+        relaying.abort();
+    } else {
+        // MediaMTX unreachable: the stream is listed, without HLS.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        voice::sync(&h.state, community_id).await.unwrap();
+        assert_eq!(hls_url().await, None);
+        let (status, _, _) = h.call(Method::DELETE, &broadcast, Some(&owner), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
     h.cleanup().await;
 }

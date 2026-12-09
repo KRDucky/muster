@@ -54,11 +54,26 @@ services:
       MUSTER_MEDIA_RTC_PORTS: ${MUSTER_MEDIA_RTC_PORTS:-40000-40999}
       MUSTER_MEDIA_WORKERS: ${MUSTER_MEDIA_WORKERS:-1}
       MUSTER_MEDIA_ROUTER_PEERS: ${MUSTER_MEDIA_ROUTER_PEERS:-200}
+      # HLS broadcasts through MediaMTX (the "hls" profile below); both or
+      # neither.
+      MUSTER_HLS_RTSP_URL: ${MUSTER_HLS_RTSP_URL:-}
+      MUSTER_HLS_PUBLIC_URL: ${MUSTER_HLS_PUBLIC_URL:-}
     # Every member in voice holds one or two UDP sockets.
     ulimits:
       nofile: 65536
     volumes:
       - muster-data:/var/lib/muster
+
+
+  # Optional: HLS broadcasts for audiences beyond one machine (MEDIA.md
+  # §17). Start with --profile hls after editing deploy/mediamtx.yml.
+  mediamtx:
+    image: bluenviron/mediamtx:1.22.1
+    profiles: ["hls"]
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
 
 volumes:
   postgres-data:

@@ -1032,4 +1032,60 @@ server's own process, and real viewers add WebRTC's encryption (SRTP)
 and congestion control. Every WebRTC transport binds its own UDP port, so
 the RTC port range caps a server's members (one or two ports each); a
 shared `WebRtcServer` port would lift that and is not done. One machine is
-the ceiling: audiences beyond it are for the HLS mode.
+the ceiling: audiences beyond it are for the HLS mode (§17).
+
+## 17. HLS broadcast through MediaMTX (Backend 13, step 5, 2026-12-09)
+
+For audiences beyond one machine (§16's ceiling), a stream channel can
+broadcast: each member live in it is handed to a MediaMTX the owner runs,
+which serves the stream as HLS, behind a CDN if wanted. Ian chose MediaMTX
+over FFmpeg inside Muster (the image stays as it is, and a proven program
+does the serving) and H.264 only (HLS cannot carry VP8; repackaging costs
+almost nothing where re-encoding costs about a core per 1080p stream).
+
+**How** (`server/src/hls/`). At the end of every routing pass, Muster
+works out who is live in a broadcast channel with H.264 video: their
+screen, else their camera, with the screen's sound or else their
+microphone when they are heard. For each it opens an outlet on the
+streamer's router (a plain transport and a consumer, outside routing),
+publishes to MediaMTX with a minimal RTSP client (`ANNOUNCE`, `SETUP` over
+UDP, `RECORD`, with Basic authentication from `MUSTER_HLS_RTSP_URL`), and
+points the outlet at the ports MediaMTX gives. Starting runs in the
+background; one that fails waits 30 s. A broadcast ends, with `TEARDOWN`,
+when its streamer leaves, stops, loses `stream.live`, the channel stops
+broadcasting, or MediaMTX goes away (an `OPTIONS` every 15 s). Muster asks
+for a key frame every 2 s, since HLS segments start on one and browsers
+send them only when asked; OBS sends its own.
+
+**Who watches.** Each broadcast gets a new random path,
+`muster/<128 bits>`, and its playlist address is the stream's `hlsUrl` in
+`GET /communities/{id}/streams`, which only lists channels the caller can
+view. The address is a capability rather than a signed one: MediaMTX
+lets anyone read under `muster/` (`deploy/mediamtx.yml`), so a CDN can
+cache it, and whoever is given the address can watch until the broadcast
+ends. Per-viewer signed links (MediaMTX's HTTP or JWT authentication) would
+cost a check per request and defeat caching; they are not done.
+
+**Codec.** A broadcast channel refuses a camera or screen that is not
+H.264, both from the app's `produce` and from WHIP. A browser sends H.264
+when the client prefers it; OBS sends it by default.
+
+**Checked** (`hls_broadcast`, MediaMTX 1.22.1 with `deploy/mediamtx.yml`
+on mediamouse, `/mnt/tank/claude-vms/artifacts/muster-hls-e2e.log`).
+FFmpeg's H.264 (640x360, 30 fps, a key frame a second, 1200-byte RTP
+packets) went to Muster as a member's screen share in a broadcast
+channel, with Opus as her microphone from the same port. Muster published
+both to MediaMTX with its password, and MediaMTX served a low-latency HLS
+playlist of H.264 and Opus (`avc1`, `opus`; "2 tracks (H264, Opus)")
+with 7 segments.
+Turning the channel off tore the session down, and the playlist was gone
+within 3 s. With a wrong password MediaMTX refused the publisher and no
+playlist appeared. Packets above MediaMTX's UDP limit (about 1450 bytes)
+are dropped; WebRTC senders stay near 1200.
+
+A broadcast whose sources change (the microphone arriving after the
+screen, say) starts again under a new address; clients take the current
+one from the listing.
+
+**Not here yet:** a check with a real CDN and with browser players (HLS
+of Opus in fMP4 needs a recent Safari or hls.js), and recording.

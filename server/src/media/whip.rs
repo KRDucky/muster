@@ -1047,6 +1047,20 @@ async fn publish(
     allowed(&state, community, user).await?;
     crate::voice::may_send(&state, community, user, Source::Screen).await?;
     let (transport, plan) = media.ingest(community, user, &offer).await?;
+    // A broadcast channel takes only H.264 (OBS's usual choice).
+    let codec = media
+        .codec(community, user, Source::Screen)
+        .await
+        .unwrap_or_default();
+    if let Err(error) =
+        crate::hls::check_codec(&state, community, user, Source::Screen, &codec).await
+    {
+        media
+            .end_ingest(community, user, Some(transport.id()))
+            .await;
+        crate::voice::resync(&state, community);
+        return Err(error);
+    }
     // The key may have been replaced or removed while the stream was set
     // up; that ended any stream already running, but not this one. Checked
     // again now, so a stream that started after it either fails here or was
