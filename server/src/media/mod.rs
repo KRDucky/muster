@@ -755,18 +755,20 @@ impl Media {
         }
         .ok_or_else(ApiError::not_found)?;
         // Held while setting them, so the raise after a start on the lowest
-        // layer cannot land after the viewer's own choice.
+        // layer cannot land after the viewer's own choice. Only a choice
+        // mediasoup took counts: a refused one leaves the raise to come.
         let mut chosen = match consumer.app_data().downcast_ref::<Layering>() {
             Some(layering) => Some(layering.chosen.lock().await),
             None => None,
         };
-        if let Some(chosen) = chosen.as_deref_mut() {
-            *chosen = true;
-        }
         consumer
             .set_preferred_layers(layers)
             .await
-            .map_err(media_rejected)
+            .map_err(media_rejected)?;
+        if let Some(chosen) = chosen.as_deref_mut() {
+            *chosen = true;
+        }
+        Ok(())
     }
 
     /// Closes all of `user`'s transports in `community`, with everything on
