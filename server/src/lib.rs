@@ -24,6 +24,7 @@ mod events;
 pub mod files;
 mod forms;
 mod health;
+pub mod hls;
 mod ics;
 pub mod instance;
 pub mod interconnect;
@@ -93,6 +94,8 @@ pub struct AppState {
     calls: Arc<calls::Calls>,
     /// Where external stream players may be embedded from.
     embed_origins: streams::EmbedOrigins,
+    /// HLS broadcasts through MediaMTX, when configured.
+    pub(crate) hls: Option<Arc<hls::Broadcasts>>,
 }
 
 impl AppState {
@@ -125,6 +128,7 @@ impl AppState {
             voice: None,
             calls: Arc::default(),
             embed_origins: streams::EmbedOrigins::default(),
+            hls: None,
         })
     }
 
@@ -169,6 +173,18 @@ impl AppState {
     pub fn with_embed_origins(mut self, origins: streams::EmbedOrigins) -> Self {
         self.embed_origins = origins;
         self
+    }
+
+    /// Sets where HLS broadcasts are published and watched
+    /// (`MUSTER_HLS_RTSP_URL`, `MUSTER_HLS_PUBLIC_URL`).
+    pub fn with_hls(mut self, settings: Option<hls::Settings>) -> Self {
+        self.hls = settings.map(|settings| Arc::new(hls::Broadcasts::new(settings)));
+        self
+    }
+
+    /// The HLS broadcasts, when MediaMTX is configured.
+    pub fn hls(&self) -> Option<&Arc<hls::Broadcasts>> {
+        self.hls.as_ref()
     }
 
     /// The media engine, when voice is on.
@@ -217,6 +233,7 @@ pub fn app(state: AppState) -> Router {
         .merge(voice::router())
         .merge(calls::router())
         .merge(streams::router())
+        .merge(hls::router())
         .merge(media::router())
         .merge(interconnect::router())
         .merge(realtime::router())

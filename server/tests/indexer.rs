@@ -189,6 +189,7 @@ async fn instance() -> (String, PgPool) {
         media: None,
         calls: Default::default(),
         embed_origins: Default::default(),
+        hls: None,
     })
     .await
     .unwrap();

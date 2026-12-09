@@ -25,6 +25,9 @@ pub struct Config {
     /// Owncast and other self-hosted players allowed in stream channels
     /// (`MUSTER_EMBED_ORIGINS`), besides the built-in ones.
     pub embed_origins: crate::streams::EmbedOrigins,
+    /// HLS broadcasting through MediaMTX (`MUSTER_HLS_RTSP_URL`,
+    /// `MUSTER_HLS_PUBLIC_URL`); needs media.
+    pub hls: Option<crate::hls::Settings>,
 }
 
 impl Config {
@@ -57,6 +60,13 @@ impl Config {
             embed_origins: crate::streams::EmbedOrigins::parse(
                 env::var("MUSTER_EMBED_ORIGINS").ok().as_deref(),
             )?,
+            hls: crate::hls::Settings::from_env(|name| env::var(name).ok())?,
+        })
+        .and_then(|config: Self| {
+            if config.hls.is_some() && config.media.is_none() {
+                anyhow::bail!("MUSTER_HLS_RTSP_URL needs MUSTER_MEDIA_LISTEN_IP");
+            }
+            Ok(config)
         })
     }
 }

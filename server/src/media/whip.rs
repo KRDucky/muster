@@ -1046,7 +1046,10 @@ async fn publish(
     let offer = Offer::parse(text).map_err(unacceptable)?;
     allowed(&state, community, user).await?;
     crate::voice::may_send(&state, community, user, Source::Screen).await?;
-    let (transport, plan) = media.ingest(community, user, &offer).await?;
+    // A broadcast channel takes only H.264 (OBS's usual choice); an offer
+    // without it is refused before any stream running is touched.
+    let h264_only = crate::hls::h264_only(&state, community, user).await?;
+    let (transport, plan) = media.ingest(community, user, &offer, h264_only).await?;
     // The key may have been replaced or removed while the stream was set
     // up; that ended any stream already running, but not this one. Checked
     // again now, so a stream that started after it either fails here or was
@@ -1235,7 +1238,12 @@ mod tests {
         let engine = engine().await;
         let community = Uuid::now_v7();
         let (transport, plan) = engine
-            .ingest(community, Uuid::now_v7(), &Offer::parse(FFMPEG).unwrap())
+            .ingest(
+                community,
+                Uuid::now_v7(),
+                &Offer::parse(FFMPEG).unwrap(),
+                false,
+            )
             .await
             .unwrap();
         let sdp = answer(
@@ -1443,15 +1451,48 @@ mod tests {
         }
         // Only weak handles are kept (a shadowed strong one would live on).
         let weak = |transport: WebRtcTransport| (transport.id(), transport.downgrade());
-        let (first_id, first) = weak(engine.ingest(community, alice, &offer).await.unwrap().0);
+        let (first_id, first) = weak(
+            engine
+                .ingest(community, alice, &offer, false)
+                .await
+                .unwrap()
+                .0,
+        );
         let mut sending = engine.senders(community).await;
         sending.sort();
         assert_eq!(
             sending,
             [(alice, Source::Screen), (alice, Source::ScreenAudio)]
         );
-        let (_, second) = weak(engine.ingest(community, alice, &offer).await.unwrap().0);
+        let (_, second) = weak(
+            engine
+                .ingest(community, alice, &offer, false)
+                .await
+                .unwrap()
+                .0,
+        );
         assert!(gone(&first).await, "the new stream replaced the old");
+        // In a broadcast channel (H.264 only), a replacement in VP8 is
+        // refused for its codec and the running stream goes on.
+        let vp8 = Offer::parse(
+            &FFMPEG
+                .replace("a=rtpmap:106 H264/90000", "a=rtpmap:106 VP8/90000")
+                .replace(
+                    "a=fmtp:106 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f\r\n",
+                    "",
+                ),
+        )
+        .unwrap();
+        let refused = engine
+            .ingest(community, alice, &vp8, true)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            !gone(&second).await,
+            "a refused replacement left the stream alone"
+        );
+        assert_eq!(engine.senders(community).await.len(), 2);
         assert!(!engine.end_ingest(community, alice, Some(first_id)).await);
         assert_eq!(engine.senders(community).await.len(), 2);
         // Taking down the screen (out of the channel, say) keeps its sound
@@ -1472,7 +1513,13 @@ mod tests {
         assert!(gone(&second).await, "nothing left to send");
         assert!(engine.members(community).await.is_empty());
 
-        let (third_id, third) = weak(engine.ingest(community, alice, &offer).await.unwrap().0);
+        let (third_id, third) = weak(
+            engine
+                .ingest(community, alice, &offer, false)
+                .await
+                .unwrap()
+                .0,
+        );
         assert!(engine.end_ingest(community, alice, Some(third_id)).await);
         assert!(gone(&third).await);
         assert!(engine.senders(community).await.is_empty());
@@ -1500,12 +1547,21 @@ mod tests {
             .produce(app.id(), alice, Source::Screen, parameters)
             .await
             .unwrap();
-        let refused = engine.ingest(community, alice, &offer).await.unwrap_err();
+        let refused = engine
+            .ingest(community, alice, &offer, false)
+            .await
+            .unwrap_err();
         assert_eq!(refused.status(), StatusCode::CONFLICT);
         assert_eq!(engine.senders(community).await, [(alice, Source::Screen)]);
         // Closing the app's sending transport leaves a WHIP stream alone.
         engine.stop(community, alice, Source::Screen).await.unwrap();
-        let (_, fourth) = weak(engine.ingest(community, alice, &offer).await.unwrap().0);
+        let (_, fourth) = weak(
+            engine
+                .ingest(community, alice, &offer, false)
+                .await
+                .unwrap()
+                .0,
+        );
         let app_id = app.id();
         drop(app);
         engine.close_transport(app_id, alice).await.unwrap();

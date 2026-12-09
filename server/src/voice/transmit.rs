@@ -22,6 +22,10 @@
 //! does not hear them (a whisper is private). Everything is checked again
 //! on every routing pass: a speaker who loses the right, or a target that
 //! disappears, ends the transmission.
+//!
+//! Transmissions are for voice channels (squads, radio nets), never stream
+//! channels: nobody in a stream channel may transmit (`409`, and moving
+//! into one ends a transmission), and nobody in one hears a transmission.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -183,6 +187,11 @@ async fn start(
     }
     match check(&state, community, session.user_id, channel, &input.target).await {
         Ok(Checked::Allowed) => {}
+        Ok(Checked::NotHere) => {
+            return Err(ApiError::conflict(
+                "Whispers and transmissions are for voice channels, not stream channels",
+            ));
+        }
         Ok(Checked::Forbidden) => return Err(ApiError::forbidden()),
         Ok(Checked::NotFound) => return Err(ApiError::not_found()),
         Err(error) => return Err(ApiError::internal(error)),
@@ -214,6 +223,8 @@ pub(super) enum Checked {
     Forbidden,
     /// The target does not exist in this community, or is out of sight.
     NotFound,
+    /// The speaker is in a stream channel, where nobody transmits.
+    NotHere,
 }
 
 pub(super) async fn check(
@@ -223,6 +234,9 @@ pub(super) async fn check(
     channel: Uuid,
     target: &Target,
 ) -> Result<Checked> {
+    if in_stream_channel(state, channel).await? {
+        return Ok(Checked::NotHere);
+    }
     // A net is entered with `net.transmit` on the net itself, wherever the
     // speaker sits; it must be a net of this community they can view.
     if let Target::Net { net_id } = target {
@@ -301,6 +315,16 @@ pub(super) async fn check(
     } else {
         Checked::NotFound
     })
+}
+
+/// Whether `channel` is a stream channel.
+async fn in_stream_channel(state: &AppState, channel: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM channels WHERE id = $1 AND type = 'stream')",
+    )
+    .bind(channel)
+    .fetch_one(&state.db)
+    .await?)
 }
 
 /// Whether `channel` is a voice channel of `community` that `user` can view.

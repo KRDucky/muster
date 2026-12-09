@@ -1315,11 +1315,13 @@ voice states, so the count is the same list.
 /api/v1/communities/{id}/streams` lists, newest first, what is live in the
 stream channels the caller can view, in the shape
 `{ id, title, broadcasterId, communityId, channelId, method, provider,
-publicOnProvider, embedUrl, viewerCount, startedAt }`:
+publicOnProvider, embedUrl, hlsUrl, viewerCount, startedAt }`:
 
 - members live through the server (`method` and `provider` `relay`, `id`
   the streamer's account, `title` the channel's name, `viewerCount` the
-  others in the channel, `embedUrl` null);
+  others in the channel, `embedUrl` null). In a channel that broadcasts
+  over HLS, `hlsUrl` is the broadcast's playlist while it runs (below),
+  otherwise `null`;
 - external streams (`method` `external`), a member live on Twitch, YouTube,
   Kick or a self-hosted Owncast, shown through the platform's player at
   `embedUrl`. `publicOnProvider` is `true`: the stream is public on its
@@ -1349,6 +1351,30 @@ An external stream is listed only while its origin is still allowed and
 its streamer still has `stream.live` there; it is deleted with the channel
 or when its streamer leaves the community.
 
+**HLS broadcast** (`streams.hls` capability, when the owner runs MediaMTX;
+MEDIA.md §17). A stream channel set to broadcast hands each member live in
+it to MediaMTX, and viewers anywhere watch the HLS playlist at the
+stream's `hlsUrl`, as well as everyone in the channel over WebRTC. The
+address is unguessable and new for each broadcast; Muster lists it only
+to those who can view the channel, and it stops working when the
+broadcast ends, but anyone it is passed to can watch until then.
+
+- `GET /api/v1/channels/{id}/broadcast` → `{ broadcast, available }`:
+  whether the channel broadcasts, and whether this server can.
+- `PUT /api/v1/channels/{id}/broadcast` → `204`: turns it on. Needs
+  `channels.manage` there; a stream channel (`400`); a server with
+  MediaMTX (`409` otherwise).
+- `DELETE /api/v1/channels/{id}/broadcast` → `204`: turns it off, ending
+  its broadcasts.
+
+HLS carries H.264 and MediaMTX does not re-encode, so in a broadcast
+channel a camera or screen in any other codec is refused (`400`
+`invalid_request`, from `produce` and from WHIP): clients send H.264 there
+(OBS does by default). Its sound goes with it: the screen's sound, or else
+the streamer's microphone when they are heard. A broadcast starts within
+a routing pass of its streamer going live, and one that fails to start is
+tried again after 30 s.
+
 Someone in a voice channel without a media transport in the community is
 taken out of it, 30 seconds after joining at the earliest, so clients may
 connect and join in either order.
@@ -1366,6 +1392,9 @@ their microphone somewhere other than their channel:
 `POST /api/v1/voice/transmit { "target": … }`, then `DELETE
 /api/v1/voice/transmit` on release (both `204`). Posting again renews it; it
 ends by itself after 10 minutes without renewal, and on a move or leave.
+Transmissions are for voice channels (squads, radio nets), never stream
+channels: from a stream channel `POST` answers `409`, and nobody in a stream
+channel hears one (a whisper to someone there reaches nobody).
 Targets:
 
 | `target` | Who hears |
@@ -2154,6 +2183,8 @@ was created with: editing the message does not change it.
 | `GET /api/v1/communities/{id}/streams` | member; lists stream channels they can view | Backend 13 |
 | `PUT`, `DELETE /api/v1/channels/{id}/external-stream` | `stream.live` there (to set) | Backend 13 |
 | `DELETE /api/v1/channels/{id}/external-streams/{userId}` | `channels.manage` there | Backend 13 |
+| `GET /api/v1/channels/{id}/broadcast` | `channels.view` there | Backend 13 |
+| `PUT`, `DELETE /api/v1/channels/{id}/broadcast` | `channels.manage` there | Backend 13 |
 | `POST /api/v1/direct-channels/{id}/call`; `GET /api/v1/calls`; `POST /api/v1/calls/{id}/accept`, `…/signal`; `GET …/ice-servers`; `DELETE /api/v1/calls/{id}` | a participant who may still message the other | Backend 13 |
 | `PATCH`, `DELETE /api/v1/messages/{id}`; `PUT /api/v1/messages/{id}/pin` | author, or `messages.manage` | Backend 06 |
 | `GET`, `POST /api/v1/channels/{id}/threads`; `GET`, `PATCH`, `DELETE /api/v1/threads/{id}`; `GET`, `POST /api/v1/threads/{id}/posts` | member who can view (+ `messages.send`; author or `messages.manage` to change) | Backend 06 |

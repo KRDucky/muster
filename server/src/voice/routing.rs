@@ -119,8 +119,14 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
         if let Some(target) = server.transmissions.current(user, community) {
             match transmit::check(state, community, user, channel, &target).await? {
                 transmit::Checked::Allowed => {
-                    let heard =
+                    let mut heard =
                         transmit::audience(state, community, user, &target, &channels).await?;
+                    // Nobody in a stream channel hears a transmission.
+                    heard.retain(|listener| {
+                        channels
+                            .get(listener)
+                            .is_none_or(|channel| !stages.contains(channel))
+                    });
                     audiences.insert(user, heard);
                     continue;
                 }
@@ -219,6 +225,36 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
         Source::ScreenAudio => !deafened(listener) && !muted(sender) && together(listener, sender),
         Source::Camera | Source::Screen => together(listener, sender),
     };
+    // HLS: each member live in a broadcast channel with H.264 video,
+    // handed to MediaMTX (`hls`).
+    if let Some(broadcasts) = &state.hls {
+        let broadcasting: HashSet<Uuid> = crate::hls::channels(state, community)
+            .await?
+            .into_iter()
+            .collect();
+        let mut wanted = Vec::new();
+        if !broadcasting.is_empty() {
+            let senders = media.senders(community).await;
+            for (&user, &channel) in &channels {
+                if !broadcasting.contains(&channel) {
+                    continue;
+                }
+                // Heard by their channel: nobody in a stream channel
+                // transmits (`transmit`), so their audience is it.
+                let heard = audiences.contains_key(&user);
+                if let Some(sources) =
+                    crate::hls::sources(media, community, user, &senders, heard, muted(user)).await
+                {
+                    wanted.push(crate::hls::Wanted {
+                        user,
+                        channel,
+                        sources,
+                    });
+                }
+            }
+        }
+        broadcasts.reconcile(media, community, &wanted).await;
+    }
     match media.route(community, may_know, receives).await {
         Ok(routed) => {
             tell(state, community, &routed);

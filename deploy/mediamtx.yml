@@ -1,0 +1,50 @@
+# MediaMTX for Muster's HLS broadcasts (DEPLOYMENT.md; docs/backend/MEDIA.md
+# §17). Muster publishes each broadcast over RTSP under muster/; MediaMTX
+# repackages it as HLS for viewers. Set the publishing password below and
+# in MUSTER_HLS_RTSP_URL, and put a TLS proxy or CDN in front of the HLS
+# address (MUSTER_HLS_PUBLIC_URL).
+logLevel: info
+
+# In: RTSP from Muster only, on loopback (Muster runs on this host).
+rtsp: true
+rtspTransports: [udp, tcp]
+rtspAddress: 127.0.0.1:8554
+rtpAddress: 127.0.0.1:8000
+rtcpAddress: 127.0.0.1:8001
+
+# Out: HLS, for the TLS proxy or CDN in front of it.
+hls: true
+hlsAddress: 127.0.0.1:8888
+hlsVariant: lowLatency
+hlsAllowOrigins: ["*"]
+
+# Nothing else.
+rtmp: false
+webrtc: false
+srt: false
+moq: false
+api: false
+metrics: false
+pprof: false
+playback: false
+
+authMethod: internal
+authInternalUsers:
+  # Muster's publishing account: the password is also in MUSTER_HLS_RTSP_URL.
+  - user: muster
+    pass: CHANGE_ME
+    ips: ["127.0.0.1", "::1"]
+    permissions:
+      - action: publish
+        path: ~^muster/
+  # Viewers: every broadcast has an unguessable path, which Muster gives
+  # only to members who can view the channel.
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: read
+        path: ~^muster/
+
+paths:
+  "~^muster/":

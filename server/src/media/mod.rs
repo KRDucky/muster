@@ -399,6 +399,58 @@ impl MemberTransport {
     }
 }
 
+/// A router codec's MIME type, as `video/H264`. (The WHIP planner takes
+/// retransmission from the offer, so dropping `video/rtx` loses nothing.)
+fn codec_capability_mime(
+    codec: &mediasoup::types::rtp_parameters::RtpCodecCapabilityFinalized,
+) -> String {
+    serde_json::to_value(codec)
+        .ok()
+        .and_then(|value| value["mimeType"].as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// A codec's MIME type, as `video/H264`.
+fn codec_mime(codec: &RtpCodecParameters) -> String {
+    serde_json::to_value(codec)
+        .ok()
+        .and_then(|value| value["mimeType"].as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// A member's source sent out of the engine over plain RTP (see
+/// [`Media::outlet`]): dropping it closes both.
+pub struct Outlet {
+    pub transport: PlainTransport,
+    pub consumer: Consumer,
+}
+
+impl Outlet {
+    /// The local RTP and RTCP ports it sends from.
+    pub fn ports(&self) -> (u16, u16) {
+        let rtcp = self
+            .transport
+            .rtcp_tuple()
+            .map(|tuple| tuple.local_port())
+            .unwrap_or_default();
+        (self.transport.tuple().local_port(), rtcp)
+    }
+
+    /// Starts sending to `ip`'s `rtp` and `rtcp` ports.
+    pub async fn connect(&self, ip: IpAddr, rtp: u16, rtcp: u16) -> Result<()> {
+        self.transport
+            .connect(PlainTransportRemoteParameters {
+                ip: Some(ip),
+                port: Some(rtp),
+                rtcp_port: Some(rtcp),
+                srtp_parameters: None,
+            })
+            .await?;
+        self.consumer.resume().await?;
+        Ok(())
+    }
+}
+
 /// One member's media in one community.
 #[derive(Default)]
 ///
@@ -878,11 +930,31 @@ impl Media {
         community: Uuid,
         user: Uuid,
         offer: &whip::Offer,
+        h264_only: bool,
     ) -> ApiResult<(WebRtcTransport, whip::Plan)> {
         let mut rooms = self.rooms.lock().await;
         let router = self.place(&mut rooms, community, user).await?;
         let room = rooms.by_community.get_mut(&community).expect("placed");
-        let plan = offer.plan(&room.routers[router].router.rtp_capabilities())?;
+        let all = room.routers[router].router.rtp_capabilities().clone();
+        // In a broadcast channel, the video can only be H.264 (`hls`): the
+        // plan picks it or refuses, before the stream running is touched.
+        let plan = if h264_only {
+            let mut capabilities = all.clone();
+            capabilities.codecs.retain(|codec| {
+                let mime = codec_capability_mime(codec);
+                !mime.starts_with("video/") || mime.eq_ignore_ascii_case(crate::hls::H264)
+            });
+            offer.plan(&capabilities).map_err(|error| {
+                // Refused only for its codec: say so.
+                if offer.plan(&all).is_ok() {
+                    crate::hls::not_h264()
+                } else {
+                    error
+                }
+            })?
+        } else {
+            offer.plan(&all)?
+        };
         let peer = room.peers.entry(user).or_insert_with(|| Peer {
             router,
             ..Peer::default()
@@ -978,6 +1050,75 @@ impl Media {
         let ended = peer.end_ingest();
         rooms.tidy(community, user);
         ended
+    }
+
+    /// The codec `user` sends `source` in, in `community` (`video/H264`,
+    /// `audio/opus`, …), if they send it.
+    pub async fn codec(&self, community: Uuid, user: Uuid, source: Source) -> Option<String> {
+        let rooms = self.rooms.lock().await;
+        let producer = rooms
+            .by_community
+            .get(&community)?
+            .peers
+            .get(&user)?
+            .producers
+            .get(&source)?;
+        let codec = producer.rtp_parameters().codecs.first()?;
+        Some(codec_mime(codec))
+    }
+
+    /// An outlet for `user`'s `source` in `community`: a plain RTP
+    /// transport on their router with a paused consumer of it, which sends
+    /// once connected. For handing a stream to another server (HLS, §17):
+    /// the routing never sees it, and it closes when dropped or when the
+    /// producer goes.
+    pub async fn outlet(&self, community: Uuid, user: Uuid, source: Source) -> ApiResult<Outlet> {
+        let rooms = self.rooms.lock().await;
+        let room = rooms
+            .by_community
+            .get(&community)
+            .ok_or_else(ApiError::not_found)?;
+        let peer = room.peers.get(&user).ok_or_else(ApiError::not_found)?;
+        let producer = peer
+            .producers
+            .get(&source)
+            .ok_or_else(ApiError::not_found)?;
+        let router = &room.routers[peer.router].router;
+        let mut options = PlainTransportOptions::new(self.settings.listen_info());
+        options.rtcp_mux = false;
+        options.comedia = false;
+        let transport = router
+            .create_plain_transport(options)
+            .await
+            .map_err(ApiError::internal)?;
+        // Only the producer's own codec, without retransmission or header
+        // extensions: the receiving end takes plain RTP.
+        let finalized = router.rtp_capabilities();
+        let wanted = producer
+            .rtp_parameters()
+            .codecs
+            .first()
+            .map(codec_mime)
+            .unwrap_or_default();
+        let capabilities: RtpCapabilities = serde_json::from_value(serde_json::json!({
+            "codecs": serde_json::to_value(&finalized.codecs)
+                .map_err(ApiError::internal)?
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|codec| codec["mimeType"].as_str().is_some_and(|mime| mime.eq_ignore_ascii_case(&wanted)))
+                .cloned()
+                .collect::<Vec<_>>(),
+            "headerExtensions": [],
+        }))
+        .map_err(ApiError::internal)?;
+        let mut consume = ConsumerOptions::new(producer.id(), capabilities);
+        consume.paused = true;
+        let consumer = transport.consume(consume).await.map_err(media_rejected)?;
+        Ok(Outlet {
+            transport,
+            consumer,
+        })
     }
 
     /// Communities with a router.
@@ -1752,6 +1893,13 @@ async fn produce(
     }
     allowed(&state, community, session.user_id).await?;
     crate::voice::may_send(&state, community, session.user_id, input.source).await?;
+    let mime = input
+        .rtp_parameters
+        .codecs
+        .first()
+        .map(codec_mime)
+        .unwrap_or_default();
+    crate::hls::check_codec(&state, community, session.user_id, input.source, &mime).await?;
     let producer = media
         .produce(id, session.user_id, input.source, input.rtp_parameters)
         .await?;

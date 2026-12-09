@@ -84,6 +84,17 @@ proxy's address.
    Owncast, set `MUSTER_EMBED_ORIGINS` to its `https://` origin
    (comma-separated for several, scheme, host and port only). Removing an
    origin hides its streams at once.
+   **HLS broadcasts** (optional) reach audiences beyond one machine:
+   stream channels set to broadcast hand their live members to a MediaMTX
+   you run, which serves HLS. Edit `deploy/mediamtx.yml` (set the
+   publishing password), start it (`docker compose --profile hls up -d`,
+   or MediaMTX 1.22 on the host with that file), and set
+   `MUSTER_HLS_RTSP_URL=rtsp://muster:PASSWORD@127.0.0.1:8554` and
+   `MUSTER_HLS_PUBLIC_URL` to the `https://` address viewers reach
+   MediaMTX's HLS (`127.0.0.1:8888`) at, through your TLS proxy or a CDN.
+   MediaMTX repackages and never re-encodes, so it costs little; broadcast
+   video must be H.264. Each broadcast's address is unguessable rather
+   than signed: anyone given it can watch until the broadcast ends.
    Building the server compiles mediasoup's C++ worker: the
    build needs a C++ compiler and `python3` with `pip` (it fetches meson
    and ninja). No separate media server, keys or webhooks are needed.

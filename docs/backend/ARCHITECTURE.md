@@ -80,6 +80,7 @@ exposing a `router()` that `app()` merges:
 | `planning` (calendar, polls, forms, tasks, XP) | 08 | `communities`, `permissions` |
 | `voice` (rooms, tokens, routing rules; see MEDIA.md) | 12–13 | `permissions`, `realtime` |
 | `streams` (what is live in stream channels; external players from an origin allowlist; MEDIA.md §15) | 13 | `permissions`, `media` |
+| `hls` (HLS broadcast: live members of broadcast channels published to MediaMTX over RTSP; MEDIA.md §17) | 13 | `media`, `voice`, `permissions` |
 | `calls` (private 1:1 calls, peer to peer: ringing, signalling relay, TURN credentials; MEDIA.md §14) | 13 | `messages`, `realtime` |
 
 Rules:
