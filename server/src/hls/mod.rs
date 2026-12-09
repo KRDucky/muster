@@ -425,13 +425,22 @@ pub async fn check_codec(
     source: Source,
     mime: &str,
 ) -> ApiResult<()> {
-    if state.hls.is_none()
-        || !matches!(source, Source::Camera | Source::Screen)
-        || mime.eq_ignore_ascii_case(H264)
-    {
+    if !matches!(source, Source::Camera | Source::Screen) || mime.eq_ignore_ascii_case(H264) {
         return Ok(());
     }
-    let broadcast: bool = sqlx::query_scalar(
+    if h264_only(state, community, user).await? {
+        return Err(not_h264());
+    }
+    Ok(())
+}
+
+/// Whether `user`'s video in `community` must be H.264: they are in a
+/// channel that broadcasts over HLS.
+pub async fn h264_only(state: &AppState, community: Uuid, user: Uuid) -> ApiResult<bool> {
+    if state.hls.is_none() {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM voice_states v
              JOIN channel_broadcasts b ON b.channel_id = v.channel_id
              WHERE v.user_id = $1 AND v.community_id = $2)",
@@ -439,13 +448,14 @@ pub async fn check_codec(
     .bind(user)
     .bind(community)
     .fetch_one(&state.db)
-    .await?;
-    if broadcast {
-        return Err(ApiError::invalid_request(
-            "This channel broadcasts over HLS, which carries only H.264 video: send H.264",
-        ));
-    }
-    Ok(())
+    .await?)
+}
+
+/// The refusal of video other than H.264 in a broadcast channel.
+pub fn not_h264() -> ApiError {
+    ApiError::invalid_request(
+        "This channel broadcasts over HLS, which carries only H.264 video: send H.264",
+    )
 }
 
 pub(crate) fn router() -> Router<AppState> {

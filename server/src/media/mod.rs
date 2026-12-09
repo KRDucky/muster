@@ -399,6 +399,17 @@ impl MemberTransport {
     }
 }
 
+/// A router codec's MIME type, as `video/H264`. (The WHIP planner takes
+/// retransmission from the offer, so dropping `video/rtx` loses nothing.)
+fn codec_capability_mime(
+    codec: &mediasoup::types::rtp_parameters::RtpCodecCapabilityFinalized,
+) -> String {
+    serde_json::to_value(codec)
+        .ok()
+        .and_then(|value| value["mimeType"].as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
 /// A codec's MIME type, as `video/H264`.
 fn codec_mime(codec: &RtpCodecParameters) -> String {
     serde_json::to_value(codec)
@@ -919,11 +930,31 @@ impl Media {
         community: Uuid,
         user: Uuid,
         offer: &whip::Offer,
+        h264_only: bool,
     ) -> ApiResult<(WebRtcTransport, whip::Plan)> {
         let mut rooms = self.rooms.lock().await;
         let router = self.place(&mut rooms, community, user).await?;
         let room = rooms.by_community.get_mut(&community).expect("placed");
-        let plan = offer.plan(&room.routers[router].router.rtp_capabilities())?;
+        let all = room.routers[router].router.rtp_capabilities().clone();
+        // In a broadcast channel, the video can only be H.264 (`hls`): the
+        // plan picks it or refuses, before the stream running is touched.
+        let plan = if h264_only {
+            let mut capabilities = all.clone();
+            capabilities.codecs.retain(|codec| {
+                let mime = codec_capability_mime(codec);
+                !mime.starts_with("video/") || mime.eq_ignore_ascii_case(crate::hls::H264)
+            });
+            offer.plan(&capabilities).map_err(|error| {
+                // Refused only for its codec: say so.
+                if offer.plan(&all).is_ok() {
+                    crate::hls::not_h264()
+                } else {
+                    error
+                }
+            })?
+        } else {
+            offer.plan(&all)?
+        };
         let peer = room.peers.entry(user).or_insert_with(|| Peer {
             router,
             ..Peer::default()
