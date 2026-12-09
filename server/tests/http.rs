@@ -95,6 +95,7 @@ impl Harness {
             discord_templates: None,
             outbound_allow_local: false,
             media: None,
+            calls: Default::default(),
         })
         .await
         .expect("storage");
@@ -21525,5 +21526,422 @@ async fn whip_client_reaches_viewers() {
         stopped.elapsed()
     );
     server.abort();
+    h.cleanup().await;
+}
+
+/// The next `call.*` event on `socket`.
+async fn next_call_event(socket: &mut Socket) -> Value {
+    loop {
+        let event = next_event(socket).await;
+        if event["type"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("call."))
+        {
+            return event;
+        }
+    }
+}
+
+/// Private 1:1 calls (MEDIA.md §14): ringing, answering, relaying the
+/// peers' signalling and TURN credentials only to the call's participants,
+/// and ending on a hang-up, a decline or a participant losing the right to
+/// message the other.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn private_calls() {
+    let _serial = serial().await;
+    let settings = muster_server::calls::Settings::from_env(|name| match name {
+        "MUSTER_STUN_URLS" => Some("stun:turn.example.org:3478".into()),
+        "MUSTER_TURN_URLS" => Some("turn:turn.example.org:3478".into()),
+        "MUSTER_TURN_SECRET" => Some("0123456789abcdef".into()),
+        _ => None,
+    })
+    .unwrap();
+    let mut h = Harness::build_with([127, 0, 1, 111], "", None, move |state| {
+        state.with_calls(settings)
+    })
+    .await;
+    let (_, _, capabilities) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    for feature in ["calls", "calls.turn"] {
+        assert!(
+            capabilities["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(feature)),
+            "{feature}"
+        );
+    }
+    let (_, owner) = h.account("pc_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Private Calls").await;
+    let base = format!("/api/v1/communities/{id}");
+    let mut people = Vec::new();
+    for name in ["pc_alice", "pc_bob", "pc_carol"] {
+        let (user, token) = h.account(name, false).await;
+        let token = h.login(&token).await;
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        people.push((user, token));
+    }
+    let [alice, bob, carol] = [0, 1, 2].map(|i| people[i].clone());
+    let (status, _, dm) = h
+        .call(
+            Method::POST,
+            "/api/v1/direct-channels",
+            Some(&alice.1),
+            Some(json!({ "userId": bob.0 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{dm}");
+    let dm = dm["id"].as_str().unwrap().to_owned();
+    let address = serve_app(&h).await;
+    let (mut alice_ws, _) = signed_in_socket(address, &alice.1).await;
+    let (mut bob_ws, _) = signed_in_socket(address, &bob.1).await;
+    let (mut carol_ws, _) = signed_in_socket(address, &carol.1).await;
+
+    // Only the conversation's participants can call in it.
+    let ring = format!("/api/v1/direct-channels/{dm}/call");
+    let (status, _, body) = h.call(Method::POST, &ring, Some(&carol.1), None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/direct-channels/{}/call", Uuid::now_v7()),
+            Some(&alice.1),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Alice calls Bob; both of them hear it ring, Carol nothing.
+    let (status, _, call) = h.call(Method::POST, &ring, Some(&alice.1), None).await;
+    assert_eq!(status, StatusCode::CREATED, "{call}");
+    assert_eq!(call["state"], "ringing");
+    assert_eq!(call["callerId"], json!(alice.0));
+    assert_eq!(call["calleeId"], json!(bob.0));
+    let call_id = call["id"].as_str().unwrap().to_owned();
+    for socket in [&mut alice_ws, &mut bob_ws] {
+        let event = next_call_event(socket).await;
+        assert_eq!(event["type"], "call.ringing");
+        assert_eq!(event["call"]["id"], json!(call_id));
+    }
+    quiet(&mut carol_ws).await;
+    let calls = format!("/api/v1/calls/{call_id}");
+    let signal = |who: &(Uuid, String), data: Value| {
+        let (h, token, path) = (&h, who.1.clone(), format!("{calls}/signal"));
+        async move {
+            h.call(
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({ "data": data })),
+            )
+            .await
+        }
+    };
+    // Nothing is relayed before Bob answers, and only Bob answers.
+    let (status, _, body) = signal(&alice, json!({ "type": "offer", "sdp": "v=0" })).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let accept = format!("{calls}/accept");
+    let (status, _, body) = h.call(Method::POST, &accept, Some(&alice.1), None).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let (status, _, body) = h.call(Method::POST, &accept, Some(&carol.1), None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // TURN credentials for the call's participants only.
+    let ice = format!("{calls}/ice-servers");
+    let (status, _, body) = h.call(Method::GET, &ice, Some(&carol.1), None).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, _, servers) = h.call(Method::GET, &ice, Some(&alice.1), None).await;
+    assert_eq!(status, StatusCode::OK, "{servers}");
+    assert_eq!(
+        servers["iceServers"][0],
+        json!({ "urls": ["stun:turn.example.org:3478"] })
+    );
+    let turn = &servers["iceServers"][1];
+    assert_eq!(turn["urls"], json!(["turn:turn.example.org:3478"]));
+    let username = turn["username"].as_str().unwrap();
+    assert!(username.ends_with(&format!(":{}", alice.0)), "{username}");
+    assert!(!turn["credential"].as_str().unwrap().is_empty());
+    assert!(servers["expiresAt"].is_string());
+    // Relay only by default, hiding each one's address from the other; Bob
+    // turns it off for himself, which leaves Alice's as it is.
+    assert_eq!(servers["iceTransportPolicy"], "relay");
+    let (_, _, mine) = h
+        .call(Method::GET, "/api/v1/account/calls", Some(&bob.1), None)
+        .await;
+    assert_eq!(mine, json!({ "relayOnly": true }));
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            "/api/v1/account/calls",
+            Some(&bob.1),
+            Some(json!({ "relayOnly": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            "/api/v1/account/calls",
+            Some(&bob.1),
+            Some(json!({ "relayOnly": false, "other": 1 })),
+        )
+        .await;
+    assert!(status.is_client_error(), "{body}");
+    let (_, _, mine) = h
+        .call(Method::GET, "/api/v1/account/calls", Some(&bob.1), None)
+        .await;
+    assert_eq!(mine, json!({ "relayOnly": false }));
+    let (_, _, his) = h.call(Method::GET, &ice, Some(&bob.1), None).await;
+    assert_eq!(his["iceTransportPolicy"], "all");
+    let (_, _, hers) = h.call(Method::GET, &ice, Some(&alice.1), None).await;
+    assert_eq!(hers["iceTransportPolicy"], "relay");
+
+    // Bob answers; they trade an offer and an answer through the server.
+    let (status, _, answered) = h.call(Method::POST, &accept, Some(&bob.1), None).await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    assert_eq!(answered["state"], "active");
+    for socket in [&mut alice_ws, &mut bob_ws] {
+        assert_eq!(next_call_event(socket).await["type"], "call.accepted");
+    }
+    let offer = json!({ "type": "offer", "sdp": "v=0\r\n" });
+    let (status, _, body) = signal(&alice, offer.clone()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let relayed = next_call_event(&mut bob_ws).await;
+    assert_eq!(
+        relayed,
+        json!({ "type": "call.signal", "callId": call_id, "from": alice.0, "data": offer })
+    );
+    let (status, _, _) = signal(
+        &bob,
+        json!({ "candidate": "candidate:1 1 udp 1 192.0.2.1 9 typ host" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(next_call_event(&mut alice_ws).await["from"], json!(bob.0));
+    // Larger than the usual JSON limit is fine, up to 16 KiB of data.
+    let (status, _, body) = signal(&alice, json!({ "sdp": "x".repeat(12 * 1024) })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    next_call_event(&mut bob_ws).await;
+    for refused in [
+        json!("not an object"),
+        json!({ "sdp": "x".repeat(16 * 1024) }),
+    ] {
+        let (status, _, body) = signal(&alice, refused).await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    let (status, _, body) = signal(&alice, json!({ "sdp": "x".repeat(20 * 1024) })).await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+    );
+    let (status, _, body) = signal(&carol, json!({})).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    quiet(&mut carol_ws).await;
+    let (_, _, listed) = h
+        .call(Method::GET, "/api/v1/calls", Some(&bob.1), None)
+        .await;
+    assert_eq!(listed["items"][0]["id"], json!(call_id));
+    let (_, _, listed) = h
+        .call(Method::GET, "/api/v1/calls", Some(&carol.1), None)
+        .await;
+    assert_eq!(listed["items"], json!([]));
+
+    // Bob hangs up: both are told, and it is gone.
+    let (status, _, _) = h.call(Method::DELETE, &calls, Some(&carol.1), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = h.call(Method::DELETE, &calls, Some(&bob.1), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    for socket in [&mut alice_ws, &mut bob_ws] {
+        let event = next_call_event(socket).await;
+        assert_eq!(
+            (event["type"].as_str(), event["reason"].as_str()),
+            (Some("call.ended"), Some("ended"))
+        );
+    }
+    let (status, _, _) = h.call(Method::DELETE, &calls, Some(&alice.1), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Bob declines the next; a third replaces a ringing one.
+    let (_, _, second) = h.call(Method::POST, &ring, Some(&alice.1), None).await;
+    let (_, _, third) = h.call(Method::POST, &ring, Some(&bob.1), None).await;
+    let second = second["id"].as_str().unwrap().to_owned();
+    let third = third["id"].as_str().unwrap().to_owned();
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let event = next_call_event(&mut alice_ws).await;
+        seen.push((
+            event["type"].as_str().unwrap().to_owned(),
+            event["reason"].clone(),
+        ));
+    }
+    assert_eq!(
+        seen,
+        vec![
+            ("call.ringing".to_owned(), Value::Null),
+            ("call.ended".to_owned(), json!("replaced")),
+            ("call.ringing".to_owned(), Value::Null),
+        ]
+    );
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/calls/{second}/accept"),
+            Some(&bob.1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/calls/{third}"),
+            Some(&alice.1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    drain(&mut bob_ws).await;
+    let event = next_call_event(&mut alice_ws).await;
+    assert_eq!(event["reason"], "declined");
+
+    // Once Bob may no longer message Alice (he left their only shared
+    // community), the call ends at its next request and no new one rings.
+    let (_, _, fourth) = h.call(Method::POST, &ring, Some(&alice.1), None).await;
+    let fourth = fourth["id"].as_str().unwrap().to_owned();
+    drain(&mut alice_ws).await;
+    let (status, _, body) = h
+        .call(Method::POST, &format!("{base}/leave"), Some(&bob.1), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _, body) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/calls/{fourth}/ice-servers"),
+            Some(&alice.1),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let event = next_call_event(&mut alice_ws).await;
+    assert_eq!(event["type"], "call.ended");
+    let (status, _, body) = h.call(Method::POST, &ring, Some(&alice.1), None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    h.cleanup().await;
+}
+
+/// End to end with two real peers (MEDIA.md §14): `MUSTER_TEST_CALL_CLIENT`
+/// (`voice-bench/video/call_client.mjs` locally) runs `<client> <base url>
+/// <alice token> <bob token> <channel id>`: two headless Chromium peers call
+/// each other through this server's call API, connect only through the
+/// TURN relay at `MUSTER_TEST_TURN_URL` (a coturn started with
+/// `use-auth-secret` and `MUSTER_TEST_TURN_SECRET`) with the credentials the
+/// server hands out, and Bob receives Alice's video and sound. CI has
+/// neither, so there the test only reports that it did not run.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL), MUSTER_TEST_CALL_CLIENT and a TURN server"]
+async fn private_call_connects() {
+    let (Ok(client), Ok(turn), Ok(secret)) = (
+        std::env::var("MUSTER_TEST_CALL_CLIENT"),
+        std::env::var("MUSTER_TEST_TURN_URL"),
+        std::env::var("MUSTER_TEST_TURN_SECRET"),
+    ) else {
+        eprintln!(
+            "private_call_connects did not run: MUSTER_TEST_CALL_CLIENT, MUSTER_TEST_TURN_URL \
+             and MUSTER_TEST_TURN_SECRET are not all set"
+        );
+        return;
+    };
+    let _serial = serial().await;
+    let settings = muster_server::calls::Settings::from_env(|name| match name {
+        "MUSTER_TURN_URLS" => Some(turn.clone()),
+        "MUSTER_TURN_SECRET" => Some(secret.clone()),
+        _ => None,
+    })
+    .unwrap();
+    let mut h = Harness::build_with([127, 0, 1, 112], "", None, move |state| {
+        state.with_calls(settings)
+    })
+    .await;
+    let (_, owner) = h.account("pcc_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Call End To End").await;
+    let mut people = Vec::new();
+    for name in ["pcc_alice", "pcc_bob"] {
+        let (user, token) = h.account(name, false).await;
+        let token = h.login(&token).await;
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("/api/v1/communities/{id}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        people.push((user, token));
+    }
+    let (status, _, dm) = h
+        .call(
+            Method::POST,
+            "/api/v1/direct-channels",
+            Some(&people[0].1),
+            Some(json!({ "userId": people[1].0 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{dm}");
+    let address = serve_app(&h).await;
+    let output = tokio::process::Command::new(&client)
+        .arg(format!("http://{address}"))
+        .arg(&people[0].1)
+        .arg(&people[1].1)
+        .arg(dm["id"].as_str().unwrap())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    eprintln!("{stdout}{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "the call client failed");
+    let mut lines = stdout.lines().filter(|line| line.starts_with('{'));
+    let result: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert_eq!(result["connectionState"], "connected");
+    // Relay only, as both accounts ask by default.
+    assert_eq!(result["policies"], json!(["relay", "relay"]));
+    assert_eq!(result["localCandidate"]["candidateType"], "relay");
+    assert_eq!(result["remoteCandidate"]["candidateType"], "relay");
+    assert!(
+        result["videoFramesDecoded"].as_u64().unwrap() >= 30,
+        "{result}"
+    );
+    assert!(result["audioPackets"].as_u64().unwrap() >= 100, "{result}");
+    let ended: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert_eq!(ended["ended"], "ended");
     h.cleanup().await;
 }

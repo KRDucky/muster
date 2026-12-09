@@ -12,6 +12,7 @@ pub mod automations;
 mod availability;
 pub mod bootstrap;
 mod bots;
+pub mod calls;
 mod capabilities;
 pub mod communities;
 pub mod config;
@@ -87,6 +88,8 @@ pub struct AppState {
     outbound_allow_local: bool,
     /// Voice and its media engine, when configured (`MUSTER_MEDIA_*`).
     voice: Option<Arc<voice::Server>>,
+    /// Private 1:1 calls in progress, and the ICE servers they use.
+    calls: Arc<calls::Calls>,
 }
 
 impl AppState {
@@ -117,6 +120,7 @@ impl AppState {
             outbound: outbound::client(USER_AGENT, false)?,
             outbound_allow_local: false,
             voice: None,
+            calls: Arc::default(),
         })
     }
 
@@ -146,6 +150,13 @@ impl AppState {
     /// `media::Media::start`), which turns voice on; `None` leaves it off.
     pub fn with_media(mut self, media: Option<Arc<media::Media>>) -> Self {
         self.voice = media.map(|media| Arc::new(voice::Server::new(media)));
+        self
+    }
+
+    /// Sets the STUN and TURN servers private calls use
+    /// (`MUSTER_STUN_URLS`, `MUSTER_TURN_URLS`, `MUSTER_TURN_SECRET`).
+    pub fn with_calls(mut self, settings: calls::Settings) -> Self {
+        self.calls = Arc::new(calls::Calls::new(settings));
         self
     }
 
@@ -193,6 +204,7 @@ pub fn app(state: AppState) -> Router {
         .merge(bots::community_router())
         .merge(automations::router())
         .merge(voice::router())
+        .merge(calls::router())
         .merge(media::router())
         .merge(interconnect::router())
         .merge(realtime::router())

@@ -39,6 +39,7 @@ const FEATURES: &[&str] = &[
     "availability",
     "blogs",
     "bots",
+    "calls",
     "calendar",
     "communities",
     "documents",
@@ -82,8 +83,11 @@ pub struct Capabilities {
 
 /// `FEATURES`, with the media ones when the media engine runs, and
 /// `media.whip` when it also takes OBS ingest.
-fn features(media: Option<&crate::media::Media>) -> Vec<&'static str> {
+fn features(media: Option<&crate::media::Media>, turn: bool) -> Vec<&'static str> {
     let mut features = FEATURES.to_vec();
+    if turn {
+        features.push("calls.turn");
+    }
     if let Some(media) = media {
         features.extend_from_slice(MEDIA_FEATURES);
         if media.obs_ingest() {
@@ -100,7 +104,7 @@ pub(crate) async fn capabilities(State(state): State<AppState>) -> ApiResult<Jso
         version: env!("CARGO_PKG_VERSION"),
         instance_id: state.instance_id,
         api_versions: API_VERSIONS,
-        features: features(state.media()),
+        features: features(state.media(), state.calls.has_turn()),
         instance: instance::identity(&state.db).await?,
         registration: registration::policy(&state.db).await?,
         sign_in: steam::methods(&state).await?,

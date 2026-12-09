@@ -56,6 +56,22 @@ proxy's address.
    readiness. `MUSTER_MEDIA_OBS_INGEST=true` (default `false`) lets
    members stream from OBS over WHIP as their screen share (`MEDIA.md`
    §12); each stream costs what a screen share from the app does.
+   **Private calls** in direct conversations go peer to peer and need no
+   media engine; `MUSTER_STUN_URLS` (comma-separated `stun:` addresses)
+   helps clients find their public address, and a TURN relay carries calls
+   that cannot connect directly (strict NATs, firewalls; `MEDIA.md` §14).
+   Run coturn with `use-auth-secret` and `static-auth-secret=<secret>`, and
+   set `MUSTER_TURN_URLS` (comma-separated `turn:`/`turns:` addresses, for
+   example `turn:turn.example.org:3478?transport=udp,turns:turn.example.org:5349`)
+   and `MUSTER_TURN_SECRET` (the same secret, at least 16 characters);
+   Muster then gives each caller a credential valid 12 hours. Accounts are
+   relay-only by default, hiding their address from the other caller, so
+   with TURN set most call traffic goes through your relay: size its
+   bandwidth for it. **Keep the
+   relay off your private networks**: in coturn, `no-multicast-peers` and
+   `denied-peer-ip` for loopback and private ranges (`127.0.0.0/8`,
+   `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7` and so on),
+   or a caller could reach internal services through it.
    Building the server compiles mediasoup's C++ worker: the
    build needs a C++ compiler and `python3` with `pip` (it fetches meson
    and ninja). No separate media server, keys or webhooks are needed.

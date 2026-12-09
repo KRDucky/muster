@@ -33,10 +33,12 @@ uuid = { version = "1.29.3", features = ["v7", "serde"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 base64 = "0.22"
 hmac = "0.13"
+sha1 = "0.11"
 # The media engine, in-process (MEDIA.md §9). ISC. Builds its C++ worker with
 # meson and ninja, which its build script fetches with pip.
 mediasoup = "0.36"
 
 [dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
 tokio-tungstenite = "0.29"
 tower = { version = "0.5.3", features = ["util"] }

@@ -79,6 +79,7 @@ exposing a `router()` that `app()` merges:
 | `files` and `content` (uploads, emotes, documents, blogs) | 07 | `storage`, `permissions` |
 | `planning` (calendar, polls, forms, tasks, XP) | 08 | `communities`, `permissions` |
 | `voice` (rooms, tokens, routing rules; see MEDIA.md) | 12–13 | `permissions`, `realtime` |
+| `calls` (private 1:1 calls, peer to peer: ringing, signalling relay, TURN credentials; MEDIA.md §14) | 13 | `messages`, `realtime` |
 
 Rules:
 
