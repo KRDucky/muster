@@ -1459,10 +1459,15 @@ restart ends them.
   to the other participant as it is, typically an
   `RTCSessionDescriptionInit` or `RTCIceCandidateInit`. Only once accepted
   (`409` while ringing). At most 600 per account per minute.
-- `GET /api/v1/calls/{id}/ice-servers` → `{ iceServers, expiresAt }`, for
-  `RTCPeerConnection`'s `iceServers`: the instance's STUN addresses, and its
-  TURN addresses with a credential for the caller valid 12 hours. Only for
-  a call's participants, so the relay serves calls and nothing else.
+- `GET /api/v1/calls/{id}/ice-servers` →
+  `{ iceServers, iceTransportPolicy, expiresAt }`, the `RTCPeerConnection`
+  configuration to use as it is: the instance's STUN addresses, its TURN
+  addresses with a credential for the caller valid 12 hours, and `relay`
+  when the caller's account is relay-only and the instance has TURN, `all`
+  otherwise. Only for a call's participants, so the relay serves calls and
+  nothing else.
+- `GET /api/v1/account/calls` → `{ relayOnly }`; `PUT` with `{ relayOnly }`
+  (`204`) changes it, from the next `ice-servers` request. On by default.
 - `DELETE /api/v1/calls/{id}` → `204`: hangs up (or declines, or cancels).
 - `GET /api/v1/calls` → `{ items }`: the caller's calls, for a client
   catching up after reconnecting.
@@ -1475,8 +1480,13 @@ seconds), `replaced` or `disconnected` (a participant without a realtime
 connection at two checks 15 seconds apart).
 
 **Privacy.** A direct connection shows each participant the other's IP
-address. A client that wants to hide it sets `iceTransportPolicy: "relay"`
-when `calls.turn` is advertised, so everything goes through the TURN relay.
+address. With `relayOnly` (the default) and a TURN relay on the instance,
+`ice-servers` answers `iceTransportPolicy: "relay"`: the client offers only
+relay addresses, so the other participant sees the relay's address, never
+the account's. Each account's setting hides its own address; the relay's
+operator (the instance) still sees both. Without TURN (`calls.turn` absent)
+calls are direct whatever the setting, and clients should say so before
+calling.
 
 ## Forums — Implemented (Backend 06)
 
@@ -2101,6 +2111,7 @@ was created with: editing the message does not change it.
 | `POST /api/v1/channels/{id}/typing` | member who can post there | Backend 06 |
 | `GET /api/v1/notifications`; `POST /api/v1/notifications/read`; `PUT /api/v1/notifications/{id}/snooze` | signed in (own notifications) | Backend 06 |
 | `GET`, `POST /api/v1/direct-channels`; `GET`, `PUT /api/v1/account/direct-messages` | signed in | Backend 06 |
+| `GET`, `PUT /api/v1/account/calls` | signed in | Backend 13 |
 | `POST /api/v1/direct-channels/{id}/call`; `GET /api/v1/calls`; `POST /api/v1/calls/{id}/accept`, `…/signal`; `GET …/ice-servers`; `DELETE /api/v1/calls/{id}` | a participant who may still message the other | Backend 13 |
 | `PATCH`, `DELETE /api/v1/messages/{id}`; `PUT /api/v1/messages/{id}/pin` | author, or `messages.manage` | Backend 06 |
 | `GET`, `POST /api/v1/channels/{id}/threads`; `GET`, `PATCH`, `DELETE /api/v1/threads/{id}`; `GET`, `POST /api/v1/threads/{id}/posts` | member who can view (+ `messages.send`; author or `messages.manage` to change) | Backend 06 |

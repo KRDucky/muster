@@ -21679,6 +21679,39 @@ async fn private_calls() {
     assert!(username.ends_with(&format!(":{}", alice.0)), "{username}");
     assert!(!turn["credential"].as_str().unwrap().is_empty());
     assert!(servers["expiresAt"].is_string());
+    // Relay only by default, hiding each one's address from the other; Bob
+    // turns it off for himself, which leaves Alice's as it is.
+    assert_eq!(servers["iceTransportPolicy"], "relay");
+    let (_, _, mine) = h
+        .call(Method::GET, "/api/v1/account/calls", Some(&bob.1), None)
+        .await;
+    assert_eq!(mine, json!({ "relayOnly": true }));
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            "/api/v1/account/calls",
+            Some(&bob.1),
+            Some(json!({ "relayOnly": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            "/api/v1/account/calls",
+            Some(&bob.1),
+            Some(json!({ "relayOnly": false, "other": 1 })),
+        )
+        .await;
+    assert!(status.is_client_error(), "{body}");
+    let (_, _, mine) = h
+        .call(Method::GET, "/api/v1/account/calls", Some(&bob.1), None)
+        .await;
+    assert_eq!(mine, json!({ "relayOnly": false }));
+    let (_, _, his) = h.call(Method::GET, &ice, Some(&bob.1), None).await;
+    assert_eq!(his["iceTransportPolicy"], "all");
+    let (_, _, hers) = h.call(Method::GET, &ice, Some(&alice.1), None).await;
+    assert_eq!(hers["iceTransportPolicy"], "relay");
 
     // Bob answers; they trade an offer and an answer through the server.
     let (status, _, answered) = h.call(Method::POST, &accept, Some(&bob.1), None).await;
@@ -21899,7 +21932,10 @@ async fn private_call_connects() {
     let mut lines = stdout.lines().filter(|line| line.starts_with('{'));
     let result: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     assert_eq!(result["connectionState"], "connected");
+    // Relay only, as both accounts ask by default.
+    assert_eq!(result["policies"], json!(["relay", "relay"]));
     assert_eq!(result["localCandidate"]["candidateType"], "relay");
+    assert_eq!(result["remoteCandidate"]["candidateType"], "relay");
     assert!(
         result["videoFramesDecoded"].as_u64().unwrap() >= 30,
         "{result}"

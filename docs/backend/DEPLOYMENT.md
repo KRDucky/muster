@@ -64,7 +64,10 @@ proxy's address.
    set `MUSTER_TURN_URLS` (comma-separated `turn:`/`turns:` addresses, for
    example `turn:turn.example.org:3478?transport=udp,turns:turn.example.org:5349`)
    and `MUSTER_TURN_SECRET` (the same secret, at least 16 characters);
-   Muster then gives each caller a credential valid 12 hours. **Keep the
+   Muster then gives each caller a credential valid 12 hours. Accounts are
+   relay-only by default, hiding their address from the other caller, so
+   with TURN set most call traffic goes through your relay: size its
+   bandwidth for it. **Keep the
    relay off your private networks**: in coturn, `no-multicast-peers` and
    `denied-peer-ip` for loopback and private ranges (`127.0.0.0/8`,
    `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7` and so on),

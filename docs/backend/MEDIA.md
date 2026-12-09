@@ -927,9 +927,14 @@ Calls are kept in memory, as the process is the only server. Who may call
 is who may message: the two share an active community and both accounts
 are active.
 
-**Privacy.** Peer to peer shows each the other's IP address. Clients can
-hide it by forcing the relay (`iceTransportPolicy: "relay"`) when the
-instance has TURN (`calls.turn`).
+**Privacy.** Peer to peer shows each the other's IP address. Every account
+has a relay-only setting (`calls_relay_only`, migration 0051, **on by
+default**, Ian 2026-12-09): with it, and TURN on the instance, `ice-servers`
+tells the client `iceTransportPolicy: "relay"`, so it offers only relay
+addresses and the other participant sees the relay's. Each setting protects
+its own account. It costs the instance the call's bandwidth through the
+relay, and a little latency. The server does not police it: a modified
+client can still offer its own address, which only exposes that client.
 
 **Tests.** Unit: settings, the TURN credential against Python's
 `hmac`/`hashlib` for the same input, ringing, missing, accepting,
@@ -941,7 +946,8 @@ a participant leaving their shared community.
 **End to end** (`private_call_connects`, run locally; CI has neither a
 browser nor coturn): two headless Chromium 159 peers
 (`voice-bench/video/call_client.mjs`) called each other through the call
-API and realtime events, with `iceTransportPolicy: "relay"`, through coturn
+API and realtime events, with the `iceTransportPolicy: "relay"` the server
+answered for both (the default setting), through coturn
 4.7 (`use-auth-secret`) using the credentials Muster handed out. The call
 connected over relay candidates on both sides; in 4 s the callee decoded
 120 video frames and received 200 audio packets, and the hang-up reached it

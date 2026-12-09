@@ -314,6 +314,7 @@ pub(crate) fn router() -> Router<AppState> {
             post(signal).layer(DefaultBodyLimit::max(SIGNAL_MAX + 1024)),
         )
         .route("/api/v1/calls/{id}/ice-servers", get(ice_servers))
+        .route("/api/v1/account/calls", get(settings).put(set_settings))
 }
 
 fn limited(name: &'static str, limit: u32, user: Uuid) -> ApiResult<()> {
@@ -473,14 +474,66 @@ async fn ice_servers(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
     // Held to the end: no credential for someone just refused.
-    let (_, _held) = open(&state, id, session.user_id).await?;
+    let (_, mut held) = open(&state, id, session.user_id).await?;
+    let relay_only: bool = sqlx::query_scalar("SELECT calls_relay_only FROM users WHERE id = $1")
+        .bind(session.user_id)
+        .fetch_one(&mut *held)
+        .await?;
+    let policy = transport_policy(relay_only, state.calls.has_turn());
     let expires = OffsetDateTime::now_utc() + TURN_TTL;
     Ok(Json(json!({
         "iceServers": state.calls.settings.ice_servers(session.user_id, expires.unix_timestamp()),
+        "iceTransportPolicy": policy,
         "expiresAt": expires.format(&time::format_description::well_known::Rfc3339)
             .context("formatting a time")
             .map_err(ApiError::internal)?,
     })))
+}
+
+/// The `iceTransportPolicy` for a participant: only through the relay when
+/// their account asks for it and the instance has one (without a relay the
+/// call could not connect at all).
+fn transport_policy(relay_only: bool, has_turn: bool) -> &'static str {
+    if relay_only && has_turn {
+        "relay"
+    } else {
+        "all"
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CallSettings {
+    /// Whether the account's calls go only through the TURN relay, hiding
+    /// its IP address from the other participant.
+    relay_only: bool,
+}
+
+/// `GET /api/v1/account/calls`.
+async fn settings(
+    State(state): State<AppState>,
+    session: Authenticated,
+) -> ApiResult<Json<CallSettings>> {
+    let relay_only = sqlx::query_scalar("SELECT calls_relay_only FROM users WHERE id = $1")
+        .bind(session.user_id)
+        .fetch_one(&state.db)
+        .await?;
+    Ok(Json(CallSettings { relay_only }))
+}
+
+/// `PUT /api/v1/account/calls` `{ relayOnly }` → `204`. Applies from the
+/// next `ice-servers` request.
+async fn set_settings(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Json(input): Json<CallSettings>,
+) -> ApiResult<StatusCode> {
+    sqlx::query("UPDATE users SET calls_relay_only = $2 WHERE id = $1")
+        .bind(session.user_id)
+        .bind(input.relay_only)
+        .execute(&state.db)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
@@ -555,6 +608,14 @@ mod tests {
         );
         assert_eq!(username, "1800000000:0194a0b2-0000-7000-8000-000000000001");
         assert_eq!(password, "HeGUcx+Ta5/eXriur5U6snp81D4=");
+    }
+
+    #[test]
+    fn relays_only_when_asked_and_possible() {
+        assert_eq!(transport_policy(true, true), "relay");
+        assert_eq!(transport_policy(true, false), "all");
+        assert_eq!(transport_policy(false, true), "all");
+        assert_eq!(transport_policy(false, false), "all");
     }
 
     #[tokio::test(start_paused = true)]
