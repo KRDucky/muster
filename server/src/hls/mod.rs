@@ -85,6 +85,22 @@ impl Settings {
         if rtsp.scheme() != "rtsp" || rtsp.host_str().is_none() || rtsp.path().len() > 1 {
             bail!("MUSTER_HLS_RTSP_URL must be rtsp://[user:password@]host[:port]");
         }
+        // RTSP sends the password in the clear: only to this machine or a
+        // private network. A name is checked where it leads, on connecting
+        // (`rtsp::publish`).
+        if !rtsp.username().is_empty()
+            && let Ok(ip) = rtsp
+                .host_str()
+                .unwrap_or_default()
+                .trim_matches(['[', ']'])
+                .parse()
+            && !rtsp::private(ip)
+        {
+            bail!(
+                "MUSTER_HLS_RTSP_URL sends its password unencrypted: \
+                 MediaMTX must be on this machine or a private network"
+            );
+        }
         let mut public = Url::parse(public).context("MUSTER_HLS_PUBLIC_URL is not a URL")?;
         if !matches!(public.scheme(), "https" | "http")
             || public.host_str().is_none()
@@ -605,6 +621,15 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(settings.public.as_str(), "https://live.example.org/hls/");
+        // A private address, a name (checked on connecting), or no password.
+        for rtsp in [
+            "rtsp://muster:secret@10.0.0.5:8554",
+            "rtsp://muster:secret@[fd00::5]:8554",
+            "rtsp://muster:secret@mediamtx:8554",
+            "rtsp://203.0.113.7:8554",
+        ] {
+            Settings::new(rtsp, "https://live.example.org").unwrap();
+        }
         assert_eq!(
             settings
                 .public
@@ -631,6 +656,21 @@ mod tests {
             &[
                 ("MUSTER_HLS_RTSP_URL", "rtsp://127.0.0.1:8554"),
                 ("MUSTER_HLS_PUBLIC_URL", "https://live.example.org/?a=1"),
+            ],
+            // A password to a public address.
+            &[
+                (
+                    "MUSTER_HLS_RTSP_URL",
+                    "rtsp://muster:secret@203.0.113.7:8554",
+                ),
+                ("MUSTER_HLS_PUBLIC_URL", "https://live.example.org"),
+            ],
+            &[
+                (
+                    "MUSTER_HLS_RTSP_URL",
+                    "rtsp://muster:secret@[2001:db8::7]:8554",
+                ),
+                ("MUSTER_HLS_PUBLIC_URL", "https://live.example.org"),
             ],
         ] {
             assert!(Settings::from_env(env(bad)).is_err(), "{bad:?}");

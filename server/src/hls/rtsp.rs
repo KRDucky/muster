@@ -45,6 +45,28 @@ pub struct Session {
     pub server_ports: Vec<(u16, u16)>,
 }
 
+/// Whether `ip` is this machine or a private network: loopback, private
+/// (RFC 1918, shared address space as overlay networks use, unique local),
+/// or link-local.
+pub fn private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return private(IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 /// The session description of `tracks`.
 pub fn describe(tracks: &[Track], ip: IpAddr) -> String {
     let family = if ip.is_ipv4() { "IP4" } else { "IP6" };
@@ -74,6 +96,14 @@ pub async fn publish(url: &Url, path: &str, tracks: &[Track]) -> Result<Session>
         .context("RTSP server did not accept the connection in time")?
         .context("Could not reach the RTSP server")?;
     let server_ip = stream.peer_addr()?.ip();
+    // Basic authentication is readable by anyone on the way: never sent
+    // beyond this machine or a private network.
+    if !url.username().is_empty() && !private(server_ip) {
+        bail!(
+            "Not sending the RTSP password unencrypted to {server_ip}: \
+             MediaMTX must be on this machine or a private network"
+        );
+    }
     let authorization = (!url.username().is_empty()).then(|| {
         let password = url.password().unwrap_or_default();
         let user = percent(url.username());
@@ -271,6 +301,40 @@ fn percent(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_a_private_network() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.1",
+            "192.168.1.1",
+            "169.254.0.1",
+            "100.64.0.1",
+            "100.127.0.1",
+            "::1",
+            "fd00::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(private(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "203.0.113.7",
+            "8.8.8.8",
+            "172.32.0.1",
+            "100.128.0.1",
+            "100.63.0.1",
+            "2001:db8::1",
+            "2606:4700::1",
+            "::ffff:8.8.8.8",
+            "fec0::1",
+        ] {
+            assert!(!private(ip.parse().unwrap()), "{ip}");
+        }
+    }
 
     #[test]
     fn describes_tracks() {

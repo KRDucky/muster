@@ -92,6 +92,13 @@ proxy's address.
    `MUSTER_HLS_RTSP_URL=rtsp://muster:PASSWORD@127.0.0.1:8554` and
    `MUSTER_HLS_PUBLIC_URL` to the `https://` address viewers reach
    MediaMTX's HLS (`127.0.0.1:8888`) at, through your TLS proxy or a CDN.
+   RTSP carries the password and the media unencrypted, so MediaMTX must be
+   on the same machine or a private network: Muster refuses to start with a
+   password to a public address, and refuses to send it to a name that leads
+   to one. A broadcast's HLS address is unguessable and shown only to those
+   who can view the channel, but it is a link: anyone it is passed to can
+   watch until the broadcast ends (a new broadcast gets a new address). That
+   keeps it cacheable by a CDN.
    MediaMTX repackages and never re-encodes, so it costs little; broadcast
    video must be H.264. Each broadcast's address is unguessable rather
    than signed: anyone given it can watch until the broadcast ends.
