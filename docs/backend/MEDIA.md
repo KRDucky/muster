@@ -899,9 +899,8 @@ else is new: the same transports, consumers, layers, moderation and
 take-down on every routing pass. Viewers count as voice states, so the
 channel's member list is its audience.
 
-Still to come: a large-audience tier (one streamer to more viewers than a
-worker carries, by piping the stream to more routers or workers), and
-viewers outside the community (embeds).
+Large audiences spread over workers (§16). Still to come: viewers outside
+the community.
 
 ## 14. Private calls (Backend 13, step 5, 2026-12-09)
 
@@ -985,3 +984,52 @@ it (the app does, HANDOFF.md).
 
 **Not here yet:** realtime events for streams starting and ending (clients
 poll), the platforms' viewer counts, and viewers outside the community.
+
+## 16. Large audiences: spreading over workers (Backend 13, step 5, 2026-12-09)
+
+A mediasoup worker is one thread on one core, and a community used to have
+one router on one worker, so one core carried everyone in it. Now a
+community's router takes `MUSTER_MEDIA_ROUTER_PEERS` members (default 200);
+the next member goes to a new router of the community on a worker it has
+none on (the least busy), and once every worker has one of its routers,
+members go to its emptiest. A member's transports all sit on one router. A
+listener on another router than the sender receives through a pipe
+(mediasoup's `pipe_producer_to_router`): one per producer per router,
+whatever the number of listeners there, closed once nobody there consumes
+it. Routing, permissions, layers and pausing are unchanged: a consumer on
+another router behaves like one on the sender's. With one worker (the
+default) nothing changes. Ian chose this first, with an HLS broadcast mode
+for audiences beyond one machine later (2026-12-09).
+
+**Measured** (`media::tests::measure_spread`, on mediamouse, 24 cores, load
+12–19). One sender, a screen share as VP8 RTP at 2.5 Mbit/s (260 packets
+a second), to plain-RTP viewers in the same process, over 10 s:
+
+| Viewers | Workers | Placement | Worker CPU (% of a core) | Delivered | Worst viewer |
+| --- | --- | --- | --- | --- | --- |
+| 200 | 1 | 201 | 33 | 99.9 % | 99.9 % |
+| 400 | 1 | 401 | 61 | 99.96 % | 99.9 % |
+| 400 | 4 | 200, 200, 1 | 21, 21, 0.5 | 99.9 % | 99.9 % |
+| 800 | 1 | 801 | 93 | 85 % | 85 % |
+| 800 | 4 | 201, 200, 200, 200 | 34, 34, 33, 33 | 99.9 % | 99.9 % |
+| 1200 | 1 | 1201 | 100 | 32 % | 32 % |
+| 1200 | 4 | 301, 300, 300, 300 | 39, 38, 38, 38 | 99.9 % | 99.9 % |
+| 1600 | 1 | 1601 | 100 | 30 % | 30 % |
+| 1600 | 4 | 401, 400, 400, 400 | 61, 60, 59, 59 | 99.6 % | 99.6 % |
+
+One worker runs out at about 800 viewers, and past that every viewer loses
+packets. Four workers carry 1600 with room to spare. Pipes cost little:
+400 viewers over two workers took 42 % of a core in all, against 61 % on one.
+The default of 200 members a router keeps each worker near a third of a
+core for one such stream, with headroom for the voice and cameras of the
+same members. Rerun with `MUSTER_TEST_VIEWERS`, `MUSTER_TEST_WORKERS`,
+`MUSTER_TEST_KBPS`, `MUSTER_TEST_ROUTER_PEERS` and `MUSTER_TEST_SECONDS`
+(`cargo test --release --lib media::tests::measure_spread -- --ignored
+--nocapture`, with an open-file limit above twice the viewers).
+
+**Limits.** These are lower bounds on loopback: the viewers ran in the
+server's own process, and real viewers add WebRTC's encryption (SRTP)
+and congestion control. Every WebRTC transport binds its own UDP port, so
+the RTC port range caps a server's members (one or two ports each); a
+shared `WebRtcServer` port would lift that and is not done. One machine is
+the ceiling: audiences beyond it are for the HLS mode.

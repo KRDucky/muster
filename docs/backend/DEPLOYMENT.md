@@ -52,7 +52,14 @@ proxy's address.
    1024 up) to clients; in a container, publish the same range
    (`40000-40999:40000-40999/udp`). `MUSTER_MEDIA_WORKERS` (default 1, at
    most 64) sets how many worker threads carry media; one per spare core
-   is the most that helps. `/health/ready` reports `media` without failing
+   is the most that helps. **Large audiences:** one worker carries about
+   800 viewers of a 2.5 Mbit/s stream, and four carry 1600 (`MEDIA.md`
+   §16). A community spreads over workers once it has more than
+   `MUSTER_MEDIA_ROUTER_PEERS` members in voice (default 200), so raise
+   `MUSTER_MEDIA_WORKERS` to serve more. Every member in voice holds one
+   or two UDP ports, so widen `MUSTER_MEDIA_RTC_PORTS` to at least twice
+   the members you expect, and raise the container's open-file limit to
+   match (the compose file sets 65536). `/health/ready` reports `media` without failing
    readiness. `MUSTER_MEDIA_OBS_INGEST=true` (default `false`) lets
    members stream from OBS over WHIP as their screen share (`MEDIA.md`
    §12); each stream costs what a screen share from the app does.

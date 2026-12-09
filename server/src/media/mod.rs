@@ -51,6 +51,10 @@ use crate::{
 /// Most workers a server may run: one per core is the most that helps.
 const MAX_WORKERS: usize = 64;
 
+/// Members a community's router takes, by default, before the next member
+/// goes to a router of the community on another worker (`MEDIA.md` §16).
+pub const ROUTER_PEERS: usize = 200;
+
 /// The bitrate a new transport starts its bandwidth estimate at, in bit/s.
 /// mediasoup's default (600 kbit/s) makes a 1080p stream take about 20 s to
 /// reach full quality (`MEDIA.md` §9, "ramp").
@@ -140,12 +144,16 @@ pub struct Settings {
     /// (`MUSTER_MEDIA_OBS_INGEST`): the owner's opt-in, as a stream costs
     /// the server what a screen share from the app does.
     obs_ingest: bool,
+    /// Members a community's router takes before the next member goes to
+    /// a router on another worker (`MUSTER_MEDIA_ROUTER_PEERS`).
+    router_peers: usize,
 }
 
 impl Settings {
     /// Reads `MUSTER_MEDIA_LISTEN_IP` (required to turn media on),
     /// `MUSTER_MEDIA_ANNOUNCED_ADDRESS`, `MUSTER_MEDIA_RTC_PORTS`
-    /// (default `40000-40999`), `MUSTER_MEDIA_WORKERS` (default 1) and
+    /// (default `40000-40999`), `MUSTER_MEDIA_WORKERS` (default 1),
+    /// `MUSTER_MEDIA_ROUTER_PEERS` (default [`ROUTER_PEERS`]) and
     /// `MUSTER_MEDIA_OBS_INGEST` (`true` or `false`, the default).
     pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
         let get = |name: &str| {
@@ -158,6 +166,7 @@ impl Settings {
                 "MUSTER_MEDIA_ANNOUNCED_ADDRESS",
                 "MUSTER_MEDIA_RTC_PORTS",
                 "MUSTER_MEDIA_WORKERS",
+                "MUSTER_MEDIA_ROUTER_PEERS",
                 "MUSTER_MEDIA_OBS_INGEST",
             ] {
                 if get(name).is_some() {
@@ -181,6 +190,14 @@ impl Settings {
                     format!("MUSTER_MEDIA_WORKERS must be a number from 1 to {MAX_WORKERS}")
                 })?,
         };
+        let router_peers = match get("MUSTER_MEDIA_ROUTER_PEERS") {
+            None => ROUTER_PEERS,
+            Some(value) => value
+                .parse()
+                .ok()
+                .filter(|count| *count >= 1)
+                .context("MUSTER_MEDIA_ROUTER_PEERS must be a number of at least 1")?,
+        };
         let obs_ingest = match get("MUSTER_MEDIA_OBS_INGEST").as_deref() {
             None | Some("false") => false,
             Some("true") => true,
@@ -192,7 +209,20 @@ impl Settings {
             rtc_ports,
             workers,
         )
-        .map(|settings| Some(settings.with_obs_ingest(obs_ingest)))
+        .map(|settings| {
+            Some(
+                settings
+                    .with_obs_ingest(obs_ingest)
+                    .with_router_peers(router_peers),
+            )
+        })
+    }
+
+    /// Sets how many members a community's router takes before the next
+    /// goes to a router on another worker (at least 1).
+    pub fn with_router_peers(mut self, peers: usize) -> Self {
+        self.router_peers = peers.max(1);
+        self
     }
 
     /// Turns OBS ingest on or off.
@@ -230,6 +260,7 @@ impl Settings {
             rtc_ports,
             workers,
             obs_ingest: false,
+            router_peers: ROUTER_PEERS,
         })
     }
 
@@ -374,6 +405,8 @@ impl MemberTransport {
 /// Producers and consumers each hold their transport open, so the engine is
 /// their only long-lived owner: dropping them here is what closes them.
 struct Peer {
+    /// Which of the community's routers the member's transports are on.
+    router: usize,
     transports: HashMap<Direction, MemberTransport>,
     producers: HashMap<Source, Producer>,
     /// What the member receives, on its receiving transport, by producer.
@@ -424,10 +457,29 @@ impl Peer {
     }
 }
 
-/// A community's router and the members using it.
+/// A community's routers and the members using them. The first router
+/// takes members until it has `router_peers`; then the community gets a
+/// router on another worker, up to one on each, and so on (`MEDIA.md` §16).
+/// What a member sends reaches listeners on another router through a pipe.
 struct Room {
-    router: mediasoup::router::Router,
+    routers: Vec<Shard>,
     peers: HashMap<Uuid, Peer>,
+    /// A producer piped into another of the community's routers, by its id
+    /// and that router, while a listener there consumes it.
+    pipes: HashMap<(ProducerId, usize), Pipe>,
+}
+
+/// One of a community's routers, and the worker it runs on.
+struct Shard {
+    router: mediasoup::router::Router,
+    worker: usize,
+}
+
+/// A producer's copy on another router (same id), fed by a consumer on
+/// its own: dropping them closes both.
+struct Pipe {
+    _consumer: Consumer,
+    _producer: Producer,
 }
 
 #[derive(Default)]
@@ -520,22 +572,80 @@ impl Media {
                     .await
                     .map_err(ApiError::internal)?;
                 Ok(slot.insert(Room {
-                    router,
+                    routers: vec![Shard {
+                        router,
+                        worker: index,
+                    }],
                     peers: HashMap::new(),
+                    pipes: HashMap::new(),
                 }))
             }
         }
     }
 
-    /// The community router's RTP capabilities.
+    /// Which of `community`'s routers `user` is on, placing a newcomer on
+    /// the first with room, else on a new router on a worker the community
+    /// has none on (the least busy), else on its emptiest router.
+    async fn place(&self, rooms: &mut Rooms, community: Uuid, user: Uuid) -> ApiResult<usize> {
+        if let Some(peer) = rooms
+            .by_community
+            .get(&community)
+            .and_then(|room| room.peers.get(&user))
+        {
+            return Ok(peer.router);
+        }
+        let mut busy = vec![0_usize; self.workers.len()];
+        for shard in rooms.by_community.values().flat_map(|room| &room.routers) {
+            busy[shard.worker] += 1;
+        }
+        let room = self.room(rooms, community).await?;
+        let mut members = vec![0_usize; room.routers.len()];
+        for peer in room.peers.values() {
+            members[peer.router] += 1;
+        }
+        if let Some(index) = members
+            .iter()
+            .position(|&count| count < self.settings.router_peers)
+        {
+            return Ok(index);
+        }
+        let free = (0..self.workers.len())
+            .filter(|worker| room.routers.iter().all(|shard| shard.worker != *worker))
+            .min_by_key(|worker| busy[*worker]);
+        if let Some(worker) = free {
+            let router = self.workers[worker]
+                .create_router(RouterOptions::new(codecs()))
+                .await
+                .map_err(ApiError::internal)?;
+            room.routers.push(Shard { router, worker });
+            return Ok(room.routers.len() - 1);
+        }
+        Ok((0..members.len())
+            .min_by_key(|index| members[*index])
+            .expect("a room has a router"))
+    }
+
+    /// The community router's RTP capabilities (every router of a
+    /// community has the same).
     pub async fn capabilities(&self, community: Uuid) -> ApiResult<RtpCapabilitiesFinalized> {
         let mut rooms = self.rooms.lock().await;
-        Ok(self
-            .room(&mut rooms, community)
-            .await?
+        Ok(self.room(&mut rooms, community).await?.routers[0]
             .router
             .rtp_capabilities()
             .clone())
+    }
+
+    /// How many members are on each of `community`'s routers, in order.
+    pub async fn placement(&self, community: Uuid) -> Vec<usize> {
+        let rooms = self.rooms.lock().await;
+        let Some(room) = rooms.by_community.get(&community) else {
+            return Vec::new();
+        };
+        let mut members = vec![0; room.routers.len()];
+        for peer in room.peers.values() {
+            members[peer.router] += 1;
+        }
+        members
     }
 
     /// A new WebRTC transport for `user` in `community`, replacing the one
@@ -548,12 +658,13 @@ impl Media {
         rtp_capabilities: Option<RtpCapabilities>,
     ) -> ApiResult<WebRtcTransport> {
         let mut rooms = self.rooms.lock().await;
-        let room = self.room(&mut rooms, community).await?;
+        let router = self.place(&mut rooms, community, user).await?;
+        let room = &rooms.by_community[&community];
         let mut options = WebRtcTransportOptions::new(WebRtcTransportListenInfos::new(
             self.settings.listen_info(),
         ));
         options.initial_available_outgoing_bitrate = INITIAL_OUTGOING_BITRATE;
-        let transport = room
+        let transport = room.routers[router]
             .router
             .create_webrtc_transport(options)
             .await
@@ -562,6 +673,7 @@ impl Media {
             &mut rooms,
             community,
             user,
+            router,
             direction,
             rtp_capabilities,
             MemberTransport::WebRtc(transport.clone()),
@@ -581,14 +693,18 @@ impl Media {
         remote: Option<SocketAddr>,
     ) -> Result<PlainTransport> {
         let mut rooms = self.rooms.lock().await;
-        let room = self
-            .room(&mut rooms, community)
+        let router = self
+            .place(&mut rooms, community, user)
             .await
             .map_err(|error| anyhow::anyhow!("{}", error.message()))?;
+        let room = &rooms.by_community[&community];
         let mut options = PlainTransportOptions::new(self.settings.listen_info());
         options.rtcp_mux = true;
         options.comedia = remote.is_none();
-        let transport = room.router.create_plain_transport(options).await?;
+        let transport = room.routers[router]
+            .router
+            .create_plain_transport(options)
+            .await?;
         let (direction, capabilities) = match remote {
             None => (Direction::Send, None),
             Some(remote) => {
@@ -600,7 +716,7 @@ impl Media {
                         srtp_parameters: None,
                     })
                     .await?;
-                let capabilities = room.router.rtp_capabilities().clone();
+                let capabilities = room.routers[router].router.rtp_capabilities().clone();
                 let capabilities = serde_json::from_value(serde_json::to_value(capabilities)?)?;
                 (Direction::Recv, Some(capabilities))
             }
@@ -609,6 +725,7 @@ impl Media {
             &mut rooms,
             community,
             user,
+            router,
             direction,
             capabilities,
             MemberTransport::Plain(transport.clone()),
@@ -621,13 +738,17 @@ impl Media {
         rooms: &mut Rooms,
         community: Uuid,
         user: Uuid,
+        router: usize,
         direction: Direction,
         rtp_capabilities: Option<RtpCapabilities>,
         transport: MemberTransport,
     ) {
         let id = transport.id();
         let room = rooms.by_community.get_mut(&community).expect("created");
-        let peer = room.peers.entry(user).or_default();
+        let peer = room.peers.entry(user).or_insert_with(|| Peer {
+            router,
+            ..Peer::default()
+        });
         if direction == Direction::Recv {
             peer.rtp_capabilities = rtp_capabilities;
         }
@@ -759,9 +880,13 @@ impl Media {
         offer: &whip::Offer,
     ) -> ApiResult<(WebRtcTransport, whip::Plan)> {
         let mut rooms = self.rooms.lock().await;
-        let room = self.room(&mut rooms, community).await?;
-        let plan = offer.plan(&room.router.rtp_capabilities())?;
-        let peer = room.peers.entry(user).or_default();
+        let router = self.place(&mut rooms, community, user).await?;
+        let room = rooms.by_community.get_mut(&community).expect("placed");
+        let plan = offer.plan(&room.routers[router].router.rtp_capabilities())?;
+        let peer = room.peers.entry(user).or_insert_with(|| Peer {
+            router,
+            ..Peer::default()
+        });
         peer.end_ingest();
         if plan
             .sections
@@ -780,7 +905,7 @@ impl Media {
                 self.settings.listen_info(),
             ));
             options.initial_available_outgoing_bitrate = INITIAL_OUTGOING_BITRATE;
-            let transport = room
+            let transport = room.routers[router]
                 .router
                 .create_webrtc_transport(options)
                 .await
@@ -806,7 +931,10 @@ impl Media {
             ApiResult::Ok((transport, producers))
         }
         .await;
-        let peer = room.peers.entry(user).or_default();
+        let peer = room.peers.entry(user).or_insert_with(|| Peer {
+            router,
+            ..Peer::default()
+        });
         let (transport, producers) = match made {
             Ok(made) => made,
             Err(error) => {
@@ -1031,18 +1159,23 @@ impl Media {
         let Some(room) = rooms.by_community.get_mut(&community) else {
             return Ok(routed);
         };
-        let producers: Vec<(Uuid, Source, ProducerId)> = room
-            .peers
+        let Room {
+            routers,
+            peers,
+            pipes,
+        } = room;
+        // Each producer, with its sender, source and router.
+        let producers: Vec<(Uuid, Source, ProducerId, usize)> = peers
             .iter()
             .flat_map(|(user, peer)| {
                 peer.producers
                     .iter()
-                    .map(move |(source, producer)| (*user, *source, producer.id()))
+                    .map(move |(source, producer)| (*user, *source, producer.id(), peer.router))
             })
             .collect();
         let sent: HashMap<ProducerId, (Uuid, Source)> = producers
             .iter()
-            .map(|&(sender, source, producer)| (producer, (sender, source)))
+            .map(|&(sender, source, producer, _)| (producer, (sender, source)))
             .collect();
         // Whether `listener` should have a consumer of `sender`'s `source`.
         let keeps = |listener: Uuid, sender: Uuid, source: Source, ran: bool| match source {
@@ -1058,7 +1191,7 @@ impl Media {
         let mut failure = None;
         // Consumers whose producer is gone, and those no longer the
         // listener's to have, are closed; the missing ones are made, paused.
-        for (&listener, peer) in &mut room.peers {
+        for (&listener, peer) in peers.iter_mut() {
             let gone: Vec<ProducerId> = peer
                 .consumers
                 .iter()
@@ -1084,12 +1217,40 @@ impl Media {
             ) else {
                 continue;
             };
-            for &(sender, source, producer) in &producers {
+            let here = peer.router;
+            for &(sender, source, producer, there) in &producers {
                 if sender == listener
                     || !keeps(listener, sender, source, false)
                     || peer.consumers.contains_key(&producer)
-                    || !room.router.can_consume(&producer, capabilities)
                 {
+                    continue;
+                }
+                // From another router, through a pipe into the listener's.
+                if there != here && !pipes.contains_key(&(producer, here)) {
+                    match routers[there]
+                        .router
+                        .pipe_producer_to_router(
+                            producer,
+                            PipeToRouterOptions::new(routers[here].router.clone()),
+                        )
+                        .await
+                    {
+                        Ok(pair) => {
+                            pipes.insert(
+                                (producer, here),
+                                Pipe {
+                                    _consumer: pair.pipe_consumer,
+                                    _producer: pair.pipe_producer.into_inner(),
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            failure.get_or_insert(anyhow::Error::from(error));
+                            continue;
+                        }
+                    }
+                }
+                if !routers[here].router.can_consume(&producer, capabilities) {
                     continue;
                 }
                 let mut options = ConsumerOptions::new(producer, capabilities.clone());
@@ -1120,8 +1281,26 @@ impl Media {
                 }
             }
         }
+        // Pipes no listener consumes any more are closed.
+        let home: HashMap<ProducerId, usize> = producers
+            .iter()
+            .map(|&(_, _, producer, there)| (producer, there))
+            .collect();
+        let piped: HashSet<(ProducerId, usize)> = peers
+            .values()
+            .flat_map(|peer| {
+                peer.consumers
+                    .keys()
+                    .filter(|producer| {
+                        home.get(producer)
+                            .is_some_and(|&there| there != peer.router)
+                    })
+                    .map(|producer| (*producer, peer.router))
+            })
+            .collect();
+        pipes.retain(|key, _| piped.contains(key));
         // Pause first.
-        for (&listener, peer) in &room.peers {
+        for (&listener, peer) in peers.iter() {
             for (producer, consumer) in &peer.consumers {
                 if !wanted(listener, producer)
                     && !consumer.paused()
@@ -1134,7 +1313,7 @@ impl Media {
             }
         }
         for &listener in &routed.cut_off {
-            let peer = room.peers.get_mut(&listener).expect("listed");
+            let peer = peers.get_mut(&listener).expect("listed");
             if let Some(transport) = peer.transports.remove(&Direction::Recv) {
                 rooms.owners.remove(&transport.id());
             }
@@ -1143,7 +1322,7 @@ impl Media {
             }
         }
         // Then resume.
-        for (&listener, peer) in &mut room.peers {
+        for (&listener, peer) in peers.iter_mut() {
             for (producer, consumer) in &peer.consumers {
                 if !wanted(listener, producer) {
                     continue;
@@ -1661,16 +1840,20 @@ mod tests {
         .unwrap();
         assert!(settings.obs_ingest);
         assert!(Settings::from_env(env(&[("MUSTER_MEDIA_OBS_INGEST", "true")])).is_err());
+        assert!(Settings::from_env(env(&[("MUSTER_MEDIA_ROUTER_PEERS", "50")])).is_err());
+        assert_eq!(settings.router_peers, ROUTER_PEERS);
         let settings = Settings::from_env(env(&[
             ("MUSTER_MEDIA_LISTEN_IP", "0.0.0.0"),
             ("MUSTER_MEDIA_ANNOUNCED_ADDRESS", "media.example.org"),
             ("MUSTER_MEDIA_RTC_PORTS", "50000-50099"),
             ("MUSTER_MEDIA_WORKERS", "4"),
+            ("MUSTER_MEDIA_ROUTER_PEERS", "50"),
         ]))
         .unwrap()
         .unwrap();
         assert_eq!(settings.rtc_ports, 50000..=50099);
         assert_eq!(settings.workers, 4);
+        assert_eq!(settings.router_peers, 50);
         assert_eq!(
             settings.listen_info().announced_address.as_deref(),
             Some("media.example.org")
@@ -1705,6 +1888,10 @@ mod tests {
             &[
                 ("MUSTER_MEDIA_LISTEN_IP", "127.0.0.1"),
                 ("MUSTER_MEDIA_OBS_INGEST", "yes"),
+            ],
+            &[
+                ("MUSTER_MEDIA_LISTEN_IP", "127.0.0.1"),
+                ("MUSTER_MEDIA_ROUTER_PEERS", "0"),
             ],
         ] {
             assert!(Settings::from_env(env(bad)).is_err(), "{bad:?}");
@@ -1966,6 +2153,298 @@ mod tests {
             layers_seen(bob, &to_bob).await.last().map(String::as_str),
             Some("layer2")
         );
+    }
+
+    /// A community bigger than a router spreads over workers: members fill
+    /// the first router, then one on each other worker, then the emptiest;
+    /// a sender's audio reaches listeners on every router through one pipe
+    /// per router, and the pipes close once nobody there consumes it.
+    #[tokio::test]
+    async fn spreads_over_workers() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let media = Media::start(
+            Settings::new(ip, None, 45200..=45299, 3)
+                .unwrap()
+                .with_router_peers(2),
+        )
+        .await
+        .unwrap();
+        let community = Uuid::now_v7();
+        let alice = Uuid::now_v7();
+        let send = media.plain_transport(community, alice, None).await.unwrap();
+        let mut listeners = Vec::new();
+        for _ in 0..6 {
+            let user = Uuid::now_v7();
+            let socket = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+            drop(
+                media
+                    .plain_transport(community, user, Some(socket.local_addr().unwrap()))
+                    .await
+                    .unwrap(),
+            );
+            listeners.push((user, socket));
+        }
+        // Alice and one listener, two, two, and the last on the emptiest.
+        assert_eq!(media.placement(community).await, [3, 2, 2]);
+        // Another community starts with a router of its own.
+        let other = Uuid::now_v7();
+        drop(
+            media
+                .plain_transport(other, Uuid::now_v7(), None)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(media.placement(other).await, [1]);
+
+        let parameters: RtpParameters = serde_json::from_value(serde_json::json!({
+            "codecs": [{
+                "mimeType": "audio/opus", "payloadType": 100, "clockRate": 48000,
+                "channels": 2, "parameters": {}, "rtcpFeedback": []
+            }],
+            "headerExtensions": [],
+            "encodings": [{ "ssrc": 1111 }],
+            "rtcp": { "cname": "alice", "reducedSize": true }
+        }))
+        .unwrap();
+        media
+            .produce(send.id(), alice, Source::Microphone, parameters)
+            .await
+            .unwrap();
+        let pipes = || async {
+            media.rooms.lock().await.by_community[&community]
+                .pipes
+                .len()
+        };
+        let routed = media
+            .route(community, |_, _| true, |_, _, _| true)
+            .await
+            .unwrap();
+        assert_eq!(routed.created.len(), 6, "{routed:?}");
+        // One pipe into each router alice is not on.
+        assert_eq!(pipes().await, 2);
+
+        let alice_socket = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+        let target = SocketAddr::new(ip, send.tuple().local_port());
+        let sender = tokio::spawn(async move {
+            for seq in 0..50_u16 {
+                alice_socket
+                    .send_to(&rtp(seq, b"everyone"), target)
+                    .await
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        let wait = std::time::Duration::from_millis(400);
+        for (user, socket) in &listeners {
+            let consumer = routed
+                .created
+                .iter()
+                .find(|created| created.listener == *user)
+                .unwrap();
+            let got = received(socket, ssrc(&consumer.consumer), wait).await;
+            assert!(!got.is_empty(), "a listener heard nothing");
+            assert!(got.iter().all(|packet| packet.ends_with(b"everyone")));
+        }
+        sender.await.unwrap();
+
+        // Her microphone stopped: every consumer closes, and every pipe.
+        media
+            .stop(community, alice, Source::Microphone)
+            .await
+            .unwrap();
+        let routed = media
+            .route(community, |_, _| true, |_, _, _| true)
+            .await
+            .unwrap();
+        assert_eq!(routed.closed.len(), 6, "{routed:?}");
+        assert_eq!(pipes().await, 0);
+    }
+
+    /// How far one stream reaches (`MEDIA.md` §16): a screen share sent as
+    /// VP8 RTP at `MUSTER_TEST_KBPS` (default 2500) to `MUSTER_TEST_VIEWERS`
+    /// (default 200) viewers over plain RTP, with `MUSTER_TEST_WORKERS`
+    /// (default 1) workers taking `MUSTER_TEST_ROUTER_PEERS` (default
+    /// [`ROUTER_PEERS`]) members a router, for `MUSTER_TEST_SECONDS` (10).
+    /// Prints each worker's CPU and what reached the viewers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[ignore = "measurement; prints results"]
+    async fn measure_spread() {
+        use std::sync::{Arc, atomic::AtomicU64};
+        use std::time::{Duration, Instant};
+        let get = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+        };
+        let viewers = get("MUSTER_TEST_VIEWERS", 200);
+        let workers = get("MUSTER_TEST_WORKERS", 1);
+        let router_peers = get("MUSTER_TEST_ROUTER_PEERS", ROUTER_PEERS);
+        let kbps = get("MUSTER_TEST_KBPS", 2500);
+        let seconds = get("MUSTER_TEST_SECONDS", 10) as u64;
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let media = Media::start(
+            Settings::new(ip, None, 46000..=49999, workers)
+                .unwrap()
+                .with_router_peers(router_peers),
+        )
+        .await
+        .unwrap();
+        let community = Uuid::now_v7();
+        let alice = Uuid::now_v7();
+        let send = media.plain_transport(community, alice, None).await.unwrap();
+        let mut sockets = HashMap::new();
+        for _ in 0..viewers {
+            let viewer = Uuid::now_v7();
+            let socket = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+            drop(
+                media
+                    .plain_transport(community, viewer, Some(socket.local_addr().unwrap()))
+                    .await
+                    .unwrap(),
+            );
+            sockets.insert(viewer, socket);
+        }
+        let parameters: RtpParameters = serde_json::from_value(serde_json::json!({
+            "codecs": [{
+                "mimeType": "video/VP8", "payloadType": 96, "clockRate": 90000,
+                "parameters": {}, "rtcpFeedback": []
+            }],
+            "headerExtensions": [],
+            "encodings": [{ "ssrc": 3001 }],
+            "rtcp": { "cname": "alice", "reducedSize": true }
+        }))
+        .unwrap();
+        media
+            .produce(send.id(), alice, Source::Screen, parameters)
+            .await
+            .unwrap();
+        let routed = media
+            .route(community, |_, _| true, |_, _, _| true)
+            .await
+            .unwrap();
+        assert_eq!(routed.created.len(), viewers);
+        let counts: Vec<Arc<AtomicU64>> = routed
+            .created
+            .iter()
+            .map(|created| {
+                let socket = sockets.remove(&created.listener).unwrap();
+                let wanted = ssrc(&created.consumer).to_be_bytes();
+                let count = Arc::new(AtomicU64::new(0));
+                tokio::spawn({
+                    let count = count.clone();
+                    async move {
+                        let mut buffer = [0_u8; 1500];
+                        while let Ok(len) = socket.recv(&mut buffer).await {
+                            if len >= 12 && buffer[8..12] == wanted {
+                                count.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                });
+                count
+            })
+            .collect();
+
+        // 1200-byte packets, each a whole key frame (an SFU forwards them
+        // without looking inside), in 10 ms bursts, and a sender report a
+        // second.
+        let sent = Arc::new(AtomicU64::new(0));
+        let target = SocketAddr::new(ip, send.tuple().local_port());
+        let per_second = (kbps * 1000 / 8 / 1200).max(1) as u64;
+        let sender = tokio::spawn({
+            let sent = sent.clone();
+            async move {
+                let socket = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+                let tag = vec![0x55_u8; 1200 - 17];
+                let started = Instant::now();
+                let mut tick = tokio::time::interval(Duration::from_millis(10));
+                let mut seq = 0_u16;
+                let mut reported = 0;
+                loop {
+                    tick.tick().await;
+                    let due = started.elapsed().as_millis() as u64 * per_second / 1000;
+                    while sent.load(Ordering::Relaxed) < due {
+                        seq = seq.wrapping_add(1);
+                        let packet = vp8(3001, seq, seq, true, &tag);
+                        let _ = socket.send_to(&packet, target).await;
+                        sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if started.elapsed().as_secs() >= reported {
+                        reported += 1;
+                        let packets = sent.load(Ordering::Relaxed) as u32;
+                        let _ = socket.send_to(&sender_report(3001, packets), target).await;
+                    }
+                }
+            }
+        });
+        // Worker threads' CPU time, in clock ticks, by thread.
+        let ticks = || {
+            let mut by_thread = std::collections::BTreeMap::new();
+            for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+                let path = task.path();
+                let name = std::fs::read_to_string(path.join("comm")).unwrap_or_default();
+                if !name.starts_with("mediasoup-work") {
+                    continue;
+                }
+                let stat = std::fs::read_to_string(path.join("stat")).unwrap_or_default();
+                let fields: Vec<&str> = stat
+                    .rsplit_once(')')
+                    .map(|(_, rest)| rest.split_whitespace().collect())
+                    .unwrap_or_default();
+                let used: u64 =
+                    fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap();
+                by_thread.insert(task.file_name(), used);
+            }
+            by_thread
+        };
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let (sent_before, received_before) = (
+            sent.load(Ordering::Relaxed),
+            counts
+                .iter()
+                .map(|c| c.load(Ordering::Relaxed))
+                .collect::<Vec<_>>(),
+        );
+        let (cpu_before, clock) = (ticks(), Instant::now());
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+        let (cpu_after, elapsed) = (ticks(), clock.elapsed().as_secs_f64());
+        let sent_window = sent.load(Ordering::Relaxed) - sent_before;
+        let received: Vec<u64> = counts
+            .iter()
+            .zip(&received_before)
+            .map(|(count, before)| count.load(Ordering::Relaxed) - before)
+            .collect();
+        sender.abort();
+        // Clock ticks are 1/100 s on Linux.
+        let mut cpu: Vec<f64> = cpu_after
+            .iter()
+            .map(|(thread, after)| {
+                (after - cpu_before.get(thread).copied().unwrap_or(0)) as f64 / elapsed
+            })
+            .collect();
+        cpu.sort_by(|a, b| b.total_cmp(a));
+        let total: u64 = received.iter().sum();
+        let worst = received.iter().min().copied().unwrap_or(0);
+        let delivered = total as f64 / (sent_window * viewers as u64).max(1) as f64;
+        let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+        println!(
+            "{}",
+            serde_json::json!({
+                "viewers": viewers,
+                "workers": workers,
+                "routerPeers": router_peers,
+                "kbps": kbps,
+                "seconds": elapsed,
+                "placement": media.placement(community).await,
+                "workerCpuPercent": cpu.iter().map(|c| (c * 10.0).round() / 10.0).collect::<Vec<_>>(),
+                "packetsSentPerSecond": sent_window as f64 / elapsed,
+                "delivered": (delivered * 10000.0).round() / 10000.0,
+                "worstViewer": (worst as f64 / sent_window.max(1) as f64 * 10000.0).round() / 10000.0,
+                "loadavg": load.trim(),
+            })
+        );
+        assert!(delivered > 0.0, "nothing reached the viewers");
     }
 
     /// Real Opus RTP through a worker, routed: a paused consumer delivers

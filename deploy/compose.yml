@@ -53,6 +53,10 @@ services:
       MUSTER_MEDIA_ANNOUNCED_ADDRESS: ${MUSTER_MEDIA_ANNOUNCED_ADDRESS:-}
       MUSTER_MEDIA_RTC_PORTS: ${MUSTER_MEDIA_RTC_PORTS:-40000-40999}
       MUSTER_MEDIA_WORKERS: ${MUSTER_MEDIA_WORKERS:-1}
+      MUSTER_MEDIA_ROUTER_PEERS: ${MUSTER_MEDIA_ROUTER_PEERS:-200}
+    # Every member in voice holds one or two UDP sockets.
+    ulimits:
+      nofile: 65536
     volumes:
       - muster-data:/var/lib/muster
 
