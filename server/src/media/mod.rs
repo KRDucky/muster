@@ -20,7 +20,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     num::{NonZeroU8, NonZeroU32},
     ops::RangeInclusive,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use anyhow::{Context, Result, bail};
@@ -50,6 +50,75 @@ const MAX_WORKERS: usize = 64;
 /// mediasoup's default (600 kbit/s) makes a 1080p stream take about 20 s to
 /// reach full quality (`MEDIA.md` §9, "ramp").
 const INITIAL_OUTGOING_BITRATE: u64 = 1_000_000;
+
+/// The layers a new camera or screen consumer starts on. A viewer's first
+/// frame waits for a key frame; at 1080p that frame is large and Chrome's
+/// pacer holds it for about 300 ms, while the lowest layer's arrives at once
+/// (bench: warm join p50 530 → 272 ms, `MEDIA.md` §11). mediasoup goes on
+/// forwarding it until the higher layer's key frame is there, so the raise
+/// that follows costs no gap.
+const LOWEST_LAYERS: ConsumerLayers = ConsumerLayers {
+    spatial_layer: 0,
+    temporal_layer: None,
+};
+
+/// A video consumer's start on its lowest layers: `chosen` once its viewer
+/// has picked layers, which the raise must then leave alone. Kept in the
+/// consumer's app data, so it lives exactly as long as the consumer.
+#[derive(Default)]
+struct Layering {
+    chosen: Mutex<bool>,
+}
+
+/// Raises a layered video consumer started on [`LOWEST_LAYERS`] to its top
+/// layers the first time it forwards, unless its viewer has chosen layers by
+/// then. A consumer with one layer has nothing to raise.
+fn raise_once_forwarding(consumer: &Consumer) {
+    if !matches!(
+        consumer.r#type(),
+        mediasoup::consumer::ConsumerType::Simulcast | mediasoup::consumer::ConsumerType::Svc
+    ) || consumer.app_data().downcast_ref::<Layering>().is_none()
+    {
+        return;
+    }
+    let Some(mode) = consumer
+        .rtp_parameters()
+        .encodings
+        .first()
+        .map(|encoding| encoding.scalability_mode.clone())
+    else {
+        return;
+    };
+    let top = ConsumerLayers {
+        spatial_layer: mode.spatial_layers().get() - 1,
+        temporal_layer: Some(mode.temporal_layers().get() - 1),
+    };
+    // Weak: the handler lives in the consumer, which must not keep itself
+    // open.
+    let weak = consumer.downgrade();
+    let runtime = tokio::runtime::Handle::current();
+    let raised = AtomicBool::new(false);
+    consumer
+        .on_layers_change(move |layers| {
+            if layers.is_none() || raised.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let Some(consumer) = weak.upgrade() else {
+                return;
+            };
+            runtime.spawn(async move {
+                let Some(layering) = consumer.app_data().downcast_ref::<Layering>() else {
+                    return;
+                };
+                let chosen = layering.chosen.lock().await;
+                if !*chosen && !consumer.closed() {
+                    // Closing races it; nothing is left to raise then.
+                    let _ = consumer.set_preferred_layers(top).await;
+                }
+            });
+        })
+        .detach();
+}
 
 /// Where mediasoup listens, and how many workers it runs.
 #[derive(Clone, Debug)]
@@ -685,10 +754,21 @@ impl Media {
                 .cloned()
         }
         .ok_or_else(ApiError::not_found)?;
+        // Held while setting them, so the raise after a start on the lowest
+        // layer cannot land after the viewer's own choice. Only a choice
+        // mediasoup took counts: a refused one leaves the raise to come.
+        let mut chosen = match consumer.app_data().downcast_ref::<Layering>() {
+            Some(layering) => Some(layering.chosen.lock().await),
+            None => None,
+        };
         consumer
             .set_preferred_layers(layers)
             .await
-            .map_err(media_rejected)
+            .map_err(media_rejected)?;
+        if let Some(chosen) = chosen.as_deref_mut() {
+            *chosen = true;
+        }
+        Ok(())
     }
 
     /// Closes all of `user`'s transports in `community`, with everything on
@@ -804,8 +884,13 @@ impl Media {
                 }
                 let mut options = ConsumerOptions::new(producer, capabilities.clone());
                 options.paused = true;
+                if source.kind() == MediaKind::Video {
+                    options.preferred_layers = Some(LOWEST_LAYERS);
+                    options.app_data = AppData::new(Layering::default());
+                }
                 match transport.consume(options).await {
                     Ok(consumer) => {
+                        raise_once_forwarding(&consumer);
                         routed.created.push(Created {
                             listener,
                             sender,
@@ -1483,9 +1568,11 @@ mod tests {
     }
 
     /// Simulcast end to end: a camera sent as three VP8 streams reaches a
-    /// viewer as one, the best by default; asking for the lowest layer
-    /// switches to it at its next key frame, and asking for the best again
-    /// switches back. Another member's consumer is not theirs to change.
+    /// viewer as one. It starts on the lowest layer and is raised to the
+    /// best once it forwards; asking for the lowest switches to it at its
+    /// next key frame, and asking for the best again switches back. A viewer
+    /// who chose layers before anything was forwarded keeps them. Another
+    /// member's consumer is not theirs to change.
     #[tokio::test]
     async fn simulcast_layers_follow_the_viewer() {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
@@ -1493,14 +1580,18 @@ mod tests {
             .await
             .unwrap();
         let community = Uuid::now_v7();
-        let (alice, bob) = (Uuid::now_v7(), Uuid::now_v7());
-        let bob_socket = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
-        drop(
-            media
-                .plain_transport(community, bob, Some(bob_socket.local_addr().unwrap()))
-                .await
-                .unwrap(),
-        );
+        let (alice, bob, carol) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let mut sockets = HashMap::new();
+        for viewer in [bob, carol] {
+            let socket = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+            drop(
+                media
+                    .plain_transport(community, viewer, Some(socket.local_addr().unwrap()))
+                    .await
+                    .unwrap(),
+            );
+            sockets.insert(viewer, socket);
+        }
         let send = media.plain_transport(community, alice, None).await.unwrap();
         let ssrcs = [2001_u32, 2002, 2003];
         let parameters: RtpParameters = serde_json::from_value(serde_json::json!({
@@ -1525,14 +1616,25 @@ mod tests {
             )
             .await
             .unwrap();
-        let [created] = &routed.created[..] else {
-            panic!("one consumer: {routed:?}");
+        let consumer_of = |viewer: Uuid| {
+            routed
+                .created
+                .iter()
+                .find(|created| created.listener == viewer)
+                .map(|created| created.consumer.clone())
+                .expect("a consumer per viewer")
         };
-        let to_bob = created.consumer.clone();
+        let (to_bob, to_carol) = (consumer_of(bob), consumer_of(carol));
+        // Carol shows it small and says so before anything is forwarded.
+        let middle = ConsumerLayers {
+            spatial_layer: 1,
+            temporal_layer: None,
+        };
+        media.set_layers(to_carol.id, carol, middle).await.unwrap();
         let target = SocketAddr::new(ip, send.tuple().local_port());
         let alice_socket = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
-        // Pictures on every stream, a key frame first; returns which
-        // streams' tags bob receives.
+        // Pictures on every stream, a key frame first, then a sender report
+        // per stream.
         let mut seq = [0_u16; 3];
         let mut picture = 0_u16;
         let mut send_pictures = async |count: u16| {
@@ -1558,29 +1660,52 @@ mod tests {
                     .unwrap();
             }
         };
-        let layers_seen = async |socket: &tokio::net::UdpSocket| {
-            let mut seen: Vec<String> =
-                received(socket, ssrc(&to_bob), std::time::Duration::from_millis(300))
-                    .await
-                    .iter()
-                    .filter_map(|payload| {
-                        let tag = &payload[5..];
-                        std::str::from_utf8(tag).ok().map(str::to_owned)
-                    })
-                    .collect();
+        // Which streams' tags `viewer` receives, in order, repeats merged.
+        let layers_seen = async |viewer: Uuid, consumer: &Consumed| {
+            let mut seen: Vec<String> = received(
+                &sockets[&viewer],
+                ssrc(consumer),
+                std::time::Duration::from_millis(300),
+            )
+            .await
+            .iter()
+            .filter_map(|payload| {
+                let tag = &payload[5..];
+                std::str::from_utf8(tag).ok().map(str::to_owned)
+            })
+            .collect();
             seen.dedup();
             seen
         };
 
-        // Until its streams are scored no layer is chosen; then the best.
+        // Until its streams are scored no layer is chosen; then the lowest.
         send_pictures(10).await;
-        layers_seen(&bob_socket).await;
+        layers_seen(bob, &to_bob).await;
+        layers_seen(carol, &to_carol).await;
         send_pictures(10).await;
         assert_eq!(
-            layers_seen(&bob_socket).await,
-            ["layer2"],
-            "the best by default"
+            layers_seen(bob, &to_bob).await,
+            ["layer0"],
+            "starts on the lowest"
         );
+        // Forwarding, it is raised to the best at the next key frame.
+        send_pictures(10).await;
+        assert_eq!(
+            layers_seen(bob, &to_bob).await.last().map(String::as_str),
+            Some("layer2"),
+            "raised to the best"
+        );
+        send_pictures(10).await;
+        assert_eq!(layers_seen(bob, &to_bob).await, ["layer2"], "stays there");
+        // Carol's choice came first and is kept.
+        for _ in 0..2 {
+            send_pictures(10).await;
+            assert_eq!(
+                layers_seen(carol, &to_carol).await,
+                ["layer1"],
+                "the viewer's choice is not raised"
+            );
+        }
 
         let lowest = ConsumerLayers {
             spatial_layer: 0,
@@ -1598,10 +1723,9 @@ mod tests {
         media.set_layers(to_bob.id, bob, lowest).await.unwrap();
         send_pictures(10).await;
         assert_eq!(
-            layers_seen(&bob_socket).await.last().map(String::as_str),
+            layers_seen(bob, &to_bob).await.last().map(String::as_str),
             Some("layer0")
         );
-
         media
             .set_layers(
                 to_bob.id,
@@ -1615,7 +1739,7 @@ mod tests {
             .unwrap();
         send_pictures(10).await;
         assert_eq!(
-            layers_seen(&bob_socket).await.last().map(String::as_str),
+            layers_seen(bob, &to_bob).await.last().map(String::as_str),
             Some("layer2")
         );
     }
