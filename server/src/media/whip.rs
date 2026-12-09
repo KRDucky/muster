@@ -1042,6 +1042,18 @@ async fn publish(
     allowed(&state, community, user).await?;
     crate::voice::may_send(&state, community, user, Source::Screen).await?;
     let (transport, plan) = media.ingest(community, user, &offer).await?;
+    // The key may have been replaced or removed while the stream was set
+    // up; that ended any stream already running, but not this one. Checked
+    // again now, so a stream that started after it either fails here or was
+    // running when the key changed and was ended then.
+    let still = key_owner(&state, &headers).await;
+    if !matches!(still, Ok(owner) if owner == (user, community)) {
+        media
+            .end_ingest(community, user, Some(transport.id()))
+            .await;
+        crate::voice::resync(&state, community);
+        return Err(still.err().unwrap_or_else(ApiError::unauthorized));
+    }
     crate::voice::resync(&state, community);
     watch(&state, &transport, community, user);
     let answer = answer(
