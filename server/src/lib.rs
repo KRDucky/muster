@@ -182,6 +182,11 @@ impl AppState {
         self
     }
 
+    /// The HLS broadcasts, when MediaMTX is configured.
+    pub fn hls(&self) -> Option<&Arc<hls::Broadcasts>> {
+        self.hls.as_ref()
+    }
+
     /// The media engine, when voice is on.
     pub(crate) fn media(&self) -> Option<&media::Media> {
         self.voice.as_deref().map(|server| &*server.media)

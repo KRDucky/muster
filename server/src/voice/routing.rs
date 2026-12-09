@@ -119,8 +119,14 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
         if let Some(target) = server.transmissions.current(user, community) {
             match transmit::check(state, community, user, channel, &target).await? {
                 transmit::Checked::Allowed => {
-                    let heard =
+                    let mut heard =
                         transmit::audience(state, community, user, &target, &channels).await?;
+                    // Nobody in a stream channel hears a transmission.
+                    heard.retain(|listener| {
+                        channels
+                            .get(listener)
+                            .is_none_or(|channel| !stages.contains(channel))
+                    });
                     audiences.insert(user, heard);
                     continue;
                 }
@@ -233,6 +239,8 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
                 if !broadcasting.contains(&channel) {
                     continue;
                 }
+                // Heard by their channel: nobody in a stream channel
+                // transmits (`transmit`), so their audience is it.
                 let heard = audiences.contains_key(&user);
                 if let Some(sources) =
                     crate::hls::sources(media, community, user, &senders, heard, muted(user)).await

@@ -1392,6 +1392,9 @@ their microphone somewhere other than their channel:
 `POST /api/v1/voice/transmit { "target": … }`, then `DELETE
 /api/v1/voice/transmit` on release (both `204`). Posting again renews it; it
 ends by itself after 10 minutes without renewal, and on a move or leave.
+Transmissions are for voice channels (squads, radio nets), never stream
+channels: from a stream channel `POST` answers `409`, and nobody in a stream
+channel hears one (a whisper to someone there reaches nobody).
 Targets:
 
 | `target` | Who hears |

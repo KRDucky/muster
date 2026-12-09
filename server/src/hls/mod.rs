@@ -294,6 +294,20 @@ impl Broadcasts {
         })
     }
 
+    /// What `user`'s broadcast in `community` carries, running or not:
+    /// its video and sound sources.
+    pub async fn sources_of(
+        &self,
+        community: Uuid,
+        user: Uuid,
+    ) -> Option<(Source, Option<Source>)> {
+        self.slots
+            .lock()
+            .await
+            .get(&(community, user))
+            .map(|slot| slot.sources)
+    }
+
     /// Where viewers watch `user`'s broadcast in `community`, while it
     /// runs.
     pub async fn url(&self, community: Uuid, user: Uuid) -> Option<String> {
@@ -370,7 +384,8 @@ pub async fn sources(
 
 /// The video and sound a broadcast carries from what its streamer `sends`:
 /// their screen, else their camera; with the screen's sound, else their
-/// microphone when it is `heard`. A server-muted streamer (`muted`) is
+/// microphone when its channel hears it (`heard`; nobody transmits from a
+/// stream channel, so a whisper never gets here). A server-muted streamer (`muted`) is
 /// broadcast without sound, as their channel hears none of it.
 fn pick(
     sends: impl Fn(Source) -> bool,

@@ -22286,7 +22286,7 @@ async fn hls_broadcast() {
     }
     let [alice, bob] = [0, 1].map(|i| people[i].clone());
     let mut made = Vec::new();
-    for (kind, name) in [("stream", "Stage"), ("text", "Chat")] {
+    for (kind, name) in [("stream", "Stage"), ("text", "Chat"), ("voice", "Squad")] {
         let (status, _, channel) = h
             .call(
                 Method::POST,
@@ -22298,13 +22298,22 @@ async fn hls_broadcast() {
         assert_eq!(status, StatusCode::CREATED, "{channel}");
         made.push(channel["id"].as_str().unwrap().to_owned());
     }
-    let (stage, text) = (made[0].clone(), made[1].clone());
+    let (stage, text, squad) = (made[0].clone(), made[1].clone(), made[2].clone());
     let (status, _, body) = h
         .call(
             Method::PUT,
             &format!("{base}/channels/{stage}/overrides"),
             Some(&owner),
-            Some(json!({ "userId": alice.0, "allow": ["stream.live"] })),
+            Some(json!({ "userId": alice.0, "allow": ["stream.live", "voice.whisper"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{squad}/overrides"),
+            Some(&owner),
+            Some(json!({ "userId": alice.0, "allow": ["voice.share", "voice.whisper"] })),
         )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
@@ -22417,6 +22426,61 @@ async fn hls_broadcast() {
             relay["hlsUrl"].as_str().map(str::to_owned)
         }
     };
+
+    // Her microphone goes with the screen: the channel hears it.
+    use muster_server::media::Source;
+    let carried = || async {
+        h.state
+            .hls()
+            .unwrap()
+            .sources_of(community_id, alice.0)
+            .await
+    };
+    assert_eq!(
+        carried().await,
+        Some((Source::Screen, Some(Source::Microphone)))
+    );
+    // Whispers are for squads and nets, never stream channels: nobody
+    // transmits from one, so no whisper reaches a broadcast's audience ...
+    let transmit = |target: Value| {
+        let (h, token) = (&h, alice.1.clone());
+        async move {
+            h.call(
+                Method::POST,
+                "/api/v1/voice/transmit",
+                Some(&token),
+                Some(json!({ "target": target })),
+            )
+            .await
+        }
+    };
+    let to_bob = json!({ "type": "user", "userId": bob.0 });
+    let (status, _, body) = transmit(to_bob.clone()).await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let join = |channel: &str| {
+        let (h, token) = (&h, alice.1.clone());
+        let path = format!("/api/v1/voice/channels/{channel}/join");
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    // ... nobody in one hears a whisper from a squad ...
+    join(&squad).await;
+    voice::sync(&h.state, community_id).await.unwrap();
+    let (status, _, body) = transmit(to_bob).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    voice::sync(&h.state, community_id).await.unwrap();
+    assert!(rig.audience(&id, alice.0, [bob.0]).await.is_empty());
+    // ... and moving into one ends the whisper: back on the stage, the
+    // channel hears her again, and so does the broadcast.
+    join(&stage).await;
+    voice::sync(&h.state, community_id).await.unwrap();
+    assert_eq!(rig.audience(&id, alice.0, [bob.0]).await, [bob.0]);
+    assert_eq!(
+        carried().await,
+        Some((Source::Screen, Some(Source::Microphone)))
+    );
 
     if let Some((_, _, client)) = &e2e {
         // One socket sends both to Muster, as a client would: FFmpeg's
