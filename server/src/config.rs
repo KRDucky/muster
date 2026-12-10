@@ -28,6 +28,8 @@ pub struct Config {
     /// HLS broadcasting through MediaMTX (`MUSTER_HLS_RTSP_URL`,
     /// `MUSTER_HLS_PUBLIC_URL`); needs media.
     pub hls: Option<crate::hls::Settings>,
+    /// The built web client to serve (`MUSTER_WEB_ROOT`).
+    pub web_root: Option<std::path::PathBuf>,
 }
 
 impl Config {
@@ -61,6 +63,11 @@ impl Config {
                 env::var("MUSTER_EMBED_ORIGINS").ok().as_deref(),
             )?,
             hls: crate::hls::Settings::from_env(|name| env::var(name).ok())?,
+            web_root: env::var("MUSTER_WEB_ROOT")
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .map(Into::into),
         })
         .and_then(|config: Self| {
             if config.hls.is_some() && config.media.is_none() {

@@ -26,7 +26,8 @@ thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["serde", "serde-human-readable", "formatting", "parsing", "macros"] }
 tokio = { version = "1.54.1", features = ["full"] }
 totp-rs = { version = "6.0.0", default-features = false, features = ["otpauth"] }
-tower-http = { version = "0.7.1", features = ["trace", "request-id", "limit"] }
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.1", features = ["trace", "request-id", "limit", "fs"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
@@ -41,4 +42,3 @@ mediasoup = "0.36"
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["test-util"] }
 tokio-tungstenite = "0.29"
-tower = { version = "0.5.3", features = ["util"] }

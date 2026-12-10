@@ -47,6 +47,7 @@ pub mod streams;
 mod tasks;
 pub mod users;
 pub mod voice;
+pub mod web;
 pub mod webhooks;
 
 use axum::{Router, extract::DefaultBodyLimit, routing::get};
@@ -96,6 +97,8 @@ pub struct AppState {
     embed_origins: streams::EmbedOrigins,
     /// HLS broadcasts through MediaMTX, when configured.
     pub(crate) hls: Option<Arc<hls::Broadcasts>>,
+    /// The web client to serve, when `MUSTER_WEB_ROOT` is set.
+    web: Option<web::Web>,
 }
 
 impl AppState {
@@ -129,6 +132,7 @@ impl AppState {
             calls: Arc::default(),
             embed_origins: streams::EmbedOrigins::default(),
             hls: None,
+            web: None,
         })
     }
 
@@ -172,6 +176,13 @@ impl AppState {
     /// (`MUSTER_EMBED_ORIGINS`, besides the built-in players).
     pub fn with_embed_origins(mut self, origins: streams::EmbedOrigins) -> Self {
         self.embed_origins = origins;
+        self
+    }
+
+    /// Serves this web client on every path no API route takes
+    /// (`MUSTER_WEB_ROOT`).
+    pub fn with_web(mut self, web: Option<web::Web>) -> Self {
+        self.web = web;
         self
     }
 
@@ -253,7 +264,7 @@ pub fn app(state: AppState) -> Router {
         .merge(webhooks::router())
         .merge(permissions::router())
         .merge(admin_web::router())
-        .fallback(api::not_found)
+        .fallback(web::fallback)
         .method_not_allowed_fallback(api::method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
         .layer(axum::middleware::from_fn(api::default_headers))
