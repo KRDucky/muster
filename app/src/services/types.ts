@@ -172,6 +172,8 @@ export interface ServerConnectionService {
   disconnect(serverId: Id): Promise<void>;
   capabilities(serverId: Id): Promise<ServerCapabilities>;
   setTrusted(serverId: Id, trusted: boolean): Promise<void>; // local only
+  /** Local only. The primary server is always listed first, as a favorite, whatever its flag. */
+  setFavorite(serverId: Id, favorite: boolean): Promise<void>;
 }
 
 export interface AccountService {

@@ -66,6 +66,30 @@ describe('server access', () => {
     expect(storage.data.get('muster.servers.v1')).toEqual([expect.objectContaining({ origin: ORIGIN })]);
   });
 
+  it('lists favorites after the primary server and keeps them on this device', async () => {
+    const storage = memory();
+    const fetcher = fakeNetwork({}).fetcher;
+    const third = 'https://third.example';
+    const { servers } = createServerAccess({ fetcher, storage, primaryOrigin: ORIGIN });
+    for (const origin of [OTHER, third]) await servers.remember(origin);
+    await servers.setFavorite(third, true);
+    const listed = await servers.list();
+    expect(listed.map((s) => [s.id, s.favorite, s.primary ?? false])).toEqual([
+      [ORIGIN, true, true], [third, true, false], [OTHER, false, false],
+    ]);
+
+    // The primary server stays a favorite; unknown servers are ignored.
+    await servers.setFavorite(ORIGIN, false);
+    await servers.setFavorite('https://unknown.example', true);
+    expect((await servers.list()).map((s) => s.id)).toEqual([ORIGIN, third, OTHER]);
+
+    // Remembered across restarts, and unmarking moves it back among the rest.
+    const again = createServerAccess({ fetcher, storage, primaryOrigin: ORIGIN }).servers;
+    expect((await again.list()).find((s) => s.id === third)?.favorite).toBe(true);
+    await again.setFavorite(third, false);
+    expect((await again.list()).map((s) => s.id)).toEqual([ORIGIN, OTHER, third]);
+  });
+
   it('connects: capabilities, then signed out without a token', async () => {
     const { fetcher } = fakeNetwork({ [ORIGIN]: standardServer() });
     const { servers } = createServerAccess({ fetcher, primaryOrigin: ORIGIN });
