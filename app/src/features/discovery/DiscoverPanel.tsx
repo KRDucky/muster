@@ -53,7 +53,9 @@ function Directory() {
   const [q, setQ] = useState<DirectoryQuery>({ text: '', recruitingOnly: false });
   const [selected, setSelected] = useState<DirectoryListing | null>(null);
   const known = useServers().data ?? [];
-  const noIndexers = !(useIndexers().data ?? []).some((i) => i.enabled);
+  const indexers = useIndexers();
+  // Only claim none is enabled once the list has loaded.
+  const noIndexers = indexers.isSuccess && !indexers.data.some((i) => i.enabled);
   const query = useQuery({ queryKey: qk.listings(q), queryFn: () => services().discovery.search({ ...q, text: q.text || undefined }) });
   const add = useAddServer();
   const trusted = (host: string) => known.find((k) => k.host === host)?.trustedByUser ?? false;

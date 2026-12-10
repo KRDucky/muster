@@ -14,6 +14,8 @@ import { memoryStore, type KeyValueStore } from './serverAccess';
  */
 
 const LIST_KEY = 'muster.indexers.v1';
+/** Pages read from each indexer per search, 100 listings each. Bounds what one indexer can make the client fetch. */
+const MAX_PAGES = 5;
 
 interface StoredIndexer { origin: string; enabled: boolean }
 
@@ -38,6 +40,7 @@ export function isDirectoryEntry(v: unknown): v is DirectoryEntry {
 }
 
 const hostOf = (origin: string) => new URL(origin).host;
+const notAnIndexer = (origin: string) => new ApiError('not_an_indexer', `${hostOf(origin)} is not a Muster indexer.`);
 
 export function toListing(entry: DirectoryEntry, indexerOrigin: string): DirectoryListing | null {
   let origin: string;
@@ -55,7 +58,17 @@ export function toListing(entry: DirectoryEntry, indexerOrigin: string): Directo
 export function createIndexerAccess(options: { fetcher?: typeof fetch; storage?: KeyValueStore } = {}) {
   const { fetcher, storage = memoryStore() } = options;
   const load = async () => (await storage.get<StoredIndexer[]>(LIST_KEY)) ?? [];
-  const save = (list: StoredIndexer[]) => storage.set(LIST_KEY, list);
+  /** Changes to the saved list run one at a time, so overlapping changes never overwrite each other. */
+  let queue: Promise<unknown> = Promise.resolve();
+  function change<T>(edit: (list: StoredIndexer[]) => [StoredIndexer[], T]): Promise<T> {
+    const run = queue.then(async () => {
+      const [next, result] = edit(await load());
+      await storage.set(LIST_KEY, next);
+      return result;
+    });
+    queue = run.catch(() => undefined);
+    return run;
+  }
   const view = (s: StoredIndexer): Indexer => ({ id: s.origin, host: hostOf(s.origin), name: hostOf(s.origin), enabled: s.enabled });
 
   async function search(origin: string, q: DirectoryQuery): Promise<DirectoryListing[]> {
@@ -64,8 +77,17 @@ export function createIndexerAccess(options: { fetcher?: typeof fetch; storage?:
     if (q.language) query.set('language', q.language);
     if (q.registration) query.set('registration', q.registration);
     if (q.game) query.set('game', q.game);
-    const page = await createHttpClient(origin, { fetcher }).page<unknown>('/directory/instances', { query, feature: 'directory', signal: AbortSignal.timeout(10_000) });
-    return page.items.filter(isDirectoryEntry).map((e) => toListing(e, origin)).filter((l): l is DirectoryListing => l !== null);
+    query.set('limit', '100');
+    const client = createHttpClient(origin, { fetcher });
+    const signal = AbortSignal.timeout(10_000);
+    const items: unknown[] = [];
+    for (let pages = 0; pages < MAX_PAGES; pages++) {
+      const page = await client.page<unknown>('/directory/instances', { query, feature: 'directory', signal });
+      items.push(...page.items);
+      if (!page.nextCursor) break;
+      query.set('cursor', page.nextCursor);
+    }
+    return items.filter(isDirectoryEntry).map((e) => toListing(e, origin)).filter((l): l is DirectoryListing => l !== null);
   }
 
   return {
@@ -74,26 +96,28 @@ export function createIndexerAccess(options: { fetcher?: typeof fetch; storage?:
     /** Checks that the address is a Muster indexer before remembering it. */
     async addIndexer(input: string): Promise<Indexer> {
       const origin = normalizeServerOrigin(input);
-      const doc = await createHttpClient(origin, { fetcher }).capabilities().catch(() => {
+      const doc = await createHttpClient(origin, { fetcher }).capabilities().catch((error: unknown) => {
+        // It answered, but not with a capability document: something else lives there.
+        if (error instanceof ApiError && error.code === 'invalid_response') throw notAnIndexer(origin);
         throw new ApiError('unreachable', `${hostOf(origin)} did not answer as a Muster indexer.`);
       });
       if (doc.software !== 'muster-indexer' || !doc.apiVersions.includes('v1') || !doc.features.includes('directory')) {
-        throw new ApiError('not_an_indexer', `${hostOf(origin)} is not a Muster indexer.`);
+        throw notAnIndexer(origin);
       }
-      const list = await load();
-      const existing = list.find((s) => s.origin === origin);
-      if (existing) return view(existing);
-      const added = { origin, enabled: true };
-      await save([...list, added]);
-      return view(added);
+      return change((list) => {
+        const existing = list.find((s) => s.origin === origin);
+        if (existing) return [list, view(existing)];
+        const added = { origin, enabled: true };
+        return [[...list, added], view(added)];
+      });
     },
 
-    async setIndexerEnabled(id: string, enabled: boolean) {
-      await save((await load()).map((s) => (s.origin === id ? { ...s, enabled } : s)));
+    setIndexerEnabled(id: string, enabled: boolean) {
+      return change((list) => [list.map((s) => (s.origin === id ? { ...s, enabled } : s)), undefined]);
     },
 
-    async removeIndexer(id: string) {
-      await save((await load()).filter((s) => s.origin !== id));
+    removeIndexer(id: string) {
+      return change((list) => [list.filter((s) => s.origin !== id), undefined]);
     },
 
     /** Every enabled indexer, merged by server address (first indexer wins). Fails only when every indexer failed. */

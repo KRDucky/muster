@@ -12,8 +12,8 @@ const entry = (url: string, extra: object = {}) => ({
   recruitingCommunities: 0, games: ['Arma 3'], ...extra,
 });
 
-/** Fake indexers by origin: capabilities and one directory page each. `null` = unreachable. */
-function network(indexers: Record<string, { caps?: object; items?: unknown[] } | null>) {
+/** Fake indexers by origin: capabilities and directory items, `pageSize` per page. `null` = unreachable. */
+function network(indexers: Record<string, { caps?: unknown; items?: unknown[]; pageSize?: number; endless?: boolean } | null>) {
   const requests: URL[] = [];
   const fetcher = vi.fn<typeof fetch>(async (input) => {
     const url = new URL(String(input));
@@ -21,7 +21,13 @@ function network(indexers: Record<string, { caps?: object; items?: unknown[] } |
     const ix = indexers[url.origin];
     if (!ix) throw new TypeError('Failed to fetch');
     if (url.pathname === '/api/capabilities') return Response.json(ix.caps ?? indexerCaps);
-    if (url.pathname === '/api/v1/directory/instances') return Response.json({ items: ix.items ?? [], nextCursor: null });
+    if (url.pathname === '/api/v1/directory/instances') {
+      const items = ix.items ?? [];
+      const size = ix.pageSize ?? items.length;
+      const from = Number(url.searchParams.get('cursor') ?? 0);
+      const more = ix.endless || from + size < items.length;
+      return Response.json({ items: items.slice(from, from + size), nextCursor: more ? String(from + size) : null });
+    }
     return Response.json({ code: 'not_found', message: 'not found' }, { status: 404 });
   });
   return { fetcher, requests };
@@ -57,7 +63,7 @@ describe('indexers', () => {
     ]);
     expect(found[1]).toMatchObject({ recruiting: true, language: '', verifiedListing: true, latencyMs: null });
     const query = requests.find((u) => u.pathname === '/api/v1/directory/instances')!.searchParams;
-    expect(Object.fromEntries(query)).toEqual({ q: 'arma', language: 'en', registration: 'open', game: 'Arma 3' });
+    expect(Object.fromEntries(query)).toEqual({ q: 'arma', language: 'en', registration: 'open', game: 'Arma 3', limit: '100' });
 
     expect((await access.search({ recruitingOnly: true })).map((l) => l.host)).toEqual(['two.example:8443']);
     await access.setIndexerEnabled(A, false);
@@ -85,5 +91,37 @@ describe('indexers', () => {
     expect((await access.search({})).map((l) => l.host)).toEqual(['one.example']);
     indexers[A] = null;
     await expect(access.search({})).rejects.toMatchObject({ code: 'indexers_unavailable' });
+  });
+
+  it('reads every page of an indexer, up to a bound', async () => {
+    const items = Array.from({ length: 7 }, (_, n) => entry(`https://s${n}.example`));
+    const { fetcher, requests } = network({ [A]: { items, pageSize: 3 } });
+    const access = createIndexerAccess({ fetcher });
+    await access.addIndexer(A);
+    expect((await access.search({})).map((l) => l.host)).toEqual(items.map((_, n) => `s${n}.example`));
+    const cursors = requests.filter((u) => u.pathname.endsWith('/instances')).map((u) => u.searchParams.get('cursor'));
+    expect(cursors).toEqual([null, '3', '6']);
+
+    // An indexer that always offers another page is read five pages deep, no further.
+    const endless = network({ [B]: { items, pageSize: 1, endless: true } });
+    const bounded = createIndexerAccess({ fetcher: endless.fetcher });
+    await bounded.addIndexer(B);
+    await bounded.search({});
+    expect(endless.requests.filter((u) => u.pathname.endsWith('/instances'))).toHaveLength(5);
+  });
+
+  it('keeps every change when changes overlap', async () => {
+    const storage = memoryStore();
+    const { fetcher } = network({ [A]: {}, [B]: {} });
+    const access = createIndexerAccess({ fetcher, storage });
+    await Promise.all([access.addIndexer(A), access.addIndexer(B)]);
+    expect((await access.listIndexers()).map((i) => i.id).sort()).toEqual([A, B]);
+    await Promise.all([access.setIndexerEnabled(A, false), access.removeIndexer(B)]);
+    expect(await access.listIndexers()).toEqual([{ id: A, host: 'index-a.example', name: 'index-a.example', enabled: false }]);
+  });
+
+  it('calls a host that answers with something other than capabilities not an indexer', async () => {
+    const { fetcher } = network({ [A]: { caps: { hello: 'world' } } });
+    await expect(createIndexerAccess({ fetcher }).addIndexer(A)).rejects.toMatchObject({ code: 'not_an_indexer' });
   });
 });
