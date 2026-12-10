@@ -177,7 +177,7 @@ export function createMockServices(): Services {
       }),
     },
     servers: {
-      list: () => call('servers', () => db.instances),
+      list: () => call('servers', () => db.instances.toSorted((a, b) => Number(b.favorite) - Number(a.favorite))),
       remember: (host) => call('servers', () => {
         const h = hostOf(host);
         const existing = db.instances.find((i) => i.host === h);
@@ -201,6 +201,7 @@ export function createMockServices(): Services {
       disconnect: (id) => call('servers', () => { setServerState(id, 'disconnected'); }),
       capabilities: (id) => call('servers', () => db.capabilities[id] ?? notFound(`Capabilities for ${id}`)),
       setTrusted: (id, trusted) => call('servers', () => { const i = db.instances.find((x) => x.id === id); if (i) i.trustedByUser = trusted; }),
+      setFavorite: (id, favorite) => call('servers', () => { const i = db.instances.find((x) => x.id === id); if (i) i.favorite = favorite; }),
     },
     accounts: {
       signIn: (id, input) => call('accounts', (): SignInResult => {

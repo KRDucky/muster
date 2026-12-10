@@ -30,6 +30,8 @@ input[type='range'], input[type='checkbox'] { accent-color: var(--mu-accent); }
 .mu-icon-btn { width: 28px; height: 28px; display: grid; place-items: center; border: 0; border-radius: var(--mu-radius); background: transparent; color: var(--mu-text-2); }
 .mu-icon-btn:hover { background: var(--mu-bg-2); color: var(--mu-text); }
 .mu-icon-btn[aria-pressed='true'] { background: var(--mu-accent-soft); color: var(--mu-accent); }
+.mu-icon-btn[data-favorite='true'] { color: var(--mu-warn); }
+.mu-icon-btn[data-favorite='true'] svg { fill: currentColor; }
 .mu-icon-btn[data-tone='danger'][aria-pressed='true'] { background: oklch(0.7 0.16 25 / 0.16); color: var(--mu-err); }
 .mu-input { height: var(--mu-control-h); padding: 0 8px; background: var(--mu-bg-0); border: 1px solid var(--mu-line-2); border-radius: var(--mu-radius); outline: none; font-size: var(--mu-fs-sm); }
 .mu-input:focus { border-color: var(--mu-accent); }

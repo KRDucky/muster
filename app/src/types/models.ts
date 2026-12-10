@@ -20,7 +20,10 @@ export interface Instance {
   userCount: number;
   /** Local, per-device mark set by the user. Never a security claim. */
   trustedByUser: boolean;
+  /** Local, per-device: listed before other servers. */
   favorite: boolean;
+  /** The server this web build is served by: always first, always a favorite, never removed. */
+  primary?: boolean;
 }
 
 export interface User {

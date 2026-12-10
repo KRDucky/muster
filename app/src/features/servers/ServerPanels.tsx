@@ -11,13 +11,24 @@ import { Button, IconButton, Row, Section } from '@/components/ui/primitives';
 import { QueryState, StateMessage } from '@/components/ui/QueryState';
 import { ConnectionStateBadge } from '@/components/ui/ServerGates';
 
-function ServerRow({ id, host, name, favorite }: { id: Id; host: string; name: string; favorite: boolean }) {
+/** Favorites are local to this device and only change the order of the list. */
+function FavoriteToggle({ id, host, favorite, primary }: { id: Id; host: string; favorite: boolean; primary: boolean }) {
+  const qc = useQueryClient();
+  if (primary) return <Star size={15} color="var(--mu-warn)" fill="currentColor" aria-label={`${host} is this web client's server`} />;
+  return (
+    <IconButton icon={Star} label={favorite ? `Remove ${host} from favorites` : `Add ${host} to favorites`} pressed={favorite}
+      data-favorite={favorite}
+      onClick={async () => { await services().servers.setFavorite(id, !favorite); await qc.invalidateQueries({ queryKey: qk.servers }); }} />
+  );
+}
+
+function ServerRow({ id, host, name, favorite, primary }: { id: Id; host: string; name: string; favorite: boolean; primary: boolean }) {
   const state = useServerState(id);
   const s = useServerConnections();
   const account = useAccount(id).data;
   const action = connectionAction(state);
   return (
-    <Row leading={favorite ? <Star size={15} color="var(--mu-warn)" aria-label="Favorite" /> : <span style={{ width: 15 }} />}
+    <Row leading={<FavoriteToggle id={id} host={host} favorite={favorite} primary={primary} />}
       title={<>{name} <ConnectionStateBadge state={state} /></>}
       sub={<><span className="mu-mono">{host}</span>{account ? ` · signed in as ${account.username}${account.twoFactor ? ' · 2FA' : ''}` : ''}</>}
       trailing={<span style={{ display: 'flex', gap: 2 }}>
@@ -35,7 +46,7 @@ export function ConnectionsPanel() {
   return (
     <div className="mu-panel mu-panel-scroll">
       <QueryState query={query} isEmpty={(l) => !l.length} empty={{ title: 'No servers yet', body: 'Find one in Discover or connect by address.' }}>
-        {(list) => <Section label="Servers" note="independent accounts">{list.map((i) => <ServerRow key={i.id} id={i.id} host={i.host} name={i.name} favorite={i.favorite} />)}</Section>}
+        {(list) => <Section label="Servers" note="independent accounts">{list.map((i) => <ServerRow key={i.id} id={i.id} host={i.host} name={i.name} favorite={i.favorite} primary={i.primary ?? false} />)}</Section>}
       </QueryState>
     </div>
   );

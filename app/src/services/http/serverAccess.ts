@@ -238,11 +238,14 @@ export function createServerAccess(options: ServerAccessOptions = {}): { servers
   }
 
   const connections: ServerConnectionService = {
+    /** The primary server first, then favorites, then the rest; each group keeps the order servers were added. */
     async list() {
       await ready;
-      return servers.map((s): Instance => ({
+      const rank = (s: StoredServer) => (s.origin === primary ? 0 : s.favorite ? 1 : 2);
+      return servers.toSorted((a, b) => rank(a) - rank(b)).map((s): Instance => ({
         id: s.origin, host: hostOf(s.origin), name: s.name, region: '', version: s.version, latencyMs: null,
         communityCount: 0, userCount: 0, trustedByUser: s.trusted, favorite: s.favorite || s.origin === primary,
+        ...(s.origin === primary ? { primary: true } : {}),
       }));
     },
     async remember(input) {
@@ -314,6 +317,11 @@ export function createServerAccess(options: ServerAccessOptions = {}): { servers
       await ready;
       const s = find(origin);
       if (s) { s.trusted = trusted; await save(); }
+    },
+    async setFavorite(origin, favorite) {
+      await ready;
+      const s = find(origin);
+      if (s && s.favorite !== favorite) { s.favorite = favorite; await save(); }
     },
   };
 
