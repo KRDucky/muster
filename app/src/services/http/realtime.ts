@@ -14,7 +14,8 @@ import { MAX_BACKOFF_MS, MIN_BACKOFF_MS, realtimeUrl, type OpenLink, type Realti
  *   one reconnects. Repeated `4001`s back off, so a full queue cannot spin.
  * - Close `4029` (10 sockets already open for the account) stops the socket and
  *   tries again a minute later; REST keeps working meanwhile.
- * - Only events the app understands, in the shape it expects, are passed on.
+ * - Only events the app understands, in the shape it expects, are passed on (message
+ *   created/updated/deleted, presence, notifications, voice joined/updated/left).
  *   `connection.state` is the client's own: `online` once every socket is ready,
  *   which the app answers by refetching (the server keeps no replay log).
  */
@@ -45,6 +46,12 @@ export function parseRealtimeEvent(text: string): RealtimeEvent | null {
     case 'message.created':
     case 'message.updated':
       return isObject(frame.message) && typeof frame.message.channelId === 'string' ? (frame as RealtimeEvent) : null;
+    case 'message.deleted':
+      return typeof frame.messageId === 'string' && typeof frame.channelId === 'string' ? (frame as RealtimeEvent) : null;
+    case 'voice.joined':
+    case 'voice.updated':
+    case 'voice.left':
+      return typeof frame.channelId === 'string' && typeof frame.userId === 'string' ? (frame as RealtimeEvent) : null;
     case 'presence.changed':
       return typeof frame.userId === 'string' && typeof frame.presence === 'string' ? (frame as RealtimeEvent) : null;
     case 'notification.created':

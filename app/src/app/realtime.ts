@@ -15,8 +15,16 @@ export function bindRealtime(qc: QueryClient): () => void {
       case 'message.updated':
         void qc.invalidateQueries({ queryKey: qk.messages(e.message.channelId) });
         break;
+      case 'message.deleted':
+        void qc.invalidateQueries({ queryKey: qk.messages(e.channelId) });
+        break;
       case 'voice.room.updated':
         void qc.invalidateQueries({ queryKey: qk.rooms(e.room.channelId) });
+        break;
+      case 'voice.joined':
+      case 'voice.updated':
+      case 'voice.left':
+        void qc.invalidateQueries({ queryKey: qk.rooms(e.channelId) });
         break;
       case 'notification.created':
         void qc.invalidateQueries({ queryKey: qk.notifications });

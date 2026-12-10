@@ -165,6 +165,11 @@ describe('parseRealtimeEvent', () => {
   it('passes events the app understands, in the expected shape', () => {
     expect(parseRealtimeEvent('{"type":"message.created","message":{"id":"m","channelId":"c"}}')).toMatchObject({ type: 'message.created' });
     expect(parseRealtimeEvent('{"type":"notification.created","notification":{"id":"n"}}')).toMatchObject({ type: 'notification.created' });
+    expect(parseRealtimeEvent('{"type":"message.deleted","messageId":"m","channelId":"c"}')).toMatchObject({ type: 'message.deleted', channelId: 'c' });
+    for (const type of ['voice.joined', 'voice.updated', 'voice.left']) {
+      expect(parseRealtimeEvent(`{"type":"${type}","communityId":"k","channelId":"c","userId":"u","muted":false,"deafened":false}`))
+        .toMatchObject({ type, channelId: 'c' });
+    }
   });
 
   it('drops ready, client-only, unknown and malformed frames', () => {
@@ -175,6 +180,8 @@ describe('parseRealtimeEvent', () => {
       '{"type":"message.created"}',
       '{"type":"message.created","message":{"channelId":7}}',
       '{"type":"presence.changed","userId":"u"}',
+      '{"type":"message.deleted","messageId":"m"}',
+      '{"type":"voice.left","userId":"u"}',
       'not json',
       'null',
     ]) expect(parseRealtimeEvent(text)).toBeNull();
