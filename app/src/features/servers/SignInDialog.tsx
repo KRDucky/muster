@@ -11,7 +11,7 @@ import { useUi } from '@/stores/uiStore';
 import { Button } from '@/components/ui/primitives';
 import {
   DISPLAY_NAME_MAX, INVITE_RULE, PASSWORD_MIN, RATE_LIMIT_COOLDOWN_MS, USERNAME_RULE,
-  describeProblem, normalizeSecondFactor, passwordProblem, safeAccent,
+  describeProblem, normalizeSecondFactor, passwordLength, passwordProblem, safeAccent,
 } from './authForms';
 
 type Step = 'sign-in' | 'two-factor' | 'register' | 'pending';
@@ -196,8 +196,8 @@ function SignInFlow({ serverId, host, onDone }: { serverId: Id; host: string; on
         <Field label="Display name" required maxLength={DISPLAY_NAME_MAX} hint="1–80 characters" error={fieldError('displayName')} {...field('displayName')} />
         <Field label="Email (optional)" type="email" autoComplete="email" hint="Muster sends no email. Administrators may use it to reach you." error={fieldError('email')} {...field('email')} />
         <Field label="Password" type="password" autoComplete="new-password" required
-          hint={`${form.password.length} characters · at least ${PASSWORD_MIN}, no other rules`} error={fieldError('password') ?? (form.password && passwordIssue ? passwordIssue : null)} {...field('password')} />
-        <meter min={0} max={PASSWORD_MIN} value={Math.min(form.password.length, PASSWORD_MIN)} aria-label="Password length" style={{ width: '100%' }} />
+          hint={`${passwordLength(form.password)} characters · at least ${PASSWORD_MIN}, no other rules`} error={fieldError('password') ?? (form.password && passwordIssue ? passwordIssue : null)} {...field('password')} />
+        <meter min={0} max={PASSWORD_MIN} value={Math.min(passwordLength(form.password), PASSWORD_MIN)} aria-label="Password length" style={{ width: '100%' }} />
         {registration === 'application' && <Field label="Message to the administrators (optional)" hint="Who you are, or who invited you" error={fieldError('message')} {...field('message')} />}
         <Field label={needsInvite ? 'Server invite code' : 'Server invite code (optional)'} className="mu-input mu-mono" autoCapitalize="none" spellCheck={false}
           hint={needsInvite ? 'Required on this server. 32 hex characters.' : registration === 'application' ? 'A valid invite makes the account active at once.' : '32 hex characters'}

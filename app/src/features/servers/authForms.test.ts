@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { describeProblem, normalizeSecondFactor, passwordProblem, safeAccent, USERNAME_RULE } from './authForms';
+import { describeProblem, normalizeSecondFactor, passwordLength, passwordProblem, safeAccent, USERNAME_RULE } from './authForms';
 
 describe('sign-in form rules', () => {
   it('accepts a 6-digit code or a recovery code, ignoring spaces, dashes and case', () => {
@@ -13,6 +13,14 @@ describe('sign-in form rules', () => {
     expect(passwordProblem('short')).toMatch(/15/);
     expect(passwordProblem('a'.repeat(15))).toBeNull();
     expect(passwordProblem('é'.repeat(513))).toMatch(/1024 bytes/);
+  });
+
+  it('counts Unicode characters like the server, not UTF-16 code units', () => {
+    // 8 emoji are 16 UTF-16 code units but only 8 characters: the server rejects them.
+    expect(passwordProblem('🔑'.repeat(8))).toMatch(/8 so far/);
+    expect(passwordProblem('🔑'.repeat(14))).toMatch(/15/);
+    expect(passwordProblem('🔑'.repeat(15))).toBeNull();
+    expect(passwordLength('🔑'.repeat(8))).toBe(8);
   });
 
   it('checks usernames like the server', () => {

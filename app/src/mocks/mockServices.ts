@@ -3,6 +3,7 @@ import type { AvailabilitySlot, CalendarEvent, Message } from '@/types/models';
 import { isCompatible, type ServerConnectionState } from '@/types/capabilities';
 import * as d from './data';
 import * as srv from './serverData';
+import { PASSWORD_MIN, passwordLength } from '@/features/servers/authForms';
 
 /**
  * In-memory mock of the backend. Every call is async with jittered latency so
@@ -212,7 +213,7 @@ export function createMockServices(): Services {
         return { kind: 'ok', account };
       }),
       register: (id, input) => call('accounts', (): RegisterResult => {
-        if (input.password.length < 15) return { kind: 'error', problem: { code: 'validation_failed', message: 'One or more fields are invalid', status: 400, fields: { password: 'Must be at least 15 characters' } } };
+        if (passwordLength(input.password) < PASSWORD_MIN) return { kind: 'error', problem: { code: 'validation_failed', message: 'One or more fields are invalid', status: 400, fields: { password: 'Must be at least 15 characters' } } };
         if (db.capabilities[id]?.registration === 'closed') return { kind: 'error', problem: { code: 'registration_closed', message: 'This server does not accept new registrations', status: 403 } };
         if (db.capabilities[id]?.registration === 'application' && !input.inviteCode) { setServerState(id, 'pending-approval'); return { kind: 'pending' }; }
         const account = mockAccount(id, input.username, input.displayName, false);

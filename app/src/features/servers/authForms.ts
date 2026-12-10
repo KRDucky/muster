@@ -16,8 +16,15 @@ export const RATE_LIMIT_COOLDOWN_MS = 60_000;
 
 export const passwordBytes = (password: string) => new TextEncoder().encode(password).length;
 
+/**
+ * Length in Unicode code points, as the server counts it (Rust `chars().count()`).
+ * `String.length` counts UTF-16 code units, so an emoji would count twice.
+ */
+export const passwordLength = (password: string) => Array.from(password).length;
+
 export function passwordProblem(password: string): string | null {
-  if (password.length < PASSWORD_MIN) return `At least ${PASSWORD_MIN} characters (${password.length} so far)`;
+  const length = passwordLength(password);
+  if (length < PASSWORD_MIN) return `At least ${PASSWORD_MIN} characters (${length} so far)`;
   if (passwordBytes(password) > PASSWORD_MAX_BYTES) return `At most ${PASSWORD_MAX_BYTES} bytes`;
   return null;
 }
