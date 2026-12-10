@@ -145,7 +145,7 @@ async fn register(
         .map_err(|_| ApiError::unavailable("Server is busy; try again shortly"))?;
 
     let mut tx = state.db.begin().await?;
-    let registered = create_account(&mut tx, &account, Some(&hash)).await?;
+    let registered = create_account(&mut tx, &state.db, client, &account, Some(&hash)).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(registered)))
 }
@@ -191,11 +191,15 @@ impl<'a> NewAccount<'a> {
 /// Creates a validated account under the current policy, inside the caller's
 /// transaction. `password_hash` is `None` for accounts that sign in another
 /// way (Steam). An invite is only used up if the transaction commits.
+/// Refused from a banned address or network.
 pub(crate) async fn create_account(
     tx: &mut Transaction<'_, Postgres>,
+    db: &PgPool,
+    client: std::net::IpAddr,
     account: &NewAccount<'_>,
     password_hash: Option<&str>,
 ) -> ApiResult<Registered> {
+    crate::auth::address_bans::refuse_banned(tx, db, client).await?;
     // Re-read under a share lock: a policy change waits for this registration.
     let policy: Policy =
         sqlx::query_scalar("SELECT registration_policy FROM instance_settings FOR SHARE")

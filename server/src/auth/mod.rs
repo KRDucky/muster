@@ -1,4 +1,5 @@
 mod account;
+pub(crate) mod address_bans;
 pub mod address_tags;
 mod api;
 mod extract;

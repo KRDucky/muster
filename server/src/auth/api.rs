@@ -5,7 +5,7 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{
@@ -192,7 +192,7 @@ async fn signed_in(
     client: std::net::IpAddr,
 ) -> ApiResult<Json<LoginResponse>> {
     let mut tx = state.db.begin().await?;
-    let response = signed_in_tx(&mut tx, user_id, headers, client).await?;
+    let response = signed_in_tx(&mut tx, &state.db, user_id, headers, client).await?;
     tx.commit().await?;
     Ok(Json(response))
 }
@@ -201,10 +201,12 @@ async fn signed_in(
 /// if everything else the transaction does commits too.
 pub(crate) async fn signed_in_tx(
     tx: &mut Transaction<'_, Postgres>,
+    db: &PgPool,
     user_id: Uuid,
     headers: &HeaderMap,
     client: std::net::IpAddr,
 ) -> ApiResult<LoginResponse> {
+    super::address_bans::refuse_banned(tx, db, client).await?;
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok());

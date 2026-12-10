@@ -359,6 +359,11 @@ impl Harness {
             .execute(&self.pool)
             .await
             .unwrap();
+        sqlx::query("DELETE FROM address_bans WHERE created_by = ANY($1)")
+            .bind(&self.users)
+            .execute(&self.pool)
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM admin_audit WHERE actor_id = ANY($1) OR target_id = ANY($1)")
             .bind(&self.users)
             .execute(&self.pool)
@@ -1277,6 +1282,276 @@ async fn address_tags_for_admins() {
         .await;
     assert_eq!(body["family"], "IPv4", "{body}");
 
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn address_bans_for_admins() {
+    let _serial = serial().await;
+    let mut h = Harness::behind([127, 0, 1, 117], "127.0.0.0/8").await;
+    // Networks no other test uses, so bans here meet only these accounts.
+    let seed = Uuid::now_v7().as_bytes()[15];
+    let net = format!("10.117.{seed}");
+    let home = format!("{net}.5");
+    let admin_address = format!("10.118.{seed}.1");
+    let (admin_id, admin) = h.account("http_admin", true).await;
+    let (_, alice) = h.account("http_alice", false).await;
+    let (_, bob) = h.account("http_bob", false).await;
+    let token_of = |body: &Value| body["accessToken"].as_str().unwrap().to_owned();
+    let (status, body) = h.try_login(&admin, PASSWORD, Some(&admin_address)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let token = token_of(&body);
+    let (status, body) = h.try_login(&alice, PASSWORD, Some(&home)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let alice_token = token_of(&body);
+    let (status, body) = h.try_login(&bob, PASSWORD, Some(&format!("{net}.9"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let bob_token = token_of(&body);
+
+    let tags_of = |id: Uuid| {
+        let h = &h;
+        let token = token.clone();
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::GET,
+                    &format!("/api/v1/admin/users/{id}/sessions"),
+                    Some(&token),
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let session = &body["sessions"][0];
+            (
+                session["addressTag"].as_str().unwrap().to_owned(),
+                session["networkTag"].as_str().unwrap().to_owned(),
+            )
+        }
+    };
+    let alice_id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
+        .bind(&alice)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    let (address, network) = tags_of(alice_id).await;
+    let (own_address, own_network) = tags_of(admin_id).await;
+    let bans = "/api/v1/admin/address-bans";
+    let ban = |tag: &str, hours: Option<i32>| json!({ "tag": tag, "reason": "Spam accounts", "expiresInHours": hours });
+
+    // Members may not ban; bad input is refused field by field.
+    let (status, body) = h
+        .call_from(
+            &home,
+            Method::POST,
+            bans,
+            Some(&bob_token),
+            ban(&address, None),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, body) = h.call(Method::GET, bans, Some(&bob_token), None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = h
+        .call_from(
+            &admin_address,
+            Method::POST,
+            bans,
+            Some(&token),
+            json!({ "tag": "not-a-tag", "reason": " ", "expiresInHours": 0 }),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    for field in ["tag", "reason", "expiresInHours"] {
+        assert!(body["fields"][field].is_string(), "{field}: {body}");
+    }
+    let (status, body) = h
+        .call_from(
+            &admin_address,
+            Method::POST,
+            bans,
+            Some(&token),
+            ban("0000-0000-0000-0000", None),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // An administrator cannot ban the address or network they are using.
+    for tag in [&own_address, &own_network] {
+        let (status, body) = h
+            .call_from(
+                &admin_address,
+                Method::POST,
+                bans,
+                Some(&token),
+                ban(tag, None),
+            )
+            .await;
+        assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    }
+
+    // An address ban signs out that address and refuses sign-in from it.
+    let (status, body) = h
+        .call_from(
+            &admin_address,
+            Method::POST,
+            bans,
+            Some(&token),
+            ban(&address, Some(1)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(
+        !body.to_string().contains(&net),
+        "an address leaked: {body}"
+    );
+    assert_eq!(body["tag"], address);
+    assert_eq!(body["scope"], "address");
+    assert_eq!(body["family"], "IPv4");
+    assert_eq!(body["revoked"], 1);
+    assert_eq!(body["active"], true);
+    assert_eq!(body["hits"], 0);
+    assert_eq!(body["createdBy"]["id"], admin_id.to_string());
+    assert!(body["expiresAt"].is_string(), "{body}");
+    let address_ban = body["id"].as_str().unwrap().to_owned();
+    assert_eq!(h.me_status(&alice_token).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(h.me_status(&bob_token).await, StatusCode::OK);
+    let (status, body) = h
+        .call_from(
+            &admin_address,
+            Method::POST,
+            bans,
+            Some(&token),
+            ban(&address, None),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+
+    for name in [&alice, &bob] {
+        let (status, body) = h.try_login(name, PASSWORD, Some(&home)).await;
+        assert_error(status, &body, StatusCode::FORBIDDEN, "address_banned");
+    }
+    let (status, body) = h.try_login(&bob, PASSWORD, Some(&format!("{net}.9"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    h.set_policy(&token, "open").await;
+    let newcomer = unique("banned");
+    let (status, body) = h.register(&home, signup(&newcomer, None)).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "address_banned");
+    let created: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE username = $1)")
+            .bind(&newcomer)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert!(!created);
+
+    // Each refusal is counted on the ban; counting runs on its own.
+    let mut hits = Value::Null;
+    for _ in 0..50 {
+        let (status, _, body) = h.call(Method::GET, bans, Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let listed = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == address_ban.as_str())
+            .unwrap()
+            .clone();
+        hits = listed["hits"].clone();
+        if hits == 3 {
+            assert!(listed["lastHitAt"].is_string(), "{listed}");
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(hits, 3);
+
+    // A network ban covers every address in the /24.
+    let (status, body) = h
+        .call_from(
+            &admin_address,
+            Method::POST,
+            bans,
+            Some(&token),
+            ban(&network, None),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["scope"], "network");
+    assert_eq!(body["revoked"], 2, "both of bob's sessions: {body}");
+    assert!(body["expiresAt"].is_null(), "{body}");
+    let network_ban = body["id"].as_str().unwrap().to_owned();
+    let (status, body) = h
+        .try_login(&bob, PASSWORD, Some(&format!("{net}.77")))
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "address_banned");
+
+    // Lifting: once, by whom, and idempotent.
+    let lift = |id: &str| format!("/api/v1/admin/address-bans/{id}/lift");
+    let (status, _, body) = h
+        .call(Method::POST, &lift(&address_ban), Some(&token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["active"], false);
+    assert_eq!(body["liftedBy"]["id"], admin_id.to_string());
+    let lifted_at = body["liftedAt"].clone();
+    assert!(lifted_at.is_string(), "{body}");
+    let (status, _, body) = h
+        .call(Method::POST, &lift(&address_ban), Some(&token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["liftedAt"], lifted_at);
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &lift(&Uuid::now_v7().to_string()),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // The network ban still covers the lifted address, until it expires.
+    let (status, body) = h.try_login(&alice, PASSWORD, Some(&home)).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "address_banned");
+    sqlx::query("UPDATE address_bans SET expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(network_ban.parse::<Uuid>().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, body) = h.try_login(&alice, PASSWORD, Some(&home)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = h.call(Method::GET, bans, Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !body.to_string().contains(&net),
+        "an address leaked: {body}"
+    );
+    let mine: Vec<&Value> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["id"] == address_ban.as_str() || entry["id"] == network_ban.as_str())
+        .collect();
+    assert_eq!(mine.len(), 2);
+    assert!(mine.iter().all(|entry| entry["active"] == false), "{body}");
+
+    let actions: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT action, count(*) FROM admin_audit
+         WHERE actor_id = $1 AND action IN ('address.ban', 'address.unban')
+         GROUP BY action ORDER BY action",
+    )
+    .bind(admin_id)
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        actions,
+        [
+            ("address.ban".to_owned(), 2),
+            ("address.unban".to_owned(), 1)
+        ]
+    );
     h.cleanup().await;
 }
 

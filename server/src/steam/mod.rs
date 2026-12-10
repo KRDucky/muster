@@ -340,7 +340,7 @@ async fn login(
     let (id, username) = linked_account(&mut tx, steam_id).await?;
     second_factor(&mut tx, id, &username, input.two_factor_code.as_deref()).await?;
     // The ticket is spent only together with the session it buys.
-    let session = signed_in_tx(&mut tx, id, &headers, client).await?;
+    let session = signed_in_tx(&mut tx, &state.db, id, &headers, client).await?;
     tx.commit().await?;
     Ok(Json(session))
 }
@@ -408,7 +408,8 @@ async fn register(
     }
     let mut tx = state.db.begin().await?;
     let steam_id = redeem(&mut tx, &input.ticket).await?;
-    let registered = registration::create_account(&mut tx, &account, None).await?;
+    let registered =
+        registration::create_account(&mut tx, &state.db, client, &account, None).await?;
     sqlx::query("INSERT INTO user_steam_identities (user_id, steam_id) VALUES ($1, $2)")
         .bind(registered.id)
         .bind(steam_id)
@@ -417,7 +418,7 @@ async fn register(
         .map_err(already_linked)?;
     // Account, link, spent ticket and session commit together.
     let session = if registered.status == "active" {
-        Some(signed_in_tx(&mut tx, registered.id, &headers, client).await?)
+        Some(signed_in_tx(&mut tx, &state.db, registered.id, &headers, client).await?)
     } else {
         None
     };
@@ -507,7 +508,7 @@ async fn add_key(
     second_factor(&mut tx, id, &username, input.two_factor_code.as_deref()).await?;
     proven.spend(&mut tx).await?;
     keys::insert_key(&mut tx, id, &proven, &label).await?;
-    let session = signed_in_tx(&mut tx, id, &headers, client).await?;
+    let session = signed_in_tx(&mut tx, &state.db, id, &headers, client).await?;
     tx.commit().await?;
     Ok(Json(session))
 }
