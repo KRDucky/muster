@@ -34,6 +34,7 @@ const FEATURES: &[&str] = &[
     "auth.sessions",
     "auth.steam",
     "auth.totp",
+    "admin.addresses",
     "admin.web",
     "automations",
     "availability",
