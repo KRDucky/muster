@@ -11,6 +11,7 @@ use axum::{
 use serde::Serialize;
 use uuid::Uuid;
 
+mod addresses;
 mod users;
 
 use crate::{
@@ -50,6 +51,16 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/v1/admin/users/{id}/2fa/reset",
             post(users::reset_two_factor),
+        )
+        .route(
+            "/api/v1/admin/users/{id}/sessions",
+            get(addresses::user_sessions),
+        )
+        .route("/api/v1/admin/addresses", get(addresses::list_shared))
+        .route("/api/v1/admin/addresses/{tag}", get(addresses::lookup))
+        .route(
+            "/api/v1/admin/addresses/{tag}/sessions/revoke",
+            post(addresses::revoke),
         )
         .route("/api/v1/admin/audit", get(users::audit_log))
         .layer(axum::middleware::from_fn(security_headers))

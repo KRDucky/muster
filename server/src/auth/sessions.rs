@@ -6,6 +6,8 @@ use std::{net::IpAddr, time::Duration};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::address_tags;
+
 /// Sessions last seven days from sign-in; they do not slide.
 pub const SESSION_SECONDS: u32 = 7 * 24 * 60 * 60;
 
@@ -42,13 +44,18 @@ pub async fn issue_session_in(
     getrandom::fill(&mut bytes).map_err(|error| anyhow!("Random source failed: {error}"))?;
     let token = hex::encode(bytes);
     let user_agent = user_agent.map(|agent| agent.chars().take(256).collect::<String>());
+    let tags = match ip_address {
+        Some(ip) => Some(address_tags::tags(&address_tags::key(&mut *tx).await?, ip)),
+        None => None,
+    };
     sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
         .bind(user_id)
         .fetch_optional(&mut *tx)
         .await?;
     let result = sqlx::query(
-        "INSERT INTO user_sessions (id, user_id, token_hash, expires_at, user_agent, ip_address)
-         SELECT $1, users.id, $2, now() + make_interval(secs => $4), $5, $6::text::inet
+        "INSERT INTO user_sessions (id, user_id, token_hash, expires_at, user_agent, ip_address,
+                                    address_tag, network_tag)
+         SELECT $1, users.id, $2, now() + make_interval(secs => $4), $5, $6::text::inet, $7, $8
          FROM users
          WHERE users.id = $3 AND users.status = 'active'
            -- An account needs a way to sign in: a password, Steam or a key.
@@ -62,6 +69,8 @@ pub async fn issue_session_in(
     .bind(f64::from(SESSION_SECONDS))
     .bind(user_agent)
     .bind(ip_address.map(|ip| ip.to_string()))
+    .bind(tags.map(|tags| tags.address.to_vec()))
+    .bind(tags.map(|tags| tags.network.to_vec()))
     .execute(&mut *tx)
     .await?;
     ensure!(
@@ -247,6 +256,11 @@ pub async fn run_session_cleanup(pool: PgPool) {
             Ok(0) => {}
             Ok(count) => tracing::info!(count, "Purged stale sessions"),
             Err(error) => tracing::warn!(%error, "Session cleanup failed"),
+        }
+        match address_tags::tag_untagged_sessions(&pool).await {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "Tagged sessions from before address tags"),
+            Err(error) => tracing::warn!(%error, "Tagging sessions failed"),
         }
     }
 }

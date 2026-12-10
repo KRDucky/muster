@@ -1012,6 +1012,207 @@ async fn client_address_behind_trusted_proxy() {
 
 #[tokio::test]
 #[ignore = "requires a dedicated PostgreSQL test database"]
+async fn address_tags_for_admins() {
+    let _serial = serial().await;
+    let mut h = Harness::behind([127, 0, 1, 116], "127.0.0.0/8").await;
+    // A network no other test uses, so tags here meet only these accounts.
+    let seed = Uuid::now_v7().as_bytes()[15];
+    let net = format!("10.116.{seed}");
+    let shared = format!("{net}.5");
+    let (admin_id, admin) = h.account("http_admin", true).await;
+    let (alice_id, alice) = h.account("http_alice", false).await;
+    let (bob_id, bob) = h.account("http_bob", false).await;
+    let (carol_id, carol) = h.account("http_carol", false).await;
+    let mut tokens = Vec::new();
+    for (name, address) in [
+        (&alice, shared.as_str()),
+        (&bob, shared.as_str()),
+        (&carol, &format!("{net}.9")),
+        (&admin, shared.as_str()),
+    ] {
+        let (status, body) = h.try_login(name, PASSWORD, Some(address)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        tokens.push(body["accessToken"].as_str().unwrap().to_owned());
+    }
+    let [alice_token, bob_token, carol_token, token] = tokens.try_into().unwrap();
+    let no_address = |body: &Value| {
+        let text = body.to_string();
+        assert!(!text.contains(&net), "an address leaked: {text}");
+        assert!(!text.contains("ipAddress"), "{text}");
+    };
+    let usernames = |accounts: &Value| {
+        let mut names: Vec<String> = accounts
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|account| account["username"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let sorted = |mut names: Vec<&String>| {
+        names.sort();
+        names.into_iter().cloned().collect::<Vec<_>>()
+    };
+
+    // Members may not look.
+    let sessions = format!("/api/v1/admin/users/{alice_id}/sessions");
+    let (status, _, body) = h
+        .call(Method::GET, &sessions, Some(&alice_token), None)
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, body) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/admin/users/{}/sessions", Uuid::now_v7()),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // A user's sessions show tags and who else uses them, never addresses.
+    let (status, _, body) = h.call(Method::GET, &sessions, Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    no_address(&body);
+    let tag = body["sessions"][0]["addressTag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let network = body["sessions"][0]["networkTag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(tag.len(), 19, "{tag}");
+    assert_ne!(tag, network);
+    assert_eq!(body["sessions"][0]["family"], "IPv4");
+    assert_eq!(body["addresses"][0]["tag"], tag);
+    assert_eq!(body["addresses"][0]["sessions"], 1);
+    assert_eq!(
+        usernames(&body["addresses"][0]["otherAccounts"]),
+        sorted(vec![&admin, &bob])
+    );
+
+    // Carol is on the same /24 but another address.
+    let (_, _, body) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/admin/users/{carol_id}/sessions"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_ne!(body["addresses"][0]["tag"], tag, "{body}");
+    assert_eq!(body["addresses"][0]["networkTag"], network, "{body}");
+    assert_eq!(body["addresses"][0]["otherAccounts"], json!([]), "{body}");
+
+    // Shared addresses list the one Alice, Bob and the admin share.
+    let (status, _, body) = h
+        .call(Method::GET, "/api/v1/admin/addresses", Some(&token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    no_address(&body);
+    let entry = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["tag"] == tag)
+        .unwrap_or_else(|| panic!("{tag} not listed: {body}"));
+    assert_eq!(
+        usernames(&entry["accounts"]),
+        sorted(vec![&admin, &alice, &bob])
+    );
+    assert_eq!(entry["activeSessions"], 3);
+    assert_eq!(entry["networkTag"], network);
+
+    // Look up by address and by network; dashes and case do not matter.
+    let lookup = |tag: &str| format!("/api/v1/admin/addresses/{tag}");
+    let (status, _, body) = h
+        .call(
+            Method::GET,
+            &lookup(&tag.replace('-', "").to_uppercase()),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["kind"], "address");
+    assert_eq!(body["tag"], tag);
+    assert_eq!(body["activeSessions"], 3);
+    assert_eq!(
+        usernames(&body["accounts"]),
+        sorted(vec![&admin, &alice, &bob])
+    );
+    let (_, _, body) = h
+        .call(Method::GET, &lookup(&network), Some(&token), None)
+        .await;
+    no_address(&body);
+    assert_eq!(body["kind"], "network");
+    assert_eq!(
+        usernames(&body["accounts"]),
+        sorted(vec![&admin, &alice, &bob, &carol])
+    );
+    let (status, _, body) = h
+        .call(Method::GET, &lookup("not-a-tag"), Some(&token), None)
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
+    let (status, _, body) = h
+        .call(
+            Method::GET,
+            &lookup("0000-0000-0000-0000"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+
+    // Signing out a network: everyone on it but the caller's own session.
+    let revoke = format!("/api/v1/admin/addresses/{network}/sessions/revoke");
+    let (status, _, body) = h.call(Method::POST, &revoke, Some(&bob_token), None).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, _, body) = h.call(Method::POST, &revoke, Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revoked"], 3);
+    for member in [&alice_token, &bob_token, &carol_token] {
+        assert_eq!(h.me_status(member).await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(h.me_status(&token).await, StatusCode::OK);
+    let (_, _, audit) = h
+        .call(
+            Method::GET,
+            "/api/v1/admin/audit?limit=3",
+            Some(&token),
+            None,
+        )
+        .await;
+    let mut targets: Vec<String> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry["action"], "address.sessions.revoke", "{entry}");
+            assert_eq!(entry["actorId"], admin_id.to_string());
+            entry["targetId"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    targets.sort();
+    let mut expected = vec![
+        alice_id.to_string(),
+        bob_id.to_string(),
+        carol_id.to_string(),
+    ];
+    expected.sort();
+    assert_eq!(targets, expected);
+
+    // Revoked sessions still count as seen on the address until cleanup.
+    let (_, _, body) = h.call(Method::GET, &lookup(&tag), Some(&token), None).await;
+    assert_eq!(body["activeSessions"], 1);
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
 async fn credential_rate_limits() {
     let _serial = serial().await;
     let mut h = Harness::behind([127, 0, 1, 9], "127.0.0.0/8").await;
