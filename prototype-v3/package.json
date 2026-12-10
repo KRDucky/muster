@@ -1,0 +1,27 @@
+{
+  "name": "muster-prototype-v3",
+  "version": "3.0.0",
+  "private": true,
+  "description": "Runnable port of the Muster v3 client and admin designs (design-source/*.dc.html) to React + Vite. Mock data only: a behaviour and layout reference for app/, not the production architecture.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "build:offline": "node tools/build-offline.mjs",
+    "preview": "vite preview",
+    "convert": "node tools/convert-dc.mjs \"../design-source/v2/Muster v2.dc.html\" Muster src/muster && node tools/convert-dc.mjs \"../design-source/v2/Muster Admin.dc.html\" Admin src/admin && node tools/patch-generated.mjs"
+  },
+  "dependencies": {
+    "@fontsource/geist": "5.3.1",
+    "@fontsource/geist-mono": "5.3.1",
+    "lucide": "0.469.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^6.3.1",
+    "vite": "^8.4.2",
+    "vite-plugin-singlefile": "^2.3.4"
+  }
+}
