@@ -16,3 +16,9 @@ CREATE INDEX user_sessions_address_tag_idx ON user_sessions (address_tag)
     WHERE address_tag IS NOT NULL;
 CREATE INDEX user_sessions_network_tag_idx ON user_sessions (network_tag)
     WHERE network_tag IS NOT NULL;
+
+-- IPv4 or IPv6 as the tags see it: an IPv4-mapped IPv6 address is IPv4.
+CREATE FUNCTION address_family(address inet) RETURNS integer
+    LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+    RETURN CASE WHEN family(address) = 6 AND address <<= '::ffff:0.0.0.0/96'::inet
+                THEN 4 ELSE family(address) END;

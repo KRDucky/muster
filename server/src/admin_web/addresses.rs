@@ -90,7 +90,10 @@ pub(super) struct TagLookup {
     /// `address` for one address, `network` for a /24 or /64.
     kind: &'static str,
     family: &'static str,
+    /// Across every matching account, not only those listed.
     active_sessions: i64,
+    account_count: i64,
+    /// The most recently active, at most 100.
     accounts: Vec<TagAccount>,
 }
 
@@ -133,7 +136,7 @@ pub(super) async fn user_sessions(
     );
     let rows: Vec<SessionRow> = sqlx::query_as(
         "SELECT id, created_at, last_used_at, expires_at, user_agent, address_tag, network_tag,
-                family(ip_address)
+                address_family(ip_address)
          FROM user_sessions
          WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()
          ORDER BY last_used_at DESC, id DESC",
@@ -168,7 +171,7 @@ pub(super) async fn user_sessions(
         SqlJson<Vec<AccountRef>>,
     );
     let rows: Vec<AddressRow> = sqlx::query_as(
-        "SELECT s.address_tag, (array_agg(s.network_tag))[1], COALESCE(max(family(s.ip_address)), 4),
+        "SELECT s.address_tag, (array_agg(s.network_tag))[1], COALESCE(max(address_family(s.ip_address)), 4),
                 count(*), max(s.last_used_at),
                 COALESCE((
                     SELECT jsonb_agg(jsonb_build_object('id', o.id, 'username', o.username)
@@ -222,7 +225,7 @@ pub(super) async fn list_shared(
         SqlJson<Vec<AccountRef>>,
     );
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT s.address_tag, (array_agg(s.network_tag))[1], COALESCE(max(family(s.ip_address)), 4),
+        "SELECT s.address_tag, (array_agg(s.network_tag))[1], COALESCE(max(address_family(s.ip_address)), 4),
                 count(*) FILTER (WHERE s.revoked_at IS NULL AND s.expires_at > now()),
                 max(s.last_used_at),
                 COALESCE((
@@ -269,40 +272,54 @@ pub(super) async fn lookup(
     Path(tag): Path<String>,
 ) -> ApiResult<Json<TagLookup>> {
     let tag = tag_param(&tag)?;
-    let rows: Vec<(Uuid, String, i64, OffsetDateTime, bool, i32)> = sqlx::query_as(
+    // Totals cover every matching session; only the account list is bounded.
+    let (sessions, active_sessions, account_count, exact, fam): (i64, i64, i64, Option<bool>, i32) =
+        sqlx::query_as(
+            "SELECT count(*),
+                    count(*) FILTER (WHERE revoked_at IS NULL AND expires_at > now()),
+                    count(DISTINCT user_id), bool_or(address_tag = $1),
+                    COALESCE(max(address_family(ip_address)), 4)
+             FROM user_sessions
+             WHERE address_tag = $1 OR network_tag = $1",
+        )
+        .bind(&tag[..])
+        .fetch_one(&state.db)
+        .await?;
+    if sessions == 0 {
+        return Err(ApiError::not_found());
+    }
+    let rows: Vec<(Uuid, String, i64, OffsetDateTime)> = sqlx::query_as(
         "SELECT u.id, u.username,
                 count(*) FILTER (WHERE s.revoked_at IS NULL AND s.expires_at > now()),
-                max(s.last_used_at), bool_or(s.address_tag = $1), COALESCE(max(family(s.ip_address)), 4)
+                max(s.last_used_at)
          FROM user_sessions s JOIN users u ON u.id = s.user_id
          WHERE s.address_tag = $1 OR s.network_tag = $1
          GROUP BY u.id, u.username
-         ORDER BY max(s.last_used_at) DESC
+         ORDER BY max(s.last_used_at) DESC, u.id
          LIMIT $2",
     )
     .bind(&tag[..])
     .bind(LIMIT)
     .fetch_all(&state.db)
     .await?;
-    if rows.is_empty() {
-        return Err(ApiError::not_found());
-    }
-    let exact = rows.iter().any(|row| row.4);
-    let fam = rows.iter().map(|row| row.5).max().unwrap_or(4);
     Ok(Json(TagLookup {
         tag: address_tags::format(&tag),
-        kind: if exact { "address" } else { "network" },
+        kind: if exact.unwrap_or(false) {
+            "address"
+        } else {
+            "network"
+        },
         family: family(fam),
-        active_sessions: rows.iter().map(|row| row.2).sum(),
+        active_sessions,
+        account_count,
         accounts: rows
             .into_iter()
-            .map(
-                |(id, username, active_sessions, last_used_at, _, _)| TagAccount {
-                    id,
-                    username,
-                    active_sessions,
-                    last_used_at,
-                },
-            )
+            .map(|(id, username, active_sessions, last_used_at)| TagAccount {
+                id,
+                username,
+                active_sessions,
+                last_used_at,
+            })
             .collect(),
     }))
 }

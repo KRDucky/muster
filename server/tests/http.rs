@@ -1208,6 +1208,75 @@ async fn address_tags_for_admins() {
     let (_, _, body) = h.call(Method::GET, &lookup(&tag), Some(&token), None).await;
     assert_eq!(body["activeSessions"], 1);
 
+    // Totals count every account on the network, not only the 100 listed.
+    let extra: Vec<Uuid> = sqlx::query_scalar(
+        "WITH n AS (SELECT network_tag FROM user_sessions WHERE user_id = $1 LIMIT 1),
+              u AS (INSERT INTO users (id, username, display_name)
+                    SELECT gen_random_uuid(), 'http_many_' || i || '_' || $2,
+                           'http_many_' || i
+                    FROM generate_series(1, 101) i
+                    RETURNING id),
+              s AS (INSERT INTO user_sessions (id, user_id, token_hash, expires_at, network_tag)
+                    SELECT gen_random_uuid(), u.id, sha256(u.id::text::bytea),
+                           now() + interval '1 day', n.network_tag
+                    FROM u, n)
+         SELECT id FROM u",
+    )
+    .bind(carol_id)
+    .bind(seed.to_string() + &Uuid::now_v7().simple().to_string()[24..])
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    h.users.extend(extra.iter().copied());
+    let (_, _, body) = h
+        .call(Method::GET, &lookup(&network), Some(&token), None)
+        .await;
+    assert_eq!(body["activeSessions"], 102, "{body}");
+    assert_eq!(body["accountCount"], 105, "{body}");
+    assert_eq!(body["accounts"].as_array().unwrap().len(), 100);
+
+    // A session stored as an IPv4-mapped IPv6 address is IPv4.
+    let mapped = format!("::ffff:{net}.7");
+    sqlx::query(
+        "INSERT INTO user_sessions (id, user_id, token_hash, expires_at, ip_address,
+                                    address_tag, network_tag)
+         SELECT gen_random_uuid(), $1, sha256(gen_random_uuid()::text::bytea),
+                now() + interval '1 day', $2::inet, $3, network_tag
+         FROM user_sessions WHERE user_id = $1 LIMIT 1",
+    )
+    .bind(extra[0])
+    .bind(&mapped)
+    .bind(&Uuid::now_v7().as_bytes()[8..])
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (_, _, body) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/admin/users/{}/sessions", extra[0]),
+            Some(&token),
+            None,
+        )
+        .await;
+    no_address(&body);
+    let session = body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| !session["addressTag"].is_null())
+        .unwrap_or_else(|| panic!("{body}"));
+    assert_eq!(session["family"], "IPv4", "{body}");
+    assert_eq!(body["addresses"][0]["family"], "IPv4", "{body}");
+    let (_, _, body) = h
+        .call(
+            Method::GET,
+            &lookup(session["addressTag"].as_str().unwrap()),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(body["family"], "IPv4", "{body}");
+
     h.cleanup().await;
 }
 
