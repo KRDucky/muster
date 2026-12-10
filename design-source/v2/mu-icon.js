@@ -2,6 +2,7 @@
    The V2 prototype data uses Material names; production uses lucide-react with the same mapping. */
 (function () {
   const MAP = {
+    notes: 'NotebookText', rule: 'ListChecks', account_tree: 'Network', video_library: 'Clapperboard', grid_on: 'Grid3x3', event_note: 'CalendarDays', edit_document: 'FilePen', toc: 'ListTree', comment: 'MessageSquare', lock_reset: 'KeyRound', straighten: 'Ruler', format_size: 'Type', network_check: 'Activity', assignment_ind: 'ClipboardList', ballot: 'Vote', assignment_turned_in: 'ClipboardCheck', format_h1: 'Heading1', format_h2: 'Heading2', table_chart: 'Table', code_blocks: 'SquareCode', first_page: 'ChevronFirst', last_page: 'ChevronLast', vertical_align_top: 'ArrowUpToLine', vertical_align_bottom: 'ArrowDownToLine', view_compact: 'LayoutList', accessibility_new: 'PersonStanding',
     menu: 'Menu', unfold_more: 'ChevronsUpDown', unfold_less: 'ChevronsDownUp', expand_more: 'ChevronDown', expand_less: 'ChevronUp',
     search: 'Search', remove: 'Minus', crop_square: 'Square', close: 'X', dashboard_customize: 'LayoutDashboard', dashboard: 'LayoutDashboard',
     space_dashboard: 'LayoutGrid', widgets: 'Blocks', save: 'Save', restart_alt: 'RotateCcw', lock: 'Lock', lock_open: 'LockOpen',

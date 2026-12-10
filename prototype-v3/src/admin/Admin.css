@@ -1,0 +1,17 @@
+
+[data-theme]{--h:192;--acL:0.52;--acC:0.1;--ac:oklch(var(--acL) var(--acC) var(--h));--acSoft:oklch(var(--acL) var(--acC) var(--h) / 0.12)}
+[data-theme="light"]{--bg0:#e4e8ea;--bg1:#fafbfb;--bg2:#eff2f3;--bg3:#e1e6e9;--line:#d6dce0;--line2:#bfc8ce;--tx:#13181b;--tx2:#3f4a51;--tx3:#55616a;--ok:oklch(0.52 0.13 155);--warn:oklch(0.56 0.12 70);--err:oklch(0.53 0.18 25);--acTx:#fff}
+[data-theme="dark"]{--bg0:#0f1214;--bg1:#161a1d;--bg2:#1d2226;--bg3:#272d32;--line:#262c31;--line2:#363e45;--tx:#e4e9eb;--tx2:#b4bdc3;--tx3:#97a1a9;--ok:oklch(0.76 0.13 155);--warn:oklch(0.8 0.12 80);--err:oklch(0.7 0.16 25);--acL:0.78;--acC:0.11;--acTx:#061719}
+html,body{margin:0;height:100%}
+*{box-sizing:border-box}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer}
+button:disabled{cursor:not-allowed;opacity:.45}
+a{color:var(--ac);text-decoration:none}a:hover{text-decoration:underline}
+:focus-visible{outline:2px solid var(--ac);outline-offset:1px}
+::placeholder{color:var(--tx3)}
+option{background:var(--bg1);color:var(--tx)}
+@media (prefers-reduced-motion: reduce){*{transition:none!important;animation:none!important}}
+
+/* pseudo-state classes generated from style-hover / style-focus */
+
