@@ -3,6 +3,7 @@ import type { Id } from '@/types/models';
 import type { ModuleId, ModuleParams } from '@/types/workspace';
 import { services } from '@/services/container';
 import { addModulePanel } from './layout';
+import { focusInto, visualOrder, stepFrom } from './panelFocus';
 
 /**
  * Imperative workspace actions used by panels, the palette and shortcuts.
@@ -47,4 +48,18 @@ export function moveActivePanel(direction: 'left' | 'right' | 'above' | 'below')
     .sort((a, b) => Math.hypot(a.r.x - r.x, a.r.y - r.y) - Math.hypot(b.r.x - r.x, b.r.y - r.y))[0];
   if (pick) panel.api.moveTo({ group: pick.g });
   else panel.api.moveTo({ group: panel.group, position: direction === 'above' ? 'top' : direction === 'below' ? 'bottom' : direction }); // split off at the edge
+}
+
+/** Keyboard focus to the next (or previous) panel group in reading order, into its active panel. */
+export function focusPanelGroup(step: 1 | -1) {
+  const api = current;
+  if (!api) return;
+  const order = visualOrder(api.groups.filter((g) => g.activePanel), (g) => g.element.getBoundingClientRect());
+  const focused = order.find((g) => g.element.contains(document.activeElement));
+  const target = stepFrom(order, focused ?? api.activeGroup, step);
+  const panel = target?.activePanel;
+  if (!target || !panel) return;
+  panel.api.setActive();
+  const content = target.element.querySelector<HTMLElement>('.dv-content-container') ?? target.element;
+  focusInto(content);
 }
