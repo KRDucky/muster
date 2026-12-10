@@ -14,7 +14,7 @@ function Wordmark() {
   return (
     <span style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '0 10px 0 2px' }} aria-label="Muster">
       <span aria-hidden style={{ width: 15, height: 15, border: '2px solid var(--mu-accent)', borderRadius: 2, position: 'relative' }}><span style={{ position: 'absolute', left: 2, top: 2, width: 5, height: 5, background: 'var(--mu-accent)' }} /></span>
-      <span style={{ fontWeight: 650, fontSize: 14.5, letterSpacing: '-.02em' }}>muster</span>
+      <span className="mu-hide-narrow" style={{ fontWeight: 650, fontSize: 14.5, letterSpacing: '-.02em' }}>muster</span>
     </span>
   );
 }
@@ -33,7 +33,7 @@ function CommunitySwitcher() {
     <Popover.Root>
       <Popover.Trigger className="mu-btn" aria-label="Switch community">
         {active && <Avatar name={active.name} size={22} />}
-        <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', lineHeight: 1.1 }}><strong style={{ fontSize: 12 }}>{active?.name ?? 'Communities'}</strong><span className="mu-mono" style={{ fontSize: 10, color: 'var(--mu-text-3)' }}>{instances.find((i) => i.id === active?.instanceId)?.host}</span></span>
+        <span className="mu-hide-narrow" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', lineHeight: 1.1 }}><strong style={{ fontSize: 12 }}>{active?.name ?? 'Communities'}</strong><span className="mu-mono" style={{ fontSize: 10, color: 'var(--mu-text-3)' }}>{instances.find((i) => i.id === active?.instanceId)?.host}</span></span>
         <ChevronsUpDown size={14} aria-hidden />
       </Popover.Trigger>
       <Popover.Portal>
@@ -63,21 +63,23 @@ export function TitleBar() {
       <CommunitySwitcher />
       <WorkspaceMenu />
       <span style={{ flex: 1 }} />
-      <button type="button" className="mu-btn" style={{ width: 'min(440px, 30vw)', color: 'var(--mu-text-3)' }} onClick={() => useUi.getState().set({ paletteOpen: true })}>
-        <Search size={16} aria-hidden /><span style={{ flex: 1, textAlign: 'left' }}>Search channels, people, documents, commands</span><kbd className="mu-mono" style={{ fontSize: 10 }}>Ctrl K</kbd>
+      <button type="button" className="mu-btn mu-tb-search" aria-label="Search channels, people, documents, commands (Ctrl K)" style={{ color: 'var(--mu-text-3)' }} onClick={() => useUi.getState().set({ paletteOpen: true })}>
+        <Search size={16} aria-hidden /><span className="mu-hide-compact" style={{ flex: 1, textAlign: 'left' }}>Search channels, people, documents, commands</span><kbd className="mu-mono mu-hide-compact" style={{ fontSize: 10 }}>Ctrl K</kbd>
       </button>
       <span style={{ flex: 1 }} />
-      <Button icon={editing ? Check : LayoutDashboard} variant={editing ? 'primary' : undefined} disabled={locked} aria-pressed={editing} onClick={() => useWorkspaces.getState().setEditing(!editing)}>{locked ? 'Locked' : editing ? 'Done' : 'Customize'}</Button>
+      {/* Layout editing needs room: not offered on narrow screens, which show one panel at a time. */}
+      <Button className="mu-hide-narrow" icon={editing ? Check : LayoutDashboard} variant={editing ? 'primary' : undefined} disabled={locked} aria-pressed={editing} aria-label={locked ? 'Layout locked' : editing ? 'Done customizing' : 'Customize layout'} onClick={() => useWorkspaces.getState().setEditing(!editing)}><span className="mu-hide-compact">{locked ? 'Locked' : editing ? 'Done' : 'Customize'}</span></Button>
       <Popover.Root>
         <Popover.Trigger asChild><button type="button" className="mu-icon-btn" aria-label={`Notifications${unread ? `, ${unread} unread` : ''}`} style={{ position: 'relative' }}>{gameMode ? <BellOff size={19} /> : <Bell size={19} />}{!gameMode && unread > 0 && <span className="mu-badge" data-tone="accent" style={{ position: 'absolute', top: 0, right: -2, minWidth: 15, height: 15, fontSize: 9.5 }}>{unread}</span>}</button></Popover.Trigger>
         <Popover.Portal><Popover.Content className="mu-menu" sideOffset={4} align="end" style={{ width: 400, maxHeight: '70vh', display: 'flex' }}><NotificationsPanel /></Popover.Content></Popover.Portal>
       </Popover.Root>
       {me && <Avatar name={me.displayName} presence={me.presence} />}
-      <fieldset aria-label="Window controls" style={{ border: 0, padding: 0, margin: 0, display: 'flex', height: '100%', marginLeft: 4 }}>
+      {/* The browser draws its own window frame. */}
+      {desktop().isNative && <fieldset aria-label="Window controls" style={{ border: 0, padding: 0, margin: 0, display: 'flex', height: '100%', marginLeft: 4 }}>
         <IconButton icon={Minus} label="Minimize" onClick={() => void desktop().window.minimize()} />
         <IconButton icon={Square} label="Maximize" onClick={() => void desktop().window.toggleMaximize()} />
         <IconButton icon={X} label="Close" onClick={() => void desktop().window.close()} />
-      </fieldset>
+      </fieldset>}
     </header>
   );
 }
@@ -103,7 +105,7 @@ export function OverviewScopeBar() {
   const communities = useCommunities().data ?? [];
   if (preset !== 'overview') return null;
   return (
-    <div role="toolbar" aria-label="Overview scope" style={{ height: 34, flex: 'none', display: 'flex', alignItems: 'center', gap: 6, padding: '0 10px', borderBottom: '1px solid var(--mu-line)' }}>
+    <div role="toolbar" aria-label="Overview scope" style={{ height: 34, flex: 'none', display: 'flex', alignItems: 'center', gap: 6, padding: '0 10px', borderBottom: '1px solid var(--mu-line)', overflowX: 'auto', whiteSpace: 'nowrap' }}>
       <span className="mu-section-label" style={{ padding: 0 }}>Showing</span>
       {[{ id: 'all', name: 'All communities' }, ...communities].map((c) => <button key={c.id} type="button" className="mu-chip" aria-pressed={scope === c.id} onClick={() => useUi.getState().set({ overviewScope: c.id })}>{c.name}</button>)}
     </div>
