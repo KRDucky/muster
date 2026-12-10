@@ -17,8 +17,15 @@ input[type='range'], input[type='checkbox'] { accent-color: var(--mu-accent); }
 .mu-app { position: fixed; inset: 0; display: flex; flex-direction: column; }
 .mu-titlebar { height: 40px; flex: none; display: flex; align-items: center; gap: 6px; padding-left: 6px; border-bottom: 1px solid var(--mu-line); -webkit-app-region: drag; user-select: none; }
 .mu-titlebar button, .mu-titlebar input { -webkit-app-region: no-drag; }
+.mu-tb-search { width: min(440px, 30vw); }
+/* Compact (under 1100px): icon-only search and Customize. Narrow (under 720px): one panel at a time, names become icons. */
+@media (max-width: 1099px) { .mu-hide-compact { display: none !important; } .mu-tb-search { width: auto; } }
+@media (max-width: 719px) { .mu-hide-narrow { display: none !important; } }
 .mu-voicebar { height: 34px; flex: none; display: flex; align-items: center; gap: 4px; padding: 0 6px; border-top: 1px solid var(--mu-line); font-size: var(--mu-fs-sm); }
-.mu-workspace { flex: 1; min-height: 0; position: relative; }
+.mu-workspace { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; }
+.mu-workspace > .dockview-theme-muster { flex: 1; min-height: 0; }
+.mu-narrow-picker { flex: none; padding: 6px 8px; border-bottom: 1px solid var(--mu-line); }
+.mu-narrow-picker select { width: 100%; height: 34px; font-size: var(--mu-fs-md); }
 .mu-editbar { height: 36px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 10px; background: var(--mu-accent-soft); border-bottom: 1px solid var(--mu-line); }
 
 /* Controls */

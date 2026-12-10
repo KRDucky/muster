@@ -22,7 +22,7 @@ export function WorkspaceMenu() {
     <>
       <Menu.Root>
         <Menu.Trigger className="mu-btn" aria-label={`Workspace: ${active.name}`}>
-          <Icon size={16} color="var(--mu-accent)" aria-hidden /><strong>{active.name}</strong>{active.locked && <Lock size={13} aria-label="Locked" />}<ChevronDown size={14} aria-hidden />
+          <Icon size={16} color="var(--mu-accent)" aria-hidden /><strong className="mu-hide-narrow">{active.name}</strong>{active.locked && <Lock size={13} aria-label="Locked" />}<ChevronDown size={14} aria-hidden />
         </Menu.Trigger>
         <Menu.Portal>
           <Menu.Content className="mu-menu" sideOffset={4} align="start">

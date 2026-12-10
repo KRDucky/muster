@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { DockviewReact, type DockviewReadyEvent, type IDockviewHeaderActionsProps } from 'dockview-react';
 import type { DockviewApi } from 'dockview';
 import 'dockview-react/dist/styles/dockview.css';
@@ -12,11 +12,13 @@ import { applyPreset } from './layout';
 import { getPreset } from './presets';
 import { bindDockviewApi, unbindDockviewApi } from './actions';
 import { createLayoutPersister, type LayoutPersister } from './persistence';
+import { useNarrow, withoutMaximized } from './narrow';
 
 /** Group header actions. Customization controls only render while editing. */
 function HeaderActions({ group, containerApi }: IDockviewHeaderActionsProps) {
   const editing = useWorkspaces((s) => s.editing);
   const maximized = group.api.isMaximized();
+  const narrow = useNarrow();
   const toast = useUi((s) => s.toast);
   const detach = async () => {
     const panel = group.activePanel;
@@ -30,8 +32,25 @@ function HeaderActions({ group, containerApi }: IDockviewHeaderActionsProps) {
       {editing && <IconButton icon={Plus} label="Add module to this group" onClick={() => useUi.getState().set({ libraryOpen: true })} />}
       {editing && <IconButton icon={PanelTop} label="Float panel" onClick={() => group.activePanel && containerApi.addFloatingGroup(group.activePanel)} />}
       {editing && <IconButton icon={ExternalLink} label="Detach into window" onClick={() => void detach()} />}
-      <IconButton icon={maximized ? Minimize2 : Maximize2} label={maximized ? 'Restore panel' : 'Maximize panel'} onClick={() => (maximized ? group.api.exitMaximized() : group.api.maximize())} />
+      {/* Narrow screens always show one group; restoring would squeeze every panel in. */}
+      {!narrow && <IconButton icon={maximized ? Minimize2 : Maximize2} label={maximized ? 'Restore panel' : 'Maximize panel'} onClick={() => (maximized ? group.api.exitMaximized() : group.api.maximize())} />}
       {editing && <IconButton icon={X} label="Close group (sessions keep running)" onClick={() => group.panels.slice().forEach((p) => p.api.close())} />}
+    </div>
+  );
+}
+
+/** Narrow screens: which panel fills the screen. A native select suits touch and screen readers. */
+function NarrowPanelPicker({ api }: { api: DockviewApi }) {
+  const [, refresh] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    const subs = [api.onDidAddPanel(refresh), api.onDidRemovePanel(refresh), api.onDidActivePanelChange(refresh), api.onDidLayoutChange(refresh)];
+    return () => subs.forEach((s) => s.dispose());
+  }, [api]);
+  return (
+    <div className="mu-narrow-picker">
+      <select aria-label="Panel" className="mu-input" value={api.activePanel?.id ?? ''} onChange={(e) => api.getPanel(e.target.value)?.api.setActive()}>
+        {api.panels.map((p) => <option key={p.id} value={p.id}>{p.title ?? p.id}</option>)}
+      </select>
     </div>
   );
 }
@@ -64,6 +83,10 @@ export function WorkspaceHost() {
   const resetNonce = useWorkspaces((s) => s.resetNonce);
   const editing = useWorkspaces((s) => s.editing);
   const locked = useWorkspaces((s) => s.workspaces.find((w) => w.id === s.activeId)?.locked ?? false);
+  const narrow = useNarrow();
+  const narrowRef = useRef(narrow);
+  narrowRef.current = narrow;
+  const [readyApi, setReadyApi] = useState<DockviewApi | null>(null);
 
   const load = useCallback((api: DockviewApi) => {
     const st = useWorkspaces.getState();
@@ -87,7 +110,7 @@ export function WorkspaceHost() {
   const attach = useCallback((api: DockviewApi, opts: { reload: boolean }) => {
     teardownRef.current?.();
     apiRef.current = api;
-    const persister = createLayoutPersister({ snapshot: () => api.toJSON(), save: (id, layout) => useWorkspaces.getState().saveLayout(id, layout) });
+    const persister = createLayoutPersister({ snapshot: () => (narrowRef.current ? withoutMaximized(api.toJSON()) : api.toJSON()), save: (id, layout) => useWorkspaces.getState().saveLayout(id, layout) });
     persisterRef.current = persister;
     bindDockviewApi(api);
     if (opts.reload) load(api);
@@ -105,7 +128,7 @@ export function WorkspaceHost() {
     };
   }, [load]);
 
-  const onReady = (e: DockviewReadyEvent) => attach(e.api, { reload: true });
+  const onReady = (e: DockviewReadyEvent) => { attach(e.api, { reload: true }); setReadyApi(e.api); };
 
   useEffect(() => {
     // StrictMode replays effects without re-running onReady when Dockview keeps its instance.
@@ -120,8 +143,28 @@ export function WorkspaceHost() {
 
   useEffect(() => { if (apiRef.current) applyLock(apiRef.current); }, [editing, locked]);
 
+  // Narrow: the active group fills the dock, following whichever panel becomes active. Wide again: the full layout.
+  // Re-runs on workspace switch or reset (activeId, resetNonce), whose new layout starts un-maximized.
+  useEffect(() => {
+    const api = readyApi;
+    if (!api) return;
+    if (!narrow) {
+      if (api.hasMaximizedGroup()) api.exitMaximizedGroup();
+      return;
+    }
+    // Activating a panel in another group leaves maximized mode first, then reports the change.
+    const show = () => {
+      const group = api.activeGroup ?? api.groups[0];
+      if (group && !group.api.isMaximized()) group.api.maximize();
+    };
+    show();
+    const sub = api.onDidActivePanelChange(show);
+    return () => sub.dispose();
+  }, [narrow, readyApi, activeId, resetNonce]);
+
   return (
     <div className={`mu-workspace${editing ? ' mu-editing' : ''}`}>
+      {narrow && readyApi && <NarrowPanelPicker api={readyApi} />}
       <DockviewReact className="dockview-theme-muster" components={dockviewComponents} rightHeaderActionsComponent={HeaderActions} onReady={onReady} disableDnd={!editing} floatingGroupBounds="boundedWithinViewport" />
     </div>
   );

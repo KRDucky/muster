@@ -55,7 +55,7 @@ export function VoiceBar() {
           <IconButton icon={PhoneOff} label="Disconnect from voice" onClick={() => void s.leaveVoice()} />
         </span>
       ) : (
-        <span style={{ color: 'var(--mu-text-3)', display: 'flex', gap: 8, alignItems: 'center' }}>Not connected to voice{s.lastVoice && room && <Button variant="ghost" onClick={() => void s.joinRoom(s.lastVoice!.channelId, s.lastVoice!.roomId)}>Rejoin {room.name}</Button>}</span>
+        <span style={{ color: 'var(--mu-text-3)', display: 'flex', gap: 8, alignItems: 'center', minWidth: 0, whiteSpace: 'nowrap' }}><span className="mu-hide-narrow">Not connected to voice</span>{s.lastVoice && room && <Button variant="ghost" onClick={() => void s.joinRoom(s.lastVoice!.channelId, s.lastVoice!.roomId)}>Rejoin {room.name}</Button>}</span>
       )}
       {s.call && <span className="mu-tag" style={{ color: 'var(--mu-ok)' }}>In call · {s.call.title}</span>}
       <span style={{ flex: 1 }} />
