@@ -403,6 +403,24 @@ async fn capabilities_and_error_envelope() {
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
 
+    // Web clients on other origins may use the API (bearer tokens, no cookies).
+    let (status, headers, _) = h
+        .send(
+            Request::options("/api/v1/auth/login")
+                .header(header::ORIGIN, "https://client.example")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        "https://client.example"
+    );
+    assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS));
+
     let (status, headers, _) = h.call_raw("/admin").await;
     assert_eq!(status, StatusCode::OK);
     assert!(

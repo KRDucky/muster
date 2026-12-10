@@ -39,8 +39,9 @@ the server shows "Reconnecting" meanwhile, and a session the server ends signs t
 Communities, chat and media are still mock data.
 
 - The web build's primary server is the origin that serves it (`MUSTER_WEB_ROOT` on the server).
-  For `npm run dev`, set `VITE_MUSTER_SERVER=https://your-server` (that server must then allow the
-  dev origin, which it does not yet: build and serve from the server instead).
+  For `npm run dev`, set `VITE_MUSTER_SERVER=https://your-server`. Servers and indexers accept API
+  calls from any origin (bearer tokens, no cookies), so the web build can also use other servers
+  and indexers.
 - Each server has its own bearer token, kept for the session's lifetime (7 days, not sliding): in the
   OS keychain on desktop, in this origin's `localStorage` on the web, stored with its expiry and
   removed on sign-out or when it expires.

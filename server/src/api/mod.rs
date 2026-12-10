@@ -4,6 +4,7 @@
 //! See `docs/backend/API.md` for the contract these implement.
 
 mod client_ip;
+pub mod cors;
 mod error;
 mod extract;
 mod page;
