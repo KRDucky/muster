@@ -1,5 +1,5 @@
-import { createHttpServices } from './http/createHttpServices';
-import type { ServerAccessOptions } from './http/serverAccess';
+import { createHttpServices, type HttpServiceOptions } from './http/createHttpServices';
+import { tauriLink } from './http/realtimeLink';
 import { createRustTransport, type TransportInvoke } from './http/rustTransport';
 import type { Services } from './types';
 import type { MediaService } from './media';
@@ -19,7 +19,7 @@ export function servicesForMode(
   mode: string | undefined,
   native: boolean,
   invoke?: TransportInvoke,
-  options: Omit<ServerAccessOptions, 'fetcher'> = {},
+  options: HttpServiceOptions = {},
 ): Services {
   if (mode !== 'http') return createMockServices();
   if (!native) return createHttpServices(undefined, options);
@@ -40,12 +40,14 @@ export async function initContainer(): Promise<AppContainer> {
   if (container) return container;
   const native = isTauri();
   const invoke = native ? (await import('@tauri-apps/api/core')).invoke : undefined;
+  // Desktop sockets go through the Rust loop, like its HTTP.
+  const openLink = invoke ? tauriLink((command, args) => invoke(command, args), (await import('@tauri-apps/api/event')).listen) : undefined;
   const desktop = native ? await createTauriBridge() : browserBridge;
   const services = servicesForMode(
     import.meta.env.VITE_API_MODE,
     native,
     invoke ? (command, args) => invoke(command, args) : undefined,
-    { storage: desktop.storage, secrets: desktop.secrets, primaryOrigin: primaryOrigin(native), autoConnect: true },
+    { storage: desktop.storage, secrets: desktop.secrets, primaryOrigin: primaryOrigin(native), autoConnect: true, openLink },
   );
   const media = createMockMediaService(() => ['rook', 'ash', 'dagny', 'mako']);
   container = { services, media, desktop };
