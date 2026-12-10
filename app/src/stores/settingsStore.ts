@@ -7,7 +7,7 @@ export type Theme = 'system' | 'dark' | 'light' | 'oled' | 'contrast';
 export type Accent = 'teal' | 'amber' | 'violet' | 'lime' | 'rose';
 export type Density = 'compact' | 'comfortable' | 'spacious';
 
-export type ShortcutId = 'palette' | 'switcher' | 'mute' | 'deafen' | 'customize' | 'pushToTalk';
+export type ShortcutId = 'palette' | 'switcher' | 'mute' | 'deafen' | 'customize' | 'pushToTalk' | 'nextPanel' | 'previousPanel';
 
 export const DEFAULT_TRANSMIT_TARGETS: TransmitTarget[] = [
   { id: 'tt-cmd', label: 'Command', target: { kind: 'room', roomId: 'cmd' }, hotkey: 'F13' },
@@ -42,7 +42,7 @@ export const useSettings = create<SettingsState>()(persist((set) => ({
   colorblindSafe: false,
   compactConversations: false,
   gameMode: false,
-  shortcuts: { palette: 'Ctrl+K', switcher: 'Ctrl+Shift+K', mute: 'Ctrl+Shift+M', deafen: 'Ctrl+Shift+D', customize: 'Ctrl+Shift+E', pushToTalk: '`' },
+  shortcuts: { palette: 'Ctrl+K', switcher: 'Ctrl+Shift+K', mute: 'Ctrl+Shift+M', deafen: 'Ctrl+Shift+D', customize: 'Ctrl+Shift+E', pushToTalk: '`', nextPanel: 'Ctrl+]', previousPanel: 'Ctrl+[' },
   audio: {
     inputDeviceId: 'default', outputDeviceId: 'default', mode: 'push-to-talk', activationThresholdDb: -45, profile: 'high',
     processing: { noiseSuppression: true, echoCancellation: true, autoGain: false, noiseGate: false, noiseGateDb: -50, equalizer: false, compressor: false, limiter: true },
@@ -55,6 +55,8 @@ export const useSettings = create<SettingsState>()(persist((set) => ({
   version: 2,
   // v1 had no audio settings or transmit targets. persist shallow-merges onto the defaults, so they fill in.
   migrate: (persisted) => persisted as SettingsState,
+  // Shortcuts are one object: merge it too, so shortcuts added later get their defaults.
+  merge: (persisted, current) => mergeSettings(persisted, current),
 }));
 
 export function resolveScale(scale: SettingsState['scale'], width: number): number {
@@ -62,4 +64,10 @@ export function resolveScale(scale: SettingsState['scale'], width: number): numb
   if (width >= 3400) return 1.5;
   if (width >= 2400) return 1.25;
   return 1;
+}
+
+/** Saved settings over the defaults, one level deeper for shortcuts. */
+export function mergeSettings(persisted: unknown, current: SettingsState): SettingsState {
+  const saved = (persisted ?? {}) as Partial<SettingsState>;
+  return { ...current, ...saved, shortcuts: { ...current.shortcuts, ...saved.shortcuts } };
 }

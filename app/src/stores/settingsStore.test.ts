@@ -1,0 +1,15 @@
+import { describe, expect, it } from 'vitest';
+import { mergeSettings, useSettings } from './settingsStore';
+
+describe('saved settings', () => {
+  it('keep their own shortcuts and gain the defaults of shortcuts added since', () => {
+    const defaults = useSettings.getState();
+    const saved = { theme: 'light', shortcuts: { palette: 'Ctrl+P', mute: 'Ctrl+M', deafen: 'Ctrl+Shift+D', customize: 'Ctrl+Shift+E', switcher: 'Ctrl+Shift+K', pushToTalk: '`' } };
+    const merged = mergeSettings(saved, defaults);
+    expect(merged.theme).toBe('light');
+    expect(merged.shortcuts.palette).toBe('Ctrl+P');
+    expect(merged.shortcuts.nextPanel).toBe('Ctrl+]');
+    expect(merged.shortcuts.previousPanel).toBe('Ctrl+[');
+    expect(mergeSettings(undefined, defaults).shortcuts).toEqual(defaults.shortcuts);
+  });
+});

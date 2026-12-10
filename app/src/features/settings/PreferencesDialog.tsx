@@ -21,7 +21,7 @@ function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (v: 
   return <Switch.Root checked={checked} onCheckedChange={onChange} aria-label={label} style={{ width: 36, height: 20, borderRadius: 10, border: '1px solid var(--mu-line-2)', background: checked ? 'var(--mu-accent)' : 'var(--mu-bg-3)', position: 'relative', padding: 0 }}><Switch.Thumb style={{ display: 'block', width: 14, height: 14, borderRadius: '50%', background: checked ? 'var(--mu-accent-text)' : 'var(--mu-text-2)', transform: `translateX(${checked ? 18 : 2}px)` }} /></Switch.Root>;
 }
 
-const SHORTCUT_LABEL: Record<ShortcutId, string> = { palette: 'Command palette', switcher: 'Quick switcher', mute: 'Mute', deafen: 'Deafen', customize: 'Customize layout', pushToTalk: 'Push-to-talk' };
+const SHORTCUT_LABEL: Record<ShortcutId, string> = { palette: 'Command palette', switcher: 'Quick switcher', mute: 'Mute', deafen: 'Deafen', customize: 'Customize layout', pushToTalk: 'Push-to-talk', nextPanel: 'Next panel', previousPanel: 'Previous panel' };
 const PROCESSING: [Exclude<keyof AudioProcessing, 'noiseGateDb'>, string, string][] = [
   ['noiseSuppression', 'Noise suppression', 'Removes steady background noise'], ['echoCancellation', 'Echo cancellation', 'Needed with speakers'],
   ['autoGain', 'Automatic gain', 'Evens out your level'], ['noiseGate', 'Noise gate', 'Silence below the threshold'],
