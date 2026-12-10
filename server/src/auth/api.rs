@@ -129,8 +129,11 @@ async fn login(
     // Only reached with the correct password, so the answer reveals nothing
     // to someone guessing passwords.
     second_factor(&mut tx, id, &username, input.two_factor_code.as_deref()).await?;
+    // Same transaction: a code is spent only if the session is issued, so a
+    // refused sign-in (a banned address) leaves it usable.
+    let response = signed_in_tx(&mut tx, &state.db, id, &headers, client).await?;
     tx.commit().await?;
-    signed_in(&state, id, &headers, client).await
+    Ok(Json(response))
 }
 
 /// Requires a valid second factor when the account has one, inside the
@@ -184,20 +187,8 @@ pub(crate) fn account_usable(status: &str) -> ApiResult<()> {
     }
 }
 
-/// Issues a session for an account the caller has fully authenticated.
-async fn signed_in(
-    state: &AppState,
-    user_id: Uuid,
-    headers: &HeaderMap,
-    client: std::net::IpAddr,
-) -> ApiResult<Json<LoginResponse>> {
-    let mut tx = state.db.begin().await?;
-    let response = signed_in_tx(&mut tx, &state.db, user_id, headers, client).await?;
-    tx.commit().await?;
-    Ok(Json(response))
-}
-
-/// As `signed_in`, inside the caller's transaction: the session exists only
+/// Issues a session for an account the caller has fully authenticated,
+/// inside the caller's transaction: the session exists only
 /// if everything else the transaction does commits too.
 pub(crate) async fn signed_in_tx(
     tx: &mut Transaction<'_, Postgres>,

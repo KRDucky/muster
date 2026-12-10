@@ -1514,6 +1514,17 @@ async fn address_bans_for_admins() {
     // The network ban still covers the lifted address, until it expires.
     let (status, body) = h.try_login(&alice, PASSWORD, Some(&home)).await;
     assert_error(status, &body, StatusCode::FORBIDDEN, "address_banned");
+    // A refused sign-in does not spend its second factor.
+    let (_, carol) = h.account("http_carol", false).await;
+    let (status, body) = h
+        .try_login(&carol, PASSWORD, Some(&format!("10.119.{seed}.1")))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, recovery) = enrol(&h, &token_of(&body)).await;
+    let (status, body) = h
+        .login_2fa(&carol, PASSWORD, Some(&recovery[0]), &home)
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "address_banned");
     sqlx::query("UPDATE address_bans SET expires_at = now() - interval '1 second' WHERE id = $1")
         .bind(network_ban.parse::<Uuid>().unwrap())
         .execute(&h.pool)
@@ -1521,6 +1532,10 @@ async fn address_bans_for_admins() {
         .unwrap();
     let (status, body) = h.try_login(&alice, PASSWORD, Some(&home)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = h
+        .login_2fa(&carol, PASSWORD, Some(&recovery[0]), &home)
+        .await;
+    assert_eq!(status, StatusCode::OK, "the code is still unused: {body}");
     let (status, _, body) = h.call(Method::GET, bans, Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
