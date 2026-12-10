@@ -12,6 +12,7 @@ import { HotkeyInput } from '@/components/ui/HotkeyInput';
 import { useSession } from '@/stores/sessionStore';
 import { useUi } from '@/stores/uiStore';
 import { Segmented } from '@/components/ui/primitives';
+import { AccountSettings } from '@/features/servers/AccountSettings';
 
 function Setting({ label, help, children }: { label: string; help?: string; children: ReactNode }) {
   return <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '9px 0', borderBottom: '1px solid var(--mu-line)' }}><div style={{ flex: 1 }}><div>{label}</div>{help && <div style={{ fontSize: 11.5, color: 'var(--mu-text-3)' }}>{help}</div>}</div>{children}</div>;
@@ -45,7 +46,7 @@ export function PreferencesDialog() {
           <Dialog.Title style={{ margin: 0, padding: '12px 14px', borderBottom: '1px solid var(--mu-line)', fontSize: 15 }}>Preferences</Dialog.Title>
           <Tabs.Root defaultValue="appearance" orientation="vertical" style={{ display: 'flex', minHeight: 420, overflow: 'hidden' }}>
             <Tabs.List aria-label="Preference sections" style={{ width: 180, borderRight: '1px solid var(--mu-line)', padding: '8px 0', display: 'flex', flexDirection: 'column' }}>
-              {[['appearance', 'Appearance'], ['access', 'Accessibility'], ['voice', 'Voice & audio'], ['shortcuts', 'Shortcuts']].map(([v, l]) => <Tabs.Trigger key={v} value={v!} className="mu-row">{l}</Tabs.Trigger>)}
+              {[['appearance', 'Appearance'], ['access', 'Accessibility'], ['voice', 'Voice & audio'], ['shortcuts', 'Shortcuts'], ['accounts', 'Accounts & sessions']].map(([v, l]) => <Tabs.Trigger key={v} value={v!} className="mu-row">{l}</Tabs.Trigger>)}
             </Tabs.List>
             <div style={{ flex: 1, overflow: 'auto', padding: '6px 16px 16px' }}>
               <Tabs.Content value="appearance">
@@ -78,6 +79,7 @@ export function PreferencesDialog() {
                 {s.transmitTargets.map((t) => <Setting key={t.id} label={t.label} help="Hold to talk to this target (global)"><HotkeyInput label={t.label} value={t.hotkey} conflict={(conflicts.get(t.hotkey) ?? []).filter((l) => l !== t.label)} onChange={(hotkey) => s.set({ transmitTargets: s.transmitTargets.map((x) => (x.id === t.id ? { ...x, hotkey } : x)) })} /></Setting>)}
                 <p style={{ fontSize: 11.5, color: 'var(--mu-text-3)' }}>Native global registration is simulated in the browser prototype. Add or remove targets in the Transmit targets panel.</p>
               </Tabs.Content>
+              <Tabs.Content value="accounts"><AccountSettings /></Tabs.Content>
             </div>
           </Tabs.Root>
         </Dialog.Content>

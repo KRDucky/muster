@@ -1,4 +1,5 @@
 import { createHttpServices } from './http/createHttpServices';
+import type { ServerAccessOptions } from './http/serverAccess';
 import { createRustTransport, type TransportInvoke } from './http/rustTransport';
 import type { Services } from './types';
 import type { MediaService } from './media';
@@ -18,23 +19,34 @@ export function servicesForMode(
   mode: string | undefined,
   native: boolean,
   invoke?: TransportInvoke,
+  options: Omit<ServerAccessOptions, 'fetcher'> = {},
 ): Services {
   if (mode !== 'http') return createMockServices();
-  if (!native) return createHttpServices();
+  if (!native) return createHttpServices(undefined, options);
   if (!invoke) throw new Error('Desktop HTTP requires the Rust transport.');
-  return createHttpServices(createRustTransport(invoke));
+  return createHttpServices(createRustTransport(invoke), options);
+}
+
+/**
+ * The web build is served by a Muster server, which is its primary connection.
+ * `VITE_MUSTER_SERVER` overrides it for development, when Vite serves the page.
+ */
+function primaryOrigin(native: boolean): string | undefined {
+  if (native) return undefined;
+  return import.meta.env.VITE_MUSTER_SERVER || window.location.origin;
 }
 
 export async function initContainer(): Promise<AppContainer> {
   if (container) return container;
   const native = isTauri();
   const invoke = native ? (await import('@tauri-apps/api/core')).invoke : undefined;
+  const desktop = native ? await createTauriBridge() : browserBridge;
   const services = servicesForMode(
     import.meta.env.VITE_API_MODE,
     native,
     invoke ? (command, args) => invoke(command, args) : undefined,
+    { storage: desktop.storage, secrets: desktop.secrets, primaryOrigin: primaryOrigin(native), autoConnect: true },
   );
-  const desktop = isTauri() ? await createTauriBridge() : browserBridge;
   const media = createMockMediaService(() => ['rook', 'ash', 'dagny', 'mako']);
   container = { services, media, desktop };
   return container;

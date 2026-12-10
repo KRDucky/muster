@@ -30,7 +30,7 @@ export interface DesktopBridge {
     set<T>(key: string, value: T): Promise<void>;
     remove(key: string): Promise<void>;
   };
-  /** OS keychain in Tauri (stronghold / keyring); sessionStorage in the browser prototype. */
+  /** OS keychain in Tauri (stronghold / keyring); localStorage in the browser, where tokens carry their own expiry. */
   secrets: { get(key: string): Promise<string | null>; set(key: string, value: string): Promise<void>; remove(key: string): Promise<void> };
   osTheme(): OsTheme;
   onOsThemeChange(cb: (t: OsTheme) => void): () => void;

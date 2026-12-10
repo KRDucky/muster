@@ -42,11 +42,12 @@ export type ConnectionAction = 'sign-in' | 'connect' | 'retry' | 'update-require
 export function connectionAction(state: ServerConnectionState): ConnectionAction {
   switch (state) {
     case 'authenticated': return null;
-    case 'signed-out': return 'sign-in';
+    // Awaiting approval still offers sign-in: once approved, or with another account.
+    case 'signed-out': case 'pending-approval': return 'sign-in';
     case 'disconnected': return 'connect';
     case 'unavailable': return 'retry';
     case 'incompatible': return 'update-required';
-    case 'connecting': case 'reconnecting': case 'pending-approval': return 'wait';
+    case 'connecting': case 'reconnecting': return 'wait';
   }
 }
 

@@ -4,7 +4,12 @@ import { qk } from '@/hooks/queries';
 
 /** Maps server push events onto the query cache. Production: WebSocket from the Rust backend. */
 export function bindRealtime(qc: QueryClient): () => void {
-  return services().realtime.subscribe((e) => {
+  // A server signing in, out or ending its session changes who "me" is on that server only.
+  const offServers = services().servers.subscribe((serverId) => {
+    void qc.invalidateQueries({ queryKey: qk.account(serverId) });
+    void qc.invalidateQueries({ queryKey: qk.sessions(serverId) });
+  });
+  const offEvents = services().realtime.subscribe((e) => {
     switch (e.type) {
       case 'message.created':
       case 'message.updated':
@@ -24,4 +29,5 @@ export function bindRealtime(qc: QueryClient): () => void {
         break;
     }
   });
+  return () => { offServers(); offEvents(); };
 }

@@ -1,8 +1,9 @@
-import type { Services, RealtimeEvent, ConnectionState, ServerAccount, SteamState } from '@/services/types';
+import type { AccountSession, Services, RealtimeEvent, ConnectionState, RegisterResult, ServerAccount, SignInResult, SteamState } from '@/services/types';
 import type { AvailabilitySlot, CalendarEvent, Message } from '@/types/models';
 import { isCompatible, type ServerConnectionState } from '@/types/capabilities';
 import * as d from './data';
 import * as srv from './serverData';
+import { PASSWORD_MIN, passwordLength } from '@/features/servers/authForms';
 
 /**
  * In-memory mock of the backend. Every call is async with jittered latency so
@@ -26,7 +27,8 @@ export function createMockServices(): Services {
   const serverState: Record<string, ServerConnectionState> = { ...srv.initialConnectionState };
   const serverSubs = new Set<(id: string, st: ServerConnectionState) => void>();
   const setServerState = (id: string, st: ServerConnectionState) => { serverState[id] = st; serverSubs.forEach((f) => f(id, st)); return st; };
-  const accounts = new Map<string, ServerAccount>(['opsnet', 'frontier', 'home'].map((id) => [id, { serverId: id, displayName: 'Kestrel', username: 'kestrel', email: id === 'home' ? null : 'kestrel@example.org', twoFactor: id === 'opsnet' }]));
+  const mockAccount = (serverId: string, username: string, displayName: string, twoFactor: boolean): ServerAccount => ({ serverId, userId: `u-${serverId}`, displayName, username: username.toLowerCase(), email: null, twoFactor, isInstanceAdmin: serverId === 'home' });
+  const accounts = new Map<string, ServerAccount>(['opsnet', 'frontier', 'home'].map((id) => [id, mockAccount(id, 'kestrel', 'Kestrel', id === 'opsnet')]));
   let steam: SteamState = 'disconnected';
   const hostOf = (input: string) => input.trim().replace(/^https?:\/\//, '').split('/')[0]?.toLowerCase() ?? '';
   const availability = new Map<string, AvailabilitySlot>();
@@ -201,36 +203,31 @@ export function createMockServices(): Services {
       setTrusted: (id, trusted) => call('servers', () => { const i = db.instances.find((x) => x.id === id); if (i) i.trustedByUser = trusted; }),
     },
     accounts: {
-      signIn: (id, user, password) => call('accounts', () => {
-        if (!user.trim() || !password) return { kind: 'error' as const, message: 'Enter your username and password.' };
-        if (password === 'wrong') return { kind: 'error' as const, message: 'Username or password is incorrect.' };
-        if (id === 'milsim') return { kind: 'two-factor' as const, challenge: 'mock-challenge' };
-        const account = { serverId: id, displayName: user, username: user.toLowerCase(), email: null, twoFactor: false };
+      signIn: (id, input) => call('accounts', (): SignInResult => {
+        if (input.password === 'wrong') return { kind: 'error', problem: { code: 'invalid_credentials', message: 'Invalid username or password', status: 401 } };
+        if (input.username === 'pending') { setServerState(id, 'pending-approval'); return { kind: 'pending' }; }
+        if (id === 'milsim' && !input.twoFactorCode) return { kind: 'two-factor' };
+        if (input.twoFactorCode === '000000') return { kind: 'error', problem: { code: 'invalid_second_factor', message: 'Invalid two-factor code', status: 401 } };
+        const account = mockAccount(id, input.username, input.username, !!input.twoFactorCode);
         accounts.set(id, account); setServerState(id, 'authenticated');
-        return { kind: 'ok' as const, account };
+        return { kind: 'ok', account };
       }),
-      verifyTwoFactor: (id, _challenge, code) => call('accounts', () => {
-        if (!/^\d{6}$/.test(code) || code === '000000') return { kind: 'error' as const, message: 'That code is not valid. Codes are 6 digits.' };
-        const account = { serverId: id, displayName: 'Kestrel', username: 'kestrel', email: null, twoFactor: true };
+      register: (id, input) => call('accounts', (): RegisterResult => {
+        if (passwordLength(input.password) < PASSWORD_MIN) return { kind: 'error', problem: { code: 'validation_failed', message: 'One or more fields are invalid', status: 400, fields: { password: 'Must be at least 15 characters' } } };
+        if (db.capabilities[id]?.registration === 'closed') return { kind: 'error', problem: { code: 'registration_closed', message: 'This server does not accept new registrations', status: 403 } };
+        if (db.capabilities[id]?.registration === 'application' && !input.inviteCode) { setServerState(id, 'pending-approval'); return { kind: 'pending' }; }
+        const account = mockAccount(id, input.username, input.displayName, false);
         accounts.set(id, account); setServerState(id, 'authenticated');
-        return { kind: 'ok' as const, account };
+        return { kind: 'ok', account };
       }),
-      register: (id, input) => call('accounts', () => {
-        if (input.password.length < 12) return { kind: 'error' as const, message: 'Use at least 12 characters for your password.' };
-        if (db.capabilities[id]?.registration === 'closed') return { kind: 'error' as const, message: 'This server is not accepting new accounts.' };
-        if (db.capabilities[id]?.registration === 'application') { setServerState(id, 'pending-approval'); return { kind: 'pending' as const, applicationId: nextId('app') }; }
-        const account = { serverId: id, displayName: input.displayName, username: input.username, email: input.email ?? null, twoFactor: false };
-        accounts.set(id, account); setServerState(id, 'authenticated');
-        return { kind: 'ok' as const, account };
-      }),
-      requestPasswordReset: () => call('accounts', () => undefined),
       signOut: (id) => call('accounts', () => { accounts.delete(id); setServerState(id, 'signed-out'); }),
       account: (id) => call('accounts', () => accounts.get(id) ?? null),
-      listSessions: () => call('accounts', () => [
-        { id: 's1', device: 'Desktop · Windows 11', platform: 'windows' as const, lastActive: new Date().toISOString(), current: true },
-        { id: 's2', device: 'Laptop · Fedora 41', platform: 'linux' as const, lastActive: new Date(Date.now() - 3 * 864e5).toISOString(), current: false },
+      listSessions: () => call('accounts', (): AccountSession[] => [
+        { id: 's1', device: 'Chrome on Windows', platform: 'windows', userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/140.0', address: '203.0.•••.•••', createdAt: new Date(Date.now() - 2 * 864e5).toISOString(), lastUsedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 5 * 864e5).toISOString(), current: true },
+        { id: 's2', device: 'Firefox on Linux', platform: 'linux', userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0', address: '2001:db8:••••:••••', createdAt: new Date(Date.now() - 4 * 864e5).toISOString(), lastUsedAt: new Date(Date.now() - 3 * 864e5).toISOString(), expiresAt: new Date(Date.now() + 3 * 864e5).toISOString(), current: false },
       ]),
       revokeSession: () => call('accounts', () => undefined),
+      revokeOtherSessions: () => call('accounts', () => undefined),
     },
     steam: {
       state: () => call('steam', () => steam),

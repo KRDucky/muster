@@ -16,18 +16,17 @@ describe('per-server connection and authentication states', () => {
 
   it('signs in with two-factor without touching other servers', async () => {
     const s = services();
-    const first = await s.accounts.signIn('milsim', 'kestrel', 'correct horse');
-    expect(first.kind).toBe('two-factor');
-    if (first.kind !== 'two-factor') return;
-    expect((await s.accounts.verifyTwoFactor('milsim', first.challenge, '12')).kind).toBe('error');
-    expect((await s.accounts.verifyTwoFactor('milsim', first.challenge, '123456')).kind).toBe('ok');
+    const input = { username: 'kestrel', password: 'correct horse battery' };
+    expect((await s.accounts.signIn('milsim', input)).kind).toBe('two-factor');
+    expect((await s.accounts.signIn('milsim', { ...input, twoFactorCode: '000000' })).kind).toBe('error');
+    expect((await s.accounts.signIn('milsim', { ...input, twoFactorCode: '123456' })).kind).toBe('ok');
     expect(s.servers.state('milsim')).toBe('authenticated');
     expect(s.servers.state('opsnet')).toBe('authenticated');
   });
 
   it('reports wrong credentials as an error, not a state change', async () => {
-    const r = await services().accounts.signIn('frontier', 'kestrel', 'wrong');
-    expect(r).toEqual({ kind: 'error', message: expect.any(String) });
+    const r = await services().accounts.signIn('frontier', { username: 'kestrel', password: 'wrong' });
+    expect(r).toEqual({ kind: 'error', problem: expect.objectContaining({ code: 'invalid_credentials' }) });
     expect(services().servers.state('frontier')).toBe('authenticated');
   });
 
@@ -43,7 +42,7 @@ describe('per-server connection and authentication states', () => {
   });
 
   it('application servers put new accounts in pending approval', async () => {
-    const r = await services().accounts.register('opsnet', { displayName: 'New', username: 'new', password: 'long enough password' });
+    const r = await services().accounts.register('opsnet', { displayName: 'New', username: 'new', password: 'a long enough password' });
     expect(r.kind).toBe('pending');
     expect(services().servers.state('opsnet')).toBe('pending-approval');
     expect(isUsable('pending-approval')).toBe(false);

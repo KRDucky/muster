@@ -1,12 +1,19 @@
 import { createMockServices } from '@/mocks/mockServices';
 import type { Services } from '../types';
 import { createHttpClient, isInstanceCapabilities, negotiateApiVersion } from './client';
+import { createServerAccess, type ServerAccessOptions } from './serverAccess';
 
-/** HTTP adapters replace mock methods as their server integrations land. */
-export function createHttpServices(fetcher?: typeof fetch): Services {
+/**
+ * HTTP adapters replace mock methods as their server integrations land.
+ * Real so far: server connections, capabilities, accounts and sessions, and direct probes.
+ */
+export function createHttpServices(fetcher?: typeof fetch, options: Omit<ServerAccessOptions, 'fetcher'> = {}): Services {
   const mocks = createMockServices();
+  const access = createServerAccess({ ...options, fetcher });
   return {
     ...mocks,
+    servers: access.servers,
+    accounts: access.accounts,
     discovery: {
       ...mocks.discovery,
       async probe(input) {
