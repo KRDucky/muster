@@ -4,6 +4,7 @@ import type {
   ModerationLogEntry, Poll, Role, Rsvp, TaskItem, User, VoiceRoom,
 } from '@/types/models';
 import type { RegistrationPolicy, ServerCapabilities, ServerConnectionState } from '@/types/capabilities';
+import type { DevicePlatform } from '@/lib/addresses';
 
 /**
  * Typed service contracts. The UI only talks to these interfaces.
@@ -119,10 +120,46 @@ export interface DiscoveryService {
 
 // ---------- per-server connections and accounts ----------
 
-export interface ServerAccount { serverId: Id; displayName: string; username: string; email: string | null; twoFactor: boolean }
-export interface AccountSession { id: Id; device: string; platform: 'windows' | 'linux' | 'macos' | 'web'; lastActive: string; current: boolean }
-export type SignInResult = { kind: 'ok'; account: ServerAccount } | { kind: 'two-factor'; challenge: string } | { kind: 'error'; message: string };
-export type RegisterResult = { kind: 'ok'; account: ServerAccount } | { kind: 'pending'; applicationId: Id } | { kind: 'error'; message: string };
+export interface ServerAccount {
+  serverId: Id;
+  userId: Id;
+  displayName: string;
+  username: string;
+  /** `/auth/me` does not return it; `null` until a profile endpoint does. */
+  email: string | null;
+  twoFactor: boolean;
+  /** Shows the "Server admin" link to `/admin`. */
+  isInstanceAdmin: boolean;
+}
+
+/** One of the caller's own sessions. `address` is already masked by the service; a raw address never reaches the UI. */
+export interface AccountSession {
+  id: Id;
+  device: string;
+  platform: DevicePlatform;
+  /** Untrusted text as sent at sign-in; show it only as plain text (tooltip). */
+  userAgent: string | null;
+  address: string | null;
+  createdAt: string;
+  lastUsedAt: string;
+  expiresAt: string;
+  current: boolean;
+}
+
+/** A server error as the API reports it: branch on `code`, show `message` as plain text. */
+export interface ApiProblem { code: string; message: string; status?: number; fields?: Record<string, string> }
+
+export interface SignInInput { username: string; password: string; /** TOTP or recovery code; repeat the same request with it. */ twoFactorCode?: string }
+export interface RegisterInput { username: string; displayName: string; password: string; email?: string; inviteCode?: string; message?: string }
+
+export type SignInResult =
+  | { kind: 'ok'; account: ServerAccount }
+  /** Correct password; ask for a code and call `signIn` again with `twoFactorCode`. There is no intermediate token. */
+  | { kind: 'two-factor' }
+  /** Correct password, but an administrator has not approved the account yet. */
+  | { kind: 'pending' }
+  | { kind: 'error'; problem: ApiProblem };
+export type RegisterResult = { kind: 'ok'; account: ServerAccount } | { kind: 'pending' } | { kind: 'error'; problem: ApiProblem };
 
 export interface ServerConnectionService {
   list(): Promise<Instance[]>;
@@ -138,15 +175,15 @@ export interface ServerConnectionService {
 }
 
 export interface AccountService {
-  signIn(serverId: Id, user: string, password: string): Promise<SignInResult>;
-  verifyTwoFactor(serverId: Id, challenge: string, code: string): Promise<SignInResult>;
-  register(serverId: Id, input: { displayName: string; username: string; password: string; email?: string; inviteCode?: string; application?: Record<string, string> }): Promise<RegisterResult>;
-  /** Always resolves, so the UI cannot be used to enumerate accounts. */
-  requestPasswordReset(serverId: Id, userOrEmail: string): Promise<void>;
+  signIn(serverId: Id, input: SignInInput): Promise<SignInResult>;
+  /** Registering never signs in by itself; on `active` the service signs in with the same password next. */
+  register(serverId: Id, input: RegisterInput): Promise<RegisterResult>;
   signOut(serverId: Id): Promise<void>;
   account(serverId: Id): Promise<ServerAccount | null>;
   listSessions(serverId: Id): Promise<AccountSession[]>;
   revokeSession(serverId: Id, sessionId: Id): Promise<void>;
+  /** Signs out every session of this account except the current one. */
+  revokeOtherSessions(serverId: Id): Promise<void>;
 }
 
 // ---------- Steam (optional; conversations are never merged with Muster) ----------

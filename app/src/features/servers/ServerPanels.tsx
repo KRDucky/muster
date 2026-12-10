@@ -1,6 +1,4 @@
-import { useState, type ChangeEvent } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import * as Dialog from '@radix-ui/react-dialog';
 import { Gamepad2, LogIn, LogOut, Plug, Star, Unplug } from 'lucide-react';
 import type { Id } from '@/types/models';
 import { SERVER_MODULES, SERVER_MODULE_LABEL } from '@/types/capabilities';
@@ -53,7 +51,7 @@ export function CapabilitiesPanel() {
   return (
     <div className="mu-panel mu-panel-scroll">
       <QueryState query={query}>
-        {(c) => (
+        {(c) => c.features ? <FeatureList host={host} version={c.serverVersion} features={c.features} /> : (
           <>
             <Section label={host} note={`v${c.serverVersion} · ${c.profile} · ${c.mediaBackend}`}>
               {SERVER_MODULES.map((m) => <Row key={m} title={SERVER_MODULE_LABEL[m]} trailing={<span className="mu-tag" style={{ color: c.modules[m] ? 'var(--mu-ok)' : 'var(--mu-text-3)' }}>{c.modules[m] ? 'On' : 'Off'}</span>} />)}
@@ -69,6 +67,20 @@ export function CapabilitiesPanel() {
         )}
       </QueryState>
     </div>
+  );
+}
+
+/** A real server's feature names, grouped by area (the part before the first dot). Unknown names are listed too. */
+function FeatureList({ host, version, features }: { host: string; version: string; features: readonly string[] }) {
+  const groups = new Map<string, string[]>();
+  for (const f of features.toSorted()) {
+    const area = f.split('.')[0] ?? f;
+    groups.set(area, [...(groups.get(area) ?? []), f]);
+  }
+  return (
+    <Section label={host} note={`Muster ${version} · ${features.length} features`}>
+      {[...groups].map(([area, names]) => <Row key={area} title={area} sub={<span className="mu-mono">{names.join(' · ')}</span>} />)}
+    </Section>
   );
 }
 
@@ -95,75 +107,4 @@ export function SteamFriendsPanel() {
   );
 }
 
-type Step = 'sign-in' | 'two-factor' | 'register' | 'reset' | 'reset-sent' | 'pending';
-
-/** Per-server sign-in, two-factor, registration and password reset. Opened from any ServerStateNotice. */
-export function SignInDialog() {
-  const serverId = useServerConnections((s) => s.signInFor);
-  const close = () => useServerConnections.getState().openSignIn(null);
-  const host = useServers().data?.find((i) => i.id === serverId)?.host ?? serverId ?? '';
-  return (
-    <Dialog.Root open={serverId !== null} onOpenChange={(o) => { if (!o) close(); }}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="mu-overlay" />
-        <Dialog.Content className="mu-dialog" style={{ width: 'min(420px, 94vw)', padding: 16, gap: 12 }} aria-describedby={undefined}>
-          {serverId && <SignInFlow key={serverId} serverId={serverId} host={host} onDone={close} />}
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
-  );
-}
-
-function SignInFlow({ serverId, host, onDone }: { serverId: Id; host: string; onDone: () => void }) {
-  const qc = useQueryClient();
-  const [step, setStep] = useState<Step>('sign-in');
-  const [form, setForm] = useState({ user: '', password: '', code: '', displayName: '', email: '' });
-  const [challenge, setChallenge] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const field = (k: keyof typeof form) => ({ value: form[k], onChange: (e: ChangeEvent<HTMLInputElement>) => setForm({ ...form, [k]: e.target.value }) });
-  const run = async (fn: () => Promise<void>) => { setBusy(true); setError(null); try { await fn(); } catch { setError('The mock account service is unavailable. Try again.'); } finally { setBusy(false); } };
-  const finish = async () => { await qc.invalidateQueries({ queryKey: qk.account(serverId) }); onDone(); };
-
-  const submit = () => run(async () => {
-    const a = services().accounts;
-    if (step === 'sign-in') {
-      const r = await a.signIn(serverId, form.user, form.password);
-      if (r.kind === 'ok') await finish(); else if (r.kind === 'two-factor') { setChallenge(r.challenge); setStep('two-factor'); } else setError(r.message);
-    } else if (step === 'two-factor') {
-      const r = await a.verifyTwoFactor(serverId, challenge, form.code);
-      if (r.kind === 'ok') await finish(); else if (r.kind === 'error') setError(r.message);
-    } else if (step === 'register') {
-      const r = await a.register(serverId, { displayName: form.displayName || form.user, username: form.user, password: form.password, ...(form.email ? { email: form.email } : {}) });
-      if (r.kind === 'ok') await finish(); else if (r.kind === 'pending') setStep('pending'); else setError(r.message);
-    } else if (step === 'reset') {
-      await a.requestPasswordReset(serverId, form.user);
-      setStep('reset-sent');
-    }
-  });
-
-  const title = { 'sign-in': `Sign in to ${host}`, 'two-factor': 'Two-factor code', register: `Create an account on ${host}`, reset: 'Reset password', 'reset-sent': 'Reset request simulated', pending: 'Application sent' }[step];
-  return (
-    <form style={{ display: 'grid', gap: 10 }} onSubmit={(e) => { e.preventDefault(); void submit(); }}>
-      <Dialog.Title style={{ margin: 0, fontSize: 15 }}>{title}</Dialog.Title>
-      <Dialog.Description style={{ margin: 0, fontSize: 12, color: 'var(--mu-text-3)' }}>Mock account for {host}. Use sample credentials.</Dialog.Description>
-      {(step === 'sign-in' || step === 'register' || step === 'reset') && <input className="mu-input" autoComplete="username" aria-label={step === 'reset' ? 'Username or email' : 'Username'} placeholder={step === 'reset' ? 'Username or email' : 'Username'} required {...field('user')} />}
-      {step === 'register' && <input className="mu-input" aria-label="Display name" placeholder="Display name" {...field('displayName')} />}
-      {step === 'register' && <input className="mu-input" type="email" autoComplete="email" aria-label="Email (optional)" placeholder="Email (optional)" {...field('email')} />}
-      {(step === 'sign-in' || step === 'register') && <input className="mu-input" type="password" autoComplete={step === 'register' ? 'new-password' : 'current-password'} aria-label="Password" placeholder="Password" required {...field('password')} />}
-      {step === 'two-factor' && <input className="mu-input mu-mono" inputMode="numeric" autoComplete="one-time-code" aria-label="6-digit code" placeholder="123456" maxLength={6} required {...field('code')} />}
-      {step === 'reset-sent' && <output style={{ margin: 0 }}>Reset request simulated. No email was sent.</output>}
-      {step === 'pending' && <output style={{ margin: 0 }}>Moderators on {host} review new accounts. You can use your other servers meanwhile; this one shows “Awaiting approval”.</output>}
-      {error && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{error}</p>}
-      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-        {step === 'sign-in' && <Button variant="ghost" onClick={() => setStep('register')}>Create account</Button>}
-        {step === 'sign-in' && <Button variant="ghost" onClick={() => setStep('reset')}>Forgot password</Button>}
-        {(step === 'register' || step === 'reset' || step === 'two-factor') && <Button variant="ghost" onClick={() => { setStep('sign-in'); setError(null); }}>Back</Button>}
-        <span style={{ flex: 1 }} />
-        {step === 'reset-sent' || step === 'pending'
-          ? <Button variant="primary" onClick={onDone}>Close</Button>
-          : <Button variant="primary" type="submit" disabled={busy}>{busy ? 'Working…' : step === 'register' ? 'Create account' : step === 'reset' ? 'Send reset link' : step === 'two-factor' ? 'Verify' : 'Sign in'}</Button>}
-      </div>
-    </form>
-  );
-}
+export { SignInDialog } from './SignInDialog';

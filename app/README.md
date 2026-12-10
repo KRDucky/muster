@@ -32,6 +32,19 @@ npm run test         # vitest (jsdom)
 npm run tauri dev    # desktop app; requires Rust + Tauri prerequisites and src-tauri/Cargo.toml (see docs/INTEGRATION.md)
 ```
 
+Live server mode (`VITE_API_MODE=http`): server connections, capabilities, password sign-in with
+two-factor, registration (by the server's policy) and the session list talk to a real Muster server.
+Communities, chat and media are still mock data.
+
+- The web build's primary server is the origin that serves it (`MUSTER_WEB_ROOT` on the server).
+  For `npm run dev`, set `VITE_MUSTER_SERVER=https://your-server` (that server must then allow the
+  dev origin, which it does not yet: build and serve from the server instead).
+- Each server has its own bearer token, kept for the session's lifetime (7 days, not sliding): in the
+  OS keychain on desktop, in this origin's `localStorage` on the web, stored with its expiry and
+  removed on sign-out or when it expires.
+- Sign-in addresses are masked in the service layer (`src/lib/addresses.ts`); the UI never receives
+  a raw address.
+
 Useful dev switches:
 
 - `?mockFail=messaging,calendar` makes those mock services reject, which exercises the error states.

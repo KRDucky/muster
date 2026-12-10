@@ -61,7 +61,24 @@ export interface ServerCapabilities {
   registration: RegistrationPolicy;
   /** Media backend chosen by the operator. The client never assumes one. */
   mediaBackend: 'mediasoup' | 'none';
+  /**
+   * From a real server only (`GET /api/capabilities`): the exact feature names, the
+   * instance's branding (untrusted text) and which sign-in methods are usable.
+   * Mock fixtures leave them out; when `features` is present, `limits` are placeholders.
+   */
+  features?: readonly string[];
+  instance?: { name: string; description: string; accentColor: string | null };
+  signIn?: { keys: boolean; steam: boolean };
 }
+
+/** Which capability feature turns each module on (brief, Appendix C). Voice and video need the media engine. */
+export const MODULE_FEATURE: Record<ServerModule, string> = {
+  chat: 'messages', announcements: 'communities', calendar: 'calendar', rules: 'pages', blog: 'blogs',
+  media: 'media', streaming: 'streams', welcome: 'pages', scheduling: 'availability', voice: 'media.webrtc',
+  video: 'media.webrtc', forums: 'forums', lists: 'tasks', documents: 'documents', polls: 'polls', forms: 'forms',
+};
+
+export const hasFeature = (caps: ServerCapabilities | undefined, feature: string) => !!caps?.features?.includes(feature);
 
 export const MIN_SERVER_VERSION = '0.8.0';
 

@@ -49,7 +49,7 @@ const STATE_COPY: Record<ServerConnectionState, string> = {
   connecting: 'Connecting to the server…',
   unavailable: 'The server did not respond. It may be offline or unreachable from your network.',
   incompatible: 'This server runs a version this client does not support. Ask the operator to update.',
-  'pending-approval': 'Your account is waiting for a moderator to approve the application.',
+  'pending-approval': 'Your account is waiting for an administrator to approve it. Sign in again once it is approved.',
 };
 
 export function ServerStateNotice({ serverId, host, state }: { serverId: Id; host: string; state: ServerConnectionState }) {

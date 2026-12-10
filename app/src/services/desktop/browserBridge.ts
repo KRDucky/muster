@@ -36,10 +36,16 @@ export const browserBridge: DesktopBridge = {
     async set<T>(key: string, value: T) { localStorage.setItem(key, JSON.stringify(value)); },
     async remove(key) { localStorage.removeItem(key); },
   },
+  /**
+   * The web build has no keychain. Secrets persist in this origin's localStorage, so a
+   * session survives closing the tab; the server access layer stores each token with its
+   * expiry (7 days) and deletes it once that passes or on sign-out. Script running on this
+   * origin could read it either way (sessionStorage is no safer against that).
+   */
   secrets: {
-    async get(key) { return sessionStorage.getItem(`secret:${key}`); },
-    async set(key, value) { sessionStorage.setItem(`secret:${key}`, value); },
-    async remove(key) { sessionStorage.removeItem(`secret:${key}`); },
+    async get(key) { return localStorage.getItem(`secret:${key}`); },
+    async set(key, value) { localStorage.setItem(`secret:${key}`, value); },
+    async remove(key) { localStorage.removeItem(`secret:${key}`); },
   },
   osTheme: (): OsTheme => (mq().matches ? 'light' : 'dark'),
   onOsThemeChange(cb) {
