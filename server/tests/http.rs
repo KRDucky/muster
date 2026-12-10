@@ -22658,6 +22658,17 @@ async fn serves_the_web_client() {
         assert!(csp.contains("frame-src https://player.twitch.tv"), "{csp}");
         assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
     }
+    // A new build shows on the next load, client routes included.
+    std::fs::write(
+        root.join("index.html"),
+        "<!doctype html><title>Rebuilt</title>",
+    )
+    .unwrap();
+    for path in ["/", "/channels/abc"] {
+        let (status, _, body) = h.call_raw(path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(body.contains("<title>Rebuilt</title>"), "{path}: {body}");
+    }
     let (status, headers, body) = h.call_raw("/assets/app-1a2b.js").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, "console.log(1)");

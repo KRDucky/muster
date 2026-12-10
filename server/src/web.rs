@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use axum::{
     body::Body,
     extract::{Request, State},
@@ -24,11 +24,11 @@ use tower_http::services::ServeDir;
 
 use crate::{AppState, api};
 
-/// A built web client: its directory and its `index.html`.
+/// A built web client: its directory. `index.html` is read on every
+/// request, so a new build shows without a restart.
 #[derive(Clone, Debug)]
 pub struct Web {
     dir: Arc<Path>,
-    index: axum::body::Bytes,
 }
 
 impl Web {
@@ -40,12 +40,12 @@ impl Web {
             "MUSTER_WEB_ROOT is not a directory: {}",
             dir.display()
         );
-        let index = std::fs::read(dir.join("index.html"))
-            .with_context(|| format!("MUSTER_WEB_ROOT has no index.html: {}", dir.display()))?;
-        Ok(Self {
-            dir: dir.into(),
-            index: index.into(),
-        })
+        ensure!(
+            dir.join("index.html").is_file(),
+            "MUSTER_WEB_ROOT has no index.html: {}",
+            dir.display()
+        );
+        Ok(Self { dir: dir.into() })
     }
 }
 
@@ -77,7 +77,14 @@ pub(crate) async fn fallback(State(state): State<AppState>, request: Request) ->
     let mut response = match served.status() {
         status if status.is_success() || status == StatusCode::NOT_MODIFIED => served,
         StatusCode::NOT_FOUND if client_route => {
-            let mut index = Response::new(Body::from(web.index.clone()));
+            let index = match tokio::fs::read(web.dir.join("index.html")).await {
+                Ok(index) => index,
+                Err(error) => {
+                    tracing::warn!(%error, "The web client's index.html is unreadable");
+                    return api::not_found().await.into_response();
+                }
+            };
+            let mut index = Response::new(Body::from(index));
             index.headers_mut().insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/html; charset=utf-8"),
