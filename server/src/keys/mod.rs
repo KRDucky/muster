@@ -241,7 +241,7 @@ async fn login(
         .bind(key_id)
         .execute(&mut *tx)
         .await?;
-    let session = signed_in_tx(&mut tx, id, &headers, client).await?;
+    let session = signed_in_tx(&mut tx, &state.db, id, &headers, client).await?;
     tx.commit().await?;
     Ok(Json(session))
 }
@@ -349,10 +349,11 @@ async fn register(
     let label = label_of(input.label.as_deref())?;
     let mut tx = state.db.begin().await?;
     proven.spend(&mut tx).await?;
-    let registered = registration::create_account(&mut tx, &account, None).await?;
+    let registered =
+        registration::create_account(&mut tx, &state.db, client, &account, None).await?;
     insert_key(&mut tx, registered.id, &proven, &label).await?;
     let session = if registered.status == "active" {
-        Some(signed_in_tx(&mut tx, registered.id, &headers, client).await?)
+        Some(signed_in_tx(&mut tx, &state.db, registered.id, &headers, client).await?)
     } else {
         None
     };

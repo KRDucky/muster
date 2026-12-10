@@ -11,6 +11,7 @@ use axum::{
 use serde::Serialize;
 use uuid::Uuid;
 
+mod address_bans;
 mod addresses;
 mod users;
 
@@ -61,6 +62,14 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/v1/admin/addresses/{tag}/sessions/revoke",
             post(addresses::revoke),
+        )
+        .route(
+            "/api/v1/admin/address-bans",
+            get(address_bans::list).post(address_bans::create),
+        )
+        .route(
+            "/api/v1/admin/address-bans/{id}/lift",
+            post(address_bans::lift),
         )
         .route("/api/v1/admin/audit", get(users::audit_log))
         .layer(axum::middleware::from_fn(security_headers))
