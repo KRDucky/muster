@@ -2,18 +2,28 @@ import { createMockServices } from '@/mocks/mockServices';
 import type { Services } from '../types';
 import { createHttpClient, isInstanceCapabilities, negotiateApiVersion } from './client';
 import { createServerAccess, type ServerAccessOptions } from './serverAccess';
+import { createRealtime } from './realtime';
+import { browserLink, type OpenLink } from './realtimeLink';
+
+export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'> {
+  /** How realtime sockets are opened: the browser's WebSocket unless the desktop passes its Rust link. */
+  openLink?: OpenLink;
+}
 
 /**
  * HTTP adapters replace mock methods as their server integrations land.
- * Real so far: server connections, capabilities, accounts and sessions, and direct probes.
+ * Real so far: server connections, capabilities, accounts and sessions, direct probes, and the
+ * realtime socket (its events refresh whatever the app shows, mock data included).
  */
-export function createHttpServices(fetcher?: typeof fetch, options: Omit<ServerAccessOptions, 'fetcher'> = {}): Services {
+export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceOptions = {}): Services {
+  const { openLink = browserLink(), ...accessOptions } = options;
   const mocks = createMockServices();
-  const access = createServerAccess({ ...options, fetcher });
+  const access = createServerAccess({ ...accessOptions, fetcher });
   return {
     ...mocks,
     servers: access.servers,
     accounts: access.accounts,
+    realtime: createRealtime(access.servers, access.session, openLink),
     discovery: {
       ...mocks.discovery,
       async probe(input) {

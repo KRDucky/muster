@@ -34,6 +34,8 @@ npm run tauri dev    # desktop app; requires Rust + Tauri prerequisites and src-
 
 Live server mode (`VITE_API_MODE=http`): server connections, capabilities, password sign-in with
 two-factor, registration (by the server's policy) and the session list talk to a real Muster server.
+Each signed-in server also gets its realtime socket (`/api/v1/realtime`), which reconnects by itself;
+the server shows "Reconnecting" meanwhile, and a session the server ends signs that server out.
 Communities, chat and media are still mock data.
 
 - The web build's primary server is the origin that serves it (`MUSTER_WEB_ROOT` on the server).

@@ -224,8 +224,11 @@ export interface NotificationService {
 export type RealtimeEvent =
   | { type: 'message.created'; message: Message }
   | { type: 'message.updated'; message: Message }
+  | { type: 'message.deleted'; messageId: Id; channelId: Id }
   | { type: 'presence.changed'; userId: Id; presence: User['presence'] }
   | { type: 'voice.room.updated'; room: VoiceRoom }
+  /** Someone joined, left, or (un)muted in a voice channel (API.md "Voice"). */
+  | { type: 'voice.joined' | 'voice.updated' | 'voice.left'; communityId: Id; channelId: Id; userId: Id }
   | { type: 'notification.created'; notification: AppNotification }
   | { type: 'connection.state'; state: ConnectionState };
 

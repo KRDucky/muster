@@ -1,6 +1,7 @@
 import type { Id, Instance } from '@/types/models';
 import { MODULE_FEATURE, SERVER_MODULES, type ServerCapabilities, type ServerConnectionState, type ServerModule } from '@/types/capabilities';
 import { describeUserAgent, maskAddress } from '@/lib/addresses';
+import type { RealtimeSession } from './realtime';
 import type {
   AccountService, AccountSession, ApiProblem, Page, RegisterResult, ServerAccount, ServerConnectionService, SignInResult,
 } from '../types';
@@ -136,7 +137,9 @@ export function capabilitiesFromDocument(doc: InstanceCapabilities): ServerCapab
   };
 }
 
-export function createServerAccess(options: ServerAccessOptions = {}): { servers: ServerConnectionService; accounts: AccountService } {
+export interface ServerAccess { servers: ServerConnectionService; accounts: AccountService; session: RealtimeSession }
+
+export function createServerAccess(options: ServerAccessOptions = {}): ServerAccess {
   const fallback = memoryStore();
   const storage = options.storage ?? fallback;
   const secrets = options.secrets ?? fallback;
@@ -407,5 +410,16 @@ export function createServerAccess(options: ServerAccessOptions = {}): { servers
     },
   };
 
-  return { servers: connections, accounts };
+  /** What the realtime sockets need; tokens stay inside this module otherwise. */
+  const session: RealtimeSession = {
+    token: (origin) => tokens.get(origin) ?? null,
+    linkState(origin, up) {
+      const state = states.get(origin);
+      if (up && state === 'reconnecting') setState(origin, 'authenticated');
+      else if (!up && state === 'authenticated') setState(origin, 'reconnecting');
+    },
+    recheck: (origin) => connections.connect(origin),
+  };
+
+  return { servers: connections, accounts, session };
 }
