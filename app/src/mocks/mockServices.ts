@@ -162,7 +162,7 @@ export function createMockServices(): Services {
         const text = q.text?.toLowerCase() ?? '';
         return db.listings.filter((l) => on.has(l.indexer)
           && (!text || [l.name, l.description, l.host, ...l.games, ...l.tags].join(' ').toLowerCase().includes(text))
-          && (!q.game || l.games.includes(q.game)) && (!q.language || l.language === q.language) && (!q.region || l.region === q.region)
+          && (!q.game || l.games.includes(q.game)) && (!q.language || l.language === q.language || l.language.startsWith(`${q.language}-`))
           && (!q.registration || l.registration === q.registration) && (!q.recruitingOnly || l.recruiting));
       }),
       probe: (input) => call('discovery', () => {

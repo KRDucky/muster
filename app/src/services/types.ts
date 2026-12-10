@@ -101,7 +101,8 @@ export interface DirectoryListing {
   indexer: string; serverVersion: string;
 }
 export interface Indexer { id: Id; host: string; name: string; enabled: boolean }
-export interface DirectoryQuery { text?: string; game?: string; language?: string; region?: string; registration?: RegistrationPolicy; recruitingOnly?: boolean }
+/** Filters every indexer understands (API.md "Discovery indexer"). `language` is a code: `en` matches `en` and `en-GB`. */
+export interface DirectoryQuery { text?: string; game?: string; language?: string; registration?: RegistrationPolicy; recruitingOnly?: boolean }
 export type ProbeResult =
   | { kind: 'ok'; host: string; name: string; version: string; registration: RegistrationPolicy }
   | { kind: 'incompatible'; host: string; version: string }
