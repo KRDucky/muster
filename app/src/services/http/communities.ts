@@ -1,0 +1,158 @@
+import type { Category, Channel, ChannelType, Community, GameGroup, Id, RecruitmentStatus } from '@/types/models';
+import { CHANNEL_TYPES } from '@/types/models';
+import type { CommunityService, Page, ServerConnectionService } from '../types';
+import type { ServerApi } from './serverAccess';
+import type { UserDirectory, WireUser } from './identity';
+import { ApiError } from './client';
+import { acrossServers, readAllPages } from './acrossServers';
+import { notAvailable } from './notAvailable';
+import { tag, tagOrNull, untag } from './scopedId';
+
+/** API.md "Communities": what the server sends, checked before use. */
+interface WireCommunity { id: string; name: string; tag: string; description: string; ownerId: string; recruitment: string; memberCount: number }
+interface WireGroup { id: string; name: string; game: string | null; position: number }
+interface WireCategory { id: string; groupId: string | null; name: string; position: number }
+interface WireChannel {
+  id: string; groupId: string | null; categoryId: string | null; type: string; name: string; topic: string;
+  position: number; archived: boolean; unreadCount: number; mentionCount: number;
+}
+interface WireMember { userId: string; username: string; displayName: string }
+
+type Rec = Record<string, unknown>;
+const isRec = (v: unknown): v is Rec => typeof v === 'object' && v !== null && !Array.isArray(v);
+const str = (v: unknown): v is string => typeof v === 'string';
+const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const strOrNull = (v: unknown): v is string | null => v === null || str(v);
+
+const isCommunity = (v: unknown): v is WireCommunity => isRec(v) && str(v.id) && str(v.name) && str(v.tag) && str(v.description) && str(v.ownerId) && num(v.memberCount);
+const isGroup = (v: unknown): v is WireGroup => isRec(v) && str(v.id) && str(v.name) && strOrNull(v.game) && num(v.position);
+const isCategory = (v: unknown): v is WireCategory => isRec(v) && str(v.id) && strOrNull(v.groupId) && str(v.name) && num(v.position);
+const isChannel = (v: unknown): v is WireChannel => isRec(v) && str(v.id) && strOrNull(v.groupId) && strOrNull(v.categoryId) && str(v.type)
+  && str(v.name) && str(v.topic) && num(v.position) && typeof v.archived === 'boolean' && num(v.unreadCount) && num(v.mentionCount);
+const isMember = (v: unknown): v is WireMember => isRec(v) && str(v.userId) && str(v.username) && str(v.displayName);
+
+const RECRUITMENT = new Set<string>(['open', 'application', 'closed']);
+const TYPES = new Set<string>(CHANNEL_TYPES);
+const byPosition = <T extends { position: number }>(a: T, b: T) => a.position - b.position;
+
+export function toCommunity(origin: string, w: WireCommunity, myId: string | undefined): Community {
+  return {
+    id: tag(origin, w.id), instanceId: origin, name: w.name, tag: w.tag, description: w.description,
+    memberCount: w.memberCount, onlineCount: null, myRole: w.ownerId === myId ? 'Owner' : 'Member',
+    recruitment: (RECRUITMENT.has(w.recruitment) ? w.recruitment : 'closed') as RecruitmentStatus,
+    games: [], language: '', region: '', featured: false, affiliatedCommunityIds: [],
+  };
+}
+
+/** Radio nets show as voice channels until voice lands; types this client doesn't know are left out. */
+function toChannel(origin: string, communityId: Id, w: WireChannel): Channel | null {
+  const type = w.type === 'net' ? 'voice' : w.type;
+  if (!TYPES.has(type)) return null;
+  return {
+    id: tag(origin, w.id), type: type as ChannelType, name: w.name, topic: w.topic, communityId,
+    groupId: tagOrNull(origin, w.groupId), categoryId: tagOrNull(origin, w.categoryId), archived: w.archived,
+    unreadCount: w.unreadCount, mentionCount: w.mentionCount,
+  };
+}
+
+/** Categories in one group, then that group's channels with no category under "Channels". */
+function categoriesOf(origin: string, groupId: Id, wireGroup: string | null, categories: WireCategory[], channels: WireChannel[]): Category[] {
+  const mine = channels.filter((c) => c.groupId === wireGroup).sort(byPosition);
+  const result: Category[] = categories.filter((c) => c.groupId === wireGroup).sort(byPosition).map((c) => ({
+    id: tag(origin, c.id), name: c.name, channelIds: mine.filter((ch) => ch.categoryId === c.id).map((ch) => tag(origin, ch.id)),
+  }));
+  const known = new Set(categories.map((c) => c.id));
+  const loose = mine.filter((ch) => ch.categoryId === null || !known.has(ch.categoryId));
+  if (loose.length) result.push({ id: `${groupId}#uncategorized`, name: 'Channels', channelIds: loose.map((ch) => tag(origin, ch.id)) });
+  return result;
+}
+
+export function createCommunities(
+  api: ServerApi,
+  directory: UserDirectory,
+  servers: ServerConnectionService,
+  onLeftOut: (list: string, origins: string[]) => void,
+) {
+  const channelCache = new Map<Id, Channel>();
+  const myIds = new Map<string, Promise<string | undefined>>();
+
+  const all = <T>(origin: string, path: `/${string}`, keep: (v: unknown) => v is T) =>
+    readAllPages<unknown>((cursor) => {
+      const query = new URLSearchParams({ limit: '100' });
+      if (cursor) query.set('cursor', cursor);
+      return api.call<Page<unknown>>(origin, path, { query });
+    }).then((items) => items.filter(keep));
+
+  const myId = (origin: string) => {
+    let id = myIds.get(origin);
+    if (!id) {
+      id = api.call<WireUser>(origin, '/auth/me').then((u) => u.id, () => { myIds.delete(origin); return undefined; });
+      myIds.set(origin, id);
+    }
+    return id;
+  };
+
+  async function communitiesOn(origin: string): Promise<Community[]> {
+    const [list, me] = await Promise.all([all(origin, '/communities', isCommunity), myId(origin)]);
+    return list.map((w) => toCommunity(origin, w, me)).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+  }
+
+  async function channelsOf(communityId: Id): Promise<{ origin: string; wire: WireChannel[]; channels: Channel[] }> {
+    const { origin, id } = untag(communityId);
+    const wire = await all(origin, `/communities/${id}/channels`, isChannel);
+    const channels = wire.map((w) => toChannel(origin, communityId, w)).filter((c): c is Channel => c !== null);
+    channels.forEach((c) => channelCache.set(c.id, c));
+    return { origin, wire: wire.filter((w) => channels.some((c) => c.id === tag(origin, w.id))), channels };
+  }
+
+  const live = {
+    listInstances: () => servers.list(),
+
+    listMyCommunities: () => acrossServers(api.signedIn(), communitiesOn, (failed) => onLeftOut('communities', failed)),
+
+    async getGroups(communityId: Id): Promise<GameGroup[]> {
+      const { origin, id } = untag(communityId);
+      const [groups, categories, { wire }, members] = await Promise.all([
+        all(origin, `/communities/${id}/groups`, isGroup),
+        all(origin, `/communities/${id}/categories`, isCategory),
+        channelsOf(communityId),
+        all(origin, `/communities/${id}/members`, isMember),
+      ]);
+      members.forEach((m) => directory.put(origin, { id: m.userId, username: m.username, displayName: m.displayName }));
+      const wide = `${communityId}#community`;
+      return [
+        { id: wide, communityId, name: 'Community', game: null, categories: categoriesOf(origin, wide, null, categories, wire) },
+        ...groups.sort(byPosition).map((g) => {
+          const gid = tag(origin, g.id);
+          return { id: gid, communityId, name: g.name, game: g.game, categories: categoriesOf(origin, gid, g.id, categories, wire) };
+        }),
+      ];
+    },
+
+    getChannels: async (communityId: Id) => (await channelsOf(communityId)).channels,
+
+    async getChannel(channelId: Id): Promise<Channel> {
+      const cached = channelCache.get(channelId);
+      if (cached) return cached;
+      const { origin } = untag(channelId);
+      for (const community of await communitiesOn(origin)) {
+        // Stop at the first community that has it: most deep links hit early.
+        // oxlint-disable-next-line no-await-in-loop
+        const found = (await channelsOf(community.id)).channels.find((c) => c.id === channelId);
+        if (found) return found;
+      }
+      throw new ApiError('not_found', 'This channel no longer exists or you cannot see it.');
+    },
+
+    async markRead(channelId: Id) {
+      const { origin, id } = untag(channelId);
+      await api.call(origin, `/channels/${id}/read`, { method: 'POST' });
+    },
+  };
+  return live;
+}
+
+/** The live community service: what has landed, and `not_available` for the rest. */
+export function liveCommunities(mock: CommunityService, live: ReturnType<typeof createCommunities>): CommunityService {
+  return { ...notAvailable(mock), ...live };
+}

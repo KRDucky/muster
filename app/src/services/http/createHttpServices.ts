@@ -7,6 +7,7 @@ import { createIndexerAccess } from './indexers';
 import { browserLink, type OpenLink } from './realtimeLink';
 import { notAvailable } from './notAvailable';
 import { createIdentity } from './identity';
+import { createCommunities, liveCommunities } from './communities';
 
 export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'> {
   /** How realtime sockets are opened: the browser's WebSocket unless the desktop passes its Rust link. */
@@ -21,7 +22,7 @@ export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'>
  * (directory search), and the realtime socket. Everything else rejects with `not_available`.
  */
 export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceOptions = {}): Services {
-  const { openLink = browserLink(), onLeftOut: _onLeftOut = () => {}, ...accessOptions } = options;
+  const { openLink = browserLink(), onLeftOut = () => {}, ...accessOptions } = options;
   // Every service starts as "not available"; live adapters below replace what has landed.
   const mocks = createMockServices();
   const pending = Object.fromEntries(Object.entries(mocks).map(([name, service]) => [name, notAvailable(service)])) as Services;
@@ -30,6 +31,7 @@ export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceO
   return {
     ...pending,
     identity,
+    communities: liveCommunities(mocks.communities, createCommunities(access.api, identity.directory, access.servers, onLeftOut)),
     servers: access.servers,
     accounts: access.accounts,
     realtime: createRealtime(access.servers, access.session, openLink),

@@ -2,7 +2,8 @@ import { useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import type { IDockviewPanelProps } from 'dockview-react';
 import type { ModuleParams } from '@/types/workspace';
-import { useCapabilities, useChannels, useCommunities, useGroups, useInstances } from '@/hooks/queries';
+import { qk, useCapabilities, useChannels, useCommunities, useGroups, useInstances } from '@/hooks/queries';
+import { LeftOutNotice } from '@/components/ui/LeftOutNotice';
 import { isChannelAvailable } from '@/types/capabilities';
 import { ServerGate } from '@/components/ui/ServerGates';
 import { useUi } from '@/stores/uiStore';
@@ -24,10 +25,11 @@ export function CommunitiesPanel() {
   };
   return (
     <div className="mu-panel mu-panel-scroll">
+      <LeftOutNotice list="communities" queryKey={qk.communities} />
       <QueryState query={communities}>
         {(list) => <>{instances.filter((i) => list.some((c) => c.instanceId === i.id)).map((inst) => (
           <Section key={inst.id} label={inst.host} note={inst.latencyMs !== null ? `${inst.latencyMs} ms` : undefined}>
-            {list.filter((c) => c.instanceId === inst.id).map((c) => <Row key={c.id} selected={c.id === active} onClick={() => select(c.id)} leading={<Avatar name={c.name} />} title={c.name} sub={`${c.onlineCount} online · ${c.memberCount.toLocaleString()} members · ${c.myRole ?? ''}`} />)}
+            {list.filter((c) => c.instanceId === inst.id).map((c) => <Row key={c.id} selected={c.id === active} onClick={() => select(c.id)} leading={<Avatar name={c.name} />} title={c.name} sub={[c.onlineCount !== null ? `${c.onlineCount} online` : null, `${c.memberCount.toLocaleString()} members`, c.myRole].filter(Boolean).join(' · ')} />)}
           </Section>
         ))}</>}
       </QueryState>
