@@ -332,8 +332,8 @@ export function createMockServices(): Services {
       kick: () => call('admin', () => undefined),
       ban: () => call('admin', () => undefined),
       unban: () => call('admin', () => undefined),
-      archiveChannel: (id, archived) => call('admin', () => { const c = db.channels.find((x) => x.id === id); if (c) c.archived = archived; }),
-      importDiscordTemplate: (url) => call('admin', () => { if (!/discord\.new\/\w+/.test(url)) throw new Error('Not a discord.new template link'); return { categories: 4, channels: 17, roles: 6 }; }),
+      archiveChannel: (_communityId, id, archived) => call('admin', () => { const c = db.channels.find((x) => x.id === id); if (c) c.archived = archived; }),
+      importDiscordTemplate: (_communityId, url) => call('admin', () => { if (!/discord\.new\/\w+/.test(url)) throw new Error('Not a discord.new template link'); return { categories: 4, channels: 17, roles: 6 }; }),
     },
     notifications: {
       list: () => call('notifications', () => db.notifications),

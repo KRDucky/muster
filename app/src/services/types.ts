@@ -239,8 +239,9 @@ export interface AdministrationService {
   kick(communityId: Id, userId: Id, reason: string): Promise<void>;
   ban(communityId: Id, userId: Id, reason: string): Promise<void>;
   unban(communityId: Id, userId: Id): Promise<void>;
-  archiveChannel(channelId: Id, archived: boolean): Promise<void>;
-  importDiscordTemplate(url: string): Promise<{ categories: number; channels: number; roles: number }>;
+  archiveChannel(communityId: Id, channelId: Id, archived: boolean): Promise<void>;
+  /** Builds categories, channels and roles from a discord.new link, on the community's server. */
+  importDiscordTemplate(communityId: Id, url: string): Promise<{ categories: number; channels: number; roles: number }>;
 }
 
 export interface NotificationService {
