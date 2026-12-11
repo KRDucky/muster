@@ -5,6 +5,7 @@ import { createServerAccess, type ServerAccessOptions } from './serverAccess';
 import { createRealtime } from './realtime';
 import { createIndexerAccess } from './indexers';
 import { browserLink, type OpenLink } from './realtimeLink';
+import { notAvailable } from './notAvailable';
 
 export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'> {
   /** How realtime sockets are opened: the browser's WebSocket unless the desktop passes its Rust link. */
@@ -14,14 +15,16 @@ export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'>
 /**
  * HTTP adapters replace mock methods as their server integrations land.
  * Real so far: server connections, capabilities, accounts and sessions, direct probes, indexers
- * (directory search), and the realtime socket (its events refresh whatever the app shows, mock data included).
+ * (directory search), and the realtime socket. Everything else rejects with `not_available`.
  */
 export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceOptions = {}): Services {
   const { openLink = browserLink(), ...accessOptions } = options;
+  // Every service starts as "not available"; live adapters below replace what has landed.
   const mocks = createMockServices();
+  const pending = Object.fromEntries(Object.entries(mocks).map(([name, service]) => [name, notAvailable(service)])) as Services;
   const access = createServerAccess({ ...accessOptions, fetcher });
   return {
-    ...mocks,
+    ...pending,
     servers: access.servers,
     accounts: access.accounts,
     realtime: createRealtime(access.servers, access.session, openLink),
