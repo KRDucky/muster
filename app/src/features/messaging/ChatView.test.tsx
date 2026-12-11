@@ -1,0 +1,112 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import * as Tooltip from '@radix-ui/react-tooltip';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Channel, Message, User } from '@/types/models';
+import { ApiError } from '@/services/http/client';
+import { useUi } from '@/stores/uiStore';
+import { useTyping } from '@/stores/typingStore';
+
+const CH = 'https://a.example|c1';
+const messaging = {
+  listMessages: vi.fn(), send: vi.fn(), edit: vi.fn(), remove: vi.fn(), setReaction: vi.fn(), setPinned: vi.fn(),
+  search: vi.fn(async () => [] as Message[]), typing: vi.fn(async () => undefined),
+};
+const markRead = vi.fn(async () => undefined);
+const people: User[] = [
+  { id: 'https://a.example|u1', handle: 'alice', instanceHost: 'a.example', displayName: 'Alice', presence: 'online', activity: null },
+  { id: 'https://a.example|u2', handle: 'bob', instanceHost: 'a.example', displayName: 'Bob', presence: 'online', activity: null },
+];
+vi.mock('@/services/container', () => ({
+  services: () => ({
+    messaging,
+    communities: { markRead },
+    identity: { me: async () => people[0], getUsers: async (ids: string[]) => people.filter((u) => ids.includes(u.id)) },
+  }),
+  desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
+}));
+const { ChatView } = await import('./ChatView');
+
+const channel = { id: CH, name: 'lobby', type: 'text' } as Channel;
+const msg = (id: string, extra: Partial<Message> = {}): Message => ({
+  id: `https://a.example|${id}`, channelId: CH, authorId: 'https://a.example|u2', body: `body ${id}`, markup: 'markdown',
+  createdAt: '2026-12-11T10:00:00Z', editedAt: null, replyToId: null, threadReplyCount: 0, pinned: false, reactions: [], attachments: [], embeds: [], ...extra,
+});
+const page = (items: Message[], nextCursor: string | null = null) => ({ items, nextCursor });
+
+function show() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><Tooltip.Provider><ChatView channel={channel} /></Tooltip.Provider></QueryClientProvider>);
+  return client;
+}
+
+describe('chat', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useUi.setState({ toasts: [] });
+    useTyping.setState({ byChannel: {} });
+    messaging.listMessages.mockResolvedValue(page([msg('m1')]));
+  });
+
+  it('names webhook and deleted authors', async () => {
+    messaging.listMessages.mockResolvedValue(page([msg('m2', { authorId: null, authorName: 'CI bot' }), msg('m1', { authorId: null })]));
+    show();
+    expect(await screen.findByText('CI bot')).toBeTruthy();
+    expect(screen.getByText('Deleted account')).toBeTruthy();
+  });
+
+  it('loads older messages', async () => {
+    messaging.listMessages.mockImplementation(async (_c: string, cursor?: string) => (cursor === 'c2' ? page([msg('m0')]) : page([msg('m1')], 'c2')));
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Load older messages' }));
+    expect(await screen.findByText('body m0')).toBeTruthy();
+    expect(messaging.listMessages).toHaveBeenLastCalledWith(CH, 'c2');
+  });
+
+  it("keeps the draft and shows the server's reason when sending fails", async () => {
+    messaging.send.mockRejectedValue(new ApiError('validation_failed', 'Message is too long.'));
+    show();
+    const box = await screen.findByRole('textbox', { name: 'Message lobby' });
+    fireEvent.change(box, { target: { value: 'hello there' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(useUi.getState().toasts.map((t) => t.text)).toContain('Message is too long.'));
+    expect((box as HTMLTextAreaElement).value).toBe('hello there');
+  });
+
+  it('removes my reaction instead of adding it again', async () => {
+    messaging.listMessages.mockResolvedValue(page([msg('m1', { reactions: [{ emoji: '🔥', count: 2, byMe: true }] })]));
+    messaging.setReaction.mockResolvedValue(msg('m1'));
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: '🔥 2' }));
+    expect(messaging.setReaction).toHaveBeenCalledWith(msg('m1').id, '🔥', false);
+  });
+
+  it('searches on the server', async () => {
+    messaging.search.mockResolvedValue([msg('m7', { body: 'ops tonight' })]);
+    show();
+    await screen.findByText('body m1');
+    fireEvent.click(screen.getByRole('button', { name: 'Search messages' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search messages' }), { target: { value: 'ops' } });
+    expect(await screen.findByText('ops tonight')).toBeTruthy();
+    expect(messaging.search).toHaveBeenCalledWith(CH, 'ops');
+    expect(screen.queryByText('body m1')).toBeNull();
+  });
+
+  it('says who is typing', async () => {
+    show();
+    await screen.findByText('body m1');
+    act(() => useTyping.getState().started(CH, 'https://a.example|u2'));
+    expect(await screen.findByText('Bob is typing…')).toBeTruthy();
+  });
+
+  it('marks the channel read when a new message arrives', async () => {
+    const client = show();
+    await screen.findByText('body m1');
+    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
+    messaging.listMessages.mockResolvedValue(page([msg('m2'), msg('m1')]));
+    await act(() => client.invalidateQueries());
+    await screen.findByText('body m2');
+    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
+    expect(markRead).toHaveBeenLastCalledWith(CH);
+  });
+});
