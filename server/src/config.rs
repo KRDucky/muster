@@ -15,6 +15,9 @@ pub struct Config {
     /// Where Discord templates are fetched from (`MUSTER_DISCORD_TEMPLATES`):
     /// Discord by default, `None` when set to `off`.
     pub discord_templates: Option<reqwest::Url>,
+    /// Discovery indexers this server announces itself to while public
+    /// listing is on (`MUSTER_DISCOVERY_INDEXERS`); empty means none.
+    pub discovery_indexers: Vec<reqwest::Url>,
     /// Lets requests to addresses others chose reach `http://` and private
     /// addresses (`MUSTER_OUTBOUND_ALLOW_LOCAL`). Development only.
     pub outbound_allow_local: bool,
@@ -53,6 +56,9 @@ impl Config {
                 env::var("MUSTER_DISCORD_TEMPLATES").ok().as_deref(),
             )
             .context("Invalid MUSTER_DISCORD_TEMPLATES")?,
+            discovery_indexers: crate::announce::parse_indexers(
+                env::var("MUSTER_DISCOVERY_INDEXERS").ok().as_deref(),
+            )?,
             outbound_allow_local: parse_flag(
                 "MUSTER_OUTBOUND_ALLOW_LOCAL",
                 env::var("MUSTER_OUTBOUND_ALLOW_LOCAL").ok().as_deref(),

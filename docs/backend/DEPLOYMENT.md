@@ -297,6 +297,23 @@ runs PostgreSQL, Muster (with the web client and voice) and Caddy with
 automatic HTTPS on one machine; its README covers the firewall, the first
 administrator, letting testers in and upgrades.
 
+## Listing in a discovery indexer
+
+Set `MUSTER_DISCOVERY_INDEXERS` to the indexers this server should appear in,
+as comma-separated `https://` origins (`https://index.servebeer.xyz`). It needs
+`MUSTER_PUBLIC_URL`, the address it submits; without it the server logs a
+warning and announces nothing. Empty (the default) means the server never
+contacts an indexer.
+
+While an administrator has **public listing** on, the server submits itself to
+each indexer 30 seconds after it starts and again every 24 hours, so an entry
+that expired while the server was down comes back. Turning public listing on
+or off submits at once: off makes the indexer remove the entry immediately
+instead of after its 3-day expiry. A submission that fails is retried after an
+hour. Results are logged (`muster_server::announce`); nothing else is stored.
+These requests follow the same rules as item 9 of the setup above: `https://`,
+public addresses, no redirects.
+
 ## Running a discovery indexer
 
 **On a VPS:** `deploy/indexer/` (attached to each release as
