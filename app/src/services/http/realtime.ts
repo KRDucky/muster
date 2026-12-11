@@ -1,7 +1,8 @@
 import type { Id } from '@/types/models';
 import type { ConnectionState, RealtimeEvent, RealtimeService, ServerConnectionService } from '../types';
 import { MAX_BACKOFF_MS, MIN_BACKOFF_MS, realtimeUrl, type OpenLink, type RealtimeLink } from './realtimeLink';
-import { tag, tagOrNull } from './scopedId';
+import { tag } from './scopedId';
+import { toMessage } from './messages';
 
 /**
  * Realtime events from every signed-in server (API.md "Realtime events").
@@ -49,6 +50,10 @@ export function parseRealtimeEvent(text: string): RealtimeEvent | null {
       return isObject(frame.message) && typeof frame.message.channelId === 'string' ? (frame as RealtimeEvent) : null;
     case 'message.deleted':
       return typeof frame.messageId === 'string' && typeof frame.channelId === 'string' ? (frame as RealtimeEvent) : null;
+    case 'typing.started':
+      return typeof frame.channelId === 'string' && typeof frame.userId === 'string' ? { type: 'typing.started', channelId: frame.channelId, userId: frame.userId } : null;
+    case 'channel.read':
+      return typeof frame.channelId === 'string' && typeof frame.lastReadId === 'string' ? { type: 'channel.read', channelId: frame.channelId, lastReadId: frame.lastReadId } : null;
     case 'voice.joined':
     case 'voice.updated':
     case 'voice.left':
@@ -64,17 +69,23 @@ export function parseRealtimeEvent(text: string): RealtimeEvent | null {
 
 /**
  * Tags an event's ids with the server whose socket delivered it (design 2026-12-11 §1).
- * Message payloads get their id fields tagged here; their full mapping lands with messages (PR 2).
+ * Messages go through the same mapper as REST; one that does not check out is dropped (`null`).
  */
-export function tagEvent(origin: string, event: RealtimeEvent): RealtimeEvent {
+export function tagEvent(origin: string, event: RealtimeEvent): RealtimeEvent | null {
   switch (event.type) {
     case 'message.created':
-    case 'message.updated': {
-      const m = event.message;
-      return { ...event, message: { ...m, id: tag(origin, m.id), channelId: tag(origin, m.channelId), authorId: m.authorId == null ? m.authorId : tag(origin, m.authorId), replyToId: tagOrNull(origin, m.replyToId ?? null) } };
-    }
+    case 'message.updated':
+      try {
+        return { ...event, message: toMessage(origin, event.message) };
+      } catch {
+        return null;
+      }
     case 'message.deleted':
       return { ...event, messageId: tag(origin, event.messageId), channelId: tag(origin, event.channelId) };
+    case 'typing.started':
+      return { ...event, channelId: tag(origin, event.channelId), userId: tag(origin, event.userId) };
+    case 'channel.read':
+      return { ...event, channelId: tag(origin, event.channelId), lastReadId: tag(origin, event.lastReadId) };
     case 'presence.changed':
       return { ...event, userId: tag(origin, event.userId) };
     case 'voice.room.updated':
@@ -169,7 +180,8 @@ export function createRealtime(
       message(text) {
         if (!live()) return;
         const event = parseRealtimeEvent(text);
-        if (event) emit(tagEvent(origin, event));
+        const tagged = event && tagEvent(origin, event);
+        if (tagged) emit(tagged);
       },
     });
     refresh();

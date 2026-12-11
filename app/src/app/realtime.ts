@@ -1,6 +1,7 @@
 import type { QueryClient } from '@tanstack/react-query';
 import { services } from '@/services/container';
 import { qk } from '@/hooks/queries';
+import { useTyping } from '@/stores/typingStore';
 
 /** Maps server push events onto the query cache. Production: WebSocket from the Rust backend. */
 export function bindRealtime(qc: QueryClient): () => void {
@@ -17,8 +18,19 @@ export function bindRealtime(qc: QueryClient): () => void {
   const offEvents = services().realtime.subscribe((e) => {
     switch (e.type) {
       case 'message.created':
+        // Their message ends their typing indicator; other channels' unread counts may change.
+        if (e.message.authorId) useTyping.getState().stopped(e.message.channelId, e.message.authorId);
+        void qc.invalidateQueries({ queryKey: qk.messages(e.message.channelId) });
+        void qc.invalidateQueries({ queryKey: ['channels'] });
+        break;
       case 'message.updated':
         void qc.invalidateQueries({ queryKey: qk.messages(e.message.channelId) });
+        break;
+      case 'channel.read':
+        void qc.invalidateQueries({ queryKey: ['channels'] });
+        break;
+      case 'typing.started':
+        useTyping.getState().started(e.channelId, e.userId);
         break;
       case 'message.deleted':
         void qc.invalidateQueries({ queryKey: qk.messages(e.channelId) });

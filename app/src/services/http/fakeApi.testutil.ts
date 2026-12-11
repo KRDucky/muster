@@ -23,3 +23,10 @@ export function fakeApi(servers: Record<string, Routes | null>, unreachable: str
 
 export const page = <T,>(items: T[]) => ({ items, nextCursor: null });
 export const me = (id: string) => ({ id, username: id, displayName: id.toUpperCase(), isInstanceAdmin: false, bot: false });
+
+/** A message as the server sends it (API.md "Messages"). */
+export const wireMessage = (id: string, extra: object = {}) => ({
+  id, channelId: 'c1', authorId: 'u1', webhook: null, automation: null, body: 'Hello **unit**', markup: 'markdown',
+  createdAt: '2026-12-11T10:00:00Z', editedAt: null, replyToId: null, threadId: null, threadReplyCount: 0, pinned: false,
+  reactions: [{ emoji: '🔥', count: 2, byMe: true }], attachments: [], embeds: [], ...extra,
+});

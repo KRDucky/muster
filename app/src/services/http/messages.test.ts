@@ -1,16 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { createMessaging } from './messages';
-import { fakeApi } from './fakeApi.testutil';
+import { fakeApi, wireMessage as wire } from './fakeApi.testutil';
 import { tag } from './scopedId';
 
 const A = 'https://a.example';
 const B = 'https://b.example';
-
-const wire = (id: string, extra: object = {}) => ({
-  id, channelId: 'c1', authorId: 'u1', webhook: null, automation: null, body: 'Hello **unit**', markup: 'markdown',
-  createdAt: '2026-12-11T10:00:00Z', editedAt: null, replyToId: null, threadId: null, threadReplyCount: 0, pinned: false,
-  reactions: [{ emoji: '🔥', count: 2, byMe: true }], attachments: [], embeds: [], ...extra,
-});
 
 describe('live messaging', () => {
   it('maps a message and tags every id with its server', async () => {

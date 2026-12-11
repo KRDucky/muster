@@ -3,6 +3,7 @@ import type { ServerConnectionState } from '@/types/capabilities';
 import type { RealtimeEvent, ServerConnectionService } from '../types';
 import { createRealtime, parseRealtimeEvent, type RealtimeSession } from './realtime';
 import { MIN_BACKOFF_MS, type LinkEvents } from './realtimeLink';
+import { wireMessage } from './fakeApi.testutil';
 import { tag } from './scopedId';
 
 const A = 'https://a.example';
@@ -158,7 +159,7 @@ describe('realtime sockets per server', () => {
     h.setState(A, 'authenticated');
     h.setState(B, 'authenticated');
     const [onA, onB] = h.links;
-    onB!.events.message(JSON.stringify({ type: 'message.created', message: { id: 'm1', channelId: 'c1', authorId: 'u1', replyToId: null, body: 'hi' } }));
+    onB!.events.message(JSON.stringify({ type: 'message.created', message: wireMessage('m1', { body: 'hi' }) }));
     onA!.events.message(JSON.stringify({ type: 'message.deleted', messageId: 'm2', channelId: 'c2' }));
     onA!.events.message(JSON.stringify({ type: 'voice.left', communityId: 'k1', channelId: 'c3', userId: 'u3' }));
     const [created, deleted, left] = h.events.filter((e) => e.type !== 'connection.state');
@@ -166,8 +167,30 @@ describe('realtime sockets per server', () => {
     expect(deleted).toEqual({ type: 'message.deleted', messageId: tag(A, 'm2'), channelId: tag(A, 'c2') });
     expect(left).toEqual({ type: 'voice.left', communityId: tag(A, 'k1'), channelId: tag(A, 'c3'), userId: tag(A, 'u3') });
     // A webhook's post has no author account: it stays null rather than becoming a tagged "null".
-    onA!.events.message(JSON.stringify({ type: 'message.created', message: { id: 'm3', channelId: 'c1', authorId: null, replyToId: null } }));
-    expect(h.events.at(-1)).toMatchObject({ message: { authorId: null } });
+    onA!.events.message(JSON.stringify({ type: 'message.created', message: wireMessage('m3', { authorId: null, webhook: { id: null, name: 'CI bot' } }) }));
+    expect(h.events.at(-1)).toMatchObject({ message: { authorId: null, authorName: 'CI bot' } });
+  });
+
+  it('drops a message event with a bad message', () => {
+    const h = harness();
+    h.setState(A, 'authenticated');
+    const before = h.events.length;
+    h.links[0]!.events.message(JSON.stringify({ type: 'message.updated', message: { channelId: 'c1' } }));
+    expect(h.events.slice(before).filter((e) => e.type !== 'connection.state')).toEqual([]);
+  });
+
+  it('parses and tags typing and read events', () => {
+    const h = harness();
+    h.setState(A, 'authenticated');
+    const link = h.links[0]!;
+    link.events.message(JSON.stringify({ type: 'typing.started', channelId: 'c1', userId: 'u2' }));
+    link.events.message(JSON.stringify({ type: 'channel.read', channelId: 'c1', lastReadId: 'm5' }));
+    link.events.message(JSON.stringify({ type: 'typing.started', channelId: 'c1' }));
+    link.events.message(JSON.stringify({ type: 'channel.read', channelId: 'c1' }));
+    expect(h.events.filter((e) => e.type === 'typing.started' || e.type === 'channel.read')).toEqual([
+      { type: 'typing.started', channelId: tag(A, 'c1'), userId: tag(A, 'u2') },
+      { type: 'channel.read', channelId: tag(A, 'c1'), lastReadId: tag(A, 'm5') },
+    ]);
   });
 
   it('stops a socket the transport refused to open', () => {
