@@ -1,6 +1,7 @@
 import type { Id } from '@/types/models';
 import type { ConnectionState, RealtimeEvent, RealtimeService, ServerConnectionService } from '../types';
 import { MAX_BACKOFF_MS, MIN_BACKOFF_MS, realtimeUrl, type OpenLink, type RealtimeLink } from './realtimeLink';
+import { tag, tagOrNull } from './scopedId';
 
 /**
  * Realtime events from every signed-in server (API.md "Realtime events").
@@ -58,6 +59,34 @@ export function parseRealtimeEvent(text: string): RealtimeEvent | null {
       return isObject(frame.notification) ? (frame as RealtimeEvent) : null;
     default:
       return null;
+  }
+}
+
+/**
+ * Tags an event's ids with the server whose socket delivered it (design 2026-12-11 §1).
+ * Message payloads get their id fields tagged here; their full mapping lands with messages (PR 2).
+ */
+export function tagEvent(origin: string, event: RealtimeEvent): RealtimeEvent {
+  switch (event.type) {
+    case 'message.created':
+    case 'message.updated': {
+      const m = event.message;
+      return { ...event, message: { ...m, id: tag(origin, m.id), channelId: tag(origin, m.channelId), authorId: m.authorId == null ? m.authorId : tag(origin, m.authorId), replyToId: tagOrNull(origin, m.replyToId ?? null) } };
+    }
+    case 'message.deleted':
+      return { ...event, messageId: tag(origin, event.messageId), channelId: tag(origin, event.channelId) };
+    case 'presence.changed':
+      return { ...event, userId: tag(origin, event.userId) };
+    case 'voice.room.updated':
+      return { ...event, room: { ...event.room, id: tag(origin, event.room.id), channelId: tag(origin, event.room.channelId) } };
+    case 'voice.joined':
+    case 'voice.updated':
+    case 'voice.left':
+      return { ...event, communityId: tag(origin, event.communityId), channelId: tag(origin, event.channelId), userId: tag(origin, event.userId) };
+    case 'notification.created':
+      return { ...event, notification: { ...event.notification, id: tag(origin, event.notification.id) } };
+    default:
+      return event;
   }
 }
 
@@ -140,7 +169,7 @@ export function createRealtime(
       message(text) {
         if (!live()) return;
         const event = parseRealtimeEvent(text);
-        if (event) emit(event);
+        if (event) emit(tagEvent(origin, event));
       },
     });
     refresh();

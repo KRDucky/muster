@@ -3,6 +3,7 @@ import type { ServerConnectionState } from '@/types/capabilities';
 import type { RealtimeEvent, ServerConnectionService } from '../types';
 import { createRealtime, parseRealtimeEvent, type RealtimeSession } from './realtime';
 import { MIN_BACKOFF_MS, type LinkEvents } from './realtimeLink';
+import { tag } from './scopedId';
 
 const A = 'https://a.example';
 const B = 'https://b.example';
@@ -148,8 +149,25 @@ describe('realtime sockets per server', () => {
     h.setState(A, 'signed-out');
     first.events.message('{"type":"presence.changed","userId":"u2","presence":"idle"}');
     first.events.state('authenticated');
-    expect(h.events.filter((e) => e.type === 'presence.changed')).toEqual([{ type: 'presence.changed', userId: 'u1', presence: 'idle' }]);
+    expect(h.events.filter((e) => e.type === 'presence.changed')).toEqual([{ type: 'presence.changed', userId: tag(A, 'u1'), presence: 'idle' }]);
     expect(h.realtime.state()).toBe('offline');
+  });
+
+  it('tags every id in an event with the server whose socket it came from', () => {
+    const h = harness();
+    h.setState(A, 'authenticated');
+    h.setState(B, 'authenticated');
+    const [onA, onB] = h.links;
+    onB!.events.message(JSON.stringify({ type: 'message.created', message: { id: 'm1', channelId: 'c1', authorId: 'u1', replyToId: null, body: 'hi' } }));
+    onA!.events.message(JSON.stringify({ type: 'message.deleted', messageId: 'm2', channelId: 'c2' }));
+    onA!.events.message(JSON.stringify({ type: 'voice.left', communityId: 'k1', channelId: 'c3', userId: 'u3' }));
+    const [created, deleted, left] = h.events.filter((e) => e.type !== 'connection.state');
+    expect(created).toMatchObject({ message: { id: tag(B, 'm1'), channelId: tag(B, 'c1'), authorId: tag(B, 'u1'), replyToId: null, body: 'hi' } });
+    expect(deleted).toEqual({ type: 'message.deleted', messageId: tag(A, 'm2'), channelId: tag(A, 'c2') });
+    expect(left).toEqual({ type: 'voice.left', communityId: tag(A, 'k1'), channelId: tag(A, 'c3'), userId: tag(A, 'u3') });
+    // A webhook's post has no author account: it stays null rather than becoming a tagged "null".
+    onA!.events.message(JSON.stringify({ type: 'message.created', message: { id: 'm3', channelId: 'c1', authorId: null, replyToId: null } }));
+    expect(h.events.at(-1)).toMatchObject({ message: { authorId: null } });
   });
 
   it('stops a socket the transport refused to open', () => {
