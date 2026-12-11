@@ -1,5 +1,5 @@
 import type {
-  AppNotification, AvailabilitySlot, FormDefinition, CalendarEvent, CalendarEventInput, Channel, Community, DocumentComment, DocumentContent,
+  AppNotification, AvailabilitySlot, FormDefinition, CalendarEvent, CalendarEventInput, Category, Channel, ChannelType, Community, DocumentComment, DocumentContent,
   DocumentNode, DocumentRevision, ForumPost, ForumThread, GameGroup, Id, Instance, LiveStream, MemberApplication, Message, MessageMarkup,
   ModerationLogEntry, Poll, Role, Rsvp, TaskItem, User, VoiceRoom,
 } from '@/types/models';
@@ -37,7 +37,21 @@ export interface CommunityService {
   createInvite(communityId: Id, input: { maxUses: number; expiresInHours: number }): Promise<{ link: string; code: string }>;
   /** Joins with an invite link (its server) or a bare code (on `serverId`). */
   joinByInvite(input: string, serverId?: Id): Promise<Community>;
+  // Structure (owner). `groupId`/`categoryId` may be the navigator's pseudo ids ("Community", "Channels").
+  createChannel(communityId: Id, input: NewChannelInput): Promise<Channel>;
+  /** Changes only what `patch` names; the rest of the channel is kept. */
+  updateChannel(communityId: Id, channelId: Id, patch: ChannelPatch): Promise<Channel>;
+  deleteChannel(communityId: Id, channelId: Id): Promise<void>;
+  createCategory(communityId: Id, input: { name: string; groupId: Id | null }): Promise<Category>;
+  renameCategory(communityId: Id, categoryId: Id, name: string): Promise<void>;
+  deleteCategory(communityId: Id, categoryId: Id): Promise<void>;
+  createGroup(communityId: Id, input: { name: string; game: string | null }): Promise<GameGroup>;
+  updateGroup(communityId: Id, groupId: Id, input: { name: string; game: string | null }): Promise<void>;
+  deleteGroup(communityId: Id, groupId: Id): Promise<void>;
 }
+
+export interface NewChannelInput { name: string; type: ChannelType; groupId: Id | null; categoryId: Id | null; topic?: string }
+export interface ChannelPatch { name?: string; topic?: string; categoryId?: Id | null; archived?: boolean }
 
 export interface MessagingService {
   /** Newest first; `cursor` is the previous page's `nextCursor`, for older messages. */
@@ -225,8 +239,9 @@ export interface AdministrationService {
   kick(communityId: Id, userId: Id, reason: string): Promise<void>;
   ban(communityId: Id, userId: Id, reason: string): Promise<void>;
   unban(communityId: Id, userId: Id): Promise<void>;
-  archiveChannel(channelId: Id, archived: boolean): Promise<void>;
-  importDiscordTemplate(url: string): Promise<{ categories: number; channels: number; roles: number }>;
+  archiveChannel(communityId: Id, channelId: Id, archived: boolean): Promise<void>;
+  /** Builds categories, channels and roles from a discord.new link, on the community's server. */
+  importDiscordTemplate(communityId: Id, url: string): Promise<{ categories: number; channels: number; roles: number }>;
 }
 
 export interface NotificationService {

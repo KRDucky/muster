@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import * as Popover from '@radix-ui/react-popover';
 import { Bell, BellOff, Check, ChevronsUpDown, LayoutDashboard, Menu, Minus, Search, Square, X } from 'lucide-react';
 import { desktop } from '@/services/container';
@@ -9,6 +10,7 @@ import { Avatar, Button, IconButton, Row, Section } from '@/components/ui/primit
 import { WorkspaceMenu } from '@/features/workspaces/WorkspaceMenu';
 import { NotificationsPanel } from '@/features/overview/OverviewPanels';
 import { openModule } from '@/features/workspaces/actions';
+import { CreateCommunityDialog, JoinCommunityDialog } from '@/features/communities/CommunityDialogs';
 
 function Wordmark() {
   return (
@@ -19,7 +21,9 @@ function Wordmark() {
   );
 }
 
-function CommunitySwitcher() {
+export function CommunitySwitcher() {
+  const [dialog, setDialog] = useState<'create' | 'join' | null>(null);
+  const close = (open: boolean) => { if (!open) setDialog(null); };
   const communities = useCommunities().data ?? [];
   const instances = useInstances().data ?? [];
   const activeId = useUi((s) => s.activeCommunityId);
@@ -30,6 +34,7 @@ function CommunitySwitcher() {
     if (assigned) useWorkspaces.getState().activate(assigned.id);
   };
   return (
+    <>
     <Popover.Root>
       <Popover.Trigger className="mu-btn" aria-label="Switch community">
         {active && <Avatar name={active.name} size={22} />}
@@ -43,10 +48,17 @@ function CommunitySwitcher() {
               {communities.filter((c) => c.instanceId === i.id).map((c) => <Popover.Close asChild key={c.id}><Row selected={c.id === activeId} onClick={() => select(c.id)} leading={<Avatar name={c.name} />} title={c.name} sub={c.onlineCount !== null ? `${c.onlineCount} online` : `${c.memberCount.toLocaleString()} members`} /></Popover.Close>)}
             </Section>
           ))}
-          <div style={{ display: 'flex', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)' }}><Popover.Close asChild><Button style={{ flex: 1, justifyContent: 'center' }} onClick={() => openModule('discover')}>Discover servers</Button></Popover.Close></div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)' }}>
+            <Popover.Close asChild><Button style={{ flex: 1, justifyContent: 'center' }} onClick={() => setDialog('create')}>Create community</Button></Popover.Close>
+            <Popover.Close asChild><Button style={{ flex: 1, justifyContent: 'center' }} onClick={() => setDialog('join')}>Join with invite</Button></Popover.Close>
+            <Popover.Close asChild><Button style={{ flex: '1 0 100%', justifyContent: 'center' }} onClick={() => openModule('discover')}>Discover servers</Button></Popover.Close>
+          </div>
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
+    <CreateCommunityDialog open={dialog === 'create'} onOpenChange={close} />
+    <JoinCommunityDialog open={dialog === 'join'} onOpenChange={close} />
+    </>
   );
 }
 

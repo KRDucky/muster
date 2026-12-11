@@ -15,7 +15,7 @@ import { ServerPicker, useDefaultServer } from '@/components/ui/ServerPicker';
 
 interface DialogProps { open: boolean; onOpenChange: (open: boolean) => void }
 
-function Shell({ title, open, onOpenChange, children }: DialogProps & { title: string; children: ReactNode }) {
+export function Shell({ title, open, onOpenChange, children }: DialogProps & { title: string; children: ReactNode }) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
@@ -29,7 +29,7 @@ function Shell({ title, open, onOpenChange, children }: DialogProps & { title: s
   );
 }
 
-const Problem = ({ children }: { children: ReactNode }) => <p role="alert" style={{ margin: 0, fontSize: 12, color: 'var(--mu-err)' }}>{children}</p>;
+export const Problem = ({ children }: { children: ReactNode }) => <p role="alert" style={{ margin: 0, fontSize: 12, color: 'var(--mu-err)' }}>{children}</p>;
 
 /** After a create or join: show the community at once. */
 function useOpenCommunity() {
@@ -44,6 +44,7 @@ export function CreateCommunityDialog({ open, onOpenChange }: DialogProps) {
   const fallback = useDefaultServer();
   const [server, setServer] = useState<Id | undefined>();
   const [form, setForm] = useState({ name: '', tag: '', description: '' });
+  const [starter, setStarter] = useState(true);
   const [problem, setProblem] = useState<ApiProblem | null>(null);
   const [busy, setBusy] = useState(false);
   const show = useOpenCommunity();
@@ -54,7 +55,18 @@ export function CreateCommunityDialog({ open, onOpenChange }: DialogProps) {
     setBusy(true);
     setProblem(null);
     try {
-      await show(await services().communities.createCommunity(target, form));
+      const community = await services().communities.createCommunity(target, form);
+      // A new community has no channels; the owner usually wants one to talk in straight away.
+      if (starter) {
+        try {
+          await services().communities.createChannel(community.id, { name: 'general', type: 'text', groupId: null, categoryId: null });
+        } catch (error) {
+          await show(community);
+          setProblem({ code: 'starter_failed', message: `The community was created, but #general could not be: ${toProblem(error, target).message}` });
+          return;
+        }
+      }
+      await show(community);
       onOpenChange(false);
     } catch (error) {
       setProblem(toProblem(error, target));
@@ -70,12 +82,18 @@ export function CreateCommunityDialog({ open, onOpenChange }: DialogProps) {
         <Field label="Name" required maxLength={100} value={form.name} error={field('name')} onChange={(e) => setForm({ ...form, name: e.target.value })} />
         <Field label="Tag" required hint="1–4 letters or digits, shown as a badge." value={form.tag} error={field('tag')} onChange={(e) => setForm({ ...form, tag: e.target.value })} />
         <Field label="Description" value={form.description} error={field('description')} onChange={(e) => setForm({ ...form, description: e.target.value })} />
+        <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 }}>
+          <input type="checkbox" checked={starter} onChange={(e) => setStarter(e.target.checked)} />Start with a #general channel
+        </label>
         {!target && <Problem>Sign in to a server first.</Problem>}
         {problem && !problem.fields && <Problem>{problem.message}</Problem>}
-        <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
-          <Button type="button" onClick={() => onOpenChange(false)}>Cancel</Button>
-          <Button type="submit" variant="primary" disabled={busy || !target}>{busy ? 'Creating…' : 'Create'}</Button>
-        </div>
+        {/* The community exists now: creating again would make a second one. */}
+        {problem?.code === 'starter_failed'
+          ? <div style={{ display: 'flex', justifyContent: 'flex-end' }}><Button type="button" variant="primary" onClick={() => { setProblem(null); onOpenChange(false); }}>Close</Button></div>
+          : <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+            <Button type="button" onClick={() => onOpenChange(false)}>Cancel</Button>
+            <Button type="submit" variant="primary" disabled={busy || !target}>{busy ? 'Creating…' : 'Create'}</Button>
+          </div>}
       </form>
     </Shell>
   );

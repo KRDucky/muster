@@ -9,6 +9,7 @@ import { notAvailable } from './notAvailable';
 import { createIdentity } from './identity';
 import { createCommunities, liveCommunities } from './communities';
 import { createMessaging } from './messages';
+import { createAdministration, liveAdministration } from './administration';
 
 export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'> {
   /** How realtime sockets are opened: the browser's WebSocket unless the desktop passes its Rust link. */
@@ -20,7 +21,8 @@ export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'>
 /**
  * HTTP adapters replace mock methods as their server integrations land.
  * Real so far: server connections, capabilities, accounts and sessions, direct probes, indexers
- * (directory search), the realtime socket, communities and messages. Everything else rejects with `not_available`.
+ * (directory search), the realtime socket, communities (with their channels, categories and groups),
+ * messages, and the Discord import and channel archive of administration. Everything else rejects with `not_available`.
  */
 export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceOptions = {}): Services {
   const { openLink = browserLink(), onLeftOut = () => {}, ...accessOptions } = options;
@@ -29,10 +31,12 @@ export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceO
   const pending = Object.fromEntries(Object.entries(mocks).map(([name, service]) => [name, notAvailable(service)])) as Services;
   const access = createServerAccess({ ...accessOptions, fetcher });
   const identity = createIdentity(access.api);
+  const communities = liveCommunities(mocks.communities, createCommunities(access.api, identity.directory, access.servers, onLeftOut));
   return {
     ...pending,
     identity,
-    communities: liveCommunities(mocks.communities, createCommunities(access.api, identity.directory, access.servers, onLeftOut)),
+    communities,
+    administration: liveAdministration(mocks.administration, createAdministration(access.api, communities)),
     messaging: createMessaging(access.api),
     servers: access.servers,
     accounts: access.accounts,

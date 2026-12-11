@@ -35,7 +35,7 @@ export function AdministrationPanel() {
         <Tabs.Content value="channels"><Channels communityId={communityId} /></Tabs.Content>
         <Tabs.Content value="applications"><Applications communityId={communityId} /></Tabs.Content>
         <Tabs.Content value="log"><Log communityId={communityId} /></Tabs.Content>
-        <Tabs.Content value="templates"><Templates /></Tabs.Content>
+        <Tabs.Content value="templates"><Templates communityId={communityId} /></Tabs.Content>
         <Tabs.Content value="danger"><Danger name={community?.name ?? ''} /></Tabs.Content>
       </div>
     </Tabs.Root>
@@ -90,7 +90,7 @@ function Roles({ communityId }: { communityId: string }) {
 function Channels({ communityId }: { communityId: string }) {
   const query = useChannels(communityId);
   const qc = useQueryClient();
-  const toggle = async (id: string, archived: boolean) => { await services().administration.archiveChannel(id, archived); await qc.invalidateQueries({ queryKey: qk.channels(communityId) }); await qc.invalidateQueries({ queryKey: qk.channel(id) }); };
+  const toggle = async (id: string, archived: boolean) => { await services().administration.archiveChannel(communityId, id, archived); await qc.invalidateQueries({ queryKey: qk.channels(communityId) }); await qc.invalidateQueries({ queryKey: qk.channel(id) }); };
   return <QueryState query={query}>{(list) => <>{list.map((c) => <Row key={c.id} title={`#${c.name}`} sub={c.archived ? 'Archived' : c.type} trailing={c.archived
     ? <Button variant="primary" onClick={() => void toggle(c.id, false)}>Restore</Button>
     : <ConfirmDialog destructive={false} trigger={<Button>Archive</Button>} title={`Archive #${c.name}?`} body="It becomes read-only and hidden from navigation. You can restore it any time." confirmLabel="Archive channel" onConfirm={() => toggle(c.id, true)} />} />)}</>}</QueryState>;
@@ -114,14 +114,15 @@ function Log({ communityId }: { communityId: string }) {
   return <QueryState query={query}>{(list) => <>{list.map((e) => <Row key={e.id} title={`${e.action} · ${e.target}`} sub={`${e.moderatorId} · ${e.reason}`} meta={new Date(e.at).toLocaleString()} />)}</>}</QueryState>;
 }
 
-function Templates() {
+function Templates({ communityId }: { communityId: string }) {
   const [url, setUrl] = useState('');
   const [result, setResult] = useState<string | null>(null);
+  const qc = useQueryClient();
   return (
     <div style={{ padding: 14, display: 'grid', gap: 10, maxWidth: 640 }}>
       <h3 style={{ margin: 0 }}>Import a Discord server template</h3>
       <p style={{ margin: 0, color: 'var(--mu-text-2)' }}>Categories, channels and roles are converted. Messages and members are not imported.</p>
-      <div style={{ display: 'flex', gap: 6 }}><input className="mu-input mu-mono" style={{ flex: 1 }} aria-label="Template link" placeholder="https://discord.new/…" value={url} onChange={(e) => setUrl(e.target.value)} /><Button variant="primary" onClick={async () => { try { const r = await services().administration.importDiscordTemplate(url); setResult(`Imported ${r.categories} categories, ${r.channels} channels and ${r.roles} roles.`); } catch (e) { setResult((e as Error).message); } }}>Import</Button></div>
+      <div style={{ display: 'flex', gap: 6 }}><input className="mu-input mu-mono" style={{ flex: 1 }} aria-label="Template link" placeholder="https://discord.new/…" value={url} onChange={(e) => setUrl(e.target.value)} /><Button variant="primary" onClick={async () => { try { const r = await services().administration.importDiscordTemplate(communityId, url); await qc.invalidateQueries({ queryKey: qk.groups(communityId) }); await qc.invalidateQueries({ queryKey: qk.channels(communityId) }); setResult(`Imported ${r.categories} categories, ${r.channels} channels and ${r.roles} roles.`); } catch (e) { setResult((e as Error).message); } }}>Import</Button></div>
       {result && <output style={{ margin: 0 }}>{result}</output>}
     </div>
   );
