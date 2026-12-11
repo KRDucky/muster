@@ -30,7 +30,7 @@ const isPseudo = (id: Id) => id.endsWith('#uncategorized');
 const realCategories = (group: GameGroup | undefined): Category[] => (group?.categories ?? []).filter((c) => !isPseudo(c.id));
 
 /** Runs one structure change: busy state, the server's refusal, and a fresh navigator afterwards. */
-function useChange(communityId: Id) {
+function useChange(communityId: Id, shown: string[]) {
   const qc = useQueryClient();
   const [problem, setProblem] = useState<ApiProblem | null>(null);
   const [busy, setBusy] = useState(false);
@@ -49,7 +49,10 @@ function useChange(communityId: Id) {
     }
   };
   const field = (name: string) => problem?.fields?.[name] ?? null;
-  const general = problem && !problem.fields ? <Problem>{problem.message}</Problem> : null;
+  // Field errors no field on this form shows (position, template, type…) still reach the user.
+  const unshown = Object.entries(problem?.fields ?? {}).filter(([key]) => !shown.includes(key)).map(([, text]) => text);
+  const general = problem && (!problem.fields || unshown.length)
+    ? <Problem>{problem.fields ? unshown.join(' ') : problem.message}</Problem> : null;
   return { run, busy, field, general, reset: () => setProblem(null) };
 }
 
@@ -89,7 +92,7 @@ export function NewChannelDialog({ community, groups, caps, open, onOpenChange }
   const [type, setType] = useState<ChannelType>('text');
   const [place, setPlace] = useState<Id>(groups[0]?.id ?? '');
   const [category, setCategory] = useState<Id | ''>('');
-  const change = useChange(community.id);
+  const change = useChange(community.id, ['name', 'categoryId']);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     const created = await change.run(() => services().communities.createChannel(community.id, { name, type, groupId: place, categoryId: category || null }));
@@ -120,7 +123,7 @@ export function NewChannelDialog({ community, groups, caps, open, onOpenChange }
 export function NewCategoryDialog({ community, groups, open, onOpenChange }: DialogProps & { community: Community; groups: GameGroup[] }) {
   const [name, setName] = useState('');
   const [place, setPlace] = useState<Id>(groups[0]?.id ?? '');
-  const change = useChange(community.id);
+  const change = useChange(community.id, ['name']);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (await change.run(() => services().communities.createCategory(community.id, { name, groupId: place }))) { onOpenChange(false); setName(''); }
@@ -139,7 +142,7 @@ export function NewCategoryDialog({ community, groups, open, onOpenChange }: Dia
 
 export function NewGroupDialog({ community, open, onOpenChange }: DialogProps & { community: Community }) {
   const [form, setForm] = useState({ name: '', game: '' });
-  const change = useChange(community.id);
+  const change = useChange(community.id, ['name', 'game']);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (await change.run(() => services().communities.createGroup(community.id, { name: form.name, game: form.game.trim() || null }))) { onOpenChange(false); setForm({ name: '', game: '' }); }
@@ -159,7 +162,7 @@ export function NewGroupDialog({ community, open, onOpenChange }: DialogProps & 
 export function ImportTemplateDialog({ community, open, onOpenChange }: DialogProps & { community: Community }) {
   const [url, setUrl] = useState('');
   const [result, setResult] = useState<string | null>(null);
-  const change = useChange(community.id);
+  const change = useChange(community.id, ['url']);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     const r = await change.run(() => services().administration.importDiscordTemplate(community.id, url));
@@ -172,7 +175,10 @@ export function ImportTemplateDialog({ community, open, onOpenChange }: DialogPr
         <Field label="Template link" required className="mu-input mu-mono" placeholder="https://discord.new/…" value={url} error={change.field('url')} onChange={(e) => setUrl(e.target.value)} />
         {change.general}
         {result && <output>{result}</output>}
-        <Actions busy={change.busy} label="Import" busyLabel="Importing…" onCancel={() => onOpenChange(false)} />
+        {/* Importing again would add everything a second time. */}
+        {result
+          ? <div style={{ display: 'flex', justifyContent: 'flex-end' }}><Button type="button" variant="primary" onClick={() => onOpenChange(false)}>Close</Button></div>
+          : <Actions busy={change.busy} label="Import" busyLabel="Importing…" onCancel={() => onOpenChange(false)} />}
       </form>
     </Shell>
   );
@@ -181,7 +187,7 @@ export function ImportTemplateDialog({ community, open, onOpenChange }: DialogPr
 export function ChannelSettingsDialog({ communityId, channel, groups, open, onOpenChange }: DialogProps & { communityId: Id; channel: Channel; groups: GameGroup[] }) {
   const group = groups.find((g) => g.id === (channel.groupId ?? `${communityId}#community`));
   const [form, setForm] = useState({ name: channel.name, topic: channel.topic, category: channel.categoryId ?? '' });
-  const change = useChange(communityId);
+  const change = useChange(communityId, ['name', 'topic', 'categoryId']);
   const qc = useQueryClient();
   const done = async () => { await qc.invalidateQueries({ queryKey: qk.channel(channel.id) }); onOpenChange(false); };
   const submit = async (e: FormEvent) => {
@@ -211,7 +217,7 @@ export function ChannelSettingsDialog({ communityId, channel, groups, open, onOp
 
 export function CategorySettingsDialog({ communityId, category, open, onOpenChange }: DialogProps & { communityId: Id; category: Category }) {
   const [name, setName] = useState(category.name);
-  const change = useChange(communityId);
+  const change = useChange(communityId, ['name']);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (await change.run(async () => { await services().communities.renameCategory(communityId, category.id, name); return true; })) onOpenChange(false);
@@ -233,7 +239,7 @@ export function CategorySettingsDialog({ communityId, category, open, onOpenChan
 
 export function GroupSettingsDialog({ communityId, group, open, onOpenChange }: DialogProps & { communityId: Id; group: GameGroup }) {
   const [form, setForm] = useState({ name: group.name, game: group.game ?? '' });
-  const change = useChange(communityId);
+  const change = useChange(communityId, ['name', 'game']);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (await change.run(async () => { await services().communities.updateGroup(communityId, group.id, { name: form.name, game: form.game.trim() || null }); return true; })) onOpenChange(false);

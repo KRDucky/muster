@@ -113,5 +113,8 @@ describe('community dialogs', () => {
     expect(await screen.findByText('The community was created, but #general could not be: A community can have at most 500 channels')).toBeTruthy();
     expect(useUi.getState().activeCommunityId).toBe(`${A}|k9`);
     expect(onOpenChange).not.toHaveBeenCalledWith(false);
+    // Creating again would make a second community: only Close is offered now.
+    expect(screen.queryByRole('button', { name: 'Create' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Close' })).toBeEnabled();
   });
 });

@@ -76,7 +76,8 @@ function wireRef(communityId: Id, id: Id | null): string | null {
   sameServer(communityId, id);
   return untag(id).id;
 }
-const nextPosition = (items: { position: number }[]) => items.reduce((max, x) => Math.max(max, x.position + 1), 0);
+/** Last among siblings, within the server's 0–10000 (imports can already sit at 10000). */
+const nextPosition = (items: { position: number }[]) => Math.min(10000, items.reduce((max, x) => Math.max(max, x.position + 1), 0));
 const unexpected = () => new ApiError('invalid_response', 'The server sent an unexpected answer.');
 
 export function createCommunities(

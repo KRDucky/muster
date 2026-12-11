@@ -97,4 +97,26 @@ describe('community structure', () => {
     expect(await screen.findByText('This group still has roles')).toBeTruthy();
     expect(onOpenChange).not.toHaveBeenCalledWith(false);
   });
+
+  it('shows a server field error that no field on the form shows', async () => {
+    administration.importDiscordTemplate.mockRejectedValue(new ApiError('validation', 'One or more fields are invalid', 400, { template: 'Not a Discord template' }));
+    show(<StructureMenu community={community('Owner')} groups={groups} caps={undefined} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Add to community' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Import Discord template' }));
+    fireEvent.change(screen.getByLabelText('Template link'), { target: { value: 'https://discord.new/x' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+    expect(await screen.findByText('Not a Discord template')).toBeTruthy();
+  });
+
+  it('offers only Close after a successful import, so it cannot run twice', async () => {
+    administration.importDiscordTemplate.mockResolvedValue({ categories: 2, channels: 5, roles: 0 });
+    show(<StructureMenu community={community('Owner')} groups={groups} caps={undefined} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Add to community' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Import Discord template' }));
+    fireEvent.change(screen.getByLabelText('Template link'), { target: { value: 'https://discord.new/x' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+    expect(await screen.findByText('Imported 2 categories, 5 channels and 0 roles.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Import' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
+  });
 });

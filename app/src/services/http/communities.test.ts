@@ -293,4 +293,13 @@ describe('structure', () => {
     await communities.updateGroup(k1, tag(A, 'g1'), { name: 'SC Ops', game: 'Star Citizen' });
     expect(calls.find((c) => c.method === 'PUT')?.body).toEqual({ name: 'SC Ops', game: 'Star Citizen', position: 2 });
   });
+
+  it('never asks for a position past the server limit', async () => {
+    const { communities, calls } = setup({ [A]: {
+      'GET /communities/k1/channels': page([channel('a', { position: 10000 })]),
+      'POST /communities/k1/channels': channel('new'),
+    } });
+    await communities.createChannel(tag(A, 'k1'), { name: 'x', type: 'text', groupId: null, categoryId: null });
+    expect(calls.find((c) => c.method === 'POST')?.body).toMatchObject({ position: 10000 });
+  });
 });

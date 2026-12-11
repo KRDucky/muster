@@ -87,10 +87,13 @@ export function CreateCommunityDialog({ open, onOpenChange }: DialogProps) {
         </label>
         {!target && <Problem>Sign in to a server first.</Problem>}
         {problem && !problem.fields && <Problem>{problem.message}</Problem>}
-        <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
-          <Button type="button" onClick={() => onOpenChange(false)}>Cancel</Button>
-          <Button type="submit" variant="primary" disabled={busy || !target}>{busy ? 'Creating…' : 'Create'}</Button>
-        </div>
+        {/* The community exists now: creating again would make a second one. */}
+        {problem?.code === 'starter_failed'
+          ? <div style={{ display: 'flex', justifyContent: 'flex-end' }}><Button type="button" variant="primary" onClick={() => { setProblem(null); onOpenChange(false); }}>Close</Button></div>
+          : <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+            <Button type="button" onClick={() => onOpenChange(false)}>Cancel</Button>
+            <Button type="submit" variant="primary" disabled={busy || !target}>{busy ? 'Creating…' : 'Create'}</Button>
+          </div>}
       </form>
     </Shell>
   );
