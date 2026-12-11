@@ -32,7 +32,7 @@ Separately deployable components exist only where independence is the point:
 | `server/` | yes | The instance. |
 | PostgreSQL | yes | System of record. |
 | Object storage (filesystem or S3-compatible, via OpenDAL) | yes (filesystem by default) | Large binary objects stay out of the database. |
-| `muster-indexer` (Backend 11) | no | A second binary built from `server/`, with its own process and its own PostgreSQL database. Run by whoever operates a directory; instances work without it and never call it. It shares the `api` conventions, so it is not a separate crate. |
+| `muster-indexer` (Backend 11) | no | A second binary built from `server/`, with its own process and its own PostgreSQL database. Run by whoever operates a directory; instances work without it and call it only when their operator lists it in `MUSTER_DISCOVERY_INDEXERS`. It shares the `api` conventions, so it is not a separate crate. |
 | coturn | no, only for private P2P calls behind restrictive networks | Relays P2P calls (Backend 13). Voice and video channels go through the media engine inside `server/` (mediasoup, below). |
 | MediaMTX | no | Not needed for OBS: the server takes OBS over WHIP itself (`MEDIA.md` §12). Still a candidate for RTMP ingest or a large-audience tier. |
 

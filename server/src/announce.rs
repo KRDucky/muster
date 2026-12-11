@@ -48,7 +48,9 @@ pub enum Outcome {
     Removed,
     /// The indexer refused: its error `code`, or the HTTP status without one.
     Refused(String),
-    /// No answer: unreachable, timed out, or not an address we may call.
+    /// Worth trying again later: unreachable, timed out, busy (`429`,
+    /// `5xx`), or the indexer could not fetch our manifest this time. Carries
+    /// the indexer's error `code`, the HTTP status, or a transport reason.
     Failed(String),
 }
 
@@ -97,9 +99,16 @@ pub async fn submit(
         Some(code) if status == StatusCode::UNPROCESSABLE_ENTITY && code == "not_published" => {
             Outcome::Removed
         }
+        Some(code) if temporary(status) || code == "verification_failed" => Outcome::Failed(code),
+        None if temporary(status) => Outcome::Failed(status.as_u16().to_string()),
         Some(code) => Outcome::Refused(code),
         None => Outcome::Refused(status.as_u16().to_string()),
     }
+}
+
+/// Answers that say "not now" rather than "no".
+fn temporary(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
 
 /// When the announcement loop wakes.
@@ -144,8 +153,10 @@ pub async fn run_with<F, Fut>(
     // A removal still owed to an indexer that failed or answered from cache.
     let mut removal_owed = false;
     let mut rechecked = false;
+    // A listing change not yet acted on; kept until the listing could be read.
+    let mut change_pending = false;
     loop {
-        let by_change = tokio::select! {
+        change_pending |= tokio::select! {
             () = async {
                 match next {
                     Some(at) => tokio::time::sleep_until(at).await,
@@ -154,9 +165,6 @@ pub async fn run_with<F, Fut>(
             } => false,
             () = changed.notified() => true,
         };
-        if by_change {
-            rechecked = false;
-        }
         let on = match listing().await {
             Ok(on) => on,
             Err(error) => {
@@ -165,6 +173,10 @@ pub async fn run_with<F, Fut>(
                 continue;
             }
         };
+        let by_change = std::mem::take(&mut change_pending);
+        if by_change {
+            rechecked = false;
+        }
         if !on && !by_change && !removal_owed {
             next = None;
             continue;
@@ -179,6 +191,11 @@ pub async fn run_with<F, Fut>(
                     still_listed = true;
                     tracing::info!(indexer, "indexer still lists this server; checking again");
                 }
+                Outcome::Removed if on => tracing::warn!(
+                    indexer,
+                    "discovery indexer could not find this server's manifest and removed it; \
+                     check MUSTER_PUBLIC_URL and that the proxy forwards /.well-known/muster"
+                ),
                 Outcome::Removed => tracing::info!(indexer, "removed from discovery indexer"),
                 Outcome::Refused(code) => {
                     tracing::warn!(indexer, code, "discovery indexer refused this server")
@@ -387,12 +404,30 @@ mod tests {
         .await;
         assert_eq!(
             submit(&client(), true, &failed, &public()).await,
-            Outcome::Refused("verification_failed".into())
+            Outcome::Failed("verification_failed".into()),
+            "the indexer could not reach us this time; worth retrying"
         );
         let (busy, _) = fake_indexer(429, None).await;
         assert_eq!(
             submit(&client(), true, &busy, &public()).await,
-            Outcome::Refused("429".into())
+            Outcome::Failed("429".into())
+        );
+        let (unavailable, _) =
+            fake_indexer(503, Some(json!({ "code": "unavailable", "message": "m" }))).await;
+        assert_eq!(
+            submit(&client(), true, &unavailable, &public()).await,
+            Outcome::Failed("unavailable".into())
+        );
+        let (proxy, _) = fake_indexer(502, None).await;
+        assert_eq!(
+            submit(&client(), true, &proxy, &public()).await,
+            Outcome::Failed("502".into())
+        );
+        let (blocked, _) =
+            fake_indexer(403, Some(json!({ "code": "host_blocked", "message": "m" }))).await;
+        assert_eq!(
+            submit(&client(), true, &blocked, &public()).await,
+            Outcome::Refused("host_blocked".into())
         );
     }
 
@@ -592,5 +627,42 @@ mod tests {
         run.changed.notify_one();
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(count.load(SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_turn_off_survives_a_failing_listing_check() {
+        let (indexer, count) = switchable_indexer(Arc::new(Mutex::new((
+            422,
+            json!({ "code": "not_published", "message": "m" }),
+        ))))
+        .await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let changed = Arc::new(Notify::new());
+        let counter = calls.clone();
+        let task = tokio::spawn(run_with(
+            client(),
+            true,
+            vec![indexer],
+            public(),
+            FAST,
+            changed.clone(),
+            move || {
+                let calls = counter.clone();
+                async move {
+                    // The start-up read sees listing off; the read on the
+                    // change fails; later reads see it off again.
+                    if calls.fetch_add(1, SeqCst) == 1 {
+                        anyhow::bail!("database busy")
+                    }
+                    Ok(false)
+                }
+            },
+        ));
+        settle().await;
+        changed.notify_one();
+        settle().await;
+        task.abort();
+        assert!(calls.load(SeqCst) >= 3, "listing re-read after the failure");
+        assert_eq!(count.load(SeqCst), 1, "the removal is still sent");
     }
 }
