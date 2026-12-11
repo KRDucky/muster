@@ -21,6 +21,19 @@ const reasonOf = (e: unknown) => {
   const fields = e instanceof ApiError && e.fields ? Object.values(e.fields) : [];
   return fields.length ? fields.join(' ') : (e as Error).message;
 };
+/** Searches wait this long after the last keystroke. */
+const SEARCH_WAIT_MS = 300;
+
+/** `value`, once it has stopped changing for `ms`. */
+function useDebounced<T>(value: T, ms: number): T {
+  const [settled, setSettled] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setSettled(value), ms);
+    return () => clearTimeout(timer);
+  }, [value, ms]);
+  return settled;
+}
+
 /** At most one "I am typing" call per this long (API.md "Typing"). */
 const TYPING_EVERY_MS = 3_000;
 
@@ -49,12 +62,7 @@ function useTypingIn(channelId: string): string[] {
 export function ChatView({ channel }: { channel: Channel }) {
   const query = useMessages(channel.id);
   const me = useMeFor(channel.id).data;
-  const authorIds = useMemo(() => [...new Set(query.data?.items.flatMap((m) => (m.authorId ? [m.authorId] : [])) ?? [])], [query.data]);
-  const typingIds = useTypingIn(channel.id);
-  const users = useUsers([...new Set([...authorIds, ...typingIds])]).data ?? [];
-  const nameOf = (id: string | null) => (id ? users.find((u) => u.id === id)?.displayName ?? id : 'Deleted account');
-  /** A webhook or automation posts under its own name; a deleted account under "Deleted account". */
-  const authorOf = (m: Message) => m.authorName ?? nameOf(m.authorId);
+
   const compact = useSettings((s) => s.compactConversations);
   const toast = useUi((s) => s.toast);
   const qc = useQueryClient();
@@ -65,7 +73,14 @@ export function ChatView({ channel }: { channel: Channel }) {
   const refresh = () => qc.invalidateQueries({ queryKey: qk.messages(channel.id) });
   /** Runs a message action; a refusal shows the server's reason instead of failing silently. */
   const act = (run: () => Promise<unknown>) => { void run().then(refresh, (e: unknown) => toast(reasonOf(e))); };
-  const search = useMessageSearch(channel.id, q ?? '');
+  const search = useMessageSearch(channel.id, useDebounced(q ?? '', SEARCH_WAIT_MS));
+  // Names for every author on screen: loaded pages and search results (which may be older).
+  const authorIds = useMemo(() => [...new Set([...(query.data?.items ?? []), ...(search.data ?? [])].flatMap((m) => (m.authorId ? [m.authorId] : [])))], [query.data, search.data]);
+  const typingIds = useTypingIn(channel.id);
+  const users = useUsers([...new Set([...authorIds, ...typingIds])]).data ?? [];
+  const nameOf = (id: string | null) => (id ? users.find((u) => u.id === id)?.displayName ?? id : 'Deleted account');
+  /** A webhook or automation posts under its own name; a deleted account under "Deleted account". */
+  const authorOf = (m: Message) => m.authorName ?? nameOf(m.authorId);
   const searchProblem = q === null ? null : (() => { const t = searchText(q); return 'problem' in t ? t.problem : null; })();
   const searching = q !== null && searchProblem === null;
 

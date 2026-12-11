@@ -1,7 +1,20 @@
-import type { QueryClient } from '@tanstack/react-query';
+import type { InfiniteData, QueryClient } from '@tanstack/react-query';
+import type { Id, Message } from '@/types/models';
+import type { Page } from '@/services/types';
 import { services } from '@/services/container';
 import { qk } from '@/hooks/queries';
 import { useTyping } from '@/stores/typingStore';
+
+type MessagePages = InfiniteData<Page<Message>, string | undefined>;
+
+/**
+ * Applies a message event to a channel's loaded pages in place: refetching every loaded page per
+ * message would cost one request per page. Search results under that channel are refreshed.
+ */
+function patchMessages(qc: QueryClient, channelId: Id, change: (items: Message[], first: boolean) => Message[]) {
+  qc.setQueryData<MessagePages>(qk.messages(channelId), (data) => data && { ...data, pages: data.pages.map((p, i) => ({ ...p, items: change(p.items, i === 0) })) });
+  void qc.invalidateQueries({ queryKey: [...qk.messages(channelId), 'search'] });
+}
 
 /** Maps server push events onto the query cache. Production: WebSocket from the Rust backend. */
 export function bindRealtime(qc: QueryClient): () => void {
@@ -17,14 +30,17 @@ export function bindRealtime(qc: QueryClient): () => void {
   });
   const offEvents = services().realtime.subscribe((e) => {
     switch (e.type) {
-      case 'message.created':
+      case 'message.created': {
+        const m = e.message;
         // Their message ends their typing indicator; other channels' unread counts may change.
-        if (e.message.authorId) useTyping.getState().stopped(e.message.channelId, e.message.authorId);
-        void qc.invalidateQueries({ queryKey: qk.messages(e.message.channelId) });
+        if (m.authorId) useTyping.getState().stopped(m.channelId, m.authorId);
+        // Newest first: it goes at the top of the first page, once.
+        patchMessages(qc, m.channelId, (items, first) => (first && !items.some((x) => x.id === m.id) ? [m, ...items] : items));
         void qc.invalidateQueries({ queryKey: ['channels'] });
         break;
+      }
       case 'message.updated':
-        void qc.invalidateQueries({ queryKey: qk.messages(e.message.channelId) });
+        patchMessages(qc, e.message.channelId, (items) => items.map((x) => (x.id === e.message.id ? e.message : x)));
         break;
       case 'channel.read':
         void qc.invalidateQueries({ queryKey: ['channels'] });
@@ -33,7 +49,8 @@ export function bindRealtime(qc: QueryClient): () => void {
         useTyping.getState().started(e.channelId, e.userId);
         break;
       case 'message.deleted':
-        void qc.invalidateQueries({ queryKey: qk.messages(e.channelId) });
+        // Replies stay, with replyToId cleared (API.md "Messages").
+        patchMessages(qc, e.channelId, (items) => items.filter((x) => x.id !== e.messageId).map((x) => (x.replyToId === e.messageId ? { ...x, replyToId: null } : x)));
         break;
       case 'voice.room.updated':
         void qc.invalidateQueries({ queryKey: qk.rooms(e.room.channelId) });

@@ -117,4 +117,25 @@ describe('chat', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send' }));
     await waitFor(() => expect(useUi.getState().toasts.map((t) => t.text)).toContain('At most 4000 characters, without control characters'));
   });
+
+  it('names the authors of search results that are not loaded', async () => {
+    messaging.search.mockResolvedValue([msg('m0', { authorId: 'https://a.example|u1', body: 'old ops note' })]);
+    show();
+    await screen.findByText('body m1');
+    fireEvent.click(screen.getByRole('button', { name: 'Search messages' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search messages' }), { target: { value: 'ops' } });
+    await screen.findByText('old ops note');
+    expect(await screen.findByText('Alice')).toBeTruthy();
+  });
+
+  it('searches once the text stops changing', async () => {
+    show();
+    await screen.findByText('body m1');
+    fireEvent.click(screen.getByRole('button', { name: 'Search messages' }));
+    const box = screen.getByRole('textbox', { name: 'Search messages' });
+    for (const value of ['o', 'op', 'ops']) fireEvent.change(box, { target: { value } });
+    await waitFor(() => expect(messaging.search).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 400));
+    expect(messaging.search.mock.calls).toEqual([[CH, 'ops']]);
+  });
 });

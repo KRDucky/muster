@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { Id, Message } from '@/types/models';
 import { services } from '@/services/container';
 import { originOf } from '@/services/http/scopedId';
@@ -86,7 +86,8 @@ export function searchText(raw: string): { q: string } | { problem: string } {
 export function useMessageSearch(ch: Id, raw: string) {
   const text = searchText(raw);
   const q = 'q' in text ? text.q : '';
-  return useQuery({ queryKey: qk.messageSearch(ch, q), queryFn: () => services().messaging.search(ch, q), enabled: q !== '' });
+  // Earlier results stay on screen while the next search loads.
+  return useQuery({ queryKey: qk.messageSearch(ch, q), queryFn: () => services().messaging.search(ch, q), enabled: q !== '', placeholderData: keepPreviousData });
 }
 export const useRooms = (ch: Id) => useQuery({ queryKey: qk.rooms(ch), queryFn: () => services().voiceDirectory.listRooms(ch) });
 export const useLive = (c?: Id) => useQuery({ queryKey: qk.live(c), queryFn: () => services().streaming.listLive(c) });

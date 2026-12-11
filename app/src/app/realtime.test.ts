@@ -29,7 +29,8 @@ describe('bindRealtime', () => {
     push({ type: 'voice.updated', communityId: 'k', channelId: 'v2', userId: 'u' });
     push({ type: 'voice.left', communityId: 'k', channelId: 'v3', userId: 'u' });
     expect(spy.mock.calls.map(([filters]) => filters?.queryKey)).toEqual([
-      qk.messages('c1'), qk.rooms('v1'), qk.rooms('v2'), qk.rooms('v3'),
+      // Loaded pages are patched in place (see below); only that channel's search results refetch.
+      [...qk.messages('c1'), 'search'], qk.rooms('v1'), qk.rooms('v2'), qk.rooms('v3'),
     ]);
   });
 
@@ -61,7 +62,7 @@ describe('bindRealtime', () => {
     push({ type: 'message.created', message: message('c1', 'u1') });
     push({ type: 'channel.read', channelId: 'c2', lastReadId: 'm1' });
     const keys = spy.mock.calls.map(([filters]) => filters?.queryKey);
-    expect(keys).toContainEqual(qk.messages('c1'));
+    expect(keys).toContainEqual([...qk.messages('c1'), 'search']);
     expect(keys.filter((k) => JSON.stringify(k) === '["channels"]')).toHaveLength(2);
   });
 
@@ -72,5 +73,19 @@ describe('bindRealtime', () => {
     expect(useTyping.getState().typingIn('c7')).toEqual(['u2']);
     push({ type: 'message.created', message: message('c7', 'u2') });
     expect(useTyping.getState().typingIn('c7')).toEqual([]);
+  });
+
+  it('applies message events to the loaded pages instead of refetching them all', () => {
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+    const old = { ...message('c8', 'u1'), id: 'm1', body: 'first' };
+    qc.setQueryData(qk.messages('c8'), { pages: [{ items: [old], nextCursor: 'p2' }, { items: [{ ...old, id: 'm0' }], nextCursor: null }], pageParams: [undefined, 'p2'] });
+    bindRealtime(qc);
+    push({ type: 'message.created', message: { ...message('c8', 'u2'), id: 'm2', body: 'new' } });
+    push({ type: 'message.updated', message: { ...old, body: 'first, edited' } });
+    push({ type: 'message.deleted', messageId: 'm0', channelId: 'c8' });
+    const data = qc.getQueryData<{ pages: { items: { id: string; body: string }[] }[] }>(qk.messages('c8'));
+    expect(data?.pages.map((p) => p.items.map((m) => `${m.id}:${m.body}`))).toEqual([['m2:new', 'm1:first, edited'], []]);
+    expect(spy.mock.calls.map(([f]) => f?.queryKey)).not.toContainEqual(qk.messages('c8'));
   });
 });
