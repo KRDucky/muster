@@ -1,0 +1,9 @@
+{
+	email {$ACME_EMAIL}
+}
+
+# HTTPS for the Muster server, the web client and its realtime WebSocket.
+{$MUSTER_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8781
+}

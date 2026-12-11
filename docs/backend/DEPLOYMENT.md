@@ -144,7 +144,9 @@ process, so there is no separate media server, keys or webhooks.
 ```sh
 cp deploy/.env.example deploy/.env      # set the password, URL and media address
 docker compose -f deploy/compose.yml up -d
-docker compose -f deploy/compose.yml exec muster muster-server create-admin
+read -r -p "Administrator username: " u; read -r -s -p "Password: " p; echo
+printf '%s\n%s\n' "$u" "$p" | docker compose -f deploy/compose.yml exec -T muster muster-server create-admin
+unset p
 ```
 
 - Set `MUSTER_VERSION` in `deploy/.env` to pin a release; it defaults to
@@ -287,6 +289,13 @@ When Interconnect is on, the dump also holds the instance's private signing key
 (`instance_keys`). If a dump leaks, rotate the key as compromised
 (`POST /api/v1/admin/interconnect/keys/rotate` with `{ "compromised": true }`)
 and ask your peers to approve the instance again.
+
+## One VPS with HTTPS
+
+`deploy/vps/` (attached to each release as `muster-vps-deploy-<version>.tar.gz`)
+runs PostgreSQL, Muster (with the web client and voice) and Caddy with
+automatic HTTPS on one machine; its README covers the firewall, the first
+administrator, letting testers in and upgrades.
 
 ## Running a discovery indexer
 

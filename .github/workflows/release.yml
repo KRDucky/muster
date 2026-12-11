@@ -17,6 +17,7 @@ on:
       - deploy/muster.service
       - deploy/muster.env.example
       - deploy/indexer/**
+      - deploy/vps/**
       - app/.dockerignore
   workflow_dispatch:
 
@@ -169,6 +170,16 @@ jobs:
           cp deploy/indexer/compose.yml deploy/indexer/Caddyfile deploy/indexer/README.md deploy/indexer/.env.example LICENSE bundle/muster-indexer/
           sed -i "s/^MUSTER_VERSION=.*/MUSTER_VERSION=${version}/" bundle/muster-indexer/.env.example
           tar -C bundle -czf "dist/$name.tar.gz" muster-indexer
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+      # A whole server on one VPS (deploy/vps), pinned to this release.
+      - name: Package the VPS bundle
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          name="muster-vps-deploy-${version}"
+          mkdir -p "bundle/muster-vps"
+          cp deploy/vps/compose.yml deploy/vps/Caddyfile deploy/vps/README.md deploy/vps/.env.example LICENSE bundle/muster-vps/
+          sed -i "s/^MUSTER_VERSION=.*/MUSTER_VERSION=${version}/" bundle/muster-vps/.env.example
+          tar -C bundle -czf "dist/$name.tar.gz" muster-vps
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
       # A draft: a maintainer reads it and publishes it.
       - name: Create the draft

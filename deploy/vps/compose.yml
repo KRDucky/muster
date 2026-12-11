@@ -1,0 +1,69 @@
+# One machine: PostgreSQL, the Muster server (with the web client and voice)
+# and Caddy for HTTPS. See README.md. Start with: docker compose up -d
+name: muster
+
+services:
+  postgres:
+    image: postgres:19
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: muster
+      POSTGRES_USER: muster
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    # Loopback only: Muster uses the host network to reach it.
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U muster -d muster"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  muster:
+    image: ghcr.io/krducky/muster-server:${MUSTER_VERSION:-latest}
+    restart: unless-stopped
+    # Host networking so voice and video (UDP 40000-40999) reach members directly.
+    network_mode: host
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://muster:${POSTGRES_PASSWORD}@127.0.0.1:5432/muster
+      # Loopback only: Caddy below is the way in. Never open 8781 in the firewall.
+      MUSTER_BIND: 127.0.0.1:8781
+      MUSTER_PUBLIC_URL: https://${MUSTER_DOMAIN:?Set MUSTER_DOMAIN in .env}
+      MUSTER_TRUSTED_PROXIES: 127.0.0.1,::1
+      MUSTER_DISCOVERY_INDEXERS: ${MUSTER_DISCOVERY_INDEXERS:-}
+      MUSTER_STORAGE_BACKEND: fs
+      MUSTER_STORAGE_ROOT: /var/lib/muster/media
+      MUSTER_MEDIA_LISTEN_IP: 0.0.0.0
+      MUSTER_MEDIA_ANNOUNCED_ADDRESS: ${MUSTER_MEDIA_ANNOUNCED_ADDRESS:-}
+      MUSTER_MEDIA_RTC_PORTS: 40000-40999
+      MUSTER_MEDIA_WORKERS: ${MUSTER_MEDIA_WORKERS:-1}
+      RUST_LOG: ${RUST_LOG:-muster_server=info,tower_http=info}
+    ulimits:
+      nofile: 65536
+    volumes:
+      - muster-data:/var/lib/muster
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      - muster
+    environment:
+      MUSTER_DOMAIN: ${MUSTER_DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  postgres-data:
+  muster-data:
+  caddy-data:
+  caddy-config:
