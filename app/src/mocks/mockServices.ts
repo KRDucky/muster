@@ -37,6 +37,7 @@ export function createMockServices(): Services {
   const availability = new Map<string, AvailabilitySlot>();
   const listeners = new Set<(e: RealtimeEvent) => void>();
   let conn: ConnectionState = 'online';
+  let acceptNewDirect = true;
   const emit = (e: RealtimeEvent) => listeners.forEach((l) => l(e));
   const patchMessage = (id: string, fn: (m: Message) => void) => {
     const m = db.messages.find((x) => x.id === id) ?? notFound('Message');
@@ -317,6 +318,8 @@ export function createMockServices(): Services {
       ]),
       revokeSession: () => call('accounts', () => undefined),
       revokeOtherSessions: () => call('accounts', () => undefined),
+      directMessages: () => call('accounts', () => ({ acceptNew: acceptNewDirect })),
+      setDirectMessages: (_serverId, on) => call('accounts', () => { acceptNewDirect = on; }),
     },
     steam: {
       state: () => call('steam', () => steam),

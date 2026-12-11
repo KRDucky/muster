@@ -217,6 +217,9 @@ export interface AccountService {
   revokeSession(serverId: Id, sessionId: Id): Promise<void>;
   /** Signs out every session of this account except the current one. */
   revokeOtherSessions(serverId: Id): Promise<void>;
+  /** Whether others may start new conversations with me on this server (existing ones always open). */
+  directMessages(serverId: Id): Promise<{ acceptNew: boolean }>;
+  setDirectMessages(serverId: Id, acceptNew: boolean): Promise<void>;
 }
 
 // ---------- Steam (optional; conversations are never merged with Muster) ----------

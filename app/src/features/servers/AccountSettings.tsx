@@ -4,7 +4,7 @@ import { EyeOff, LogIn, LogOut, MonitorSmartphone, ShieldCheck } from 'lucide-re
 import type { Id } from '@/types/models';
 import type { ApiProblem } from '@/services/types';
 import { services } from '@/services/container';
-import { qk, useAccount, useAccountSessions, useCapabilities, useServers } from '@/hooks/queries';
+import { qk, useAccount, useAccountSessions, useCapabilities, useDirectMessagesSetting, useServers } from '@/hooks/queries';
 import { isUsable, useServerConnections, useServerState } from '@/stores/serverStore';
 import { useUi } from '@/stores/uiStore';
 import { hasFeature } from '@/types/capabilities';
@@ -61,6 +61,7 @@ function ServerAccount({ serverId, host }: { serverId: Id; host: string }) {
             ? <Button icon={LogOut} onClick={() => void signOut()}>Sign out</Button>
             : (state === 'signed-out' || state === 'pending-approval') && <Button variant="primary" icon={LogIn} onClick={() => useServerConnections.getState().openSignIn(serverId)}>Sign in</Button>}
         </span>} />
+      {usable && account && <DirectMessagesSetting serverId={serverId} host={host} />}
       {usable && account && <Sessions serverId={serverId} host={host} />}
     </Section>
   );
@@ -104,5 +105,32 @@ function Sessions({ serverId, host }: { serverId: Id; host: string }) {
       )}
       <p style={{ fontSize: 11.5, color: 'var(--mu-text-3)', margin: '6px 0' }}>Sessions last 7 days from sign-in and do not extend. At most 50 per account; the oldest is signed out beyond that.</p>
     </>
+  );
+}
+
+/** Who may start a conversation with me on this server; conversations that exist always open. */
+export function DirectMessagesSetting({ serverId, host }: { serverId: Id; host: string }) {
+  const query = useDirectMessagesSetting(serverId);
+  const qc = useQueryClient();
+  const [problem, setProblem] = useState<string | null>(null);
+  const change = async (acceptNew: boolean) => {
+    setProblem(null);
+    try {
+      await services().accounts.setDirectMessages(serverId, acceptNew);
+    } catch (error) {
+      setProblem(toProblem(error, serverId).message);
+    }
+    await qc.invalidateQueries({ queryKey: qk.directMessages(serverId) });
+  };
+  return (
+    <div style={{ padding: '4px 10px', fontSize: 12, display: 'grid', gap: 2 }}>
+      <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+        <input type="checkbox" aria-label={`Accept new direct messages on ${host}`} checked={query.data?.acceptNew ?? true} disabled={!query.data}
+          onChange={(e) => void change(e.target.checked)} />
+        Accept new direct messages
+      </label>
+      <span style={{ color: 'var(--mu-text-3)' }}>Off: only people you already have a conversation with can message you here.</span>
+      {problem && <span role="alert" style={{ color: 'var(--mu-err)' }}>{problem}</span>}
+    </div>
   );
 }
