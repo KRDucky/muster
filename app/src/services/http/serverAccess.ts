@@ -428,6 +428,15 @@ export function createServerAccess(options: ServerAccessOptions = {}): ServerAcc
       await ready;
       await authed(origin, '/auth/sessions/revoke-others', { method: 'POST', feature: 'auth.sessions' });
     },
+    async directMessages(origin) {
+      await ready;
+      const answer = await authed<{ acceptNew?: unknown }>(origin, '/account/direct-messages');
+      return { acceptNew: answer?.acceptNew !== false };
+    },
+    async setDirectMessages(origin, acceptNew) {
+      await ready;
+      await authed(origin, '/account/direct-messages', { method: 'PUT', body: { acceptNew } });
+    },
   };
 
   /** What the realtime sockets need; tokens stay inside this module otherwise. */

@@ -11,6 +11,8 @@ export const qk = {
   me: (serverId?: Id) => ['me', serverId ?? 'primary'] as const,
   instances: ['instances'] as const,
   communities: ['communities'] as const,
+  directMessages: (serverId: Id) => ['direct-messages-setting', serverId] as const,
+  members: (c: Id) => ['members', c] as const,
   groups: (c: Id) => ['groups', c] as const,
   channels: (c: Id) => ['channels', c] as const,
   channel: (id: Id) => ['channel', id] as const,
@@ -54,6 +56,7 @@ export const useInstances = () => useQuery({ queryKey: qk.instances, queryFn: ()
 export const useServers = () => useQuery({ queryKey: qk.servers, queryFn: () => services().servers.list() });
 export const useCapabilities = (serverId: Id | undefined) => useQuery({ queryKey: qk.capabilities(serverId ?? ''), queryFn: () => services().servers.capabilities(serverId ?? ''), enabled: !!serverId, staleTime: 60_000 });
 export const useAccount = (serverId: Id) => useQuery({ queryKey: qk.account(serverId), queryFn: () => services().accounts.account(serverId) });
+export const useDirectMessagesSetting = (serverId: Id) => useQuery({ queryKey: qk.directMessages(serverId), queryFn: () => services().accounts.directMessages(serverId) });
 export const useAccountSessions = (serverId: Id) => useQuery({ queryKey: qk.sessions(serverId), queryFn: () => services().accounts.listSessions(serverId) });
 export const useIndexers = () => useQuery({ queryKey: qk.indexers, queryFn: () => services().discovery.listIndexers() });
 export const useSteamState = () => useQuery({ queryKey: qk.steam, queryFn: () => services().steam.state() });
@@ -62,6 +65,7 @@ export const useCommunities = () => useQuery({ queryKey: qk.communities, queryFn
 export const useGroups = (c: Id) => useQuery({ queryKey: qk.groups(c), queryFn: () => services().communities.getGroups(c) });
 export const useChannels = (c: Id) => useQuery({ queryKey: qk.channels(c), queryFn: () => services().communities.getChannels(c) });
 export const useChannel = (id: Id | undefined) => useQuery({ queryKey: qk.channel(id ?? ''), queryFn: () => services().communities.getChannel(id!), enabled: !!id });
+export const useMembers = (c: Id) => useQuery({ queryKey: qk.members(c), queryFn: () => services().communities.listMembers(c), enabled: !!c });
 export const useDirectChannels = () => useQuery({ queryKey: qk.dms, queryFn: () => services().communities.listDirectChannels() });
 /** A channel's messages, oldest first, with older pages on demand (`hasNextPage`, `fetchNextPage`). */
 export const useMessages = (ch: Id) => useInfiniteQuery({

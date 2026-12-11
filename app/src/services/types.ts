@@ -29,7 +29,11 @@ export interface CommunityService {
   getGroups(communityId: Id): Promise<GameGroup[]>;
   getChannels(communityId: Id): Promise<Channel[]>;
   getChannel(channelId: Id): Promise<Channel>;
+  /** My conversations on every signed-in server, newest first per server. */
   listDirectChannels(): Promise<Channel[]>;
+  /** The conversation with `userId` on `serverId`: the existing one, or a new one. */
+  openDirect(serverId: Id, userId: Id): Promise<Channel>;
+  listMembers(communityId: Id): Promise<User[]>;
   markRead(channelId: Id): Promise<void>;
   /** A new community on `serverId`, owned by me there. */
   createCommunity(serverId: Id, input: { name: string; tag: string; description: string }): Promise<Community>;
@@ -213,6 +217,9 @@ export interface AccountService {
   revokeSession(serverId: Id, sessionId: Id): Promise<void>;
   /** Signs out every session of this account except the current one. */
   revokeOtherSessions(serverId: Id): Promise<void>;
+  /** Whether others may start new conversations with me on this server (existing ones always open). */
+  directMessages(serverId: Id): Promise<{ acceptNew: boolean }>;
+  setDirectMessages(serverId: Id, acceptNew: boolean): Promise<void>;
 }
 
 // ---------- Steam (optional; conversations are never merged with Muster) ----------

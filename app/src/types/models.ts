@@ -198,7 +198,8 @@ export interface AppNotification {
   createdAt: IsoDateTime;
   read: boolean;
   snoozedUntil: IsoDateTime | null;
-  target: { channelId?: Id; eventId?: Id; streamId?: Id; documentId?: Id };
+  /** What it is about; `occurrence` is an event occurrence's start (not an id). */
+  target: { channelId?: Id; messageId?: Id; eventId?: Id; occurrence?: string; taskId?: Id; streamId?: Id; documentId?: Id };
 }
 
 export interface Role { id: Id; communityId: Id; name: string; color: string; position: number; memberCount: number; groupId: Id | null; permissions: string[] }

@@ -1,6 +1,7 @@
 import type { Id } from '@/types/models';
 import type { ConnectionState, RealtimeEvent, RealtimeService, ServerConnectionService } from '../types';
 import { MAX_BACKOFF_MS, MIN_BACKOFF_MS, realtimeUrl, type OpenLink, type RealtimeLink } from './realtimeLink';
+import { toNotification } from './notifications';
 import { tag } from './scopedId';
 import { toMessage } from './messages';
 
@@ -94,8 +95,10 @@ export function tagEvent(origin: string, event: RealtimeEvent): RealtimeEvent | 
     case 'voice.updated':
     case 'voice.left':
       return { ...event, communityId: tag(origin, event.communityId), channelId: tag(origin, event.channelId), userId: tag(origin, event.userId) };
-    case 'notification.created':
-      return { ...event, notification: { ...event.notification, id: tag(origin, event.notification.id) } };
+    case 'notification.created': {
+      const notification = toNotification(origin, event.notification);
+      return notification ? { ...event, notification } : null;
+    }
     default:
       return event;
   }

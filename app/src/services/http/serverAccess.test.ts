@@ -289,6 +289,20 @@ describe('server access', () => {
     expect(secrets.data.size).toBe(0);
   });
 
+  it('reads and sets whether new conversations are accepted, on that server', async () => {
+    const { fetcher, requests } = fakeNetwork({
+      [ORIGIN]: standardServer({
+        'GET /api/v1/account/direct-messages': () => Response.json({ acceptNew: true }),
+        'PUT /api/v1/account/direct-messages': () => new Response(null, { status: 204 }),
+      }),
+    });
+    const { accounts } = createServerAccess({ fetcher, primaryOrigin: ORIGIN });
+    await accounts.signIn(ORIGIN, { username: 'kestrel', password: 'p' });
+    expect(await accounts.directMessages(ORIGIN)).toEqual({ acceptNew: true });
+    await accounts.setDirectMessages(ORIGIN, false);
+    expect(requests.at(-1)).toMatchObject({ method: 'PUT', path: '/api/v1/account/direct-messages', auth: 'Bearer tok-1', body: { acceptNew: false } });
+  });
+
   it('revokes one session or all the others', async () => {
     const { fetcher, requests } = fakeNetwork({
       [ORIGIN]: standardServer({
