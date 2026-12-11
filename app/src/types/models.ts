@@ -93,6 +93,12 @@ export interface Channel {
 
 export interface Reaction { emoji: string; count: number; byMe: boolean }
 export interface Attachment { id: Id; name: string; sizeBytes: number; kind: 'image' | 'video' | 'file'; url: string }
+/** A sent image or video in a media channel's gallery (API.md "Media channels"). */
+export interface MediaItem extends Attachment { messageId: Id; authorId: Id | null; createdAt: IsoDateTime }
+/** A community's custom emote, written `:name:` (API.md "Emotes"). The image is fetched with the session. */
+export interface Emote { id: Id; communityId: Id; name: string; animated: boolean }
+/** A community's file and emote storage (API.md "Files and attachments", Limits). */
+export interface StorageUse { usedBytes: number; quotaBytes: number; maxUploadBytes: number }
 export interface LinkEmbed { url: string; title: string; host: string; description: string; internalDocId?: Id }
 
 export type MessageMarkup = 'markdown' | 'bbcode';
@@ -109,6 +115,8 @@ export interface Message {
   createdAt: IsoDateTime;
   editedAt: IsoDateTime | null;
   replyToId: Id | null;
+  /** The forum thread a post belongs to (API.md "Forums"); absent or `null` for chat. */
+  threadId?: Id | null;
   threadReplyCount: number;
   pinned: boolean;
   reactions: Reaction[];

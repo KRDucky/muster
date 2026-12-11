@@ -25,7 +25,8 @@ export function servicesForMode(
   if (mode !== 'http') return createMockServices();
   if (!native) return createHttpServices(undefined, options);
   if (!invoke) throw new Error('Desktop HTTP requires the Rust transport.');
-  return createHttpServices(createRustTransport(invoke), options);
+  // The desktop bridge carries text only: files and emotes wait for it (design 2026-12-11 forums, files, emotes).
+  return createHttpServices(createRustTransport(invoke), { ...options, binary: false });
 }
 
 /**
