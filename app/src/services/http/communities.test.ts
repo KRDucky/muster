@@ -303,3 +303,53 @@ describe('structure', () => {
     expect(calls.find((c) => c.method === 'POST')?.body).toMatchObject({ position: 10000 });
   });
 });
+
+describe('direct messages and members', () => {
+  const dm = (id: string, other: string, name: string, extra: object = {}) => ({
+    id, communityId: null, groupId: null, categoryId: null, type: 'dm', name, topic: '', position: 0, archived: false,
+    unreadCount: 1, mentionCount: 1, participantIds: ['u1', other], ...extra,
+  });
+
+  it('merges direct channels from every server, newest first per server, tagging participants', async () => {
+    const { communities, identity } = setup({
+      [A]: { 'GET /auth/me': me('u1'), 'GET /direct-channels': page([dm('d2', 'u2', 'Bob'), dm('d1', 'u3', 'Cy')]) },
+      [B]: { 'GET /auth/me': me('u1'), 'GET /direct-channels': page([dm('d9', 'u7', 'Dee')]) },
+    });
+    const list = await communities.listDirectChannels();
+    expect(list.map((c) => c.id)).toEqual([tag(A, 'd2'), tag(A, 'd1'), tag(B, 'd9')]);
+    expect(list[0]).toMatchObject({ type: 'dm', communityId: null, name: 'Bob', participantIds: [tag(A, 'u1'), tag(A, 'u2')], unreadCount: 1 });
+    list.forEach((c) => expectTagged(c, originOf(c.id)!));
+    expect((await identity.getUsers([tag(A, 'u2')]))[0]?.displayName).toBe('Bob');
+  });
+
+  it('reports a server whose DM list failed', async () => {
+    const { communities, onLeftOut } = setup({ [A]: { 'GET /auth/me': me('u1'), 'GET /direct-channels': page([]) }, [B]: null });
+    expect(await communities.listDirectChannels()).toEqual([]);
+    expect(onLeftOut).toHaveBeenCalledWith('dms', [B]);
+  });
+
+  it('opens a conversation by wire user id and caches it', async () => {
+    const { communities, calls } = setup({ [A]: { 'GET /auth/me': me('u1'), 'POST /direct-channels': dm('d5', 'u2', 'Bob') } });
+    const opened = await communities.openDirect(A, tag(A, 'u2'));
+    expect(calls.find((c) => c.method === 'POST')).toMatchObject({ origin: A, path: '/direct-channels', body: { userId: 'u2' } });
+    expect(opened.id).toBe(tag(A, 'd5'));
+    expect(await communities.getChannel(tag(A, 'd5'))).toEqual(opened);
+  });
+
+  it('refuses opening a DM with a user of another server', async () => {
+    const { communities } = setup({ [A]: {} });
+    await expect(communities.openDirect(A, tag(B, 'u2'))).rejects.toMatchObject({ code: 'invalid_id' });
+  });
+
+  it("finds a DM channel by id from that server's DM list", async () => {
+    const { communities } = setup({ [A]: { 'GET /auth/me': me('u1'), 'GET /communities': page([]), 'GET /direct-channels': page([dm('d3', 'u2', 'Bob')]) } });
+    expect((await communities.getChannel(tag(A, 'd3'))).name).toBe('Bob');
+  });
+
+  it('lists members as users and fills the directory', async () => {
+    const { communities, identity } = setup({ [A]: { 'GET /communities/k1/members': page([{ userId: 'u2', username: 'bob', displayName: 'Bob' }]) } });
+    const members = await communities.listMembers(tag(A, 'k1'));
+    expect(members).toEqual([expect.objectContaining({ id: tag(A, 'u2'), handle: 'bob', displayName: 'Bob' })]);
+    expect((await identity.getUsers([tag(A, 'u2')]))[0]?.handle).toBe('bob');
+  });
+});

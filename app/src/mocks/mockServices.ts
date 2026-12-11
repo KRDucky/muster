@@ -63,6 +63,15 @@ export function createMockServices(): Services {
       getChannels: (cid) => call('communities', () => db.channels.filter((c) => c.communityId === cid)),
       getChannel: (id) => call('communities', () => db.channels.find((c) => c.id === id) ?? notFound('Channel')),
       listDirectChannels: () => call('communities', () => db.channels.filter((c) => c.communityId === null)),
+      openDirect: (_serverId, userId) => call('communities', () => {
+        const found = db.channels.find((c) => c.communityId === null && c.participantIds?.includes(userId));
+        if (found) return found;
+        const user = db.users.find((u) => u.id === userId);
+        const c: Channel = { id: nextId('dm'), type: 'dm', name: user?.displayName ?? 'Conversation', topic: '', communityId: null, groupId: null, categoryId: null, archived: false, unreadCount: 0, mentionCount: 0, participantIds: [d.ME_ID, userId] };
+        db.channels.unshift(c);
+        return c;
+      }),
+      listMembers: () => call('communities', () => db.users),
       markRead: (id) => call('communities', () => { const c = db.channels.find((x) => x.id === id); if (c) { c.unreadCount = 0; c.mentionCount = 0; } }),
       createCommunity: (serverId, input) => call('communities', () => {
         const c: Community = { id: nextId('k'), instanceId: serverId, name: input.name, tag: input.tag.toUpperCase(), description: input.description, memberCount: 1, onlineCount: 1, myRole: 'Owner', recruitment: 'closed', games: [], language: '', region: '', featured: false, affiliatedCommunityIds: [] };

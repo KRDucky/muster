@@ -1,4 +1,4 @@
-import type { Category, Channel, ChannelType, Community, GameGroup, Id, RecruitmentStatus } from '@/types/models';
+import type { Category, Channel, ChannelType, Community, GameGroup, Id, RecruitmentStatus, User } from '@/types/models';
 import { CHANNEL_TYPES } from '@/types/models';
 import type { ChannelPatch, CommunityService, NewChannelInput, Page, ServerConnectionService } from '../types';
 import type { ServerApi } from './serverAccess';
@@ -30,6 +30,9 @@ const isGroup = (v: unknown): v is WireGroup => isRec(v) && str(v.id) && str(v.n
 const isCategory = (v: unknown): v is WireCategory => isRec(v) && str(v.id) && strOrNull(v.groupId) && str(v.name) && num(v.position);
 const isChannel = (v: unknown): v is WireChannel => isRec(v) && str(v.id) && strOrNull(v.groupId) && strOrNull(v.categoryId) && str(v.type)
   && str(v.name) && str(v.topic) && num(v.position) && typeof v.archived === 'boolean' && num(v.unreadCount) && num(v.mentionCount);
+interface WireDirect { id: string; type: string; name: string; unreadCount: number; mentionCount: number; participantIds: string[] }
+const isDirect = (v: unknown): v is WireDirect => isRec(v) && str(v.id) && v.type === 'dm' && str(v.name) && num(v.unreadCount) && num(v.mentionCount)
+  && Array.isArray(v.participantIds) && v.participantIds.every(str);
 const isMember = (v: unknown): v is WireMember => isRec(v) && str(v.userId) && str(v.username) && str(v.displayName);
 
 const RECRUITMENT = new Set<string>(['open', 'application', 'closed']);
@@ -123,6 +126,23 @@ export function createCommunities(
     return { origin, wire: wire.filter((w) => channels.some((c) => c.id === tag(origin, w.id))), channels };
   }
 
+  /** A conversation: the other participant's name comes with it, so the directory learns it. */
+  function toDirect(origin: string, w: WireDirect, me: string | undefined): Channel {
+    const other = w.participantIds.find((p) => p !== me);
+    if (other && !directory.get(tag(origin, other))) directory.put(origin, { id: other, username: w.name, displayName: w.name });
+    const channel: Channel = {
+      id: tag(origin, w.id), type: 'dm', name: w.name, topic: '', communityId: null, groupId: null, categoryId: null, archived: false,
+      unreadCount: w.unreadCount, mentionCount: w.mentionCount, participantIds: w.participantIds.map((p) => tag(origin, p)),
+    };
+    channelCache.set(channel.id, channel);
+    return channel;
+  }
+
+  async function directOn(origin: string): Promise<Channel[]> {
+    const [list, me] = await Promise.all([all(origin, '/direct-channels', isDirect), myId(origin)]);
+    return list.map((w) => toDirect(origin, w, me));
+  }
+
   const live = {
     listInstances: () => servers.list(),
 
@@ -153,10 +173,32 @@ export function createCommunities(
 
     getChannels: async (communityId: Id) => (await channelsOf(communityId)).channels,
 
+    listDirectChannels: () => {
+      const down = api.unreachable();
+      return acrossServers(api.signedIn(), directOn, (failed) => onLeftOut('dms', [...down, ...failed]));
+    },
+
+    async openDirect(serverId: Id, userId: Id): Promise<Channel> {
+      if (untag(userId).origin !== serverId) throw new ApiError('invalid_id', 'This person is on another server.');
+      const wire = await api.call<unknown>(serverId, '/direct-channels', { method: 'POST', body: { userId: untag(userId).id } });
+      if (!isDirect(wire)) throw unexpected();
+      return toDirect(serverId, wire, await myId(serverId));
+    },
+
+    async listMembers(communityId: Id): Promise<User[]> {
+      const { origin, id } = untag(communityId);
+      const members = await all(origin, `/communities/${id}/members`, isMember);
+      return members.map((m) => directory.put(origin, { id: m.userId, username: m.username, displayName: m.displayName }));
+    },
+
     async getChannel(channelId: Id): Promise<Channel> {
       const cached = channelCache.get(channelId);
       if (cached) return cached;
       const { origin } = untag(channelId);
+      // A conversation is one list call away; community channels may take several.
+      // A server without conversations (or one that fails to list them) still has community channels.
+      const direct = (await directOn(origin).catch(() => [] as Channel[])).find((c) => c.id === channelId);
+      if (direct) return direct;
       for (const community of await communitiesOn(origin)) {
         // Stop at the first community that has it: most deep links hit early.
         // oxlint-disable-next-line no-await-in-loop

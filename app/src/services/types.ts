@@ -29,7 +29,11 @@ export interface CommunityService {
   getGroups(communityId: Id): Promise<GameGroup[]>;
   getChannels(communityId: Id): Promise<Channel[]>;
   getChannel(channelId: Id): Promise<Channel>;
+  /** My conversations on every signed-in server, newest first per server. */
   listDirectChannels(): Promise<Channel[]>;
+  /** The conversation with `userId` on `serverId`: the existing one, or a new one. */
+  openDirect(serverId: Id, userId: Id): Promise<Channel>;
+  listMembers(communityId: Id): Promise<User[]>;
   markRead(channelId: Id): Promise<void>;
   /** A new community on `serverId`, owned by me there. */
   createCommunity(serverId: Id, input: { name: string; tag: string; description: string }): Promise<Community>;
