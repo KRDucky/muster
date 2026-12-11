@@ -37,6 +37,8 @@ export function bindRealtime(qc: QueryClient): () => void {
         // Newest first: it goes at the top of the first page, once.
         patchMessages(qc, m.channelId, (items, first) => (first && !items.some((x) => x.id === m.id) ? [m, ...items] : items));
         void qc.invalidateQueries({ queryKey: ['channels'] });
+        // Conversations carry unread counts, and a first message is how a new one arrives (API.md "Direct messages").
+        void qc.invalidateQueries({ queryKey: qk.dms });
         break;
       }
       case 'message.updated':
@@ -44,6 +46,7 @@ export function bindRealtime(qc: QueryClient): () => void {
         break;
       case 'channel.read':
         void qc.invalidateQueries({ queryKey: ['channels'] });
+        void qc.invalidateQueries({ queryKey: qk.dms });
         break;
       case 'typing.started':
         useTyping.getState().started(e.channelId, e.userId);

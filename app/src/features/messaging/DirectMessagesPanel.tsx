@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import type { IDockviewPanelProps } from 'dockview-react';
 import type { ModuleParams } from '@/types/workspace';
 import { useDirectChannels } from '@/hooks/queries';
@@ -9,16 +8,17 @@ import { ChatView } from './ChatView';
 /** Conversation list + the shared ChatView. Collapses to the list only when narrow. */
 export function DirectMessagesPanel(props: IDockviewPanelProps<ModuleParams>) {
   const query = useDirectChannels();
-  const [selected, setSelected] = useState(props.params.channelId ?? 'dm-rook');
+  // The panel's parameters are the selection, so "Message" elsewhere can point an open panel at a conversation.
+  const selected = props.params.channelId;
   return (
-    <QueryState query={query}>
+    <QueryState query={query} isEmpty={(l) => !l.length} empty={{ title: 'No conversations yet', body: 'Message someone from the Members panel.' }}>
       {(dms) => {
         const current = dms.find((c) => c.id === selected) ?? dms[0];
         return (
           <div className="mu-panel" style={{ flexDirection: 'row' }}>
             <nav aria-label="Conversations" style={{ width: 'clamp(160px, 34%, 240px)', borderRight: '1px solid var(--mu-line)', overflow: 'auto' }}>
               {dms.map((c) => (
-                <Row key={c.id} selected={c.id === current?.id} onClick={() => { setSelected(c.id); props.api.updateParameters({ channelId: c.id }); }}
+                <Row key={c.id} selected={c.id === current?.id} onClick={() => props.api.updateParameters({ channelId: c.id })}
                   leading={<Avatar name={c.name} />} title={c.name} trailing={c.unreadCount ? <span className="mu-badge">{c.unreadCount}</span> : null} />
               ))}
             </nav>

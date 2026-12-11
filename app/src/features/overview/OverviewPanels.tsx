@@ -9,6 +9,7 @@ import { Avatar, Button, IconButton, Row, Section } from '@/components/ui/primit
 import { QueryState } from '@/components/ui/QueryState';
 import { TaskListView } from '@/features/channels/ChannelViews';
 import { openChannel, openModule } from '@/features/workspaces/actions';
+import { isSnoozed } from '@/lib/notifications';
 
 /** Overview widgets. Each respects the Overview scope (all communities or one). */
 const inScope = (communityId: string | null) => { const s = useUi.getState().overviewScope; return s === 'all' || communityId === null || communityId === s; };
@@ -31,7 +32,7 @@ export function NotificationsPanel({ kinds, title = 'Notifications' }: { kinds?:
     <div className="mu-panel mu-panel-scroll">
       <QueryState query={query} isEmpty={(l) => !l.filter((n) => !kinds || kinds.includes(n.kind)).length} empty={{ title: 'All caught up', body: 'New activity across your communities lands here.' }}>
         {(list) => {
-          const items = list.filter((n) => (!kinds || kinds.includes(n.kind)) && !n.snoozedUntil);
+          const items = list.filter((n) => (!kinds || kinds.includes(n.kind)) && !isSnoozed(n));
           const byKind = [...new Set(items.map((n) => n.kind))];
           return <>{byKind.map((k) => <Section key={k} label={title === 'Notifications' ? k : title}>{items.filter((n) => n.kind === k).map((n) => { const Icon = KIND_ICON[n.kind]; return (
             <Row key={n.id} onClick={() => { void services().notifications.markRead([n.id], true).then(refresh); openTarget(n); }} selected={!n.read} leading={<Icon size={18} aria-hidden color={n.read ? 'var(--mu-text-3)' : 'var(--mu-accent)'} />} title={n.title} sub={n.body} meta={new Date(n.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
@@ -117,8 +118,4 @@ export function FriendsPanel() {
   );
 }
 
-export function MembersPanel() {
-  const voice = useSession((s) => s.voice);
-  const users = useUsers(['rook', 'juno', 'vesper', 'kestrel', 'ash', 'dagny', 'mako', 'tarn', 'sable']);
-  return <div className="mu-panel mu-panel-scroll"><QueryState query={users}>{(list) => <>{voice && <Section label="Your squad">{list.slice(0, 3).map((u) => <Row key={u.id} leading={<Avatar name={u.displayName} />} title={u.displayName} />)}</Section>}<Section label="Online">{list.map((u) => <Row key={u.id} leading={<Avatar name={u.displayName} presence={u.presence} />} title={u.displayName} sub={u.activity ?? ''} />)}</Section></>}</QueryState></div>;
-}
+export { MembersPanel } from '@/features/messaging/MembersPanel';

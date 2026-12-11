@@ -66,6 +66,16 @@ describe('bindRealtime', () => {
     expect(keys.filter((k) => JSON.stringify(k) === '["channels"]')).toHaveLength(2);
   });
 
+  it('refreshes the conversation list when a message or a read arrives (new conversations, DM unread counts)', () => {
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+    bindRealtime(qc);
+    push({ type: 'message.created', message: message('dm1', 'u2') });
+    push({ type: 'channel.read', channelId: 'dm1', lastReadId: 'm9' });
+    const keys = spy.mock.calls.map(([filters]) => JSON.stringify(filters?.queryKey));
+    expect(keys.filter((k) => k === JSON.stringify(qk.dms))).toHaveLength(2);
+  });
+
   it("tracks typing and clears it when the member's message arrives", () => {
     const qc = new QueryClient();
     bindRealtime(qc);

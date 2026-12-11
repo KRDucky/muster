@@ -37,6 +37,15 @@ export async function openChannel(channelId: Id, opts: { newTab?: boolean } = {}
   openModule('channel', { channelId });
 }
 
+/** Shows a conversation in the open Direct messages panel, or opens one. */
+export function openConversation(channelId: Id) {
+  const api = current;
+  if (!api) return;
+  const panel = api.panels.find((p) => p.api.component === 'direct-messages');
+  if (panel) { panel.api.updateParameters({ channelId }); panel.api.setActive(); return; }
+  openModule('direct-messages', { channelId });
+}
+
 /** Keyboard alternative to drag-and-drop: move the active panel to a neighbouring group. */
 export function moveActivePanel(direction: 'left' | 'right' | 'above' | 'below') {
   const api = current;

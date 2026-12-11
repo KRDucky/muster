@@ -65,6 +65,7 @@ export const useCommunities = () => useQuery({ queryKey: qk.communities, queryFn
 export const useGroups = (c: Id) => useQuery({ queryKey: qk.groups(c), queryFn: () => services().communities.getGroups(c) });
 export const useChannels = (c: Id) => useQuery({ queryKey: qk.channels(c), queryFn: () => services().communities.getChannels(c) });
 export const useChannel = (id: Id | undefined) => useQuery({ queryKey: qk.channel(id ?? ''), queryFn: () => services().communities.getChannel(id!), enabled: !!id });
+export const useMembers = (c: Id) => useQuery({ queryKey: qk.members(c), queryFn: () => services().communities.listMembers(c), enabled: !!c });
 export const useDirectChannels = () => useQuery({ queryKey: qk.dms, queryFn: () => services().communities.listDirectChannels() });
 /** A channel's messages, oldest first, with older pages on demand (`hasNextPage`, `fetchNextPage`). */
 export const useMessages = (ch: Id) => useInfiniteQuery({

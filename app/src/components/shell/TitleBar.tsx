@@ -10,6 +10,7 @@ import { Avatar, Button, IconButton, Row, Section } from '@/components/ui/primit
 import { WorkspaceMenu } from '@/features/workspaces/WorkspaceMenu';
 import { NotificationsPanel } from '@/features/overview/OverviewPanels';
 import { openModule } from '@/features/workspaces/actions';
+import { unreadCount } from '@/lib/notifications';
 import { CreateCommunityDialog, JoinCommunityDialog } from '@/features/communities/CommunityDialogs';
 
 function Wordmark() {
@@ -65,7 +66,7 @@ export function CommunitySwitcher() {
 export function TitleBar() {
   const editing = useWorkspaces((s) => s.editing);
   const locked = useWorkspaces((s) => s.workspaces.find((w) => w.id === s.activeId)?.locked ?? false);
-  const unread = (useNotifications().data ?? []).filter((n) => !n.read).length;
+  const unread = unreadCount(useNotifications().data ?? []);
   const gameMode = useSettings((s) => s.gameMode);
   const activeCommunity = useUi((s) => s.activeCommunityId);
   const serverId = useCommunities().data?.find((c) => c.id === activeCommunity)?.instanceId;
