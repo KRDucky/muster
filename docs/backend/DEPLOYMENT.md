@@ -107,8 +107,10 @@ proxy's address.
    and ninja). No separate media server, keys or webhooks are needed.
    (Before Backend 13, voice needed a LiveKit server and the
    `MUSTER_LIVEKIT_*` settings; they are no longer read.)
-   **The web client** (optional): build `app/` (`npm ci && npm run build`
-   with `VITE_API_MODE=http`) and set `MUSTER_WEB_ROOT` to its `dist/`.
+   **The web client**: the image includes it and serves it
+   (`MUSTER_WEB_ROOT=/usr/share/muster/web`; set it empty to serve only the
+   API). For bare metal, build `app/` (`npm ci && npm run build` with
+   `VITE_API_MODE=http`) and set `MUSTER_WEB_ROOT` to its `dist/`.
    Muster then serves the client on every path the API does not use, on
    the same origin as the API, so the proxy above needs no extra route and
    browsers no CORS. Paths without a file extension get `index.html`
@@ -159,7 +161,7 @@ docker compose -f deploy/compose.yml exec muster muster-server create-admin
 - PostgreSQL is published on `127.0.0.1:5432` only, for the server.
 - Files and uploads live in the `muster-data` volume
   (`/var/lib/muster/media`); the database in `postgres-data`.
-- To run your own build: `docker build -t ghcr.io/krducky/muster-server:local server`
+- To run your own build: `docker buildx build --load --build-context app=app -t ghcr.io/krducky/muster-server:local server`
   and `MUSTER_VERSION=local`.
 
 ### Bare metal (Linux with systemd)

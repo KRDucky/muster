@@ -17,6 +17,7 @@ on:
       - deploy/muster.service
       - deploy/muster.env.example
       - deploy/indexer/**
+      - app/.dockerignore
   workflow_dispatch:
 
 permissions:
@@ -71,6 +72,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: server
+          build-contexts: app=app
           platforms: linux/${{ matrix.arch }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
           cache-from: type=gha,scope=release-${{ matrix.arch }}
