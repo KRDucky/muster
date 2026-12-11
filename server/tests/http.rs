@@ -93,6 +93,7 @@ impl Harness {
             trusted_proxies: Vec::new(),
             public_url: None,
             discord_templates: None,
+            discovery_indexers: Vec::new(),
             outbound_allow_local: false,
             media: None,
             calls: Default::default(),

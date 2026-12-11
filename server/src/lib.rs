@@ -5,6 +5,7 @@
 //! documented in `docs/backend/ARCHITECTURE.md`.
 
 mod admin_web;
+pub mod announce;
 pub mod api;
 pub mod audit;
 pub mod auth;
