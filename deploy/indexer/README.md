@@ -56,8 +56,9 @@ usual causes are DNS not pointing at the VPS yet, or port 80 being closed.
 
 The server's owner turns on public listing first (Muster admin → Instance →
 "Public listing", or `PUT /api/v1/admin/instance` with `publicListing: true`).
-Their server must be reachable over HTTPS at a public address. After that,
-anyone can submit it:
+Their server must be reachable over HTTPS at a public address. A server whose
+operator lists this indexer in `MUSTER_DISCOVERY_INDEXERS` submits itself (and
+keeps its entry fresh); otherwise anyone can submit it:
 
 ```sh
 curl -X POST https://index.example.org/api/v1/directory/instances \
