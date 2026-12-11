@@ -10,6 +10,8 @@ import { notAvailable } from './notAvailable';
 export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'> {
   /** How realtime sockets are opened: the browser's WebSocket unless the desktop passes its Rust link. */
   openLink?: OpenLink;
+  /** Servers left out of a list merged across servers (`list` names it, e.g. `communities`). */
+  onLeftOut?: (list: string, origins: string[]) => void;
 }
 
 /**
@@ -18,7 +20,7 @@ export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'>
  * (directory search), and the realtime socket. Everything else rejects with `not_available`.
  */
 export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceOptions = {}): Services {
-  const { openLink = browserLink(), ...accessOptions } = options;
+  const { openLink = browserLink(), onLeftOut: _onLeftOut = () => {}, ...accessOptions } = options;
   // Every service starts as "not available"; live adapters below replace what has landed.
   const mocks = createMockServices();
   const pending = Object.fromEntries(Object.entries(mocks).map(([name, service]) => [name, notAvailable(service)])) as Services;

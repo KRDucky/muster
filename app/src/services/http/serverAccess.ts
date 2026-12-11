@@ -6,7 +6,7 @@ import type {
   AccountService, AccountSession, ApiProblem, Page, RegisterResult, ServerAccount, ServerConnectionService, SignInResult,
 } from '../types';
 import {
-  ApiError, createHttpClient, isInstanceCapabilities, negotiateApiVersion, normalizeServerOrigin, type InstanceCapabilities,
+  ApiError, createHttpClient, isInstanceCapabilities, negotiateApiVersion, normalizeServerOrigin, type InstanceCapabilities, type RequestOptions,
 } from './client';
 
 /**
@@ -137,7 +137,15 @@ export function capabilitiesFromDocument(doc: InstanceCapabilities): ServerCapab
   };
 }
 
-export interface ServerAccess { servers: ServerConnectionService; accounts: AccountService; session: RealtimeSession }
+/** Signed-in calls for the live data adapters. */
+export interface ServerApi {
+  /** A signed-in request to one server; `401 unauthorized` ends that server's session. */
+  call<T>(origin: string, path: `/${string}`, settings?: RequestOptions): Promise<T>;
+  /** Servers with a session that is up or reconnecting: the primary first, then in the order they were added. */
+  signedIn(): string[];
+}
+
+export interface ServerAccess { servers: ServerConnectionService; accounts: AccountService; session: RealtimeSession; api: ServerApi }
 
 export function createServerAccess(options: ServerAccessOptions = {}): ServerAccess {
   const fallback = memoryStore();
@@ -217,7 +225,7 @@ export function createServerAccess(options: ServerAccessOptions = {}): ServerAcc
   }
 
   /** A signed-in call. `401 unauthorized` ends this server's session. */
-  async function authed<T>(origin: string, path: `/${string}`, settings: Parameters<ReturnType<typeof createHttpClient>['request']>[1] = {}): Promise<T> {
+  async function authed<T>(origin: string, path: `/${string}`, settings: RequestOptions = {}): Promise<T> {
     try {
       return await clientFor(origin).request<T>(path, { ...settings, auth: true });
     } catch (error) {
@@ -429,5 +437,13 @@ export function createServerAccess(options: ServerAccessOptions = {}): ServerAcc
     recheck: (origin) => connections.connect(origin),
   };
 
-  return { servers: connections, accounts, session };
+  const api: ServerApi = {
+    call: authed,
+    signedIn: () => servers.map((s) => s.origin).filter((origin) => {
+      const state = states.get(origin);
+      return tokens.has(origin) && (state === 'authenticated' || state === 'reconnecting');
+    }),
+  };
+
+  return { servers: connections, accounts, session, api };
 }
