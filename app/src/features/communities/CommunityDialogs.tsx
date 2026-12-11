@@ -5,7 +5,7 @@ import type { Community, Id } from '@/types/models';
 import { services } from '@/services/container';
 import { toProblem } from '@/services/http/serverAccess';
 import type { ApiProblem } from '@/services/types';
-import { qk } from '@/hooks/queries';
+import { qk, useServers } from '@/hooks/queries';
 import { parseInvite } from '@/lib/inviteLink';
 import { useServerConnections } from '@/stores/serverStore';
 import { useUi } from '@/stores/uiStore';
@@ -91,6 +91,14 @@ export function JoinCommunityDialog({ open, onOpenChange }: DialogProps) {
   const parsed = parseInvite(input);
   const linkServer = parsed && 'origin' in parsed ? parsed.origin : undefined;
   const target = server ?? fallback;
+  const known = useServers().data?.some((s) => s.id === linkServer) ?? false;
+  const qc = useQueryClient();
+  /** A server new to this client: add it like direct connect does, then its sign-in dialog. */
+  const addAndSignIn = async (origin: string) => {
+    const added = await services().servers.remember(origin);
+    await qc.invalidateQueries({ queryKey: qk.servers });
+    useServerConnections.getState().openSignIn(added.id);
+  };
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -111,9 +119,9 @@ export function JoinCommunityDialog({ open, onOpenChange }: DialogProps) {
         {/* A link names its own server; only a bare code needs one chosen. */}
         {!linkServer && <ServerPicker value={target} onChange={setServer} />}
         {problem && <Problem>{problem.message}</Problem>}
-        {problem?.code === 'not_signed_in' && linkServer && (
-          <Button type="button" onClick={() => useServerConnections.getState().openSignIn(linkServer)}>Sign in to {new URL(linkServer).host}</Button>
-        )}
+        {problem?.code === 'not_signed_in' && linkServer && (known
+          ? <Button type="button" onClick={() => useServerConnections.getState().openSignIn(linkServer)}>Sign in to {new URL(linkServer).host}</Button>
+          : <Button type="button" onClick={() => void addAndSignIn(linkServer)}>Add {new URL(linkServer).host} and sign in</Button>)}
         <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
           <Button type="button" onClick={() => onOpenChange(false)}>Cancel</Button>
           <Button type="submit" variant="primary" disabled={busy || !input.trim()}>{busy ? 'Joining…' : 'Join'}</Button>

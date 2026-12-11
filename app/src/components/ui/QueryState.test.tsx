@@ -18,4 +18,10 @@ describe('QueryState errors', () => {
     expect(screen.getByText('Could not load this')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /try again/i })).toBeInTheDocument();
   });
+
+  it('says a panel points at nothing on a signed-in server, with nothing to retry', () => {
+    render(<QueryState query={failed(new ApiError('invalid_id', 'This item does not belong to a known server.'))}>{(d) => d}</QueryState>);
+    expect(screen.getByText('Nothing to show here')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /try again/i })).not.toBeInTheDocument();
+  });
 });

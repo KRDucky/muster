@@ -41,7 +41,8 @@ export function createIdentity(api: ServerApi): IdentityService & { directory: U
     directory,
     async me(serverId) {
       const origin = serverId ?? api.signedIn()[0];
-      if (!origin) throw new ApiError('unauthorized', 'Sign in to a server to continue.');
+      // Never ask a server without a session: the 401 would end its session again and notify again.
+      if (!origin || !api.signedIn().includes(origin)) throw new ApiError('unauthorized', 'Sign in to a server to continue.');
       // Presence arrives with the realtime `ready` frame (PR 3); a signed-in user is online meanwhile.
       return directory.put(origin, await api.call<WireUser>(origin, '/auth/me'), 'online');
     },

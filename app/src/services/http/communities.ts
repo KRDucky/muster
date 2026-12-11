@@ -109,7 +109,11 @@ export function createCommunities(
   const live = {
     listInstances: () => servers.list(),
 
-    listMyCommunities: () => acrossServers(api.signedIn(), communitiesOn, (failed) => onLeftOut('communities', failed)),
+    listMyCommunities: () => {
+      // Servers already down are left out up front, alongside any that fail now.
+      const down = api.unreachable();
+      return acrossServers(api.signedIn(), communitiesOn, (failed) => onLeftOut('communities', [...down, ...failed]));
+    },
 
     async getGroups(communityId: Id): Promise<GameGroup[]> {
       const { origin, id } = untag(communityId);

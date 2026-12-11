@@ -8,7 +8,11 @@ export function bindRealtime(qc: QueryClient): () => void {
   const offServers = services().servers.subscribe((serverId) => {
     void qc.invalidateQueries({ queryKey: qk.account(serverId) });
     void qc.invalidateQueries({ queryKey: qk.sessions(serverId) });
-    void qc.invalidateQueries({ queryKey: ['me'] });
+    void qc.invalidateQueries({ queryKey: qk.me(serverId) });
+    void qc.invalidateQueries({ queryKey: qk.me() });
+    // What lists come from that server changed: signed-in servers are asked, others left out.
+    void qc.invalidateQueries({ queryKey: qk.communities });
+    for (const key of ['groups', 'channels', 'channel']) void qc.invalidateQueries({ queryKey: [key] });
   });
   const offEvents = services().realtime.subscribe((e) => {
     switch (e.type) {

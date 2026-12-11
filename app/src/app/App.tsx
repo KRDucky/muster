@@ -11,6 +11,7 @@ import { PreferencesDialog } from '@/features/settings/PreferencesDialog';
 import { SignInDialog, usePrimarySignInPrompt } from '@/features/servers/SignInDialog';
 import { hasUnsavedDocuments } from '@/stores/documentDraftStore';
 import { useShortcuts } from './useShortcuts';
+import { useActiveCommunityFallback } from './useActiveCommunityFallback';
 import { appearanceAttributes, applyAppearance } from './appearance';
 
 /** Shell layout: title bar, optional edit/scope/connection bars, dock area, voice bar. */
@@ -22,6 +23,7 @@ export function App() {
   useEffect(() => { const r = () => setWidth(window.innerWidth); window.addEventListener('resize', r); return () => window.removeEventListener('resize', r); }, []);
   useShortcuts();
   usePrimarySignInPrompt(import.meta.env.VITE_API_MODE === 'http');
+  useActiveCommunityFallback();
   // Drafts are persisted, but the bridge write is async: warn before the window closes with unsaved documents.
   useEffect(() => { const g = (e: BeforeUnloadEvent) => { if (hasUnsavedDocuments()) e.preventDefault(); }; window.addEventListener('beforeunload', g); return () => window.removeEventListener('beforeunload', g); }, []);
   const theme = s.theme === 'system' ? osTheme : s.theme;
@@ -34,7 +36,7 @@ export function App() {
     <Tooltip.Provider>
       <div className="mu-app" style={{ zoom: resolveScale(s.scale, width) }}>
         <TitleBar />
-        <p className="mu-tag" style={{ margin: '4px 8px', alignSelf: 'flex-start' }}>{import.meta.env.VITE_API_MODE === 'http' ? 'Server connection and accounts are live · communities, chat and media are still simulated' : 'Mock workspace · simulated server and media actions'}</p>
+        <p className="mu-tag" style={{ margin: '4px 8px', alignSelf: 'flex-start' }}>{import.meta.env.VITE_API_MODE === 'http' ? 'Live: servers, accounts and communities · areas not wired yet say so' : 'Mock workspace · simulated server and media actions'}</p>
         <EditBar />
         <ConnectionBanner />
         <OverviewScopeBar />

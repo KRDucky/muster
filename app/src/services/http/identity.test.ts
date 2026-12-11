@@ -11,7 +11,7 @@ function fakeApi(signedIn: string[], me: Record<string, object>) {
     if (path === '/auth/me' && me[origin]) return me[origin];
     throw new Error(`unexpected ${origin}${path}`);
   });
-  const api: ServerApi = { call: call as ServerApi['call'], signedIn: () => signedIn };
+  const api: ServerApi = { call: call as ServerApi['call'], signedIn: () => signedIn, unreachable: () => [] };
   return { api, call };
 }
 
@@ -48,5 +48,11 @@ describe('identity per server', () => {
     const identity = createIdentity(api);
     await identity.me();
     expect(identity.directory.get(tag(A, 'u1'))?.displayName).toBe('Kestrel');
+  });
+
+  it('does not call a server that is not signed in when asked who I am there', async () => {
+    const { api, call } = fakeApi([A], { [A]: kestrel, [B]: rook });
+    await expect(createIdentity(api).me(B)).rejects.toMatchObject({ code: 'unauthorized' });
+    expect(call).not.toHaveBeenCalled();
   });
 });

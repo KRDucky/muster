@@ -13,7 +13,7 @@ const B = 'https://b.example';
 type Routes = Record<string, unknown | (() => unknown)>;
 
 /** A signed-in API over fixed routes per server; `null` routes table = the server is down. */
-function fakeApi(servers: Record<string, Routes | null>) {
+function fakeApi(servers: Record<string, Routes | null>, unreachable: string[] = []) {
   const calls: { origin: string; path: string; method: string; body?: unknown }[] = [];
   const call = vi.fn(async (origin: string, path: string, settings: RequestOptions = {}) => {
     const method = settings.method ?? 'GET';
@@ -25,7 +25,7 @@ function fakeApi(servers: Record<string, Routes | null>) {
     const value = routes[key];
     return typeof value === 'function' ? value() : value;
   });
-  const api: ServerApi = { call: call as ServerApi['call'], signedIn: () => Object.keys(servers) };
+  const api: ServerApi = { call: call as ServerApi['call'], signedIn: () => Object.keys(servers), unreachable: () => unreachable };
   return { api, calls };
 }
 
@@ -40,8 +40,8 @@ const channel = (id: string, extra: object = {}) => ({
 });
 const noServers = { list: async () => [] } as unknown as ServerConnectionService;
 
-function setup(servers: Record<string, Routes | null>) {
-  const { api, calls } = fakeApi(servers);
+function setup(servers: Record<string, Routes | null>, unreachable: string[] = []) {
+  const { api, calls } = fakeApi(servers, unreachable);
   const identity = createIdentity(api);
   const onLeftOut = vi.fn();
   const communities = createCommunities(api, identity.directory, noServers, onLeftOut);
@@ -72,6 +72,12 @@ describe('communities from the real server', () => {
     ]);
     expect(list[0]).toMatchObject({ id: tag(A, 'k1'), tag: 'HGN', description: 'd', memberCount: 3, recruitment: 'open' });
     expectTagged(list, A);
+    expect(onLeftOut).toHaveBeenCalledWith('communities', [B]);
+  });
+
+  it('reports a server that was already unreachable when the list loaded', async () => {
+    const { communities, onLeftOut } = setup({ [A]: { 'GET /auth/me': me('u1'), 'GET /communities': page([community('k1', 'One')]) } }, [B]);
+    expect((await communities.listMyCommunities()).map((c) => c.instanceId)).toEqual([A]);
     expect(onLeftOut).toHaveBeenCalledWith('communities', [B]);
   });
 

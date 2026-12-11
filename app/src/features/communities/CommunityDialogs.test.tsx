@@ -6,6 +6,7 @@ import { useServerConnections } from '@/stores/serverStore';
 
 const A = 'https://a.example';
 const C = 'https://c.example';
+const remember = vi.fn(async (input: string) => ({ id: input, host: new URL(input).host }));
 const communities = {
   createCommunity: vi.fn(),
   joinByInvite: vi.fn(),
@@ -18,7 +19,7 @@ const servers = [
 vi.mock('@/services/container', () => ({
   services: () => ({
     communities,
-    servers: { list: async () => servers, state: (id: string) => (id === A ? 'authenticated' : 'signed-out'), subscribe: () => () => undefined },
+    servers: { list: async () => servers, remember, state: (id: string) => (id === A ? 'authenticated' : 'signed-out'), subscribe: () => () => undefined },
   }),
 }));
 
@@ -56,5 +57,18 @@ describe('community dialogs', () => {
     expect(await screen.findByText('Use 1–4 letters or digits.')).toBeInTheDocument();
     expect(screen.getByLabelText('Tag')).toHaveAttribute('aria-invalid', 'true');
     expect(communities.createCommunity).toHaveBeenCalledWith(A, { name: 'Heresy', tag: 'TOOLONG', description: '' });
+  });
+
+  it('offers to add a server it does not know before signing in there', async () => {
+    const D = 'https://d.example';
+    communities.joinByInvite.mockRejectedValue(new ApiError('not_signed_in', 'Sign in to d.example first, then open the invite again.'));
+    show(<JoinCommunityDialog open onOpenChange={() => {}} />);
+    fireEvent.change(screen.getByLabelText('Invite link or code'), { target: { value: `${D}/invite/AbC123` } });
+    fireEvent.click(screen.getByRole('button', { name: 'Join' }));
+    await screen.findByText('Sign in to d.example first, then open the invite again.');
+    expect(screen.queryByRole('button', { name: 'Sign in to d.example' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Add d.example and sign in' }));
+    await waitFor(() => expect(useServerConnections.getState().signInFor).toBe(D));
+    expect(remember).toHaveBeenCalledWith(D);
   });
 });
