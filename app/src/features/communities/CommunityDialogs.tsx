@@ -15,7 +15,7 @@ import { ServerPicker, useDefaultServer } from '@/components/ui/ServerPicker';
 
 interface DialogProps { open: boolean; onOpenChange: (open: boolean) => void }
 
-function Shell({ title, open, onOpenChange, children }: DialogProps & { title: string; children: ReactNode }) {
+export function Shell({ title, open, onOpenChange, children }: DialogProps & { title: string; children: ReactNode }) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
@@ -29,7 +29,7 @@ function Shell({ title, open, onOpenChange, children }: DialogProps & { title: s
   );
 }
 
-const Problem = ({ children }: { children: ReactNode }) => <p role="alert" style={{ margin: 0, fontSize: 12, color: 'var(--mu-err)' }}>{children}</p>;
+export const Problem = ({ children }: { children: ReactNode }) => <p role="alert" style={{ margin: 0, fontSize: 12, color: 'var(--mu-err)' }}>{children}</p>;
 
 /** After a create or join: show the community at once. */
 function useOpenCommunity() {
