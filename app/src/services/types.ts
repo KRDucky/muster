@@ -95,13 +95,15 @@ export interface DirectoryListing {
   recruiting: boolean; registration: RegistrationPolicy;
   /** null = the operator does not publish this number. */
   memberCount: number | null;
-  status: 'online' | 'offline'; latencyMs: number | null;
+  /** 'unknown' = the client has not contacted the server (live indexer listings). */
+  status: 'online' | 'offline' | 'unknown'; latencyMs: number | null;
   /** The indexer confirmed domain control. Not a security review. */
   verifiedListing: boolean;
   indexer: string; serverVersion: string;
 }
 export interface Indexer { id: Id; host: string; name: string; enabled: boolean }
-export interface DirectoryQuery { text?: string; game?: string; language?: string; region?: string; registration?: RegistrationPolicy; recruitingOnly?: boolean }
+/** Filters every indexer understands (API.md "Discovery indexer"). `language` is a code: `en` matches `en` and `en-GB`. */
+export interface DirectoryQuery { text?: string; game?: string; language?: string; registration?: RegistrationPolicy; recruitingOnly?: boolean }
 export type ProbeResult =
   | { kind: 'ok'; host: string; name: string; version: string; registration: RegistrationPolicy }
   | { kind: 'incompatible'; host: string; version: string }

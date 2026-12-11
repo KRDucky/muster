@@ -86,7 +86,7 @@ export function parseStoredToken(raw: string | null, now = Date.now()): StoredTo
 /** Timers longer than ~24.8 days overflow; sessions last 7, but clamp anyway. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
-function memoryStore(): KeyValueStore & SecretStore {
+export function memoryStore(): KeyValueStore & SecretStore {
   const map = new Map<string, unknown>();
   return {
     async get<T>(key: string) { return (map.get(key) as T | undefined) ?? null; },

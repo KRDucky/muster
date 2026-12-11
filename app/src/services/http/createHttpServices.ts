@@ -3,6 +3,7 @@ import type { Services } from '../types';
 import { createHttpClient, isInstanceCapabilities, negotiateApiVersion } from './client';
 import { createServerAccess, type ServerAccessOptions } from './serverAccess';
 import { createRealtime } from './realtime';
+import { createIndexerAccess } from './indexers';
 import { browserLink, type OpenLink } from './realtimeLink';
 
 export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'> {
@@ -12,8 +13,8 @@ export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'>
 
 /**
  * HTTP adapters replace mock methods as their server integrations land.
- * Real so far: server connections, capabilities, accounts and sessions, direct probes, and the
- * realtime socket (its events refresh whatever the app shows, mock data included).
+ * Real so far: server connections, capabilities, accounts and sessions, direct probes, indexers
+ * (directory search), and the realtime socket (its events refresh whatever the app shows, mock data included).
  */
 export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceOptions = {}): Services {
   const { openLink = browserLink(), ...accessOptions } = options;
@@ -25,7 +26,7 @@ export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceO
     accounts: access.accounts,
     realtime: createRealtime(access.servers, access.session, openLink),
     discovery: {
-      ...mocks.discovery,
+      ...createIndexerAccess({ fetcher, storage: accessOptions.storage }),
       async probe(input) {
         let client: ReturnType<typeof createHttpClient>;
         try {

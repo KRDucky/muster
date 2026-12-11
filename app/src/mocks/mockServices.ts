@@ -160,9 +160,10 @@ export function createMockServices(): Services {
       search: (q) => call('discovery', () => {
         const on = new Set(db.indexers.filter((i) => i.enabled).map((i) => i.host));
         const text = q.text?.toLowerCase() ?? '';
+        const game = q.game?.toLowerCase();
         return db.listings.filter((l) => on.has(l.indexer)
-          && (!text || [l.name, l.description, l.host, ...l.games, ...l.tags].join(' ').toLowerCase().includes(text))
-          && (!q.game || l.games.includes(q.game)) && (!q.language || l.language === q.language) && (!q.region || l.region === q.region)
+          && (!text || [l.name, l.description].join(' ').toLowerCase().includes(text))
+          && (!game || l.games.some((g) => g.toLowerCase() === game)) && (!q.language || l.language === q.language || l.language.startsWith(`${q.language}-`))
           && (!q.registration || l.registration === q.registration) && (!q.recruitingOnly || l.recruiting));
       }),
       probe: (input) => call('discovery', () => {

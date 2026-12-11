@@ -12,6 +12,18 @@ import { ListingBadges } from '@/components/ui/ServerGates';
 
 const REG_LABEL = { open: 'Open registration', invite: 'Invite only', application: 'Application', closed: 'Closed' } as const;
 
+/** Indexers filter by language code; names come from the browser, in English like the rest of the UI. */
+const LANGUAGES = ['en', 'de', 'fr', 'es', 'pt', 'ru', 'pl', 'ja', 'ko', 'zh'];
+let languageNames: Intl.DisplayNames | null | undefined;
+/** Built on first use, so a browser without Intl.DisplayNames still loads this module and shows codes. */
+function languageName(code: string): string {
+  if (!code) return 'Language not stated';
+  try {
+    languageNames ??= typeof Intl.DisplayNames === 'function' ? new Intl.DisplayNames(['en'], { type: 'language' }) : null;
+    return languageNames?.of(code) ?? code;
+  } catch { return code; }
+}
+
 /**
  * Server discovery. Listings come from optional, independent indexers the user chooses.
  * Connecting by hostname or invite never goes through an indexer. No central infrastructure.
@@ -45,25 +57,30 @@ function Directory() {
   const [q, setQ] = useState<DirectoryQuery>({ text: '', recruitingOnly: false });
   const [selected, setSelected] = useState<DirectoryListing | null>(null);
   const known = useServers().data ?? [];
-  const query = useQuery({ queryKey: qk.listings(q), queryFn: () => services().discovery.search({ ...q, text: q.text || undefined }) });
+  const indexers = useIndexers();
+  // Only claim none is enabled once the list has loaded.
+  const noIndexers = indexers.isSuccess && !indexers.data.some((i) => i.enabled);
+  const query = useQuery({ queryKey: qk.listings(q), queryFn: () => services().discovery.search({ ...q, text: q.text?.trim() || undefined, game: q.game?.trim() || undefined }) });
   const add = useAddServer();
   const trusted = (host: string) => known.find((k) => k.host === host)?.trustedByUser ?? false;
   return (
     <>
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', padding: '8px 14px', borderBottom: '1px solid var(--mu-line)' }}>
-        <input className="mu-input" style={{ flex: 1, minWidth: 200 }} aria-label="Search the directory" placeholder="Search servers by name, game or tag" value={q.text ?? ''} onChange={(e) => setQ({ ...q, text: e.target.value })} />
-        <select className="mu-input" aria-label="Language" value={q.language ?? ''} onChange={(e) => setQ({ ...q, language: e.target.value || undefined })}><option value="">Any language</option>{['English', 'German', 'Spanish', 'Japanese'].map((g) => <option key={g}>{g}</option>)}</select>
-        <select className="mu-input" aria-label="Region" value={q.region ?? ''} onChange={(e) => setQ({ ...q, region: e.target.value || undefined })}><option value="">Any region</option>{['EU', 'NA', 'LATAM', 'APAC'].map((g) => <option key={g}>{g}</option>)}</select>
+        <input className="mu-input" style={{ flex: 1, minWidth: 200 }} aria-label="Search the directory" placeholder="Search servers by name or description" value={q.text ?? ''} onChange={(e) => setQ({ ...q, text: e.target.value })} />
+        <input className="mu-input" style={{ width: 150 }} aria-label="Game" placeholder="Game" value={q.game ?? ''} onChange={(e) => setQ({ ...q, game: e.target.value || undefined })} />
+        <select className="mu-input" aria-label="Language" value={q.language ?? ''} onChange={(e) => setQ({ ...q, language: e.target.value || undefined })}><option value="">Any language</option>{LANGUAGES.map((code) => <option key={code} value={code}>{languageName(code)}</option>)}</select>
         <select className="mu-input" aria-label="Registration" value={q.registration ?? ''} onChange={(e) => setQ({ ...q, registration: (e.target.value || undefined) as DirectoryQuery['registration'] })}><option value="">Any registration</option>{Object.entries(REG_LABEL).map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
         <label style={{ display: 'flex', gap: 5, alignItems: 'center', fontSize: 12 }}><input type="checkbox" checked={q.recruitingOnly ?? false} onChange={(e) => setQ({ ...q, recruitingOnly: e.target.checked })} />Recruiting</label>
       </div>
       <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
         <div className="mu-panel-scroll">
-          <QueryState query={query} isEmpty={(l) => !l.length} empty={{ title: 'No servers match', body: 'Remove a filter, enable another indexer, or connect directly by address.' }}>
+          <QueryState query={query} isEmpty={(l) => !l.length} empty={noIndexers
+            ? { title: 'No indexers enabled', body: 'Indexers are optional directories run by anyone. Add one under Indexers, or connect directly by address.' }
+            : { title: 'No servers match', body: 'Remove a filter, enable another indexer, or connect directly by address.' }}>
             {(list) => <>{list.map((l) => (
               <Row key={l.id} selected={selected?.id === l.id} onClick={() => setSelected(l)} leading={<Server size={20} aria-hidden color={l.status === 'online' ? 'var(--mu-ok)' : 'var(--mu-text-3)'} />}
                 title={<>{l.name} <ListingBadges verified={l.verifiedListing} indexer={l.indexer} trustedByUser={trusted(l.host)} /></>}
-                sub={<><span className="mu-mono">{l.host}</span> · {l.games.join(', ')} · {l.language} · {REG_LABEL[l.registration]}{l.memberCount !== null ? ` · ${l.memberCount.toLocaleString()} members` : ''}{l.status === 'offline' ? ' · offline' : ''}</>}
+                sub={<><span className="mu-mono">{l.host}</span>{l.games.length ? ` · ${l.games.join(', ')}` : ''} · {languageName(l.language)} · {REG_LABEL[l.registration]}{l.memberCount !== null ? ` · ${l.memberCount.toLocaleString()} members` : ''}{l.status === 'offline' ? ' · offline' : ''}</>}
                 meta={l.latencyMs !== null ? `${l.latencyMs} ms` : '—'} />
             ))}</>}
           </QueryState>
@@ -120,6 +137,7 @@ function Indexers() {
       <QueryState query={query}>
         {(list) => (
           <Section label="Indexers" note="optional · run by anyone">
+            {!list.length && <p style={{ margin: '4px 14px', color: 'var(--mu-text-2)' }}>No indexers yet. None is built in: add the address of one you trust. It only lists servers; you always connect to a server directly.</p>}
             {list.map((i) => (
               <Row key={i.id} title={i.name} sub={<span className="mu-mono">{i.host}</span>}
                 trailing={<span style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
