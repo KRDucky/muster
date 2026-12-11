@@ -6,7 +6,7 @@ import type {
   AccountService, AccountSession, ApiProblem, Page, RegisterResult, ServerAccount, ServerConnectionService, SignInResult,
 } from '../types';
 import {
-  ApiError, createHttpClient, isInstanceCapabilities, negotiateApiVersion, normalizeServerOrigin, type InstanceCapabilities,
+  ApiError, createHttpClient, isInstanceCapabilities, negotiateApiVersion, normalizeServerOrigin, type InstanceCapabilities, type RequestOptions,
 } from './client';
 
 /**
@@ -137,7 +137,17 @@ export function capabilitiesFromDocument(doc: InstanceCapabilities): ServerCapab
   };
 }
 
-export interface ServerAccess { servers: ServerConnectionService; accounts: AccountService; session: RealtimeSession }
+/** Signed-in calls for the live data adapters. */
+export interface ServerApi {
+  /** A signed-in request to one server; `401 unauthorized` ends that server's session. */
+  call<T>(origin: string, path: `/${string}`, settings?: RequestOptions): Promise<T>;
+  /** Servers with a session that is up or reconnecting: the primary first, then in the order they were added. */
+  signedIn(): string[];
+  /** Servers with a session that can't be reached right now (down, or still connecting). Lists say they were left out. */
+  unreachable(): string[];
+}
+
+export interface ServerAccess { servers: ServerConnectionService; accounts: AccountService; session: RealtimeSession; api: ServerApi }
 
 export function createServerAccess(options: ServerAccessOptions = {}): ServerAccess {
   const fallback = memoryStore();
@@ -154,6 +164,8 @@ export function createServerAccess(options: ServerAccessOptions = {}): ServerAcc
   const subscribers = new Set<(id: Id, state: ServerConnectionState) => void>();
 
   const setState = (origin: string, state: ServerConnectionState) => {
+    // Unchanged states are not news: repeating them lets a subscriber's refetch loop on itself.
+    if (states.get(origin) === state) return state;
     states.set(origin, state);
     subscribers.forEach((cb) => cb(origin, state));
     return state;
@@ -217,7 +229,7 @@ export function createServerAccess(options: ServerAccessOptions = {}): ServerAcc
   }
 
   /** A signed-in call. `401 unauthorized` ends this server's session. */
-  async function authed<T>(origin: string, path: `/${string}`, settings: Parameters<ReturnType<typeof createHttpClient>['request']>[1] = {}): Promise<T> {
+  async function authed<T>(origin: string, path: `/${string}`, settings: RequestOptions = {}): Promise<T> {
     try {
       return await clientFor(origin).request<T>(path, { ...settings, auth: true });
     } catch (error) {
@@ -429,5 +441,17 @@ export function createServerAccess(options: ServerAccessOptions = {}): ServerAcc
     recheck: (origin) => connections.connect(origin),
   };
 
-  return { servers: connections, accounts, session };
+  const api: ServerApi = {
+    call: authed,
+    signedIn: () => servers.map((s) => s.origin).filter((origin) => {
+      const state = states.get(origin);
+      return tokens.has(origin) && (state === 'authenticated' || state === 'reconnecting');
+    }),
+    unreachable: () => servers.map((s) => s.origin).filter((origin) => {
+      const state = states.get(origin);
+      return tokens.has(origin) && (state === 'unavailable' || state === 'connecting');
+    }),
+  };
+
+  return { servers: connections, accounts, session, api };
 }

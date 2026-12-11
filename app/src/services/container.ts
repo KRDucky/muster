@@ -8,6 +8,7 @@ import { browserBridge } from './desktop/browserBridge';
 import { createTauriBridge, isTauri } from './desktop/tauriBridge';
 import { createMockServices } from '@/mocks/mockServices';
 import { createMockMediaService } from '@/mocks/mockMedia';
+import { useLeftOut } from '@/stores/leftOutStore';
 
 /** Single composition root for service and desktop adapters. */
 export interface AppContainer { services: Services; media: MediaService; desktop: DesktopBridge }
@@ -47,7 +48,7 @@ export async function initContainer(): Promise<AppContainer> {
     import.meta.env.VITE_API_MODE,
     native,
     invoke ? (command, args) => invoke(command, args) : undefined,
-    { storage: desktop.storage, secrets: desktop.secrets, primaryOrigin: primaryOrigin(native), autoConnect: true, openLink },
+    { storage: desktop.storage, secrets: desktop.secrets, primaryOrigin: primaryOrigin(native), autoConnect: true, openLink, onLeftOut: (list, origins) => useLeftOut.getState().set(list, origins) },
   );
   const media = createMockMediaService(() => ['rook', 'ash', 'dagny', 'mako']);
   container = { services, media, desktop };

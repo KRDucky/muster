@@ -40,7 +40,7 @@ function CommunitySwitcher() {
         <Popover.Content className="mu-menu" sideOffset={4} align="start" style={{ width: 340 }}>
           {instances.filter((i) => communities.some((c) => c.instanceId === i.id)).map((i) => (
             <Section key={i.id} label={i.host} note={i.trustedByUser ? 'trusted by you' : undefined}>
-              {communities.filter((c) => c.instanceId === i.id).map((c) => <Popover.Close asChild key={c.id}><Row selected={c.id === activeId} onClick={() => select(c.id)} leading={<Avatar name={c.name} />} title={c.name} sub={`${c.onlineCount} online`} /></Popover.Close>)}
+              {communities.filter((c) => c.instanceId === i.id).map((c) => <Popover.Close asChild key={c.id}><Row selected={c.id === activeId} onClick={() => select(c.id)} leading={<Avatar name={c.name} />} title={c.name} sub={c.onlineCount !== null ? `${c.onlineCount} online` : `${c.memberCount.toLocaleString()} members`} /></Popover.Close>)}
             </Section>
           ))}
           <div style={{ display: 'flex', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)' }}><Popover.Close asChild><Button style={{ flex: 1, justifyContent: 'center' }} onClick={() => openModule('discover')}>Discover servers</Button></Popover.Close></div>
@@ -55,7 +55,9 @@ export function TitleBar() {
   const locked = useWorkspaces((s) => s.workspaces.find((w) => w.id === s.activeId)?.locked ?? false);
   const unread = (useNotifications().data ?? []).filter((n) => !n.read).length;
   const gameMode = useSettings((s) => s.gameMode);
-  const me = useMe().data;
+  const activeCommunity = useUi((s) => s.activeCommunityId);
+  const serverId = useCommunities().data?.find((c) => c.id === activeCommunity)?.instanceId;
+  const me = useMe(serverId).data;
   return (
     <header className="mu-titlebar">
       <IconButton icon={Menu} label="Application menu" onClick={() => useUi.getState().set({ preferencesOpen: true })} />

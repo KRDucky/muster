@@ -1,6 +1,8 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import type { UseQueryResult } from '@tanstack/react-query';
-import { AlertCircle, Inbox, RotateCw } from 'lucide-react';
+import { AlertCircle, Construction, Inbox, RotateCw } from 'lucide-react';
+import { isNotAvailable } from '@/services/http/notAvailable';
+import { ApiError } from '@/services/http/client';
 import { Button } from './primitives';
 
 /** Loading / error / empty handling for any TanStack query. Keeps panels free of boilerplate. */
@@ -11,6 +13,9 @@ export function QueryState<T>({ query, empty, isEmpty, children }: {
   children: (data: T) => ReactNode;
 }) {
   if (query.isPending) return <Skeleton />;
+  if (query.isError && isNotAvailable(query.error)) return <StateMessage icon={<Construction size={28} color="var(--mu-text-3)" />} title="Not available on this server yet" body="This server doesn't offer this yet, or this client doesn't support it yet." />;
+  // A panel saved with an id from mock data, or from a server since removed.
+  if (query.isError && query.error instanceof ApiError && query.error.code === 'invalid_id') return <StateMessage icon={<Inbox size={28} color="var(--mu-text-3)" />} title="Nothing to show here" body="This panel points at something that isn't on a server you're signed in to. Pick a channel from the navigator." />;
   if (query.isError) return <StateMessage icon={<AlertCircle size={28} color="var(--mu-err)" />} title="Could not load this" body={query.error.message} action={<Button icon={RotateCw} onClick={() => query.refetch()}>Try again</Button>} />;
   if (empty && isEmpty?.(query.data)) return <StateMessage icon={<Inbox size={28} color="var(--mu-text-3)" />} {...empty} />;
   return <>{children(query.data)}</>;

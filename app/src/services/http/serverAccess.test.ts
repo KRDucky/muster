@@ -230,6 +230,54 @@ describe('server access', () => {
     expect(await accounts.account(ORIGIN)).toBeNull();
   });
 
+  it('lists only signed-in servers, and makes signed-in calls to one of them', async () => {
+    const { fetcher, requests } = fakeNetwork({
+      [ORIGIN]: standardServer({ 'GET /api/v1/communities': () => json({ items: [], nextCursor: null }) }),
+      [OTHER]: standardServer(),
+    });
+    const { servers, accounts, api } = createServerAccess({ fetcher, primaryOrigin: ORIGIN });
+    await servers.remember(OTHER);
+    expect(api.signedIn()).toEqual([]);
+    await accounts.signIn(ORIGIN, { username: 'kestrel', password: 'x'.repeat(15) });
+    expect(api.signedIn()).toEqual([ORIGIN]);
+    await expect(api.call(ORIGIN, '/communities')).resolves.toEqual({ items: [], nextCursor: null });
+    expect(requests.at(-1)).toMatchObject({ origin: ORIGIN, path: '/api/v1/communities', auth: 'Bearer tok-1' });
+  });
+
+  it('names signed-in servers that cannot be reached right now', async () => {
+    const secrets = memory();
+    secrets.data.set(`session:${ORIGIN}`, 'stored-token');
+    secrets.data.set(`session:${OTHER}`, 'other-token');
+    const storage = memory();
+    storage.data.set('muster.servers.v1', [{ origin: OTHER, name: 'other', version: '', favorite: false, trusted: false, pending: false }]);
+    const { fetcher } = fakeNetwork({ [ORIGIN]: standardServer() });
+    const { servers, api } = createServerAccess({ fetcher, primaryOrigin: ORIGIN, secrets, storage });
+    await servers.connect(ORIGIN);
+    await servers.connect(OTHER);
+    expect(api.signedIn()).toEqual([ORIGIN]);
+    expect(api.unreachable()).toEqual([OTHER]);
+  });
+
+  it('ends a server\'s session when a signed-in call gets 401', async () => {
+    const { fetcher } = fakeNetwork({ [ORIGIN]: standardServer({ 'GET /api/v1/communities': () => problem(401, 'unauthorized') }) });
+    const { servers, accounts, api } = createServerAccess({ fetcher, primaryOrigin: ORIGIN });
+    await accounts.signIn(ORIGIN, { username: 'kestrel', password: 'x'.repeat(15) });
+    await expect(api.call(ORIGIN, '/communities')).rejects.toMatchObject({ code: 'unauthorized' });
+    expect(servers.state(ORIGIN)).toBe('signed-out');
+    expect(api.signedIn()).toEqual([]);
+  });
+
+  it('tells subscribers only when a server\'s state actually changes', async () => {
+    const { fetcher } = fakeNetwork({ [ORIGIN]: standardServer({ 'GET /api/v1/communities': () => problem(401, 'unauthorized') }) });
+    const { servers, accounts, api } = createServerAccess({ fetcher, primaryOrigin: ORIGIN });
+    await accounts.signIn(ORIGIN, { username: 'kestrel', password: 'x'.repeat(15) });
+    const seen: string[] = [];
+    servers.subscribe((_id, state) => seen.push(state));
+    await expect(api.call(ORIGIN, '/communities')).rejects.toMatchObject({ code: 'unauthorized' });
+    await expect(api.call(ORIGIN, '/communities')).rejects.toMatchObject({ code: 'unauthorized' });
+    expect(seen).toEqual(['signed-out']);
+  });
+
   it('signs out on the server and locally, even if the server is unreachable', async () => {
     const { fetcher, requests } = fakeNetwork({ [ORIGIN]: standardServer() });
     const secrets = memory();

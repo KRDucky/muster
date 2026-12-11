@@ -5,7 +5,7 @@ import MarkdownIt from 'markdown-it';
 import DOMPurify from 'dompurify';
 import type { Channel, FormDefinition, TaskItem } from '@/types/models';
 import { services } from '@/services/container';
-import { qk, useDocContent, useForm, useMe, useMessages, usePolls, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
+import { qk, useDocContent, useForm, useMeFor, useMessages, usePolls, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
 import { renderMessage } from '@/features/messaging/markup';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, Chip, Row, Section, Segmented } from '@/components/ui/primitives';
@@ -96,7 +96,7 @@ export function ForumView({ channel }: { channel: Channel }) {
 function ThreadView({ threadId, channelId, onBack }: { threadId: string; channelId: string; onBack: () => void }) {
   const query = useThread(threadId);
   const qc = useQueryClient();
-  const me = useMe().data;
+  const me = useMeFor(channelId).data;
   const authors = useUsers(query.data?.posts.map((p) => p.authorId) ?? []).data ?? [];
   const [text, setText] = useState('');
   const [replyTo, setReplyTo] = useState<string | null>(null);

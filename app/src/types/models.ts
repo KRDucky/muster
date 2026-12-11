@@ -44,7 +44,8 @@ export interface Community {
   tag: string; // 2-letter badge
   description: string;
   memberCount: number;
-  onlineCount: number;
+  /** null when the server hasn't said (live lists don't carry presence). */
+  onlineCount: number | null;
   myRole: string | null; // null when not a member
   recruitment: RecruitmentStatus;
   games: string[];

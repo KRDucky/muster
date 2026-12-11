@@ -1,9 +1,10 @@
 import type { AccountSession, Services, RealtimeEvent, ConnectionState, RegisterResult, ServerAccount, SignInResult, SteamState } from '@/services/types';
-import type { AvailabilitySlot, CalendarEvent, Message } from '@/types/models';
+import type { AvailabilitySlot, CalendarEvent, Community, Message } from '@/types/models';
 import { isCompatible, type ServerConnectionState } from '@/types/capabilities';
 import * as d from './data';
 import * as srv from './serverData';
 import { PASSWORD_MIN, passwordLength } from '@/features/servers/authForms';
+import { parseInvite } from '@/lib/inviteLink';
 
 /**
  * In-memory mock of the backend. Every call is async with jittered latency so
@@ -20,6 +21,8 @@ async function call<T>(service: string, fn: () => T): Promise<T> {
 }
 const notFound = (what: string): never => { throw new Error(`${what} not found`); };
 let seq = 1000;
+/** Mock invite codes → community ids. */
+const invites = new Map<string, string>();
 const nextId = (p: string) => `${p}${++seq}`;
 
 export function createMockServices(): Services {
@@ -61,6 +64,25 @@ export function createMockServices(): Services {
       getChannel: (id) => call('communities', () => db.channels.find((c) => c.id === id) ?? notFound('Channel')),
       listDirectChannels: () => call('communities', () => db.channels.filter((c) => c.communityId === null)),
       markRead: (id) => call('communities', () => { const c = db.channels.find((x) => x.id === id); if (c) { c.unreadCount = 0; c.mentionCount = 0; } }),
+      createCommunity: (serverId, input) => call('communities', () => {
+        const c: Community = { id: nextId('k'), instanceId: serverId, name: input.name, tag: input.tag.toUpperCase(), description: input.description, memberCount: 1, onlineCount: 1, myRole: 'Owner', recruitment: 'closed', games: [], language: '', region: '', featured: false, affiliatedCommunityIds: [] };
+        db.communities.push(c);
+        db.groups.push({ id: nextId('g'), communityId: c.id, name: 'Community', game: null, categories: [] });
+        return c;
+      }),
+      createInvite: (communityId) => call('communities', () => {
+        const c = db.communities.find((x) => x.id === communityId) ?? notFound('Community');
+        const code = `mock${nextId('')}`;
+        invites.set(code, c.id);
+        const host = db.instances.find((i) => i.id === c.instanceId)?.host ?? 'mock.example';
+        return { code, link: `https://${host}/invite/${code}` };
+      }),
+      joinByInvite: (input) => call('communities', () => {
+        const invite = parseInvite(input);
+        const id = invite ? invites.get(invite.code) : undefined;
+        if (!id) throw new Error('This invite is unknown, used up, expired or revoked.');
+        return db.communities.find((x) => x.id === id) ?? notFound('Community');
+      }),
     },
     messaging: {
       listMessages: (cid) => call('messaging', () => ({ items: db.messages.filter((m) => m.channelId === cid), nextCursor: null })),

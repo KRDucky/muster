@@ -17,7 +17,8 @@ import type { DevicePlatform } from '@/lib/addresses';
 export interface Page<T> { items: T[]; nextCursor: string | null }
 
 export interface IdentityService {
-  me(): Promise<User>;
+  /** Me on one server: `serverId`, or the primary signed-in server. Each server has its own account. */
+  me(serverId?: Id): Promise<User>;
   getUsers(ids: Id[]): Promise<User[]>;
   setPresence(p: User['presence']): Promise<void>;
 }
@@ -30,6 +31,12 @@ export interface CommunityService {
   getChannel(channelId: Id): Promise<Channel>;
   listDirectChannels(): Promise<Channel[]>;
   markRead(channelId: Id): Promise<void>;
+  /** A new community on `serverId`, owned by me there. */
+  createCommunity(serverId: Id, input: { name: string; tag: string; description: string }): Promise<Community>;
+  /** An invite to share: the code, and the link that names its server. */
+  createInvite(communityId: Id, input: { maxUses: number; expiresInHours: number }): Promise<{ link: string; code: string }>;
+  /** Joins with an invite link (its server) or a bare code (on `serverId`). */
+  joinByInvite(input: string, serverId?: Id): Promise<Community>;
 }
 
 export interface MessagingService {

@@ -1,13 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { Id } from '@/types/models';
 import { services } from '@/services/container';
+import { originOf } from '@/services/http/scopedId';
 
 /**
  * Query hooks: the only place panels get server data. Keys are centralised so
  * realtime events (see app/realtime.ts) can invalidate precisely.
  */
 export const qk = {
-  me: ['me'] as const,
+  me: (serverId?: Id) => ['me', serverId ?? 'primary'] as const,
   instances: ['instances'] as const,
   communities: ['communities'] as const,
   groups: (c: Id) => ['groups', c] as const,
@@ -43,7 +44,9 @@ export const qk = {
   notifications: ['notifications'] as const,
 };
 
-export const useMe = () => useQuery({ queryKey: qk.me, queryFn: () => services().identity.me(), staleTime: Infinity });
+export const useMe = (serverId?: Id) => useQuery({ queryKey: qk.me(serverId), queryFn: () => services().identity.me(serverId), staleTime: Infinity });
+/** Me on the server that owns `entityId` (a tagged id), so "is this mine?" compares ids from one server. */
+export const useMeFor = (entityId?: Id) => useMe(originOf(entityId));
 export const useUsers = (ids: Id[]) => useQuery({ queryKey: qk.users(ids), queryFn: () => services().identity.getUsers(ids), enabled: ids.length > 0 });
 export const useInstances = () => useQuery({ queryKey: qk.instances, queryFn: () => services().communities.listInstances() });
 export const useServers = () => useQuery({ queryKey: qk.servers, queryFn: () => services().servers.list() });

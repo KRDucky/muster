@@ -76,7 +76,7 @@ export function negotiateApiVersion(capabilities: Capabilities): ApiVersion | un
   return SUPPORTED_VERSIONS.find((version) => capabilities.apiVersions.includes(version));
 }
 
-interface RequestOptions {
+export interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
   auth?: boolean;
