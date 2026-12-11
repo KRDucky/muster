@@ -17,7 +17,8 @@ import type { DevicePlatform } from '@/lib/addresses';
 export interface Page<T> { items: T[]; nextCursor: string | null }
 
 export interface IdentityService {
-  me(): Promise<User>;
+  /** Me on one server: `serverId`, or the primary signed-in server. Each server has its own account. */
+  me(serverId?: Id): Promise<User>;
   getUsers(ids: Id[]): Promise<User[]>;
   setPresence(p: User['presence']): Promise<void>;
 }

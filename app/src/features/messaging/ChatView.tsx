@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { Bold, Code, Forward, Italic, Paperclip, Pencil, Pin, Reply, Search, SmilePlus, Trash2, X } from 'lucide-react';
 import type { Channel, Message } from '@/types/models';
 import { services } from '@/services/container';
-import { qk, useMe, useMessages, useUsers } from '@/hooks/queries';
+import { qk, useMeFor, useMessages, useUsers } from '@/hooks/queries';
 import { useSettings } from '@/stores/settingsStore';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, IconButton } from '@/components/ui/primitives';
@@ -18,7 +18,7 @@ const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-di
 /** Text channels, DMs and group DMs. One implementation, any number of panel instances. */
 export function ChatView({ channel }: { channel: Channel }) {
   const query = useMessages(channel.id);
-  const me = useMe().data;
+  const me = useMeFor(channel.id).data;
   const authorIds = useMemo(() => [...new Set(query.data?.items.map((m) => m.authorId) ?? [])], [query.data]);
   const users = useUsers(authorIds).data ?? [];
   const nameOf = (id: string) => users.find((u) => u.id === id)?.displayName ?? id;

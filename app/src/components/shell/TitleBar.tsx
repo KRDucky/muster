@@ -55,7 +55,9 @@ export function TitleBar() {
   const locked = useWorkspaces((s) => s.workspaces.find((w) => w.id === s.activeId)?.locked ?? false);
   const unread = (useNotifications().data ?? []).filter((n) => !n.read).length;
   const gameMode = useSettings((s) => s.gameMode);
-  const me = useMe().data;
+  const activeCommunity = useUi((s) => s.activeCommunityId);
+  const serverId = useCommunities().data?.find((c) => c.id === activeCommunity)?.instanceId;
+  const me = useMe(serverId).data;
   return (
     <header className="mu-titlebar">
       <IconButton icon={Menu} label="Application menu" onClick={() => useUi.getState().set({ preferencesOpen: true })} />

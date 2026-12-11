@@ -6,6 +6,7 @@ import { createRealtime } from './realtime';
 import { createIndexerAccess } from './indexers';
 import { browserLink, type OpenLink } from './realtimeLink';
 import { notAvailable } from './notAvailable';
+import { createIdentity } from './identity';
 
 export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'> {
   /** How realtime sockets are opened: the browser's WebSocket unless the desktop passes its Rust link. */
@@ -25,8 +26,10 @@ export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceO
   const mocks = createMockServices();
   const pending = Object.fromEntries(Object.entries(mocks).map(([name, service]) => [name, notAvailable(service)])) as Services;
   const access = createServerAccess({ ...accessOptions, fetcher });
+  const identity = createIdentity(access.api);
   return {
     ...pending,
+    identity,
     servers: access.servers,
     accounts: access.accounts,
     realtime: createRealtime(access.servers, access.session, openLink),

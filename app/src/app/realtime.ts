@@ -8,6 +8,7 @@ export function bindRealtime(qc: QueryClient): () => void {
   const offServers = services().servers.subscribe((serverId) => {
     void qc.invalidateQueries({ queryKey: qk.account(serverId) });
     void qc.invalidateQueries({ queryKey: qk.sessions(serverId) });
+    void qc.invalidateQueries({ queryKey: ['me'] });
   });
   const offEvents = services().realtime.subscribe((e) => {
     switch (e.type) {
