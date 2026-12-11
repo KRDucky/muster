@@ -26,13 +26,15 @@ and voice built in) and Caddy, which gets the HTTPS certificate. Members open
 
 ## 2. Install
 
-Download the bundle attached to the release (`muster-vps-deploy-<version>.tar.gz`) and start it:
+Download the bundle attached to the release (`muster-vps-deploy-<version>.tar.gz`) and start it.
+Publish the release on GitHub first (it starts as a draft, and a draft's files can't be
+downloaded):
 
 ```sh
 curl -fsSLO https://github.com/KRDucky/muster/releases/download/v0.2.0/muster-vps-deploy-0.2.0.tar.gz
 tar xzf muster-vps-deploy-0.2.0.tar.gz && cd muster-vps
 cp .env.example .env
-nano .env                       # domain, e-mail, a long Postgres password, this machine's IP
+nano .env                       # domain, e-mail, Postgres password, this machine's public IPv4
 docker compose up -d
 docker compose logs -f caddy    # wait for "certificate obtained successfully", then Ctrl-C
 ```
@@ -69,8 +71,10 @@ Registration starts **closed**. On `/admin` → Registration, pick one:
   given one), sign in.
 - **Windows (alpha):** download `Muster-<version>-alpha-windows-x64-setup.exe` from the release
   and run it. Windows warns about an unknown publisher because the alpha isn't signed: choose
-  **More info → Run anyway**. In the app, open **Discover → Connect by address**, enter
-  `https://<your domain>`, then create an account or sign in.
+  **More info → Run anyway**. The app starts with no server. Click **Communities** at the top
+  left, then **Discover servers**, open the **Connect by address** tab, enter
+  `https://<your domain>` and press **Check**. Then press **Connect and sign in**, and create an
+  account or sign in.
 
 What works in this alpha: accounts, communities, channels and messages (send, edit, reply,
 reactions, pins, search, unread counts, live updates). Other areas show "Not available on this

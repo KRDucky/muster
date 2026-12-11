@@ -39,7 +39,8 @@ services:
       MUSTER_STORAGE_BACKEND: fs
       MUSTER_STORAGE_ROOT: /var/lib/muster/media
       MUSTER_MEDIA_LISTEN_IP: 0.0.0.0
-      MUSTER_MEDIA_ANNOUNCED_ADDRESS: ${MUSTER_MEDIA_ANNOUNCED_ADDRESS:-}
+      # Required: Muster refuses to start with media on and no announced address.
+      MUSTER_MEDIA_ANNOUNCED_ADDRESS: ${MUSTER_MEDIA_ANNOUNCED_ADDRESS:?Set MUSTER_MEDIA_ANNOUNCED_ADDRESS (this machine's public IPv4) in .env}
       MUSTER_MEDIA_RTC_PORTS: 40000-40999
       MUSTER_MEDIA_WORKERS: ${MUSTER_MEDIA_WORKERS:-1}
       RUST_LOG: ${RUST_LOG:-muster_server=info,tower_http=info}

@@ -208,7 +208,7 @@ jobs:
 
   release:
     name: Draft the GitHub release
-    needs: [build, image, desktop-windows]
+    needs: [build, image]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -220,10 +220,6 @@ jobs:
           pattern: tarball-*
           path: dist
           merge-multiple: true
-      - uses: actions/download-artifact@v8
-        with:
-          name: desktop-windows
-          path: dist
       # The discovery indexer's VPS bundle (deploy/indexer), pinned to this release.
       - name: Package the indexer bundle
         run: |
@@ -253,4 +249,23 @@ jobs:
           case "$GITHUB_REF_NAME" in *-*) prerelease=--prerelease ;; esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --draft $prerelease --generate-notes --title "Muster $GITHUB_REF_NAME" \
-            dist/*.tar.gz dist/*.exe dist/*.sha256
+            dist/*.tar.gz dist/*.sha256
+
+  # The Windows alpha joins the draft on its own, so a failed desktop build
+  # never holds back the server release.
+  desktop-release:
+    name: Attach the Windows alpha
+    needs: [desktop-windows, release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: desktop-windows
+          path: dist
+      - name: Upload to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" dist/*.exe dist/*.sha256
