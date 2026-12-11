@@ -2,12 +2,14 @@ import type { Id } from '@/types/models';
 import { useCommunities, useServers } from '@/hooks/queries';
 import { isUsable, useServerConnections } from '@/stores/serverStore';
 import { useUi } from '@/stores/uiStore';
+import { services } from '@/services/container';
 
 /** Servers this client is signed in to, in the order the server list keeps. */
 export function useSignedInServers() {
   const servers = useServers().data ?? [];
   const states = useServerConnections((s) => s.states);
-  return servers.filter((s) => isUsable(states[s.id] ?? 'disconnected'));
+  // States arrive as change events; before the first one (e.g. after a reload) ask the service.
+  return servers.filter((s) => isUsable(states[s.id] ?? services().servers.state(s.id)));
 }
 
 /** Where something new goes by default: the active community's server, else the first signed-in one. */
