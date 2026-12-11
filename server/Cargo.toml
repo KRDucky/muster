@@ -27,7 +27,7 @@ time = { version = "0.3.55", features = ["serde", "serde-human-readable", "forma
 tokio = { version = "1.54.1", features = ["full"] }
 totp-rs = { version = "6.0.0", default-features = false, features = ["otpauth"] }
 tower = { version = "0.5.3", features = ["util"] }
-tower-http = { version = "0.7.1", features = ["trace", "request-id", "limit", "fs"] }
+tower-http = { version = "0.7.1", features = ["trace", "request-id", "limit", "fs", "cors"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["v7", "serde"] }

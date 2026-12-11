@@ -124,6 +124,23 @@ impl Indexer {
         .await
     }
 
+    /// Whether a page on another origin may read this indexer's directory.
+    async fn readable_from_other_origins(&self) -> bool {
+        let response = self
+            .app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/directory/instances")
+                    .header(header::ORIGIN, "https://client.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            == Some(&header::HeaderValue::from_static("https://client.example"))
+    }
+
     async fn search(&self, query: &str) -> Value {
         let (status, body) = self
             .send(
@@ -274,6 +291,10 @@ async fn lists_only_instances_that_publish_a_manifest() {
     let indexer = Indexer::new(true).await;
     let (url, instance_db) = instance().await;
     reset_instance_settings(&instance_db).await;
+    assert!(
+        indexer.readable_from_other_origins().await,
+        "web clients search indexers"
+    );
 
     // Listing is off by default: nothing to verify.
     let (status, body) = indexer.submit(&format!("{url}/")).await;

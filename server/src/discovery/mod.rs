@@ -162,6 +162,7 @@ pub fn app(state: IndexerState) -> Router {
         .method_not_allowed_fallback(api::method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
         .layer(axum::middleware::from_fn(api::default_headers))
+        .layer(api::cors::layer())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

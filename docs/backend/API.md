@@ -225,6 +225,15 @@ and after 30 days deleted. A `404`/`410` deletes it at once.
 
 Responses carry `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 
+**Cross-origin access.** Paths under `/api/` answer CORS requests from any
+origin, on the instance and on indexers, so a web client served elsewhere can
+use them. Allowed request headers: `Authorization`, `Content-Type`, `Range`,
+`Idempotency-Key`; exposed response headers: `Retry-After`, `Location`,
+`Content-Disposition`, `Content-Range`, `Accept-Ranges`; preflights are cached
+for 10 minutes. Credentials are never allowed (the API uses bearer tokens, no
+cookies), and `Access-Control-Allow-Private-Network` is never sent. Other paths
+(`/admin`, `/.well-known`, the bundled web client) stay same-origin.
+
 ## Authentication — Implemented
 
 `POST /api/v1/auth/login` with `{ "username", "password" }` returns
