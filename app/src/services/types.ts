@@ -95,7 +95,8 @@ export interface DirectoryListing {
   recruiting: boolean; registration: RegistrationPolicy;
   /** null = the operator does not publish this number. */
   memberCount: number | null;
-  status: 'online' | 'offline'; latencyMs: number | null;
+  /** 'unknown' = the client has not contacted the server (live indexer listings). */
+  status: 'online' | 'offline' | 'unknown'; latencyMs: number | null;
   /** The indexer confirmed domain control. Not a security review. */
   verifiedListing: boolean;
   indexer: string; serverVersion: string;

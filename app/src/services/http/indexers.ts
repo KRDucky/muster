@@ -50,7 +50,7 @@ export function toListing(entry: DirectoryEntry, indexerOrigin: string): Directo
     games: entry.games, tags: entry.tags, language: entry.language ?? '', region: '',
     recruiting: entry.recruitingCommunities > 0, registration: entry.registration, memberCount: entry.memberCount,
     // Listed entries were verified within the last three days; whether the server is up now is only known on connect.
-    status: 'online', latencyMs: null,
+    status: 'unknown', latencyMs: null,
     verifiedListing: true, indexer: hostOf(indexerOrigin), serverVersion: entry.version,
   };
 }
@@ -82,7 +82,14 @@ export function createIndexerAccess(options: { fetcher?: typeof fetch; storage?:
     const signal = AbortSignal.timeout(10_000);
     const items: unknown[] = [];
     for (let pages = 0; pages < MAX_PAGES; pages++) {
-      const page = await client.page<unknown>('/directory/instances', { query, feature: 'directory', signal });
+      let page;
+      try {
+        page = await client.page<unknown>('/directory/instances', { query, feature: 'directory', signal });
+      } catch (error) {
+        // A later page failing keeps what the earlier pages returned; only a failed first page fails this indexer.
+        if (pages === 0) throw error;
+        break;
+      }
       items.push(...page.items);
       if (!page.nextCursor) break;
       query.set('cursor', page.nextCursor);

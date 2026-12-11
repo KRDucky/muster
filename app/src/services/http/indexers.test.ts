@@ -13,7 +13,7 @@ const entry = (url: string, extra: object = {}) => ({
 });
 
 /** Fake indexers by origin: capabilities and directory items, `pageSize` per page. `null` = unreachable. */
-function network(indexers: Record<string, { caps?: unknown; items?: unknown[]; pageSize?: number; endless?: boolean } | null>) {
+function network(indexers: Record<string, { caps?: unknown; items?: unknown[]; pageSize?: number; endless?: boolean; failAt?: string } | null>) {
   const requests: URL[] = [];
   const fetcher = vi.fn<typeof fetch>(async (input) => {
     const url = new URL(String(input));
@@ -24,6 +24,7 @@ function network(indexers: Record<string, { caps?: unknown; items?: unknown[]; p
     if (url.pathname === '/api/v1/directory/instances') {
       const items = ix.items ?? [];
       const size = ix.pageSize ?? items.length;
+      if (ix.failAt !== undefined && url.searchParams.get('cursor') === ix.failAt) throw new TypeError('Failed to fetch');
       const from = Number(url.searchParams.get('cursor') ?? 0);
       const more = ix.endless || from + size < items.length;
       return Response.json({ items: items.slice(from, from + size), nextCursor: more ? String(from + size) : null });
@@ -61,7 +62,8 @@ describe('indexers', () => {
       ['two.example:8443', 'Name of https://two.example:8443', 'index-a.example'],
       ['three.example', 'Name of https://three.example', 'index-b.example'],
     ]);
-    expect(found[1]).toMatchObject({ recruiting: true, language: '', verifiedListing: true, latencyMs: null });
+    // The client has not contacted the listed server, so whether it is up is unknown.
+    expect(found[1]).toMatchObject({ recruiting: true, language: '', verifiedListing: true, status: 'unknown', latencyMs: null });
     const query = requests.find((u) => u.pathname === '/api/v1/directory/instances')!.searchParams;
     expect(Object.fromEntries(query)).toEqual({ q: 'arma', language: 'en', registration: 'open', game: 'Arma 3', limit: '100' });
 
@@ -108,6 +110,14 @@ describe('indexers', () => {
     await bounded.addIndexer(B);
     await bounded.search({});
     expect(endless.requests.filter((u) => u.pathname.endsWith('/instances'))).toHaveLength(5);
+  });
+
+  it('keeps the pages already read when a later page fails', async () => {
+    const items = Array.from({ length: 7 }, (_, n) => entry(`https://s${n}.example`));
+    const { fetcher } = network({ [A]: { items, pageSize: 3, failAt: '3' } });
+    const access = createIndexerAccess({ fetcher });
+    await access.addIndexer(A);
+    expect((await access.search({})).map((l) => l.host)).toEqual(['s0.example', 's1.example', 's2.example']);
   });
 
   it('keeps every change when changes overlap', async () => {

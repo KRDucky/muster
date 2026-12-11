@@ -14,10 +14,14 @@ const REG_LABEL = { open: 'Open registration', invite: 'Invite only', applicatio
 
 /** Indexers filter by language code; names come from the browser, in English like the rest of the UI. */
 const LANGUAGES = ['en', 'de', 'fr', 'es', 'pt', 'ru', 'pl', 'ja', 'ko', 'zh'];
-const languageNames = new Intl.DisplayNames(['en'], { type: 'language' });
+let languageNames: Intl.DisplayNames | null | undefined;
+/** Built on first use, so a browser without Intl.DisplayNames still loads this module and shows codes. */
 function languageName(code: string): string {
   if (!code) return 'Language not stated';
-  try { return languageNames.of(code) ?? code; } catch { return code; }
+  try {
+    languageNames ??= typeof Intl.DisplayNames === 'function' ? new Intl.DisplayNames(['en'], { type: 'language' }) : null;
+    return languageNames?.of(code) ?? code;
+  } catch { return code; }
 }
 
 /**
@@ -56,13 +60,14 @@ function Directory() {
   const indexers = useIndexers();
   // Only claim none is enabled once the list has loaded.
   const noIndexers = indexers.isSuccess && !indexers.data.some((i) => i.enabled);
-  const query = useQuery({ queryKey: qk.listings(q), queryFn: () => services().discovery.search({ ...q, text: q.text || undefined }) });
+  const query = useQuery({ queryKey: qk.listings(q), queryFn: () => services().discovery.search({ ...q, text: q.text?.trim() || undefined, game: q.game?.trim() || undefined }) });
   const add = useAddServer();
   const trusted = (host: string) => known.find((k) => k.host === host)?.trustedByUser ?? false;
   return (
     <>
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', padding: '8px 14px', borderBottom: '1px solid var(--mu-line)' }}>
-        <input className="mu-input" style={{ flex: 1, minWidth: 200 }} aria-label="Search the directory" placeholder="Search servers by name, game or tag" value={q.text ?? ''} onChange={(e) => setQ({ ...q, text: e.target.value })} />
+        <input className="mu-input" style={{ flex: 1, minWidth: 200 }} aria-label="Search the directory" placeholder="Search servers by name or description" value={q.text ?? ''} onChange={(e) => setQ({ ...q, text: e.target.value })} />
+        <input className="mu-input" style={{ width: 150 }} aria-label="Game" placeholder="Game" value={q.game ?? ''} onChange={(e) => setQ({ ...q, game: e.target.value || undefined })} />
         <select className="mu-input" aria-label="Language" value={q.language ?? ''} onChange={(e) => setQ({ ...q, language: e.target.value || undefined })}><option value="">Any language</option>{LANGUAGES.map((code) => <option key={code} value={code}>{languageName(code)}</option>)}</select>
         <select className="mu-input" aria-label="Registration" value={q.registration ?? ''} onChange={(e) => setQ({ ...q, registration: (e.target.value || undefined) as DirectoryQuery['registration'] })}><option value="">Any registration</option>{Object.entries(REG_LABEL).map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
         <label style={{ display: 'flex', gap: 5, alignItems: 'center', fontSize: 12 }}><input type="checkbox" checked={q.recruitingOnly ?? false} onChange={(e) => setQ({ ...q, recruitingOnly: e.target.checked })} />Recruiting</label>

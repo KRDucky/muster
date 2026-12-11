@@ -1,6 +1,6 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Indexer } from '@/services/types';
 
 const discovery = {
@@ -11,7 +11,7 @@ vi.mock('@/services/container', () => ({
   services: () => ({ discovery, servers: { list: async () => [] } }),
 }));
 
-const { DiscoverPanel } = await import('./DiscoverPanel');
+let { DiscoverPanel } = await import('./DiscoverPanel');
 
 function show() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -39,5 +39,26 @@ describe('DiscoverPanel directory', () => {
     discovery.listIndexers.mockResolvedValue([{ id: 'x', host: 'x.example', name: 'x.example', enabled: false }]);
     show();
     expect(await screen.findByText('No indexers enabled')).toBeInTheDocument();
+  });
+
+  it('searches the game filter, since the text box matches only name and description', async () => {
+    discovery.listIndexers.mockResolvedValue([]);
+    show();
+    expect(screen.getByLabelText('Search the directory')).toHaveAttribute('placeholder', 'Search servers by name or description');
+    fireEvent.change(screen.getByLabelText('Game'), { target: { value: 'Arma 3' } });
+    await waitFor(() => expect(discovery.search).toHaveBeenLastCalledWith(expect.objectContaining({ game: 'Arma 3' })));
+  });
+});
+
+describe('DiscoverPanel without Intl.DisplayNames', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('still loads, and shows language codes', async () => {
+    vi.stubGlobal('Intl', Object.create(Intl, { DisplayNames: { value: undefined } }));
+    vi.resetModules();
+    ({ DiscoverPanel } = await import('./DiscoverPanel'));
+    discovery.listIndexers.mockResolvedValue([]);
+    show();
+    expect(screen.getByRole('option', { name: 'de' })).toBeInTheDocument();
   });
 });
