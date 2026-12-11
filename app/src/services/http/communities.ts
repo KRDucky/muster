@@ -76,6 +76,11 @@ export function createCommunities(
 ) {
   const channelCache = new Map<Id, Channel>();
   const myIds = new Map<string, Promise<string | undefined>>();
+  // A session change on a server may be another account: forget who I am there, and what I could see.
+  servers.subscribe((origin) => {
+    myIds.delete(origin);
+    for (const id of channelCache.keys()) if (id.startsWith(`${origin}|`)) channelCache.delete(id);
+  });
 
   const all = <T>(origin: string, path: `/${string}`, keep: (v: unknown) => v is T) =>
     readAllPages<unknown>((cursor) => {

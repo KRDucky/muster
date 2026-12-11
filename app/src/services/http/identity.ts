@@ -3,7 +3,7 @@ import type { IdentityService } from '../types';
 import type { ServerApi } from './serverAccess';
 import { ApiError } from './client';
 import { notAvailable } from './notAvailable';
-import { originOf, tag } from './scopedId';
+import { originOf, tag, untag } from './scopedId';
 
 /** The user fields every source carries: `/auth/me`, members lists, DM participants. */
 export interface WireUser { id: string; username: string; displayName: string }
@@ -47,6 +47,8 @@ export function createIdentity(api: ServerApi): IdentityService & { directory: U
       return directory.put(origin, await api.call<WireUser>(origin, '/auth/me'), 'online');
     },
     async getUsers(ids) {
+      // Plain ids come from mock data (e.g. a hard-coded friends list): there is nobody to show.
+      ids.forEach((id) => untag(id));
       return ids.map((id) => users.get(id) ?? unknown(id));
     },
   };

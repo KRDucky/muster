@@ -38,7 +38,11 @@ const community = (id: string, name: string, ownerId = 'u-owner') => ({
 const channel = (id: string, extra: object = {}) => ({
   id, groupId: null, categoryId: null, type: 'text', name: id, topic: '', position: 0, archived: false, unreadCount: 2, mentionCount: 1, ...extra,
 });
-const noServers = { list: async () => [] } as unknown as ServerConnectionService;
+let serverChanged: (origin: string) => void = () => undefined;
+const noServers = {
+  list: async () => [],
+  subscribe: (cb: (origin: string) => void) => { serverChanged = cb; return () => undefined; },
+} as unknown as ServerConnectionService;
 
 function setup(servers: Record<string, Routes | null>, unreachable: string[] = []) {
   const { api, calls } = fakeApi(servers, unreachable);
@@ -195,5 +199,14 @@ describe('communities from the real server', () => {
   it('explains an invite the server does not know', async () => {
     const { communities } = setup({ [A]: { 'POST /communities/join': () => { throw new ApiError('not_found', 'Not found', 404); } } });
     await expect(communities.joinByInvite('AbC123', A)).rejects.toMatchObject({ code: 'invite_invalid', message: 'This invite is unknown, used up, expired or revoked.' });
+  });
+
+  it('forgets who I am on a server when its session changes, so another account sees its own role', async () => {
+    let who = 'u1';
+    const { communities } = setup({ [A]: { 'GET /auth/me': () => me(who), 'GET /communities': page([community('k1', 'One', 'u1')]) } });
+    expect((await communities.listMyCommunities())[0]?.myRole).toBe('Owner');
+    who = 'u2';
+    serverChanged(A);
+    expect((await communities.listMyCommunities())[0]?.myRole).toBe('Member');
   });
 });

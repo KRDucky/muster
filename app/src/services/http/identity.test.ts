@@ -55,4 +55,9 @@ describe('identity per server', () => {
     await expect(createIdentity(api).me(B)).rejects.toMatchObject({ code: 'unauthorized' });
     expect(call).not.toHaveBeenCalled();
   });
+
+  it('refuses ids that belong to no server instead of inventing people', async () => {
+    const { api } = fakeApi([A], {});
+    await expect(createIdentity(api).getUsers(['rook', tag(A, 'u2')])).rejects.toMatchObject({ code: 'invalid_id' });
+  });
 });
