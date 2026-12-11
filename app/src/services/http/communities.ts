@@ -7,6 +7,7 @@ import { ApiError } from './client';
 import { acrossServers, readAllPages } from './acrossServers';
 import { notAvailable } from './notAvailable';
 import { tag, tagOrNull, untag } from './scopedId';
+import { inviteLink, parseInvite } from '@/lib/inviteLink';
 
 /** API.md "Communities": what the server sends, checked before use. */
 interface WireCommunity { id: string; name: string; tag: string; description: string; ownerId: string; recruitment: string; memberCount: number }
@@ -142,6 +143,38 @@ export function createCommunities(
         if (found) return found;
       }
       throw new ApiError('not_found', 'This channel no longer exists or you cannot see it.');
+    },
+
+    async createCommunity(serverId: Id, input: { name: string; tag: string; description: string }): Promise<Community> {
+      const created = await api.call<unknown>(serverId, '/communities', { method: 'POST', body: input });
+      if (!isCommunity(created)) throw new ApiError('invalid_response', 'The server sent an unexpected answer.');
+      return toCommunity(serverId, created, await myId(serverId));
+    },
+
+    async createInvite(communityId: Id, input: { maxUses: number; expiresInHours: number }) {
+      const { origin, id } = untag(communityId);
+      const invite = await api.call<unknown>(origin, `/communities/${id}/invites`, { method: 'POST', body: input });
+      if (!isRec(invite) || !str(invite.code)) throw new ApiError('invalid_response', 'The server sent an unexpected answer.');
+      return { code: invite.code, link: inviteLink(origin, invite.code) };
+    },
+
+    async joinByInvite(input: string, serverId?: Id): Promise<Community> {
+      const invite = parseInvite(input);
+      const origin = invite && 'origin' in invite ? invite.origin : serverId;
+      if (!invite || !origin) throw new ApiError('invalid_invite', 'Paste an invite link, or choose a server for the code.');
+      // An invite only ever goes to the server it names: never to another signed-in server.
+      if (!api.signedIn().includes(origin)) {
+        throw new ApiError('not_signed_in', `Sign in to ${new URL(origin).host} first, then open the invite again.`);
+      }
+      let joined: unknown;
+      try {
+        joined = await api.call<unknown>(origin, '/communities/join', { method: 'POST', body: { code: invite.code } });
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) throw new ApiError('invite_invalid', 'This invite is unknown, used up, expired or revoked.', 404);
+        throw error;
+      }
+      if (!isCommunity(joined)) throw new ApiError('invalid_response', 'The server sent an unexpected answer.');
+      return toCommunity(origin, joined, await myId(origin));
     },
 
     async markRead(channelId: Id) {

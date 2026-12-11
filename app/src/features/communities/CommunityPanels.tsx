@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { ChevronDown, ChevronRight, LogIn, Plus, UserPlus } from 'lucide-react';
+import { CreateCommunityDialog, InviteDialog, JoinCommunityDialog } from './CommunityDialogs';
 import type { IDockviewPanelProps } from 'dockview-react';
 import type { ModuleParams } from '@/types/workspace';
 import { qk, useCapabilities, useChannels, useCommunities, useGroups, useInstances } from '@/hooks/queries';
@@ -23,8 +24,18 @@ export function CommunitiesPanel() {
     const assigned = useWorkspaces.getState().workspaceForCommunity(id);
     if (assigned) useWorkspaces.getState().activate(assigned.id);
   };
+  const [dialog, setDialog] = useState<'create' | 'join' | 'invite' | null>(null);
+  const close = (open: boolean) => { if (!open) setDialog(null); };
   return (
     <div className="mu-panel mu-panel-scroll">
+      <div style={{ display: 'flex', gap: 6, padding: 8, flexWrap: 'wrap' }}>
+        <Button icon={Plus} onClick={() => setDialog('create')}>Create community</Button>
+        <Button icon={LogIn} onClick={() => setDialog('join')}>Join with invite</Button>
+        {(communities.data ?? []).some((c) => c.id === active) && <Button icon={UserPlus} onClick={() => setDialog('invite')}>Invite people</Button>}
+      </div>
+      <CreateCommunityDialog open={dialog === 'create'} onOpenChange={close} />
+      <JoinCommunityDialog open={dialog === 'join'} onOpenChange={close} />
+      {active && <InviteDialog key={active} communityId={active} open={dialog === 'invite'} onOpenChange={close} />}
       <LeftOutNotice list="communities" queryKey={qk.communities} />
       <QueryState query={communities}>
         {(list) => <>{instances.filter((i) => list.some((c) => c.instanceId === i.id)).map((inst) => (
@@ -76,7 +87,6 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
         </QueryState>
         </ServerGate>
       </div>
-      <div style={{ padding: 8, borderTop: '1px solid var(--mu-line)' }}><Button style={{ width: '100%', justifyContent: 'center' }} onClick={() => openChannel('general', { newTab: true })}>Open #general in a new tab</Button></div>
     </div>
   );
 }

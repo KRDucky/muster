@@ -15,6 +15,12 @@ export interface UserDirectory {
 
 const hostOf = (origin: string) => new URL(origin).host;
 
+/** Someone this client has not seen: shown, never looked up (there is no lookup route). */
+function unknown(id: Id): User {
+  const origin = originOf(id);
+  return { id, handle: '', instanceHost: origin ? hostOf(origin) : '', displayName: 'Unknown member', presence: 'offline', activity: null };
+}
+
 /**
  * Who people are, per server (design 2026-12-11 §3–4). The API has no lookup of users by id,
  * so names come from what the client has already seen; anyone else is "Unknown member".
@@ -28,10 +34,6 @@ export function createIdentity(api: ServerApi): IdentityService & { directory: U
       return user;
     },
     get: (id) => users.get(id),
-  };
-  const unknown = (id: Id): User => {
-    const origin = originOf(id);
-    return { id, handle: '', instanceHost: origin ? hostOf(origin) : '', displayName: 'Unknown member', presence: 'offline', activity: null };
   };
 
   return {

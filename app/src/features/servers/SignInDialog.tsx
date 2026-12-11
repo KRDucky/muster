@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type InputHTMLAttributes, type ReactNode, type Ref } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import * as Dialog from '@radix-ui/react-dialog';
 import { Hourglass, KeyRound, ShieldAlert } from 'lucide-react';
@@ -9,6 +9,7 @@ import { qk, useCapabilities, useServers } from '@/hooks/queries';
 import { useServerConnections, useServerState } from '@/stores/serverStore';
 import { useUi } from '@/stores/uiStore';
 import { Button } from '@/components/ui/primitives';
+import { Field } from '@/components/ui/Field';
 import {
   DISPLAY_NAME_MAX, INVITE_RULE, PASSWORD_MIN, RATE_LIMIT_COOLDOWN_MS, USERNAME_RULE,
   describeProblem, normalizeSecondFactor, passwordLength, passwordProblem, safeAccent,
@@ -30,19 +31,6 @@ export function SignInDialog() {
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
-  );
-}
-
-function Field({ label, hint, error, ...input }: { label: string; hint?: string; error?: string | null; ref?: Ref<HTMLInputElement> } & InputHTMLAttributes<HTMLInputElement>) {
-  const id = useId();
-  const note = error ?? hint;
-  // The label names the field; the hint or error is its description, not part of its name.
-  return (
-    <div style={{ display: 'grid', gap: 3, fontSize: 12 }}>
-      <label htmlFor={id}>{label}</label>
-      <input id={id} className="mu-input" aria-invalid={error ? true : undefined} aria-describedby={note ? `${id}-note` : undefined} {...input} />
-      {note && <span id={`${id}-note`} style={{ fontSize: 11.5, color: error ? 'var(--mu-err)' : 'var(--mu-text-3)' }}>{note}</span>}
-    </div>
   );
 }
 

@@ -5,6 +5,7 @@ import type { RequestOptions } from './client';
 import { createCommunities } from './communities';
 import { createIdentity } from './identity';
 import { originOf, tag } from './scopedId';
+import { ApiError } from './client';
 
 const A = 'https://a.example';
 const B = 'https://b.example';
@@ -152,5 +153,41 @@ describe('communities from the real server', () => {
     const { communities, calls } = setup({ [A]: {} });
     await expect(communities.getChannels('plain')).rejects.toMatchObject({ code: 'invalid_id' });
     expect(calls).toEqual([]);
+  });
+
+  it('creates a community on the chosen server', async () => {
+    const { communities, calls } = setup({ [A]: { 'GET /auth/me': me('u1'), 'POST /communities': community('k5', 'New', 'u1') } });
+    const made = await communities.createCommunity(A, { name: 'New', tag: 'nw', description: '' });
+    expect(made).toMatchObject({ id: tag(A, 'k5'), instanceId: A, myRole: 'Owner' });
+    expect(calls.find((c) => c.method === 'POST')).toMatchObject({ path: '/communities', body: { name: 'New', tag: 'nw', description: '' } });
+  });
+
+  it('makes an invite link on the community\'s own server', async () => {
+    const { communities, calls } = setup({ [A]: { 'POST /communities/k1/invites': { id: 'i1', code: 'AbC123', maxUses: 5, expiresAt: null } } });
+    expect(await communities.createInvite(tag(A, 'k1'), { maxUses: 5, expiresInHours: 24 })).toEqual({ code: 'AbC123', link: `${A}/invite/AbC123` });
+    expect(calls[0]).toMatchObject({ body: { maxUses: 5, expiresInHours: 24 } });
+  });
+
+  it('joins by link on the link\'s server, or by code on the chosen one', async () => {
+    const { communities, calls } = setup({
+      [A]: { 'GET /auth/me': me('u1'), 'POST /communities/join': community('k1', 'One') },
+      [B]: { 'GET /auth/me': me('u2'), 'POST /communities/join': community('k2', 'Two') },
+    });
+    expect(await communities.joinByInvite(`${B}/invite/AbC123`)).toMatchObject({ id: tag(B, 'k2'), instanceId: B });
+    expect(calls.find((c) => c.method === 'POST')).toMatchObject({ origin: B, body: { code: 'AbC123' } });
+    expect(await communities.joinByInvite('ZzZ999', A)).toMatchObject({ id: tag(A, 'k1') });
+  });
+
+  it('will not send an invite anywhere else when its server is not signed in', async () => {
+    const { communities, calls } = setup({ [A]: {} });
+    await expect(communities.joinByInvite('https://c.example/invite/AbC123')).rejects.toMatchObject({ code: 'not_signed_in', message: 'Sign in to c.example first, then open the invite again.' });
+    await expect(communities.joinByInvite('AbC123')).rejects.toMatchObject({ code: 'invalid_invite' });
+    await expect(communities.joinByInvite('not an invite', A)).rejects.toMatchObject({ code: 'invalid_invite' });
+    expect(calls).toEqual([]);
+  });
+
+  it('explains an invite the server does not know', async () => {
+    const { communities } = setup({ [A]: { 'POST /communities/join': () => { throw new ApiError('not_found', 'Not found', 404); } } });
+    await expect(communities.joinByInvite('AbC123', A)).rejects.toMatchObject({ code: 'invite_invalid', message: 'This invite is unknown, used up, expired or revoked.' });
   });
 });
