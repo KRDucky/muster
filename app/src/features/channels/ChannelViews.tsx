@@ -1,12 +1,13 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Check, CheckSquare, Lock, Pin, Plus, Reply, Square, Upload } from 'lucide-react';
 import MarkdownIt from 'markdown-it';
 import DOMPurify from 'dompurify';
 import type { Channel, FormDefinition, TaskItem } from '@/types/models';
 import { services } from '@/services/container';
-import { qk, useDocContent, useForm, useMeFor, useMessages, usePolls, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
+import { qk, useDocContent, useForm, useMedia, useMeFor, useMessages, usePolls, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
 import { renderMessage } from '@/features/messaging/markup';
+import { MediaPreview } from '@/features/messaging/Attachments';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, Chip, Row, Section, Segmented } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
@@ -54,17 +55,35 @@ export function PageView({ channel }: { channel: Channel }) {
 }
 
 export function MediaView({ channel }: { channel: Channel }) {
-  const query = useMessages(channel.id);
   const [kind, setKind] = useState<'all' | 'image' | 'video'>('all');
+  const query = useMedia(channel.id, kind === 'all' ? undefined : kind);
+  const qc = useQueryClient();
   const toast = useUi((s) => s.toast);
+  const picker = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  /** A gallery post is a message whose files are images or videos (API.md "Media channels"). */
+  const upload = async (chosen: File[]) => {
+    if (!chosen.length) return;
+    setBusy(true);
+    try {
+      const sent = await Promise.all(chosen.slice(0, 10).map((f) => services().files.upload(channel.id, f)));
+      await services().messaging.send(channel.id, '', { attachmentIds: sent.map((a) => a.id) });
+      await qc.invalidateQueries({ queryKey: ['media', channel.id] });
+    } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
+  };
   return (
     <div className="mu-panel">
       <div style={{ display: 'flex', gap: 6, padding: 8, borderBottom: '1px solid var(--mu-line)' }}>
         <Segmented label="Media type" value={kind} onChange={setKind} options={[{ value: 'all', label: 'All' }, { value: 'image', label: 'Images' }, { value: 'video', label: 'Videos' }]} />
-        <span style={{ flex: 1 }} /><Button icon={Upload} onClick={() => toast('Uploads go through the attachment service (not mocked yet).')}>Upload</Button>
+        <span style={{ flex: 1 }} /><Button icon={Upload} disabled={busy} onClick={() => picker.current?.click()}>{busy ? 'Uploading…' : 'Upload'}</Button>
+        <input ref={picker} type="file" multiple hidden accept="image/png,image/jpeg,image/gif,image/webp,video/mp4,video/webm" aria-label="Choose images or videos to upload" onChange={(e) => { const chosen = [...(e.target.files ?? [])]; e.target.value = ''; void upload(chosen); }} />
       </div>
       <div className="mu-panel-scroll" style={{ padding: 12 }}>
-        <QueryState query={query}>{(d) => <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(170px, 1fr))', gap: 10 }}>{d.items.flatMap((m) => m.attachments).filter((a) => kind === 'all' || a.kind === kind).map((a) => <figure key={a.id} style={{ margin: 0 }}><div className="mu-placeholder" style={{ aspectRatio: '4/3' }}>{a.kind}</div><figcaption style={{ fontSize: 12, marginTop: 4 }}>{a.name}</figcaption></figure>)}</div>}</QueryState>
+        <QueryState query={query} isEmpty={(items) => !items.length} empty={{ title: 'Nothing here yet', body: 'Upload screenshots and clips for everyone to see.' }}>
+          {(items) => <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(170px, 1fr))', gap: 10 }}>{items.map((a) => (
+            <figure key={a.id} style={{ margin: 0 }}><MediaPreview attachment={a} height={160} /><figcaption style={{ fontSize: 12, marginTop: 4, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{a.name}</figcaption></figure>
+          ))}</div>}
+        </QueryState>
       </div>
     </div>
   );

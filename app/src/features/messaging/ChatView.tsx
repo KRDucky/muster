@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Bold, Code, Forward, Italic, Paperclip, Pencil, Pin, Reply, Search, SmilePlus, Trash2, X } from 'lucide-react';
-import type { Channel, Message } from '@/types/models';
+import type { Attachment, Channel, Message } from '@/types/models';
 import { services } from '@/services/container';
-import { qk, searchText, useMeFor, useMessageSearch, useMessages, useUsers } from '@/hooks/queries';
+import { qk, searchText, useCapabilities, useMeFor, useMessageSearch, useMessages, useUsers } from '@/hooks/queries';
+import { originOf } from '@/services/http/scopedId';
+import { offersFeature } from '@/types/capabilities';
 import { useTyping } from '@/stores/typingStore';
 import { ApiError } from '@/services/http/client';
 import { useSettings } from '@/stores/settingsStore';
@@ -12,6 +14,10 @@ import { Avatar, Button, IconButton } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
 import { mentionsMe, renderMessage } from './markup';
 import { useDraft } from './useDraft';
+import { AttachmentList, PendingFiles } from './Attachments';
+
+/** The server takes at most this many files with one message (API.md "Files and attachments"). */
+const MAX_FILES = 10;
 
 const EMOTES = new Set(['o7', 'gg', 'pog', 'hullc', 'salute']);
 const focusSearch = (input: HTMLInputElement | null) => { input?.focus(); };
@@ -70,6 +76,10 @@ export function ChatView({ channel }: { channel: Channel }) {
   const [replyTo, setReplyTo] = useState<Message | null>(null);
   const [editing, setEditing] = useState<Message | null>(null);
   const [q, setQ] = useState<string | null>(null);
+  const [pending, setPending] = useState<Attachment[]>([]);
+  const [uploading, setUploading] = useState(0);
+  const filePicker = useRef<HTMLInputElement>(null);
+  const canAttach = offersFeature(useCapabilities(originOf(channel.id)).data, 'files');
   const refresh = () => qc.invalidateQueries({ queryKey: qk.messages(channel.id) });
   /** Runs a message action; a refusal shows the server's reason instead of failing silently. */
   const act = (run: () => Promise<unknown>) => { void run().then(refresh, (e: unknown) => toast(reasonOf(e))); };
@@ -101,13 +111,27 @@ export function ChatView({ channel }: { channel: Channel }) {
     }
   };
 
+  /** Uploads at once (the server keeps unsent files a day); a refusal names the file and leaves the rest. */
+  const attach = async (chosen: File[]) => {
+    const room = MAX_FILES - pending.length;
+    if (chosen.length > room) toast(`At most ${MAX_FILES} files go with one message.`);
+    await Promise.all(chosen.slice(0, Math.max(0, room)).map(async (file) => {
+      setUploading((n) => n + 1);
+      try {
+        const uploaded = await services().files.upload(channel.id, file);
+        setPending((list) => [...list, uploaded]);
+      } catch (e) { toast(`${file.name}: ${reasonOf(e)}`); } finally { setUploading((n) => n - 1); }
+    }));
+  };
+
   const submit = async () => {
     const body = draft.trim();
-    if (!body) return;
+    const files = editing ? [] : pending;
+    if (!body && !files.length) return;
     try {
       if (editing) await services().messaging.edit(editing.id, body);
-      else await services().messaging.send(channel.id, body, { replyToId: replyTo?.id, markup: /\[\/?\w+\]/.test(body) ? 'bbcode' : 'markdown' });
-      setDraft(''); setReplyTo(null); setEditing(null); refresh();
+      else await services().messaging.send(channel.id, body, { replyToId: replyTo?.id, markup: /\[\/?\w+\]/.test(body) ? 'bbcode' : 'markdown', ...(files.length ? { attachmentIds: files.map((f) => f.id) } : {}) });
+      setDraft(''); setReplyTo(null); setEditing(null); if (!editing) setPending([]); refresh();
     } catch (e) { toast(reasonOf(e)); }
   };
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -154,6 +178,7 @@ export function ChatView({ channel }: { channel: Channel }) {
                         <span dangerouslySetInnerHTML={{ __html: renderMessage(m.body, m.markup, { meHandle: me?.handle ?? '', emotes: EMOTES }) }} />
                         {m.editedAt && <span style={{ fontSize: 10.5, color: 'var(--mu-text-3)' }}> (edited)</span>}
                       </div>
+                      <AttachmentList attachments={m.attachments} />
                       {m.reactions.length > 0 && (
                         <div style={{ display: 'flex', gap: 4, marginTop: 4 }}>
                           {m.reactions.map((r) => <button key={r.emoji} type="button" className="mu-chip" aria-pressed={r.byMe} onClick={() => act(() => services().messaging.setReaction(m.id, r.emoji, !r.byMe))}>{r.emoji} {r.count}</button>)}
@@ -184,15 +209,19 @@ export function ChatView({ channel }: { channel: Channel }) {
               <IconButton icon={X} label="Cancel" onClick={() => { setEditing(null); setReplyTo(null); setDraft(''); }} />
             </div>
           )}
+          {!editing && <PendingFiles files={pending} onRemove={(id) => setPending((list) => list.filter((f) => f.id !== id))} />}
           <textarea aria-label={`Message ${channel.name}`} placeholder={`Message ${channel.type === 'text' ? '#' : ''}${channel.name}`} rows={2} value={draft} onChange={(e) => onDraft(e.target.value)} onKeyDown={onKey} style={{ width: '100%', resize: 'none', border: 0, background: 'transparent', outline: 'none', padding: '8px 10px 2px' }} />
           <div style={{ display: 'flex', alignItems: 'center', gap: 2, padding: '2px 4px 4px' }}>
             <IconButton icon={Bold} label="Bold" onClick={() => wrap('**')} />
             <IconButton icon={Italic} label="Italic" onClick={() => wrap('_')} />
             <IconButton icon={Code} label="Inline code" onClick={() => wrap('`')} />
-            <IconButton icon={Paperclip} label="Attach file" onClick={() => toast('File upload goes through the attachment service (not mocked yet).')} />
+            {canAttach && !editing && <>
+              <IconButton icon={Paperclip} label="Attach files" onClick={() => filePicker.current?.click()} />
+              <input ref={filePicker} type="file" multiple hidden aria-label="Choose files to attach" onChange={(e) => { const chosen = [...(e.target.files ?? [])]; e.target.value = ''; void attach(chosen); }} />
+            </>}
             <IconButton icon={Search} label="Search messages" onClick={() => setQ(q === null ? '' : null)} />
             <span style={{ flex: 1, fontSize: 10.5, color: 'var(--mu-text-3)', paddingLeft: 6 }}>{draft ? 'Draft saved · Shift+Enter for a new line' : 'Markdown and BBCode supported'}</span>
-            <Button variant="primary" disabled={!draft.trim()} onClick={() => void submit()}>Send</Button>
+            <Button variant="primary" disabled={uploading > 0 || (!draft.trim() && !(pending.length && !editing))} onClick={() => void submit()}>{uploading ? 'Uploading…' : 'Send'}</Button>
           </div>
         </div>
       </div>
