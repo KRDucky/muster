@@ -36,7 +36,7 @@ COPY --from=build /usr/local/bin/muster-server /usr/local/bin/muster-indexer /us
 USER muster
 WORKDIR /var/lib/muster
 ENV MUSTER_STORAGE_ROOT=/var/lib/muster/media
-EXPOSE 8780 40000-40999/udp
+EXPOSE 8781 40000-40999/udp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
-    CMD curl -fsS "http://${MUSTER_BIND:-127.0.0.1:8780}/health/live" || exit 1
+    CMD curl -fsS "http://${MUSTER_BIND:-127.0.0.1:8781}/health/live" || exit 1
 ENTRYPOINT ["muster-server"]

@@ -36,7 +36,7 @@ impl Config {
     pub fn from_env() -> Result<Self> {
         Ok(Self {
             bind: env::var("MUSTER_BIND")
-                .unwrap_or_else(|_| "127.0.0.1:8780".into())
+                .unwrap_or_else(|_| "127.0.0.1:8781".into())
                 .parse()
                 .context("Invalid MUSTER_BIND")?,
             database_url: env::var("DATABASE_URL").context("DATABASE_URL is required")?,
@@ -152,7 +152,7 @@ mod tests {
             "https://muster.example.org/"
         );
         assert!(parse_public_url("https://muster.example.org:8443").is_ok());
-        assert!(parse_public_url("http://127.0.0.1:8780").is_ok());
+        assert!(parse_public_url("http://127.0.0.1:8781").is_ok());
         for bad in [
             "http://muster.example.org",
             "https://muster.example.org/path",
