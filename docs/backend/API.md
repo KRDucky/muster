@@ -54,7 +54,7 @@ object), the instance settings:
 | `accentColor` | `#rrggbb` or `null`; stored lowercase. |
 | `language` | Language tag such as `en` or `pt-BR`. Default `en`. |
 | `tags` | Up to 10 distinct tags of 1–24 lowercase letters, digits or dashes; stored lowercase. |
-| `publicListing` | Publish `/.well-known/muster`. **Default `false`.** |
+| `publicListing` | Publish `/.well-known/muster`. **Default `false`.** Turning it on or off submits the instance to the indexers in `MUSTER_DISCOVERY_INDEXERS`, if any. |
 | `showMemberCount` | Include the active-account count in that manifest. Default `false`. |
 
 Changes are audited as `instance.settings.update`. The registration policy has
@@ -136,7 +136,8 @@ turning Interconnect on never lists the instance in directories.
 ## Discovery indexer — Implemented (Backend 11)
 
 A discovery indexer is a separate service (`muster-indexer`) that lists
-instances publishing `/.well-known/muster`. Instances never call it; anyone
+instances publishing `/.well-known/muster`. An instance calls it only when its
+operator lists it in `MUSTER_DISCOVERY_INDEXERS` (see DEPLOYMENT.md); anyone
 may run one. It does not federate: clients use it to find a server's address,
 then connect to that server directly. It follows every convention in this
 document (errors, pagination, JSON). `GET /api/capabilities` on an indexer
