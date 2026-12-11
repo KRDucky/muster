@@ -3,7 +3,8 @@ import { mentionsMe, renderMessage } from './markup';
 import { expandOccurrences, monthGrid } from '@/features/calendar/dates';
 import type { CalendarEvent } from '@/types/models';
 
-const opts = { meHandle: 'kestrel', emotes: new Set(['o7']) };
+const O7 = 'data:image/png;base64,AAAA';
+const opts = { meHandle: 'kestrel', emotes: new Map([['o7', O7]]) };
 
 describe('message markup', () => {
   it('renders markdown, mentions and emotes', () => {
@@ -12,6 +13,22 @@ describe('message markup', () => {
     expect(html).toContain('class="mu-mention"');
     expect(html).toContain('class="mu-emote"');
     expect(html).toContain(':nope:');
+  });
+
+  it("shows a community emote as its picture, named for screen readers", () => {
+    const box = document.createElement('div');
+    box.innerHTML = renderMessage('**:o7:** done', 'markdown', opts);
+    const img = box.querySelector('strong img.mu-emote');
+    expect(img?.getAttribute('src')).toBe(O7);
+    expect(img?.getAttribute('alt')).toBe(':o7:');
+  });
+
+  it('leaves emote names inside links and code alone', () => {
+    const box = document.createElement('div');
+    box.innerHTML = renderMessage('[see](https://example.com/:o7:) `:o7:`', 'markdown', opts);
+    expect(box.querySelector('a')?.getAttribute('href')).toBe('https://example.com/:o7:');
+    expect(box.querySelector('code')?.textContent).toBe(':o7:');
+    expect(box.querySelectorAll('img')).toHaveLength(0);
   });
   it('renders BBCode', () => { expect(renderMessage('[b]bold[/b]', 'bbcode', opts)).toMatch(/<(b|strong)>bold<\/(b|strong)>/); });
   it('renders semantic BBCode formatting', () => {

@@ -4,11 +4,14 @@ import { useQueryClient } from '@tanstack/react-query';
 import { ArrowDown, ArrowUp, Copy } from 'lucide-react';
 import type { Role } from '@/types/models';
 import { services } from '@/services/container';
-import { qk, useApplications, useChannels, useCommunities, useModLog, useRoles, useUsers } from '@/hooks/queries';
+import { qk, useApplications, useCapabilities, useChannels, useCommunities, useModLog, useRoles, useUsers } from '@/hooks/queries';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, IconButton, Row, Section } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
+import { offersFeature } from '@/types/capabilities';
+import { originOf } from '@/services/http/scopedId';
+import { EmotesTab } from './EmotesTab';
 
 /** Permission catalogue. TODO(backend): fetch from the server so new permissions appear without a client release. */
 const PERMISSIONS: [group: string, items: [id: string, label: string][]][] = [
@@ -17,22 +20,24 @@ const PERMISSIONS: [group: string, items: [id: string, label: string][]][] = [
   ['Voice', [['voice.priority', 'Priority speaker'], ['voice.broadcast', 'Commander broadcast'], ['voice.whisper', 'Whisper'], ['voice.move', 'Move members']]],
 ];
 
-const TABS = [['members', 'Members'], ['roles', 'Roles & permissions'], ['channels', 'Channels'], ['applications', 'Applications'], ['log', 'Moderation log'], ['templates', 'Templates'], ['danger', 'Ownership & deletion']] as const;
+const TABS = [['members', 'Members'], ['roles', 'Roles & permissions'], ['channels', 'Channels'], ['emotes', 'Emotes'], ['applications', 'Applications'], ['log', 'Moderation log'], ['templates', 'Templates'], ['danger', 'Ownership & deletion']] as const;
 
 /** One management workspace with a section rail, instead of scattered settings dialogs. */
 export function AdministrationPanel() {
   const communityId = useUi((s) => s.activeCommunityId);
   const community = useCommunities().data?.find((c) => c.id === communityId);
+  const emotesOffered = offersFeature(useCapabilities(originOf(communityId ?? undefined)).data, 'emotes');
   return (
     <Tabs.Root defaultValue="members" orientation="vertical" className="mu-panel" style={{ flexDirection: 'row' }}>
       <Tabs.List aria-label="Administration sections" style={{ width: 200, flex: 'none', borderRight: '1px solid var(--mu-line)', background: 'var(--mu-bg-0)', padding: '8px 0', display: 'flex', flexDirection: 'column' }}>
         <div style={{ padding: '4px 12px 10px' }}><strong>{community?.name}</strong></div>
-        {TABS.map(([v, l]) => <Tabs.Trigger key={v} value={v} className="mu-row">{l}</Tabs.Trigger>)}
+        {TABS.filter(([v]) => v !== 'emotes' || emotesOffered).map(([v, l]) => <Tabs.Trigger key={v} value={v} className="mu-row">{l}</Tabs.Trigger>)}
       </Tabs.List>
       <div className="mu-panel-scroll">
         <Tabs.Content value="members"><Members communityId={communityId} /></Tabs.Content>
         <Tabs.Content value="roles"><Roles communityId={communityId} /></Tabs.Content>
         <Tabs.Content value="channels"><Channels communityId={communityId} /></Tabs.Content>
+        {emotesOffered && communityId && <Tabs.Content value="emotes"><EmotesTab communityId={communityId} /></Tabs.Content>}
         <Tabs.Content value="applications"><Applications communityId={communityId} /></Tabs.Content>
         <Tabs.Content value="log"><Log communityId={communityId} /></Tabs.Content>
         <Tabs.Content value="templates"><Templates communityId={communityId} /></Tabs.Content>

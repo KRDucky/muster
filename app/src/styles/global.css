@@ -114,7 +114,7 @@ input[type='range'], input[type='checkbox'] { accent-color: var(--mu-accent); }
 .mu-msg:hover { background: var(--mu-bg-2); }
 .mu-msg:hover .mu-msg-tools, .mu-msg:focus-within .mu-msg-tools { display: flex; }
 .mu-mention { color: var(--mu-accent); background: var(--mu-accent-soft); padding: 0 3px; border-radius: 3px; font-weight: 500; }
-.mu-emote { display: inline-grid; place-items: center; min-width: 22px; height: 18px; padding: 0 3px; background: var(--mu-bg-3); border: 1px solid var(--mu-line-2); border-radius: 3px; font: 700 10px var(--mu-font-mono); color: var(--mu-accent); }
+img.mu-emote { display: inline-block; width: auto; height: 1.6em; max-width: 4em; vertical-align: -0.45em; object-fit: contain; }
 .mu-crumbs { display: flex; gap: 3px; font-size: 11px; color: var(--mu-text-3); white-space: nowrap; overflow: hidden; }
 .mu-prose { max-width: 760px; margin: 0 auto; padding: 20px 28px 40px; font-size: 14px; line-height: 1.7; outline: none; }
 .mu-prose h1 { font-size: 26px; font-weight: 650; margin: 4px 0 12px; }

@@ -8,6 +8,7 @@ import { services } from '@/services/container';
 import { qk, useCommunities, useDocContent, useForm, useMedia, useMeFor, useMessages, usePolls, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
 import { renderMessage } from '@/features/messaging/markup';
 import { AttachmentList, MediaPreview } from '@/features/messaging/Attachments';
+import { useEmoteImages } from '@/features/messaging/emotes';
 import { canManageStructure } from '@/features/communities/StructureDialogs';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, Chip, IconButton, Row, Section, Segmented } from '@/components/ui/primitives';
@@ -137,7 +138,8 @@ function ThreadView({ threadId, channel, onBack }: { threadId: string; channel: 
   };
   const [text, setText] = useState('');
   const [replyTo, setReplyTo] = useState<string | null>(null);
-  const opts = { meHandle: me?.handle ?? '', emotes: new Set<string>(['o7']) };
+  const emotes = useEmoteImages(channel.communityId);
+  const opts = { meHandle: me?.handle ?? '', emotes };
   const send = async () => {
     try {
       await services().collaboration.reply(threadId, text, replyTo ? { replyToId: replyTo } : undefined);

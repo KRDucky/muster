@@ -15,11 +15,11 @@ import { QueryState } from '@/components/ui/QueryState';
 import { mentionsMe, renderMessage } from './markup';
 import { useDraft } from './useDraft';
 import { AttachmentList, PendingFiles } from './Attachments';
+import { EmotePicker, useEmoteImages } from './emotes';
 
 /** The server takes at most this many files with one message (API.md "Files and attachments"). */
 const MAX_FILES = 10;
 
-const EMOTES = new Set(['o7', 'gg', 'pog', 'hullc', 'salute']);
 const focusSearch = (input: HTMLInputElement | null) => { input?.focus(); };
 const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 /** The server's reason: the refused field's own message when it names one (e.g. a body over 4000 characters). */
@@ -79,7 +79,10 @@ export function ChatView({ channel }: { channel: Channel }) {
   const [pending, setPending] = useState<Attachment[]>([]);
   const [uploading, setUploading] = useState(0);
   const filePicker = useRef<HTMLInputElement>(null);
-  const canAttach = offersFeature(useCapabilities(originOf(channel.id)).data, 'files');
+  const caps = useCapabilities(originOf(channel.id)).data;
+  const canAttach = offersFeature(caps, 'files');
+  const canEmote = !!channel.communityId && offersFeature(caps, 'emotes');
+  const emotes = useEmoteImages(canEmote ? channel.communityId : null);
   const refresh = () => qc.invalidateQueries({ queryKey: qk.messages(channel.id) });
   /** Runs a message action; a refusal shows the server's reason instead of failing silently. */
   const act = (run: () => Promise<unknown>) => { void run().then(refresh, (e: unknown) => toast(reasonOf(e))); };
@@ -175,7 +178,7 @@ export function ChatView({ channel }: { channel: Channel }) {
                       {head && <div style={{ display: 'flex', gap: 7, alignItems: 'baseline' }}><b style={{ fontWeight: 600 }}>{authorOf(m)}</b><time className="mu-mono" style={{ fontSize: 11, color: 'var(--mu-text-3)' }} dateTime={m.createdAt}>{time(m.createdAt)}</time>{m.pinned && <Pin size={12} aria-label="Pinned" />}</div>}
                       <div style={{ fontSize: compact ? 13 : 13.5, overflowWrap: 'anywhere' }}>
                         {compact && <><time className="mu-mono" style={{ fontSize: 11, color: 'var(--mu-text-3)', marginRight: 6 }}>{time(m.createdAt)}</time><b style={{ marginRight: 6 }}>{authorOf(m)}</b></>}
-                        <span dangerouslySetInnerHTML={{ __html: renderMessage(m.body, m.markup, { meHandle: me?.handle ?? '', emotes: EMOTES }) }} />
+                        <span dangerouslySetInnerHTML={{ __html: renderMessage(m.body, m.markup, { meHandle: me?.handle ?? '', emotes }) }} />
                         {m.editedAt && <span style={{ fontSize: 10.5, color: 'var(--mu-text-3)' }}> (edited)</span>}
                       </div>
                       <AttachmentList attachments={m.attachments} />
@@ -219,6 +222,7 @@ export function ChatView({ channel }: { channel: Channel }) {
               <IconButton icon={Paperclip} label="Attach files" onClick={() => filePicker.current?.click()} />
               <input ref={filePicker} type="file" multiple hidden aria-label="Choose files to attach" onChange={(e) => { const chosen = [...(e.target.files ?? [])]; e.target.value = ''; void attach(chosen); }} />
             </>}
+            {canEmote && <EmotePicker communityId={channel.communityId} onPick={(text) => onDraft(`${draft}${draft && !draft.endsWith(' ') ? ' ' : ''}${text} `)} />}
             <IconButton icon={Search} label="Search messages" onClick={() => setQ(q === null ? '' : null)} />
             <span style={{ flex: 1, fontSize: 10.5, color: 'var(--mu-text-3)', paddingLeft: 6 }}>{draft ? 'Draft saved · Shift+Enter for a new line' : 'Markdown and BBCode supported'}</span>
             <Button variant="primary" disabled={uploading > 0 || (!draft.trim() && !(pending.length && !editing))} onClick={() => void submit()}>{uploading ? 'Uploading…' : 'Send'}</Button>
