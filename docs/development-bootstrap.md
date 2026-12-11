@@ -9,7 +9,7 @@ From the repository root:
 - `bash scripts/dev-stop.sh`: stop PostgreSQL without deleting its volume. Stop the foreground dev session first.
 - `bash scripts/dev-test.sh`: run core local checks. PostgreSQL integration tests are run separately in backend CI.
 
-The default backend address is http://127.0.0.1:8780. Vite prints its address. The frontend still uses mock services; starting both processes does not connect them.
+The default backend address is http://127.0.0.1:8781. Vite prints its address. The frontend still uses mock services; starting both processes does not connect them.
 
 The scripts use the current Docker context if accessible, otherwise try sudo Docker. Keep using the same Docker daemon for a given database. Existing .env files are retained; restore missing credentials from your backup if a database already exists. Each independent database has a separate instance identity. Never commit .env files.
 

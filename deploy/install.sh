@@ -55,7 +55,7 @@ Next:
   1. Edit $etc/muster.env (database, public URL, media address).
   2. sudo systemctl enable --now muster
   3. sudo -u muster sh -c 'set -a; . $etc/muster.env; exec $bindir/muster-server create-admin'
-  4. Put a TLS proxy in front of 127.0.0.1:8780 and open UDP 40000-40999.
+  4. Put a TLS proxy in front of 127.0.0.1:8781 and open UDP 40000-40999.
 NEXT
 else
     echo "Start it with: sudo systemctl enable --now muster"

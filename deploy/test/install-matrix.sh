@@ -68,7 +68,7 @@ systemctl enable --now muster >/dev/null 2>&1
 ready() {
     for i in $(seq 60); do
         # Only on a real answer: jq 1.6 (Debian 12) passes -e on empty input.
-        if body=$(curl -fsS http://127.0.0.1:8780/health/ready 2>/dev/null) && [ -n "$body" ] &&
+        if body=$(curl -fsS http://127.0.0.1:8781/health/ready 2>/dev/null) && [ -n "$body" ] &&
             echo "$body" | jq -e '.status == "ready" and .database == "ok" and .storage == "ok" and .media == "ok"' >/dev/null; then
             return 0
         fi
@@ -83,7 +83,7 @@ printf '%s\n' insttest_admin 'insttest-password-123' |
     runuser -u muster -- sh -c 'set -a; . /etc/muster/muster.env; exec muster-server create-admin' >/dev/null
 login=$(curl -fsS -H 'Content-Type: application/json' \
     -d '{"username":"insttest_admin","password":"insttest-password-123"}' \
-    http://127.0.0.1:8780/api/v1/auth/login)
+    http://127.0.0.1:8781/api/v1/auth/login)
 [ -n "$login" ] && echo "$login" | jq -e '.accessToken' >/dev/null
 before=$(systemctl show muster -p MainPID --value)
 ./install.sh >/dev/null

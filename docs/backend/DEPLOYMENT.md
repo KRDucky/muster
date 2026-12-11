@@ -9,7 +9,7 @@ proxy's address.
 ## Checklist
 
 1. **Bind Muster to loopback or a private network**, never a public interface:
-   `MUSTER_BIND=127.0.0.1:8780` (the default).
+   `MUSTER_BIND=127.0.0.1:8781` (the default).
 2. **Terminate TLS at the proxy** with a certificate from a public CA (Caddy
    does this automatically; with nginx use certbot or similar). Redirect HTTP to
    HTTPS. Session tokens are bearer tokens: anyone who sees one can use it, so
@@ -152,7 +152,7 @@ docker compose -f deploy/compose.yml exec muster muster-server create-admin
   per transport from `MUSTER_MEDIA_RTC_PORTS` (default `40000-40999`), and
   publishing a range that size through Docker's port proxy costs a process
   per port. Open that UDP range in the host firewall.
-- Muster listens on `127.0.0.1:8780`; put the TLS proxy on the same host
+- Muster listens on `127.0.0.1:8781`; put the TLS proxy on the same host
   (Caddy or nginx below). `MUSTER_TRUSTED_PROXIES` defaults to loopback.
 - Set `MUSTER_MEDIA_ANNOUNCED_ADDRESS` to the public address or host name
   clients reach. Set `MUSTER_MEDIA_LISTEN_IP=` (empty) to turn voice off.
@@ -196,7 +196,7 @@ run; it is needed only by whoever operates a public directory
 ```caddyfile
 muster.example.org {
     header Strict-Transport-Security "max-age=31536000; includeSubDomains"
-    reverse_proxy 127.0.0.1:8780
+    reverse_proxy 127.0.0.1:8781
 }
 ```
 
@@ -217,7 +217,7 @@ server {
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 
     location / {
-        proxy_pass http://127.0.0.1:8780;
+        proxy_pass http://127.0.0.1:8781;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
