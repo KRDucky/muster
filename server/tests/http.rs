@@ -23293,3 +23293,103 @@ async fn serves_the_web_client() {
     std::fs::remove_dir_all(&root).unwrap();
     h.cleanup().await;
 }
+
+/// A fake discovery indexer recording the body of each submission.
+async fn fake_announce_indexer() -> (reqwest::Url, Arc<std::sync::Mutex<Vec<Value>>>) {
+    let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let record = seen.clone();
+    let app = Router::new().route(
+        "/api/v1/directory/instances",
+        axum::routing::post(
+            move |muster_server::api::Json(body): muster_server::api::Json<Value>| {
+                let record = record.clone();
+                async move {
+                    record.lock().unwrap().push(body);
+                    StatusCode::CREATED
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (
+        reqwest::Url::parse(&format!("http://{address}")).unwrap(),
+        seen,
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn announces_when_public_listing_changes() {
+    let _serial = serial().await;
+    let (indexer, seen) = fake_announce_indexer().await;
+    let mut h = Harness::build_with([127, 0, 1, 86], "", None, |state| {
+        state
+            .with_public_url(Some(
+                reqwest::Url::parse("https://muster.example.org").unwrap(),
+            ))
+            .with_local_outbound()
+            .unwrap()
+    })
+    .await;
+    let hour = std::time::Duration::from_secs(3600);
+    let announcer = tokio::spawn(muster_server::announce::run_timed(
+        h.state.clone(),
+        vec![indexer],
+        muster_server::announce::Timing {
+            first: std::time::Duration::from_millis(10),
+            every: hour,
+            retry: hour,
+            recheck: hour,
+        },
+    ));
+    let (_, admin) = h.account("announce_admin", true).await;
+    let token = h.login(&admin).await;
+    let settle = || tokio::time::sleep(std::time::Duration::from_millis(300));
+    settle().await;
+    assert!(seen.lock().unwrap().is_empty(), "not listed at start");
+
+    let settings = |name: &str, listed: bool| {
+        json!({
+            "name": name, "description": "", "accentColor": null, "language": "en",
+            "tags": [], "publicListing": listed, "showMemberCount": false,
+        })
+    };
+    let put = |body: Value| {
+        h.call(
+            Method::PUT,
+            "/api/v1/admin/instance",
+            Some(&token),
+            Some(body),
+        )
+    };
+    let (status, _, body) = put(settings("Muster", true)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    settle().await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [json!({ "url": "https://muster.example.org" })]
+    );
+
+    let (status, _, _) = put(settings("Renamed", true)).await;
+    assert_eq!(status, StatusCode::OK);
+    settle().await;
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "a rename alone announces nothing"
+    );
+
+    let (status, _, _) = put(settings("Renamed", false)).await;
+    assert_eq!(status, StatusCode::OK);
+    settle().await;
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        2,
+        "turning listing off tells the indexer"
+    );
+
+    announcer.abort();
+    h.cleanup().await;
+}

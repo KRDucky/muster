@@ -130,6 +130,10 @@ async fn put_settings(
         return Err(ApiError::validation(problems));
     }
     let mut tx = state.db.begin().await?;
+    let was_listed: bool =
+        sqlx::query_scalar("SELECT public_listing FROM instance_settings FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
     sqlx::query(
         "UPDATE instance_settings SET name = $1, description = $2, accent_color = $3,
          language = $4, tags = $5, public_listing = $6, show_member_count = $7,
@@ -152,6 +156,9 @@ async fn put_settings(
     )
     .await?;
     tx.commit().await?;
+    if was_listed != input.public_listing {
+        state.listing_changed.notify_one();
+    }
     Ok(Json(input))
 }
 

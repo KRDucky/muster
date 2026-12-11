@@ -100,6 +100,9 @@ pub struct AppState {
     pub(crate) hls: Option<Arc<hls::Broadcasts>>,
     /// The web client to serve, when `MUSTER_WEB_ROOT` is set.
     web: Option<web::Web>,
+    /// Woken when an administrator turns public listing on or off, so the
+    /// indexers in `MUSTER_DISCOVERY_INDEXERS` hear about it (`announce`).
+    listing_changed: Arc<tokio::sync::Notify>,
 }
 
 impl AppState {
@@ -134,6 +137,7 @@ impl AppState {
             embed_origins: streams::EmbedOrigins::default(),
             hls: None,
             web: None,
+            listing_changed: Arc::default(),
         })
     }
 

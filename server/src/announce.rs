@@ -209,6 +209,54 @@ pub async fn run_with<F, Fut>(
     }
 }
 
+/// Announces this server to `indexers` (`MUSTER_DISCOVERY_INDEXERS`) with the
+/// default timing, for as long as the server runs.
+pub async fn run(state: crate::AppState, indexers: Vec<Url>) {
+    run_timed(state, indexers, Timing::DEFAULT).await;
+}
+
+/// As `run`, with the given timing. Returns at once when there is nothing to
+/// announce or no public address to announce.
+pub async fn run_timed(state: crate::AppState, indexers: Vec<Url>, timing: Timing) {
+    if indexers.is_empty() {
+        return;
+    }
+    let Some(public_url) = state
+        .public_origin
+        .as_deref()
+        .and_then(|origin| Url::parse(origin).ok())
+    else {
+        tracing::warn!(
+            "MUSTER_DISCOVERY_INDEXERS is set but MUSTER_PUBLIC_URL is not; not announcing"
+        );
+        return;
+    };
+    tracing::info!(
+        count = indexers.len(),
+        "announcing this server to discovery indexers while public listing is on"
+    );
+    let db = state.db.clone();
+    run_with(
+        state.outbound.clone(),
+        state.outbound_allow_local,
+        indexers,
+        public_url,
+        timing,
+        state.listing_changed.clone(),
+        move || {
+            let db = db.clone();
+            async move {
+                Ok(
+                    sqlx::query_scalar("SELECT public_listing FROM instance_settings")
+                        .fetch_one(&db)
+                        .await?,
+                )
+            }
+        },
+    )
+    .await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
