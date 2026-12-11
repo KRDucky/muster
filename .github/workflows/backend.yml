@@ -223,7 +223,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build the server image
-        run: docker build -t muster-server:ci server
+        run: docker buildx build --load --build-context app=app -t muster-server:ci server
       - name: Start it with media on and check readiness
         run: |
           docker run -d --name muster --network host \
@@ -237,5 +237,8 @@ jobs:
           done
           cat ready.json
           jq -e '.status == "ready" and .database == "ok" and .storage == "ok" and .media == "ok"' ready.json
+          # The web client is served on the same origin, with client routes falling back to it.
+          curl --silent --fail http://127.0.0.1:8781/ | grep -q '<div id="root">'
+          curl --silent --fail http://127.0.0.1:8781/some/client/route | grep -q '<div id="root">'
           test "$(docker inspect -f '{{.Config.User}}' muster-server:ci)" = muster
           docker exec muster muster-indexer --help >/dev/null 2>&1 || docker exec muster test -x /usr/local/bin/muster-indexer

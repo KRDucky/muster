@@ -107,8 +107,10 @@ proxy's address.
    and ninja). No separate media server, keys or webhooks are needed.
    (Before Backend 13, voice needed a LiveKit server and the
    `MUSTER_LIVEKIT_*` settings; they are no longer read.)
-   **The web client** (optional): build `app/` (`npm ci && npm run build`
-   with `VITE_API_MODE=http`) and set `MUSTER_WEB_ROOT` to its `dist/`.
+   **The web client**: the image includes it and serves it
+   (`MUSTER_WEB_ROOT=/usr/share/muster/web`; set it empty to serve only the
+   API). For bare metal, build `app/` (`npm ci && npm run build` with
+   `VITE_API_MODE=http`) and set `MUSTER_WEB_ROOT` to its `dist/`.
    Muster then serves the client on every path the API does not use, on
    the same origin as the API, so the proxy above needs no extra route and
    browsers no CORS. Paths without a file extension get `index.html`
@@ -142,7 +144,9 @@ process, so there is no separate media server, keys or webhooks.
 ```sh
 cp deploy/.env.example deploy/.env      # set the password, URL and media address
 docker compose -f deploy/compose.yml up -d
-docker compose -f deploy/compose.yml exec muster muster-server create-admin
+read -r -p "Administrator username: " u; read -r -s -p "Password: " p; echo
+printf '%s\n%s\n' "$u" "$p" | docker compose -f deploy/compose.yml exec -T muster muster-server create-admin
+unset p
 ```
 
 - Set `MUSTER_VERSION` in `deploy/.env` to pin a release; it defaults to
@@ -159,7 +163,7 @@ docker compose -f deploy/compose.yml exec muster muster-server create-admin
 - PostgreSQL is published on `127.0.0.1:5432` only, for the server.
 - Files and uploads live in the `muster-data` volume
   (`/var/lib/muster/media`); the database in `postgres-data`.
-- To run your own build: `docker build -t ghcr.io/krducky/muster-server:local server`
+- To run your own build: `docker buildx build --load --build-context app=app -t ghcr.io/krducky/muster-server:local server`
   and `MUSTER_VERSION=local`.
 
 ### Bare metal (Linux with systemd)
@@ -285,6 +289,13 @@ When Interconnect is on, the dump also holds the instance's private signing key
 (`instance_keys`). If a dump leaks, rotate the key as compromised
 (`POST /api/v1/admin/interconnect/keys/rotate` with `{ "compromised": true }`)
 and ask your peers to approve the instance again.
+
+## One VPS with HTTPS
+
+`deploy/vps/` (attached to each release as `muster-vps-deploy-<version>.tar.gz`)
+runs PostgreSQL, Muster (with the web client and voice) and Caddy with
+automatic HTTPS on one machine; its README covers the firewall, the first
+administrator, letting testers in and upgrades.
 
 ## Listing in a discovery indexer
 

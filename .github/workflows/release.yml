@@ -17,6 +17,9 @@ on:
       - deploy/muster.service
       - deploy/muster.env.example
       - deploy/indexer/**
+      - deploy/vps/**
+      - app/.dockerignore
+      - app/src-tauri/**
   workflow_dispatch:
 
 permissions:
@@ -71,6 +74,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: server
+          build-contexts: app=app
           platforms: linux/${{ matrix.arch }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
           cache-from: type=gha,scope=release-${{ matrix.arch }}
@@ -104,6 +108,64 @@ jobs:
         with:
           name: digest-${{ matrix.arch }}
           path: digests/*
+          if-no-files-found: error
+
+  # The desktop client for Windows: an unsigned alpha installer (NSIS).
+  desktop-windows:
+    name: Build the Windows alpha
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+      - name: Install dependencies
+        working-directory: app
+        run: npm ci --no-audit --no-fund
+      # The icons are generated, not committed (app/src-tauri/.gitignore).
+      - name: Generate the app icons
+        run: |
+          python -m pip install --quiet pillow
+          python scripts/make-icon.py "$RUNNER_TEMP/muster-icon.png"
+          cd app && npx tauri icon "$RUNNER_TEMP/muster-icon.png"
+      - name: Build the installer
+        working-directory: app
+        env:
+          VITE_API_MODE: http
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if [ "$PUBLISH" = true ]; then
+            npx tauri build --bundles nsis --config "{\"version\":\"${version}\"}"
+          else
+            npx tauri build --bundles nsis
+          fi
+      - name: Name the installer
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [ "$PUBLISH" = true ] || version="dev-${GITHUB_SHA::12}"
+          name="Muster-${version}-alpha-windows-x64-setup.exe"
+          mkdir -p out
+          cp app/src-tauri/target/release/bundle/nsis/*-setup.exe "out/$name"
+          (cd out && sha256sum "$name" > "$name.sha256")
+          ls -l out
+          test "$(stat -c %s "out/$name")" -gt 1000000
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-windows
+          path: out/*
           if-no-files-found: error
 
   image:
@@ -168,6 +230,16 @@ jobs:
           sed -i "s/^MUSTER_VERSION=.*/MUSTER_VERSION=${version}/" bundle/muster-indexer/.env.example
           tar -C bundle -czf "dist/$name.tar.gz" muster-indexer
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+      # A whole server on one VPS (deploy/vps), pinned to this release.
+      - name: Package the VPS bundle
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          name="muster-vps-deploy-${version}"
+          mkdir -p "bundle/muster-vps"
+          cp deploy/vps/compose.yml deploy/vps/Caddyfile deploy/vps/README.md deploy/vps/.env.example LICENSE bundle/muster-vps/
+          sed -i "s/^MUSTER_VERSION=.*/MUSTER_VERSION=${version}/" bundle/muster-vps/.env.example
+          tar -C bundle -czf "dist/$name.tar.gz" muster-vps
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
       # A draft: a maintainer reads it and publishes it.
       - name: Create the draft
         env:
@@ -178,3 +250,22 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --draft $prerelease --generate-notes --title "Muster $GITHUB_REF_NAME" \
             dist/*.tar.gz dist/*.sha256
+
+  # The Windows alpha joins the draft on its own, so a failed desktop build
+  # never holds back the server release.
+  desktop-release:
+    name: Attach the Windows alpha
+    needs: [desktop-windows, release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: desktop-windows
+          path: dist
+      - name: Upload to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" dist/*.exe dist/*.sha256

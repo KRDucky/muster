@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 # The Muster server image: muster-server and muster-indexer, with the
 # mediasoup media worker built in (it runs inside the server process).
-# Build from server/: docker build -t muster-server .
+# Build from server/, with the web client's source as the `app` context:
+#   docker buildx build --build-context app=../app -t muster-server .
 # The binaries alone (for the bare-metal tarballs):
 #   docker buildx build --target binaries --output type=local,dest=out .
 
@@ -23,6 +24,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM scratch AS binaries
 COPY --from=build /usr/local/bin/muster-server /usr/local/bin/muster-indexer /
 
+# The web client, built to talk to the server that serves it (same origin).
+FROM node:22-bookworm-slim AS web
+WORKDIR /app
+COPY --from=app package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY --from=app . .
+RUN VITE_API_MODE=http npm run build \
+    && ! grep -rq "127.0.0.1:8781" dist
+
 FROM debian:bookworm-slim
 LABEL org.opencontainers.image.source=https://github.com/KRDucky/muster \
       org.opencontainers.image.description="Muster server, with voice and video (mediasoup) built in" \
@@ -33,9 +43,12 @@ RUN apt-get update \
     && useradd --system --uid 10001 --home-dir /var/lib/muster muster \
     && install -d -o muster -g muster /var/lib/muster /var/lib/muster/media
 COPY --from=build /usr/local/bin/muster-server /usr/local/bin/muster-indexer /usr/local/bin/
+COPY --from=web /app/dist /usr/share/muster/web
 USER muster
 WORKDIR /var/lib/muster
 ENV MUSTER_STORAGE_ROOT=/var/lib/muster/media
+# Serve the web client on the server's own address; set it empty for the API only.
+ENV MUSTER_WEB_ROOT=/usr/share/muster/web
 EXPOSE 8781 40000-40999/udp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
     CMD curl -fsS "http://${MUSTER_BIND:-127.0.0.1:8781}/health/live" || exit 1
