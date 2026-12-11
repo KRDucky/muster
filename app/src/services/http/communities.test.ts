@@ -191,3 +191,106 @@ describe('communities from the real server', () => {
     expect((await communities.listMyCommunities())[0]?.myRole).toBe('Member');
   });
 });
+
+describe('structure', () => {
+  const k1 = tag(A, 'k1');
+  const wide = `${k1}#community`;
+
+  it('creates a channel last in its category, with wire ids', async () => {
+    const { communities, calls } = setup({ [A]: {
+      'GET /communities/k1/channels': page([channel('a', { categoryId: 'cat1', position: 0 }), channel('b', { categoryId: 'cat1', position: 3 }), channel('c', { position: 9 })]),
+      'POST /communities/k1/channels': channel('new', { categoryId: 'cat1', position: 4, name: 'general' }),
+    } });
+    const created = await communities.createChannel(k1, { name: 'general', type: 'text', groupId: wide, categoryId: tag(A, 'cat1') });
+    expect(calls.find((c) => c.method === 'POST')?.body).toEqual({ type: 'text', name: 'general', topic: '', groupId: null, categoryId: 'cat1', position: 4 });
+    expect(created.id).toBe(tag(A, 'new'));
+    expect(created.communityId).toBe(k1);
+  });
+
+  it('maps the community pseudo-group and uncategorized to null', async () => {
+    const { communities, calls } = setup({ [A]: {
+      'GET /communities/k1/channels': page([]),
+      'POST /communities/k1/channels': channel('new'),
+    } });
+    await communities.createChannel(k1, { name: 'x', type: 'announcement', groupId: wide, categoryId: `${wide}#uncategorized` });
+    expect(calls.find((c) => c.method === 'POST')?.body).toEqual({ type: 'announcement', name: 'x', topic: '', groupId: null, categoryId: null, position: 0 });
+    expect(calls.every((c) => !c.path.includes('#'))).toBe(true);
+  });
+
+  it('places a game-group channel among that group only', async () => {
+    const { communities, calls } = setup({ [A]: {
+      'GET /communities/k1/channels': page([channel('a', { position: 7 }), channel('b', { groupId: 'g1', position: 1 })]),
+      'POST /communities/k1/channels': channel('new', { groupId: 'g1' }),
+    } });
+    await communities.createChannel(k1, { name: 'x', type: 'text', groupId: tag(A, 'g1'), categoryId: null });
+    expect(calls.find((c) => c.method === 'POST')?.body).toMatchObject({ groupId: 'g1', categoryId: null, position: 2 });
+  });
+
+  it('refuses a place on another server', async () => {
+    const { communities } = setup({ [A]: {} });
+    await expect(communities.createChannel(k1, { name: 'x', type: 'text', groupId: tag(B, 'g1'), categoryId: null })).rejects.toMatchObject({ code: 'invalid_id' });
+  });
+
+  it('archives by sending the whole channel back', async () => {
+    const { communities, calls } = setup({ [A]: {
+      'GET /communities/k1/channels/c1': channel('c1', { topic: 't', categoryId: 'cat1', position: 5 }),
+      'PUT /communities/k1/channels/c1': channel('c1', { topic: 't', categoryId: 'cat1', position: 5, archived: true }),
+    } });
+    const updated = await communities.updateChannel(k1, tag(A, 'c1'), { archived: true });
+    expect(calls.find((c) => c.method === 'PUT')?.body).toEqual({ name: 'c1', topic: 't', categoryId: 'cat1', position: 5, archived: true });
+    expect(updated.archived).toBe(true);
+  });
+
+  it('moves a channel out of its category', async () => {
+    const { communities, calls } = setup({ [A]: {
+      'GET /communities/k1/channels/c1': channel('c1', { categoryId: 'cat1', position: 2 }),
+      'PUT /communities/k1/channels/c1': channel('c1'),
+    } });
+    await communities.updateChannel(k1, tag(A, 'c1'), { name: 'renamed', categoryId: `${wide}#uncategorized` });
+    expect(calls.find((c) => c.method === 'PUT')?.body).toEqual({ name: 'renamed', topic: '', categoryId: null, position: 2, archived: false });
+  });
+
+  it('deletes channels, categories and groups by wire id', async () => {
+    const { communities, calls } = setup({ [A]: {
+      'DELETE /communities/k1/channels/c1': null, 'DELETE /communities/k1/categories/cat1': null, 'DELETE /communities/k1/groups/g1': null,
+    } });
+    await communities.deleteChannel(k1, tag(A, 'c1'));
+    await communities.deleteCategory(k1, tag(A, 'cat1'));
+    await communities.deleteGroup(k1, tag(A, 'g1'));
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+      'DELETE /communities/k1/channels/c1', 'DELETE /communities/k1/categories/cat1', 'DELETE /communities/k1/groups/g1',
+    ]);
+  });
+
+  it('creates a category last in its group', async () => {
+    const { communities, calls } = setup({ [A]: {
+      'GET /communities/k1/categories': page([{ id: 'x', groupId: null, name: 'X', position: 4 }, { id: 'y', groupId: 'g1', name: 'Y', position: 8 }]),
+      'POST /communities/k1/categories': { id: 'cat9', groupId: null, name: 'Ops', position: 5 },
+    } });
+    const created = await communities.createCategory(k1, { name: 'Ops', groupId: wide });
+    expect(calls.find((c) => c.method === 'POST')?.body).toEqual({ name: 'Ops', groupId: null, position: 5 });
+    expect(created).toEqual({ id: tag(A, 'cat9'), name: 'Ops', channelIds: [] });
+  });
+
+  it('renames a category keeping its position', async () => {
+    const { communities, calls } = setup({ [A]: {
+      'GET /communities/k1/categories': page([{ id: 'cat1', groupId: null, name: 'Old', position: 3 }]),
+      'PUT /communities/k1/categories/cat1': { id: 'cat1', groupId: null, name: 'New', position: 3 },
+    } });
+    await communities.renameCategory(k1, tag(A, 'cat1'), 'New');
+    expect(calls.find((c) => c.method === 'PUT')?.body).toEqual({ name: 'New', position: 3 });
+  });
+
+  it('creates a game group last, and updates one keeping its position', async () => {
+    const { communities, calls } = setup({ [A]: {
+      'GET /communities/k1/groups': page([{ id: 'g1', name: 'SC', game: 'Star Citizen', position: 2 }]),
+      'POST /communities/k1/groups': { id: 'g2', name: 'Arma', game: 'Arma 3', position: 3 },
+      'PUT /communities/k1/groups/g1': { id: 'g1', name: 'SC Ops', game: 'Star Citizen', position: 2 },
+    } });
+    const g = await communities.createGroup(k1, { name: 'Arma', game: 'Arma 3' });
+    expect(calls.find((c) => c.method === 'POST')?.body).toEqual({ name: 'Arma', game: 'Arma 3', position: 3 });
+    expect(g).toEqual({ id: tag(A, 'g2'), communityId: k1, name: 'Arma', game: 'Arma 3', categories: [] });
+    await communities.updateGroup(k1, tag(A, 'g1'), { name: 'SC Ops', game: 'Star Citizen' });
+    expect(calls.find((c) => c.method === 'PUT')?.body).toEqual({ name: 'SC Ops', game: 'Star Citizen', position: 2 });
+  });
+});

@@ -1,12 +1,12 @@
 import type { Category, Channel, ChannelType, Community, GameGroup, Id, RecruitmentStatus } from '@/types/models';
 import { CHANNEL_TYPES } from '@/types/models';
-import type { CommunityService, Page, ServerConnectionService } from '../types';
+import type { ChannelPatch, CommunityService, NewChannelInput, Page, ServerConnectionService } from '../types';
 import type { ServerApi } from './serverAccess';
 import type { UserDirectory, WireUser } from './identity';
 import { ApiError } from './client';
 import { acrossServers, readAllPages } from './acrossServers';
 import { notAvailable } from './notAvailable';
-import { tag, tagOrNull, untag } from './scopedId';
+import { sameServer, tag, tagOrNull, untag } from './scopedId';
 import { inviteLink, parseInvite } from '@/lib/inviteLink';
 
 /** API.md "Communities": what the server sends, checked before use. */
@@ -67,6 +67,17 @@ function categoriesOf(origin: string, groupId: Id, wireGroup: string | null, cat
   if (loose.length) result.push({ id: `${groupId}#uncategorized`, name: 'Channels', channelIds: loose.map((ch) => tag(origin, ch.id)) });
   return result;
 }
+
+/** The navigator's pseudo ids stand for "none" on the wire: `<community>#community`, `<group>#uncategorized`. */
+const isPseudo = (id: Id) => id.endsWith('#community') || id.endsWith('#uncategorized');
+/** A group or category id as the server knows it, checked to be on the community's server. */
+function wireRef(communityId: Id, id: Id | null): string | null {
+  if (id === null || isPseudo(id)) return null;
+  sameServer(communityId, id);
+  return untag(id).id;
+}
+const nextPosition = (items: { position: number }[]) => items.reduce((max, x) => Math.max(max, x.position + 1), 0);
+const unexpected = () => new ApiError('invalid_response', 'The server sent an unexpected answer.');
 
 export function createCommunities(
   api: ServerApi,
@@ -189,6 +200,94 @@ export function createCommunities(
     async markRead(channelId: Id) {
       const { origin, id } = untag(channelId);
       await api.call(origin, `/channels/${id}/read`, { method: 'POST', body: {} });
+    },
+    async createChannel(communityId: Id, input: NewChannelInput): Promise<Channel> {
+      const { origin, id } = untag(communityId);
+      const groupId = wireRef(communityId, input.groupId);
+      const categoryId = wireRef(communityId, input.categoryId);
+      const siblings = (await all(origin, `/communities/${id}/channels`, isChannel)).filter((c) => c.groupId === groupId && c.categoryId === categoryId);
+      const created = await api.call<unknown>(origin, `/communities/${id}/channels`, {
+        method: 'POST', body: { type: input.type, name: input.name, topic: input.topic ?? '', groupId, categoryId, position: nextPosition(siblings) },
+      });
+      const channel = isChannel(created) ? toChannel(origin, communityId, created) : null;
+      if (!channel) throw unexpected();
+      channelCache.set(channel.id, channel);
+      return channel;
+    },
+
+    async updateChannel(communityId: Id, channelId: Id, patch: ChannelPatch): Promise<Channel> {
+      const origin = sameServer(communityId, channelId);
+      const path = `/communities/${untag(communityId).id}/channels/${untag(channelId).id}` as const;
+      // PUT replaces every editable field: start from what the server has now.
+      const current = await api.call<unknown>(origin, path);
+      if (!isChannel(current)) throw unexpected();
+      const body = {
+        name: patch.name ?? current.name,
+        topic: patch.topic ?? current.topic,
+        categoryId: patch.categoryId === undefined ? current.categoryId : wireRef(communityId, patch.categoryId),
+        position: current.position,
+        archived: patch.archived ?? current.archived,
+      };
+      const updated = await api.call<unknown>(origin, path, { method: 'PUT', body });
+      const channel = isChannel(updated) ? toChannel(origin, communityId, updated) : null;
+      if (!channel) throw unexpected();
+      channelCache.set(channel.id, channel);
+      return channel;
+    },
+
+    async deleteChannel(communityId: Id, channelId: Id) {
+      const origin = sameServer(communityId, channelId);
+      await api.call(origin, `/communities/${untag(communityId).id}/channels/${untag(channelId).id}`, { method: 'DELETE' });
+      channelCache.delete(channelId);
+    },
+
+    async createCategory(communityId: Id, input: { name: string; groupId: Id | null }): Promise<Category> {
+      const { origin, id } = untag(communityId);
+      const groupId = wireRef(communityId, input.groupId);
+      const siblings = (await all(origin, `/communities/${id}/categories`, isCategory)).filter((c) => c.groupId === groupId);
+      const created = await api.call<unknown>(origin, `/communities/${id}/categories`, {
+        method: 'POST', body: { name: input.name, groupId, position: nextPosition(siblings) },
+      });
+      if (!isCategory(created)) throw unexpected();
+      return { id: tag(origin, created.id), name: created.name, channelIds: [] };
+    },
+
+    async renameCategory(communityId: Id, categoryId: Id, name: string) {
+      const origin = sameServer(communityId, categoryId);
+      const { id } = untag(communityId);
+      const wire = untag(categoryId).id;
+      const current = (await all(origin, `/communities/${id}/categories`, isCategory)).find((c) => c.id === wire);
+      if (!current) throw new ApiError('not_found', 'This category no longer exists.');
+      await api.call(origin, `/communities/${id}/categories/${wire}`, { method: 'PUT', body: { name, position: current.position } });
+    },
+
+    async deleteCategory(communityId: Id, categoryId: Id) {
+      const origin = sameServer(communityId, categoryId);
+      await api.call(origin, `/communities/${untag(communityId).id}/categories/${untag(categoryId).id}`, { method: 'DELETE' });
+    },
+
+    async createGroup(communityId: Id, input: { name: string; game: string | null }): Promise<GameGroup> {
+      const { origin, id } = untag(communityId);
+      const existing = await all(origin, `/communities/${id}/groups`, isGroup);
+      const created = await api.call<unknown>(origin, `/communities/${id}/groups`, {
+        method: 'POST', body: { name: input.name, game: input.game, position: nextPosition(existing) },
+      });
+      if (!isGroup(created)) throw unexpected();
+      return { id: tag(origin, created.id), communityId, name: created.name, game: created.game, categories: [] };
+    },
+
+    async updateGroup(communityId: Id, groupId: Id, input: { name: string; game: string | null }) {
+      const origin = sameServer(communityId, groupId);
+      const { id } = untag(communityId);
+      const wire = untag(groupId).id;
+      const current = (await all(origin, `/communities/${id}/groups`, isGroup)).find((g) => g.id === wire);
+      if (!current) throw new ApiError('not_found', 'This game group no longer exists.');
+      await api.call(origin, `/communities/${id}/groups/${wire}`, { method: 'PUT', body: { name: input.name, game: input.game, position: current.position } });
+    },
+
+    async deleteGroup(communityId: Id, groupId: Id) {
+      const origin = sameServer(communityId, groupId);
+      await api.call(origin, `/communities/${untag(communityId).id}/groups/${untag(groupId).id}`, { method: 'DELETE' });
     },
   };
   return live;

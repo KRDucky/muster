@@ -1,5 +1,5 @@
 import type { AccountSession, Services, RealtimeEvent, ConnectionState, RegisterResult, ServerAccount, SignInResult, SteamState } from '@/services/types';
-import type { AvailabilitySlot, CalendarEvent, Community, Message } from '@/types/models';
+import type { AvailabilitySlot, CalendarEvent, Channel, Community, Message } from '@/types/models';
 import { isCompatible, type ServerConnectionState } from '@/types/capabilities';
 import * as d from './data';
 import * as srv from './serverData';
@@ -82,6 +82,60 @@ export function createMockServices(): Services {
         const id = invite ? invites.get(invite.code) : undefined;
         if (!id) throw new Error('This invite is unknown, used up, expired or revoked.');
         return db.communities.find((x) => x.id === id) ?? notFound('Community');
+      }),
+      createChannel: (communityId, input) => call('communities', () => {
+        const groups = db.groups.filter((g) => g.communityId === communityId);
+        const group = groups.find((g) => g.id === input.groupId) ?? groups[0] ?? notFound('Group');
+        const c: Channel = { id: nextId('c'), type: input.type, name: input.name, topic: input.topic ?? '', communityId, groupId: group.id, categoryId: input.categoryId, archived: false, unreadCount: 0, mentionCount: 0 };
+        db.channels.push(c);
+        let cat = group.categories.find((x) => x.id === input.categoryId);
+        if (!cat) { cat = group.categories.find((x) => x.name === 'Channels') ?? { id: nextId('cat'), name: 'Channels', channelIds: [] }; if (!group.categories.includes(cat)) group.categories.push(cat); }
+        cat.channelIds.push(c.id);
+        return c;
+      }),
+      updateChannel: (_communityId, channelId, patch) => call('communities', () => {
+        const c = db.channels.find((x) => x.id === channelId) ?? notFound('Channel');
+        if (patch.name !== undefined) c.name = patch.name;
+        if (patch.topic !== undefined) c.topic = patch.topic;
+        if (patch.archived !== undefined) c.archived = patch.archived;
+        if (patch.categoryId !== undefined) {
+          for (const g of db.groups) for (const cat of g.categories) cat.channelIds = cat.channelIds.filter((id) => id !== c.id);
+          const target = db.groups.flatMap((g) => g.categories).find((x) => x.id === patch.categoryId);
+          target?.channelIds.push(c.id);
+          c.categoryId = target ? target.id : null;
+        }
+        return c;
+      }),
+      deleteChannel: (_communityId, channelId) => call('communities', () => {
+        db.channels = db.channels.filter((x) => x.id !== channelId);
+        for (const g of db.groups) for (const cat of g.categories) cat.channelIds = cat.channelIds.filter((id) => id !== channelId);
+      }),
+      createCategory: (communityId, input) => call('communities', () => {
+        const group = db.groups.find((g) => g.id === input.groupId) ?? db.groups.find((g) => g.communityId === communityId) ?? notFound('Group');
+        const cat = { id: nextId('cat'), name: input.name, channelIds: [] };
+        group.categories.push(cat);
+        return cat;
+      }),
+      renameCategory: (_communityId, categoryId, name) => call('communities', () => {
+        const cat = db.groups.flatMap((g) => g.categories).find((x) => x.id === categoryId) ?? notFound('Category');
+        cat.name = name;
+      }),
+      deleteCategory: (_communityId, categoryId) => call('communities', () => {
+        for (const g of db.groups) g.categories = g.categories.filter((x) => x.id !== categoryId);
+      }),
+      createGroup: (communityId, input) => call('communities', () => {
+        const g = { id: nextId('g'), communityId, name: input.name, game: input.game, categories: [] };
+        db.groups.push(g);
+        return g;
+      }),
+      updateGroup: (_communityId, groupId, input) => call('communities', () => {
+        const g = db.groups.find((x) => x.id === groupId) ?? notFound('Group');
+        g.name = input.name;
+        g.game = input.game;
+      }),
+      deleteGroup: (_communityId, groupId) => call('communities', () => {
+        db.groups = db.groups.filter((x) => x.id !== groupId);
+        db.channels = db.channels.filter((c) => c.groupId !== groupId);
       }),
     },
     messaging: {
