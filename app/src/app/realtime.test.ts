@@ -66,14 +66,43 @@ describe('bindRealtime', () => {
     expect(keys.filter((k) => JSON.stringify(k) === '["channels"]')).toHaveLength(2);
   });
 
-  it('refreshes the conversation list when a message or a read arrives (new conversations, DM unread counts)', () => {
+  const dmKeys = (spy: { mock: { calls: unknown[][] } }) =>
+    spy.mock.calls.filter(([f]) => JSON.stringify((f as { queryKey?: unknown })?.queryKey) === JSON.stringify(qk.dms)).length;
+  const dmChannel = (id: string) => ({ id, type: 'dm', name: 'Bob', topic: '', communityId: null, groupId: null, categoryId: null, archived: false, unreadCount: 0, mentionCount: 0 });
+
+  it('refreshes the conversation list for a known conversation, or a channel it does not know (a new one)', () => {
     const qc = new QueryClient();
+    qc.setQueryData(qk.dms, [dmChannel('dm1')]);
+    qc.setQueryData(qk.channels('k1'), [{ ...dmChannel('c1'), type: 'text', communityId: 'k1' }]);
     const spy = vi.spyOn(qc, 'invalidateQueries');
     bindRealtime(qc);
     push({ type: 'message.created', message: message('dm1', 'u2') });
     push({ type: 'channel.read', channelId: 'dm1', lastReadId: 'm9' });
+    expect(dmKeys(spy)).toBe(2);
+    push({ type: 'message.created', message: message('dm-new', 'u3') });
+    expect(dmKeys(spy)).toBe(3);
+  });
+
+  it('leaves the conversation list alone for messages in community channels', () => {
+    const qc = new QueryClient();
+    qc.setQueryData(qk.dms, [dmChannel('dm1')]);
+    qc.setQueryData(qk.channels('k1'), [{ ...dmChannel('c1'), type: 'text', communityId: 'k1' }]);
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+    bindRealtime(qc);
+    push({ type: 'message.created', message: message('c1', 'u2') });
+    push({ type: 'channel.read', channelId: 'c1', lastReadId: 'm9' });
+    expect(dmKeys(spy)).toBe(0);
+  });
+
+  it('refreshes conversations, notifications and members when a server signs in or out', () => {
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+    bindRealtime(qc);
+    serverChanged('https://a.example');
     const keys = spy.mock.calls.map(([filters]) => JSON.stringify(filters?.queryKey));
-    expect(keys.filter((k) => k === JSON.stringify(qk.dms))).toHaveLength(2);
+    expect(keys).toContain(JSON.stringify(qk.dms));
+    expect(keys).toContain(JSON.stringify(qk.notifications));
+    expect(keys).toContain(JSON.stringify(['members']));
   });
 
   it("tracks typing and clears it when the member's message arrives", () => {

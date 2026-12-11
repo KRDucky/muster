@@ -30,7 +30,7 @@ export function NotificationsPanel({ kinds, title = 'Notifications' }: { kinds?:
   const refresh = () => qc.invalidateQueries({ queryKey: qk.notifications });
   return (
     <div className="mu-panel mu-panel-scroll">
-      <QueryState query={query} isEmpty={(l) => !l.filter((n) => !kinds || kinds.includes(n.kind)).length} empty={{ title: 'All caught up', body: 'New activity across your communities lands here.' }}>
+      <QueryState query={query} isEmpty={(l) => !l.filter((n) => (!kinds || kinds.includes(n.kind)) && !isSnoozed(n)).length} empty={{ title: 'All caught up', body: 'New activity across your communities lands here.' }}>
         {(list) => {
           const items = list.filter((n) => (!kinds || kinds.includes(n.kind)) && !isSnoozed(n));
           const byKind = [...new Set(items.map((n) => n.kind))];

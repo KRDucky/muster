@@ -1,5 +1,5 @@
 import type { InfiniteData, QueryClient } from '@tanstack/react-query';
-import type { Id, Message } from '@/types/models';
+import type { Channel, Id, Message } from '@/types/models';
 import type { Page } from '@/services/types';
 import { services } from '@/services/container';
 import { qk } from '@/hooks/queries';
@@ -26,8 +26,20 @@ export function bindRealtime(qc: QueryClient): () => void {
     void qc.invalidateQueries({ queryKey: qk.me() });
     // What lists come from that server changed: signed-in servers are asked, others left out.
     void qc.invalidateQueries({ queryKey: qk.communities });
-    for (const key of ['groups', 'channels', 'channel']) void qc.invalidateQueries({ queryKey: [key] });
+    for (const key of ['groups', 'channels', 'channel', 'members']) void qc.invalidateQueries({ queryKey: [key] });
+    // Conversations and notifications are merged across servers: that server's part changed too.
+    void qc.invalidateQueries({ queryKey: qk.dms });
+    void qc.invalidateQueries({ queryKey: qk.notifications });
   });
+  /**
+   * The conversation list needs a refresh for a message in a conversation it holds (unread counts), or in a
+   * channel no loaded list knows: that is how a new conversation arrives (API.md "Direct messages").
+   * Messages in known community channels leave it alone, so busy channels don't re-read every server's list.
+   */
+  const touchesConversations = (channelId: string) => {
+    if ((qc.getQueryData<Channel[]>(qk.dms) ?? []).some((c) => c.id === channelId)) return true;
+    return !qc.getQueriesData<Channel[]>({ queryKey: ['channels'] }).some(([, list]) => list?.some((c) => c.id === channelId));
+  };
   const offEvents = services().realtime.subscribe((e) => {
     switch (e.type) {
       case 'message.created': {
@@ -37,8 +49,7 @@ export function bindRealtime(qc: QueryClient): () => void {
         // Newest first: it goes at the top of the first page, once.
         patchMessages(qc, m.channelId, (items, first) => (first && !items.some((x) => x.id === m.id) ? [m, ...items] : items));
         void qc.invalidateQueries({ queryKey: ['channels'] });
-        // Conversations carry unread counts, and a first message is how a new one arrives (API.md "Direct messages").
-        void qc.invalidateQueries({ queryKey: qk.dms });
+        if (touchesConversations(m.channelId)) void qc.invalidateQueries({ queryKey: qk.dms });
         break;
       }
       case 'message.updated':
@@ -46,7 +57,7 @@ export function bindRealtime(qc: QueryClient): () => void {
         break;
       case 'channel.read':
         void qc.invalidateQueries({ queryKey: ['channels'] });
-        void qc.invalidateQueries({ queryKey: qk.dms });
+        if (touchesConversations(e.channelId)) void qc.invalidateQueries({ queryKey: qk.dms });
         break;
       case 'typing.started':
         useTyping.getState().started(e.channelId, e.userId);
