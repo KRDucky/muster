@@ -288,6 +288,11 @@ and ask your peers to approve the instance again.
 
 ## Running a discovery indexer
 
+**On a VPS:** `deploy/indexer/` (attached to each release as
+`muster-indexer-deploy-<version>.tar.gz`) runs PostgreSQL, the indexer and
+Caddy with automatic HTTPS on one small machine; its README walks through it.
+The rest of this section is for running it some other way.
+
 `muster-indexer` is optional and independent of any instance. Build it with the
 server (`cargo build --release` produces both binaries) and give it its **own**
 PostgreSQL database; it refuses to run without `MUSTER_INDEXER_DATABASE_URL`

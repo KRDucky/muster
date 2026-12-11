@@ -1,0 +1,78 @@
+# A Muster discovery indexer on one small VPS (a DigitalOcean droplet, a
+# Linode): PostgreSQL, muster-indexer and Caddy, which gets and renews the
+# HTTPS certificate on its own. See README.md in this directory.
+#
+#   cp .env.example .env   # then edit it
+#   docker compose up -d
+name: muster-indexer
+
+services:
+  postgres:
+    image: postgres:19
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: muster_indexer
+      POSTGRES_USER: muster_indexer
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    # Not published: only the indexer, on this network, reaches it.
+    networks: [indexer]
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U muster_indexer -d muster_indexer"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  indexer:
+    # The server image carries muster-indexer too (amd64 and arm64).
+    # MUSTER_VERSION pins a release (1.2.0, or 1.2 for its latest patch).
+    image: ghcr.io/krducky/muster-server:${MUSTER_VERSION:-latest}
+    entrypoint: ["muster-indexer"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [indexer]
+    environment:
+      MUSTER_INDEXER_DATABASE_URL: postgresql://muster_indexer:${POSTGRES_PASSWORD}@postgres:5432/muster_indexer
+      # Reached only through Caddy on the network below; never published.
+      MUSTER_INDEXER_BIND: 0.0.0.0:8790
+      # Caddy's address as the indexer sees it, for the per-client
+      # submission limit (X-Forwarded-For). Matches the subnet below.
+      MUSTER_TRUSTED_PROXIES: 172.30.90.0/24
+      MUSTER_INDEXER_CONTACT: ${MUSTER_INDEXER_CONTACT:-}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8790/health/ready"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [indexer]
+    networks: [indexer]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      INDEXER_DOMAIN: ${INDEXER_DOMAIN:?Set INDEXER_DOMAIN in .env}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+networks:
+  indexer:
+    ipam:
+      config:
+        - subnet: 172.30.90.0/24
+
+volumes:
+  postgres-data:
+  caddy-data:
+  caddy-config:

@@ -16,6 +16,7 @@ on:
       - deploy/install.sh
       - deploy/muster.service
       - deploy/muster.env.example
+      - deploy/indexer/**
   workflow_dispatch:
 
 permissions:
@@ -151,11 +152,22 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           pattern: tarball-*
           path: dist
           merge-multiple: true
+      # The discovery indexer's VPS bundle (deploy/indexer), pinned to this release.
+      - name: Package the indexer bundle
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          name="muster-indexer-deploy-${version}"
+          mkdir -p "bundle/muster-indexer"
+          cp deploy/indexer/compose.yml deploy/indexer/Caddyfile deploy/indexer/README.md deploy/indexer/.env.example LICENSE bundle/muster-indexer/
+          sed -i "s/^MUSTER_VERSION=.*/MUSTER_VERSION=${version}/" bundle/muster-indexer/.env.example
+          tar -C bundle -czf "dist/$name.tar.gz" muster-indexer
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
       # A draft: a maintainer reads it and publishes it.
       - name: Create the draft
         env:
