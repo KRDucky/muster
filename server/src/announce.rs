@@ -7,6 +7,8 @@
 
 use anyhow::{Context, Result, bail};
 use reqwest::{StatusCode, Url};
+use std::{future::Future, sync::Arc, time::Duration};
+use tokio::{sync::Notify, time::Instant};
 
 /// Parses `MUSTER_DISCOVERY_INDEXERS`: comma-separated `https://` origins
 /// (scheme, host, optional port, nothing else). Empty or unset means none.
@@ -100,13 +102,125 @@ pub async fn submit(
     }
 }
 
+/// When the announcement loop wakes.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// After start, so the server is listening when the indexer checks it.
+    pub first: Duration,
+    /// Between announcements while listing is on.
+    pub every: Duration,
+    /// After an indexer could not be reached, or listing could not be read.
+    pub retry: Duration,
+    /// After a removal the indexer answered from its cache (it re-checks a
+    /// server at most once a minute), to make sure the entry goes.
+    pub recheck: Duration,
+}
+
+impl Timing {
+    pub const DEFAULT: Self = Self {
+        first: Duration::from_secs(30),
+        every: Duration::from_secs(24 * 60 * 60),
+        retry: Duration::from_secs(60 * 60),
+        recheck: Duration::from_secs(2 * 60),
+    };
+}
+
+/// Announces `public_url` to `indexers` for as long as it runs: after
+/// `timing.first` and every `timing.every` while `listing()` is on, and on
+/// every `changed` notification either way. Never returns.
+pub async fn run_with<F, Fut>(
+    client: reqwest::Client,
+    allow_local: bool,
+    indexers: Vec<Url>,
+    public_url: Url,
+    timing: Timing,
+    changed: Arc<Notify>,
+    mut listing: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<bool>>,
+{
+    let mut next = Some(Instant::now() + timing.first);
+    // A removal still owed to an indexer that failed or answered from cache.
+    let mut removal_owed = false;
+    let mut rechecked = false;
+    loop {
+        let by_change = tokio::select! {
+            () = async {
+                match next {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => false,
+            () = changed.notified() => true,
+        };
+        if by_change {
+            rechecked = false;
+        }
+        let on = match listing().await {
+            Ok(on) => on,
+            Err(error) => {
+                tracing::warn!(%error, "could not read public listing; announcing later");
+                next = Some(Instant::now() + timing.retry);
+                continue;
+            }
+        };
+        if !on && !by_change && !removal_owed {
+            next = None;
+            continue;
+        }
+        let (mut failed, mut still_listed) = (false, false);
+        for indexer in &indexers {
+            let outcome = submit(&client, allow_local, indexer, &public_url).await;
+            let indexer = indexer.as_str();
+            match &outcome {
+                Outcome::Listed if on => tracing::info!(indexer, "listed in discovery indexer"),
+                Outcome::Listed => {
+                    still_listed = true;
+                    tracing::info!(indexer, "indexer still lists this server; checking again");
+                }
+                Outcome::Removed => tracing::info!(indexer, "removed from discovery indexer"),
+                Outcome::Refused(code) => {
+                    tracing::warn!(indexer, code, "discovery indexer refused this server")
+                }
+                Outcome::Failed(reason) => {
+                    failed = true;
+                    tracing::warn!(
+                        indexer,
+                        reason,
+                        "could not reach discovery indexer; retrying later"
+                    );
+                }
+            }
+        }
+        let recheck = !on && still_listed && !rechecked;
+        rechecked |= recheck;
+        removal_owed = !on && (failed || recheck);
+        let now = Instant::now();
+        next = [
+            recheck.then_some(timing.recheck),
+            failed.then_some(timing.retry),
+            on.then_some(timing.every),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|delay| now + delay);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::Json;
     use axum::{Router, extract::State, http::StatusCode, response::IntoResponse, routing::post};
     use serde_json::{Value, json};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    };
+    use std::time::Duration;
+    use tokio::sync::Notify;
 
     type Seen = Arc<Mutex<Vec<(String, Value)>>>;
 
@@ -250,5 +364,185 @@ mod tests {
             Outcome::Failed(_)
         ));
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// A fake indexer whose answer can change between submissions; counts them.
+    async fn switchable_indexer(
+        answer: Arc<Mutex<(u16, Value)>>,
+    ) -> (reqwest::Url, Arc<std::sync::atomic::AtomicUsize>) {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (seen, a) = (count.clone(), answer);
+        let app = Router::new().route(
+            "/api/v1/directory/instances",
+            post(move || {
+                let (seen, a) = (seen.clone(), a.clone());
+                async move {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let (status, body) = a.lock().unwrap().clone();
+                    (StatusCode::from_u16(status).unwrap(), Json(body)).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (
+            reqwest::Url::parse(&format!("http://{address}")).unwrap(),
+            count,
+        )
+    }
+
+    const FAST: Timing = Timing {
+        first: Duration::from_millis(10),
+        every: Duration::from_secs(10),
+        retry: Duration::from_millis(50),
+        recheck: Duration::from_millis(50),
+    };
+
+    struct Running {
+        listed: Arc<AtomicBool>,
+        changed: Arc<Notify>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn start(indexers: Vec<reqwest::Url>, listed: bool) -> Running {
+        let flag = Arc::new(AtomicBool::new(listed));
+        let changed = Arc::new(Notify::new());
+        let read = flag.clone();
+        let task = tokio::spawn(run_with(
+            client(),
+            true,
+            indexers,
+            public(),
+            FAST,
+            changed.clone(),
+            move || {
+                let read = read.clone();
+                async move { Ok(read.load(SeqCst)) }
+            },
+        ));
+        Running {
+            listed: flag,
+            changed,
+            task,
+        }
+    }
+
+    fn listed() -> Arc<Mutex<(u16, Value)>> {
+        Arc::new(Mutex::new((201, json!({}))))
+    }
+
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    #[tokio::test]
+    async fn announces_after_start_when_listed() {
+        let (indexer, count) = switchable_indexer(listed()).await;
+        let _run = start(vec![indexer], true);
+        settle().await;
+        assert_eq!(count.load(SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stays_quiet_when_not_listed() {
+        let (indexer, count) = switchable_indexer(listed()).await;
+        let _run = start(vec![indexer], false);
+        settle().await;
+        assert_eq!(count.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn announces_a_change_either_way() {
+        let answer = listed();
+        let (indexer, count) = switchable_indexer(answer.clone()).await;
+        let run = start(vec![indexer], false);
+        settle().await;
+        run.listed.store(true, SeqCst);
+        run.changed.notify_one();
+        settle().await;
+        assert_eq!(count.load(SeqCst), 1);
+        *answer.lock().unwrap() = (422, json!({ "code": "not_published", "message": "m" }));
+        run.listed.store(false, SeqCst);
+        run.changed.notify_one();
+        settle().await;
+        assert_eq!(count.load(SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn rechecks_a_removal_the_indexer_ignored() {
+        let answer = Arc::new(Mutex::new((200, json!({}))));
+        let (indexer, count) = switchable_indexer(answer.clone()).await;
+        let run = start(vec![indexer], false);
+        settle().await;
+        run.changed.notify_one();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(count.load(SeqCst), 1);
+        *answer.lock().unwrap() = (422, json!({ "code": "not_published", "message": "m" }));
+        settle().await;
+        assert_eq!(
+            count.load(SeqCst),
+            2,
+            "one recheck, then quiet once removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_failing_indexer_does_not_stop_the_others() {
+        let dead = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            drop(listener);
+            reqwest::Url::parse(&format!("http://{address}")).unwrap()
+        };
+        let (indexer, count) = switchable_indexer(listed()).await;
+        let _run = start(vec![dead, indexer], true);
+        settle().await;
+        assert!(
+            count.load(SeqCst) >= 2,
+            "retried after the dead one failed: {}",
+            count.load(SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn survives_a_failing_listing_check() {
+        let (indexer, count) = switchable_indexer(listed()).await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let task = tokio::spawn(run_with(
+            client(),
+            true,
+            vec![indexer],
+            public(),
+            FAST,
+            Arc::new(Notify::new()),
+            move || {
+                let calls = calls.clone();
+                async move {
+                    if calls.fetch_add(1, SeqCst) == 0 {
+                        anyhow::bail!("database down")
+                    }
+                    Ok(true)
+                }
+            },
+        ));
+        settle().await;
+        task.abort();
+        assert!(count.load(SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn rechecks_only_once_if_the_indexer_keeps_the_entry() {
+        let (indexer, count) = switchable_indexer(Arc::new(Mutex::new((200, json!({}))))).await;
+        let run = start(vec![indexer], false);
+        run.changed.notify_one();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(count.load(SeqCst), 2);
     }
 }
