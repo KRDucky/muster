@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
 import { DockviewReact, type DockviewReadyEvent, type IDockviewHeaderActionsProps } from 'dockview-react';
 import type { DockviewApi } from 'dockview';
 import 'dockview-react/dist/styles/dockview.css';
@@ -84,8 +84,9 @@ export function WorkspaceHost() {
   const editing = useWorkspaces((s) => s.editing);
   const locked = useWorkspaces((s) => s.workspaces.find((w) => w.id === s.activeId)?.locked ?? false);
   const narrow = useNarrow();
+  // Read by the layout persister; kept current after each commit, before any later save.
   const narrowRef = useRef(narrow);
-  narrowRef.current = narrow;
+  useLayoutEffect(() => { narrowRef.current = narrow; }, [narrow]);
   const [readyApi, setReadyApi] = useState<DockviewApi | null>(null);
 
   const load = useCallback((api: DockviewApi) => {
