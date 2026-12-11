@@ -171,6 +171,18 @@ describe('realtime sockets per server', () => {
     expect(h.events.at(-1)).toMatchObject({ message: { authorId: null, authorName: 'CI bot' } });
   });
 
+  it('passes forum thread events on, tagged', () => {
+    const h = harness();
+    h.setState(A, 'authenticated');
+    const [onA] = h.links;
+    const thread = { id: 't1', channelId: 'c1', title: 'T', tags: [], authorId: 'u1', replyCount: 0, createdAt: '2026-12-11T10:00:00Z', lastActivityAt: '2026-12-11T10:00:00Z', pinned: false, locked: false };
+    onA!.events.message(JSON.stringify({ type: 'forum.thread.created', thread }));
+    onA!.events.message(JSON.stringify({ type: 'forum.thread.deleted', threadId: 't1', channelId: 'c1' }));
+    const [created, deleted] = h.events.filter((e) => e.type !== 'connection.state');
+    expect(created).toMatchObject({ type: 'forum.thread.created', thread: { id: tag(A, 't1'), channelId: tag(A, 'c1') } });
+    expect(deleted).toEqual({ type: 'forum.thread.deleted', threadId: tag(A, 't1'), channelId: tag(A, 'c1') });
+  });
+
   it('drops a message event with a bad message', () => {
     const h = harness();
     h.setState(A, 'authenticated');

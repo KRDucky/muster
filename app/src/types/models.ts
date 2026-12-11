@@ -191,9 +191,10 @@ export interface DocumentContent { id: Id; markdown: string; revision: number }
 export interface DocumentRevision { revision: number; authorId: Id; createdAt: IsoDateTime; note: string }
 export interface DocumentComment { id: Id; authorId: Id; anchor: string; body: string; createdAt: IsoDateTime }
 
-export interface ForumThread { id: Id; channelId: Id; title: string; tags: string[]; authorId: Id; replyCount: number; lastActivityAt: IsoDateTime; pinned: boolean; locked: boolean }
+/** `authorId` is `null` once the author's account is deleted. */
+export interface ForumThread { id: Id; channelId: Id; title: string; tags: string[]; authorId: Id | null; replyCount: number; lastActivityAt: IsoDateTime; pinned: boolean; locked: boolean }
 /** First post of a thread is the opening post. */
-export interface ForumPost { id: Id; threadId: Id; authorId: Id; body: string; markup: MessageMarkup; createdAt: IsoDateTime; editedAt: IsoDateTime | null; replyToId: Id | null }
+export interface ForumPost { id: Id; threadId: Id; authorId: Id | null; body: string; markup: MessageMarkup; createdAt: IsoDateTime; editedAt: IsoDateTime | null; replyToId: Id | null; attachments?: Attachment[] }
 export interface TaskItem { id: Id; channelId: Id | null; title: string; assigneeId: Id | null; due: string | null; priority: 'high' | 'medium' | 'low'; done: boolean }
 export interface Poll { id: Id; channelId: Id; question: string; options: { label: string; votes: number }[]; myVote: number | null; closesAt: IsoDateTime | null; closed: boolean }
 

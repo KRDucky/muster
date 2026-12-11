@@ -4,6 +4,7 @@ import { MAX_BACKOFF_MS, MIN_BACKOFF_MS, realtimeUrl, type OpenLink, type Realti
 import { toNotification } from './notifications';
 import { tag } from './scopedId';
 import { toMessage } from './messages';
+import { toThread } from './forums';
 
 /**
  * Realtime events from every signed-in server (API.md "Realtime events").
@@ -18,7 +19,7 @@ import { toMessage } from './messages';
  * - Close `4029` (10 sockets already open for the account) stops the socket and
  *   tries again a minute later; REST keeps working meanwhile.
  * - Only events the app understands, in the shape it expects, are passed on (message
- *   created/updated/deleted, presence, notifications, voice joined/updated/left).
+ *   created/updated/deleted, forum threads, presence, notifications, voice joined/updated/left).
  *   `connection.state` is the client's own: `online` once every socket is ready,
  *   which the app answers by refetching (the server keeps no replay log).
  */
@@ -63,6 +64,11 @@ export function parseRealtimeEvent(text: string): RealtimeEvent | null {
       return typeof frame.userId === 'string' && typeof frame.presence === 'string' ? (frame as RealtimeEvent) : null;
     case 'notification.created':
       return isObject(frame.notification) ? (frame as RealtimeEvent) : null;
+    case 'forum.thread.created':
+    case 'forum.thread.updated':
+      return isObject(frame.thread) ? (frame as RealtimeEvent) : null;
+    case 'forum.thread.deleted':
+      return typeof frame.threadId === 'string' && typeof frame.channelId === 'string' ? { type: 'forum.thread.deleted', threadId: frame.threadId, channelId: frame.channelId } : null;
     default:
       return null;
   }
@@ -99,6 +105,15 @@ export function tagEvent(origin: string, event: RealtimeEvent): RealtimeEvent | 
       const notification = toNotification(origin, event.notification);
       return notification ? { ...event, notification } : null;
     }
+    case 'forum.thread.created':
+    case 'forum.thread.updated':
+      try {
+        return { ...event, thread: toThread(origin, event.thread) };
+      } catch {
+        return null;
+      }
+    case 'forum.thread.deleted':
+      return { ...event, threadId: tag(origin, event.threadId), channelId: tag(origin, event.channelId) };
     default:
       return event;
   }

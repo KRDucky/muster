@@ -124,6 +124,10 @@ export interface CollaborationService {
   getThread(threadId: Id): Promise<{ thread: ForumThread; posts: ForumPost[] }>;
   reply(threadId: Id, body: string, opts?: { replyToId?: Id; markup?: MessageMarkup }): Promise<ForumPost>;
   createThread(channelId: Id, input: { title: string; tags: string[]; body: string }): Promise<ForumThread>;
+  /** The author or a moderator changes title and tags; moderators pin and lock (API.md "Forums"). */
+  updateThread(threadId: Id, patch: { title?: string; tags?: string[]; pinned?: boolean; locked?: boolean }): Promise<ForumThread>;
+  /** Deletes the thread with all its posts. */
+  deleteThread(threadId: Id): Promise<void>;
   listTasks(channelId: Id | null): Promise<TaskItem[]>;
   updateTask(id: Id, patch: Partial<TaskItem>): Promise<TaskItem>;
   listPolls(channelId: Id): Promise<Poll[]>;
@@ -287,6 +291,9 @@ export type RealtimeEvent =
   /** Someone joined, left, or (un)muted in a voice channel (API.md "Voice"). */
   | { type: 'voice.joined' | 'voice.updated' | 'voice.left'; communityId: Id; channelId: Id; userId: Id }
   | { type: 'notification.created'; notification: AppNotification }
+  /** A forum thread was started or changed (title, tags, pinned, locked); replies come as `message.created` with `threadId`. */
+  | { type: 'forum.thread.created' | 'forum.thread.updated'; thread: ForumThread }
+  | { type: 'forum.thread.deleted'; threadId: Id; channelId: Id }
   | { type: 'connection.state'; state: ConnectionState };
 
 export type ConnectionState = 'online' | 'reconnecting' | 'offline';

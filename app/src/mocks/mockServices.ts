@@ -239,6 +239,8 @@ export function createMockServices(): Services {
         db.forumPosts.push({ id: nextId('fp'), threadId: t.id, authorId: d.ME_ID, body: input.body, markup: 'markdown', createdAt: now, editedAt: null, replyToId: null });
         return t;
       }),
+      updateThread: (tid, patch) => call('collaboration', () => Object.assign(db.threads.find((t) => t.id === tid) ?? notFound('Thread'), patch)),
+      deleteThread: (tid) => call('collaboration', () => { db.threads = db.threads.filter((t) => t.id !== tid); db.forumPosts = db.forumPosts.filter((p) => p.threadId !== tid); }),
       listTasks: (cid) => call('collaboration', () => db.tasks.filter((t) => cid === null ? t.assigneeId === d.ME_ID : t.channelId === cid)),
       updateTask: (id, patch) => call('collaboration', () => Object.assign(db.tasks.find((t) => t.id === id) ?? notFound('Task'), patch)),
       listPolls: (cid) => call('collaboration', () => db.polls.filter((p) => p.channelId === cid)),
