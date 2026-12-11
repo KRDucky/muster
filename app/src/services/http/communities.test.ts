@@ -134,7 +134,9 @@ describe('communities from the real server', () => {
   it('marks a channel read on its own server', async () => {
     const { communities, calls } = setup({ [A]: { 'POST /channels/c1/read': undefined } });
     await communities.markRead(tag(A, 'c1'));
-    expect(calls).toMatchObject([{ origin: A, path: '/channels/c1/read', method: 'POST', body: undefined }]);
+    // The server only takes JSON here: an empty body is refused with 415.
+    expect(calls).toMatchObject([{ origin: A, path: '/channels/c1/read', method: 'POST' }]);
+    expect(calls[0]?.body).toStrictEqual({});
     expect(calls).toHaveLength(1);
   });
 

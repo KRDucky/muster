@@ -188,7 +188,7 @@ export function createCommunities(
 
     async markRead(channelId: Id) {
       const { origin, id } = untag(channelId);
-      await api.call(origin, `/channels/${id}/read`, { method: 'POST' });
+      await api.call(origin, `/channels/${id}/read`, { method: 'POST', body: {} });
     },
   };
   return live;

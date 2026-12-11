@@ -5,6 +5,7 @@ import type { Channel, Message } from '@/types/models';
 import { services } from '@/services/container';
 import { qk, searchText, useMeFor, useMessageSearch, useMessages, useUsers } from '@/hooks/queries';
 import { useTyping } from '@/stores/typingStore';
+import { ApiError } from '@/services/http/client';
 import { useSettings } from '@/stores/settingsStore';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, IconButton } from '@/components/ui/primitives';
@@ -15,6 +16,11 @@ import { useDraft } from './useDraft';
 const EMOTES = new Set(['o7', 'gg', 'pog', 'hullc', 'salute']);
 const focusSearch = (input: HTMLInputElement | null) => { input?.focus(); };
 const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+/** The server's reason: the refused field's own message when it names one (e.g. a body over 4000 characters). */
+const reasonOf = (e: unknown) => {
+  const fields = e instanceof ApiError && e.fields ? Object.values(e.fields) : [];
+  return fields.length ? fields.join(' ') : (e as Error).message;
+};
 /** At most one "I am typing" call per this long (API.md "Typing"). */
 const TYPING_EVERY_MS = 3_000;
 
@@ -58,7 +64,7 @@ export function ChatView({ channel }: { channel: Channel }) {
   const [q, setQ] = useState<string | null>(null);
   const refresh = () => qc.invalidateQueries({ queryKey: qk.messages(channel.id) });
   /** Runs a message action; a refusal shows the server's reason instead of failing silently. */
-  const act = (run: () => Promise<unknown>) => { void run().then(refresh, (e: unknown) => toast((e as Error).message)); };
+  const act = (run: () => Promise<unknown>) => { void run().then(refresh, (e: unknown) => toast(reasonOf(e))); };
   const search = useMessageSearch(channel.id, q ?? '');
   const searchProblem = q === null ? null : (() => { const t = searchText(q); return 'problem' in t ? t.problem : null; })();
   const searching = q !== null && searchProblem === null;
@@ -87,7 +93,7 @@ export function ChatView({ channel }: { channel: Channel }) {
       if (editing) await services().messaging.edit(editing.id, body);
       else await services().messaging.send(channel.id, body, { replyToId: replyTo?.id, markup: /\[\/?\w+\]/.test(body) ? 'bbcode' : 'markdown' });
       setDraft(''); setReplyTo(null); setEditing(null); refresh();
-    } catch (e) { toast((e as Error).message); }
+    } catch (e) { toast(reasonOf(e)); }
   };
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void submit(); }

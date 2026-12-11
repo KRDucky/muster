@@ -109,4 +109,12 @@ describe('chat', () => {
     await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
     expect(markRead).toHaveBeenLastCalledWith(CH);
   });
+
+  it("shows the field's reason when the server refuses a field", async () => {
+    messaging.send.mockRejectedValue(new ApiError('validation_failed', 'One or more fields are invalid', 400, { body: 'At most 4000 characters, without control characters' }));
+    show();
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Message lobby' }), { target: { value: 'long' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(useUi.getState().toasts.map((t) => t.text)).toContain('At most 4000 characters, without control characters'));
+  });
 });
