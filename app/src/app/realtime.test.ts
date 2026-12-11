@@ -13,6 +13,11 @@ vi.mock('@/services/container', () => ({
 }));
 
 const { bindRealtime } = await import('./realtime');
+const { useTyping } = await import('@/stores/typingStore');
+const message = (channelId: string, authorId: string | null) => ({
+  id: 'm9', channelId, authorId, body: 'hi', markup: 'markdown' as const, createdAt: '2026-12-11T10:00:00Z', editedAt: null,
+  replyToId: null, threadReplyCount: 0, pinned: false, reactions: [], attachments: [], embeds: [],
+});
 
 describe('bindRealtime', () => {
   it('refreshes the channel a deleted message was in, and the voice channel someone joined, changed or left', () => {
@@ -24,7 +29,8 @@ describe('bindRealtime', () => {
     push({ type: 'voice.updated', communityId: 'k', channelId: 'v2', userId: 'u' });
     push({ type: 'voice.left', communityId: 'k', channelId: 'v3', userId: 'u' });
     expect(spy.mock.calls.map(([filters]) => filters?.queryKey)).toEqual([
-      qk.messages('c1'), qk.rooms('v1'), qk.rooms('v2'), qk.rooms('v3'),
+      // Loaded pages are patched in place (see below); only that channel's search results refetch.
+      [...qk.messages('c1'), 'search'], qk.rooms('v1'), qk.rooms('v2'), qk.rooms('v3'),
     ]);
   });
 
@@ -47,5 +53,39 @@ describe('bindRealtime', () => {
     serverChanged('https://a.example');
     const keys = spy.mock.calls.map(([filters]) => filters?.queryKey);
     for (const key of [qk.communities, ['groups'], ['channels'], ['channel']]) expect(keys).toContainEqual(key);
+  });
+
+  it('refreshes unread counts when a message arrives or a channel is read', () => {
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+    bindRealtime(qc);
+    push({ type: 'message.created', message: message('c1', 'u1') });
+    push({ type: 'channel.read', channelId: 'c2', lastReadId: 'm1' });
+    const keys = spy.mock.calls.map(([filters]) => filters?.queryKey);
+    expect(keys).toContainEqual([...qk.messages('c1'), 'search']);
+    expect(keys.filter((k) => JSON.stringify(k) === '["channels"]')).toHaveLength(2);
+  });
+
+  it("tracks typing and clears it when the member's message arrives", () => {
+    const qc = new QueryClient();
+    bindRealtime(qc);
+    push({ type: 'typing.started', channelId: 'c7', userId: 'u2' });
+    expect(useTyping.getState().typingIn('c7')).toEqual(['u2']);
+    push({ type: 'message.created', message: message('c7', 'u2') });
+    expect(useTyping.getState().typingIn('c7')).toEqual([]);
+  });
+
+  it('applies message events to the loaded pages instead of refetching them all', () => {
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+    const old = { ...message('c8', 'u1'), id: 'm1', body: 'first' };
+    qc.setQueryData(qk.messages('c8'), { pages: [{ items: [old], nextCursor: 'p2' }, { items: [{ ...old, id: 'm0' }], nextCursor: null }], pageParams: [undefined, 'p2'] });
+    bindRealtime(qc);
+    push({ type: 'message.created', message: { ...message('c8', 'u2'), id: 'm2', body: 'new' } });
+    push({ type: 'message.updated', message: { ...old, body: 'first, edited' } });
+    push({ type: 'message.deleted', messageId: 'm0', channelId: 'c8' });
+    const data = qc.getQueryData<{ pages: { items: { id: string; body: string }[] }[] }>(qk.messages('c8'));
+    expect(data?.pages.map((p) => p.items.map((m) => `${m.id}:${m.body}`))).toEqual([['m2:new', 'm1:first, edited'], []]);
+    expect(spy.mock.calls.map(([f]) => f?.queryKey)).not.toContainEqual(qk.messages('c8'));
   });
 });

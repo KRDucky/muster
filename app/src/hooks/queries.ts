@@ -1,5 +1,5 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { Id } from '@/types/models';
+import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import type { Id, Message } from '@/types/models';
 import { services } from '@/services/container';
 import { originOf } from '@/services/http/scopedId';
 
@@ -16,6 +16,8 @@ export const qk = {
   channel: (id: Id) => ['channel', id] as const,
   dms: ['dms'] as const,
   messages: (ch: Id) => ['messages', ch] as const,
+  /** Under the channel's messages key, so realtime refreshes results too. */
+  messageSearch: (ch: Id, q: string) => ['messages', ch, 'search', q] as const,
   rooms: (ch: Id) => ['rooms', ch] as const,
   users: (ids: Id[]) => ['users', [...ids].sort().join(',')] as const,
   live: (c?: Id) => ['live', c ?? 'all'] as const,
@@ -61,7 +63,32 @@ export const useGroups = (c: Id) => useQuery({ queryKey: qk.groups(c), queryFn: 
 export const useChannels = (c: Id) => useQuery({ queryKey: qk.channels(c), queryFn: () => services().communities.getChannels(c) });
 export const useChannel = (id: Id | undefined) => useQuery({ queryKey: qk.channel(id ?? ''), queryFn: () => services().communities.getChannel(id!), enabled: !!id });
 export const useDirectChannels = () => useQuery({ queryKey: qk.dms, queryFn: () => services().communities.listDirectChannels() });
-export const useMessages = (ch: Id) => useQuery({ queryKey: qk.messages(ch), queryFn: () => services().messaging.listMessages(ch) });
+/** A channel's messages, oldest first, with older pages on demand (`hasNextPage`, `fetchNextPage`). */
+export const useMessages = (ch: Id) => useInfiniteQuery({
+  queryKey: qk.messages(ch),
+  queryFn: ({ pageParam }) => services().messaging.listMessages(ch, pageParam),
+  initialPageParam: undefined as string | undefined,
+  getNextPageParam: (page) => page.nextCursor ?? undefined,
+  // Pages come newest first (first page = newest); screens read them oldest first.
+  select: (data): { items: Message[] } => ({ items: data.pages.flatMap((p) => p.items).reverse() }),
+});
+
+/** What a search box may send (API.md: 1–200 characters, one line); otherwise why not ('' = nothing typed). */
+export function searchText(raw: string): { q: string } | { problem: string } {
+  const q = raw.trim();
+  if (!q) return { problem: '' };
+  if (/[\r\n]/.test(q)) return { problem: 'Search text must be on one line.' };
+  if (q.length > 200) return { problem: 'Search text can be at most 200 characters.' };
+  return { q };
+}
+
+/** Server-side search in one channel; idle until the text is searchable. */
+export function useMessageSearch(ch: Id, raw: string) {
+  const text = searchText(raw);
+  const q = 'q' in text ? text.q : '';
+  // Earlier results stay on screen while the next search loads.
+  return useQuery({ queryKey: qk.messageSearch(ch, q), queryFn: () => services().messaging.search(ch, q), enabled: q !== '', placeholderData: keepPreviousData });
+}
 export const useRooms = (ch: Id) => useQuery({ queryKey: qk.rooms(ch), queryFn: () => services().voiceDirectory.listRooms(ch) });
 export const useLive = (c?: Id) => useQuery({ queryKey: qk.live(c), queryFn: () => services().streaming.listLive(c) });
 export const useEvents = () => useQuery({ queryKey: qk.events, queryFn: () => services().calendar.listEvents({ from: '2026-11-30', to: '2027-01-31' }) });

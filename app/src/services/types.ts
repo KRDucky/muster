@@ -40,13 +40,17 @@ export interface CommunityService {
 }
 
 export interface MessagingService {
+  /** Newest first; `cursor` is the previous page's `nextCursor`, for older messages. */
   listMessages(channelId: Id, cursor?: string): Promise<Page<Message>>;
   send(channelId: Id, body: string, opts?: { replyToId?: Id; markup?: Message['markup'] }): Promise<Message>;
   edit(messageId: Id, body: string): Promise<Message>;
   remove(messageId: Id): Promise<void>;
-  toggleReaction(messageId: Id, emoji: string): Promise<Message>;
+  /** Adds (`on`) or removes my reaction; never a blind toggle, so a retry cannot undo itself. */
+  setReaction(messageId: Id, emoji: string, on: boolean): Promise<Message>;
   setPinned(messageId: Id, pinned: boolean): Promise<Message>;
   search(channelId: Id, query: string): Promise<Message[]>;
+  /** Says I am writing in the channel (others see a typing indicator). */
+  typing(channelId: Id): Promise<void>;
 }
 
 export interface VoiceDirectoryService {
@@ -236,6 +240,10 @@ export type RealtimeEvent =
   | { type: 'message.created'; message: Message }
   | { type: 'message.updated'; message: Message }
   | { type: 'message.deleted'; messageId: Id; channelId: Id }
+  /** Someone is writing in a channel (API.md "Typing"). */
+  | { type: 'typing.started'; channelId: Id; userId: Id }
+  /** My read position moved, on this or another device (API.md "Unread"). */
+  | { type: 'channel.read'; channelId: Id; lastReadId: Id }
   | { type: 'presence.changed'; userId: Id; presence: User['presence'] }
   | { type: 'voice.room.updated'; room: VoiceRoom }
   /** Someone joined, left, or (un)muted in a voice channel (API.md "Voice"). */

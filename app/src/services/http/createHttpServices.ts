@@ -8,6 +8,7 @@ import { browserLink, type OpenLink } from './realtimeLink';
 import { notAvailable } from './notAvailable';
 import { createIdentity } from './identity';
 import { createCommunities, liveCommunities } from './communities';
+import { createMessaging } from './messages';
 
 export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'> {
   /** How realtime sockets are opened: the browser's WebSocket unless the desktop passes its Rust link. */
@@ -19,7 +20,7 @@ export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'>
 /**
  * HTTP adapters replace mock methods as their server integrations land.
  * Real so far: server connections, capabilities, accounts and sessions, direct probes, indexers
- * (directory search), and the realtime socket. Everything else rejects with `not_available`.
+ * (directory search), the realtime socket, communities and messages. Everything else rejects with `not_available`.
  */
 export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceOptions = {}): Services {
   const { openLink = browserLink(), onLeftOut = () => {}, ...accessOptions } = options;
@@ -32,6 +33,7 @@ export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceO
     ...pending,
     identity,
     communities: liveCommunities(mocks.communities, createCommunities(access.api, identity.directory, access.servers, onLeftOut)),
+    messaging: createMessaging(access.api),
     servers: access.servers,
     accounts: access.accounts,
     realtime: createRealtime(access.servers, access.session, openLink),

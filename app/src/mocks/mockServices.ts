@@ -85,7 +85,8 @@ export function createMockServices(): Services {
       }),
     },
     messaging: {
-      listMessages: (cid) => call('messaging', () => ({ items: db.messages.filter((m) => m.channelId === cid), nextCursor: null })),
+      // Newest first, like the server.
+      listMessages: (cid) => call('messaging', () => ({ items: db.messages.filter((m) => m.channelId === cid).reverse(), nextCursor: null })),
       send: (cid, body, opts) => call('messaging', () => {
         if (conn !== 'online') throw new Error('Offline: message kept as draft');
         const m: Message = { id: nextId('m'), channelId: cid, authorId: d.ME_ID, body, markup: opts?.markup ?? 'markdown', createdAt: new Date().toISOString(), editedAt: null, replyToId: opts?.replyToId ?? null, threadReplyCount: 0, pinned: false, reactions: [], attachments: [], embeds: [] };
@@ -95,13 +96,14 @@ export function createMockServices(): Services {
       }),
       edit: (id, body) => call('messaging', () => patchMessage(id, (m) => { m.body = body; m.editedAt = new Date().toISOString(); })),
       remove: (id) => call('messaging', () => { db.messages = db.messages.filter((m) => m.id !== id); }),
-      toggleReaction: (id, emoji) => call('messaging', () => patchMessage(id, (m) => {
+      setReaction: (id, emoji, on) => call('messaging', () => patchMessage(id, (m) => {
         const r = m.reactions.find((x) => x.emoji === emoji);
-        if (!r) m.reactions.push({ emoji, count: 1, byMe: true });
-        else { r.count += r.byMe ? -1 : 1; r.byMe = !r.byMe; m.reactions = m.reactions.filter((x) => x.count > 0); }
+        if (on && !r) m.reactions.push({ emoji, count: 1, byMe: true });
+        else if (r && r.byMe !== on) { r.count += on ? 1 : -1; r.byMe = on; m.reactions = m.reactions.filter((x) => x.count > 0); }
       })),
       setPinned: (id, pinned) => call('messaging', () => patchMessage(id, (m) => { m.pinned = pinned; })),
       search: (cid, q) => call('messaging', () => db.messages.filter((m) => m.channelId === cid && m.body.toLowerCase().includes(q.toLowerCase()))),
+      typing: () => call('messaging', () => undefined),
     },
     voiceDirectory: {
       listRooms: (cid) => call('voice', () => db.voiceRooms.filter((r) => r.channelId === cid)),

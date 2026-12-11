@@ -1,36 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ServerConnectionService } from '../types';
-import type { ServerApi } from './serverAccess';
-import type { RequestOptions } from './client';
 import { createCommunities } from './communities';
 import { createIdentity } from './identity';
 import { originOf, tag } from './scopedId';
 import { ApiError } from './client';
+import { fakeApi, me, page, type Routes } from './fakeApi.testutil';
 
 const A = 'https://a.example';
 const B = 'https://b.example';
 
-type Routes = Record<string, unknown | (() => unknown)>;
-
-/** A signed-in API over fixed routes per server; `null` routes table = the server is down. */
-function fakeApi(servers: Record<string, Routes | null>, unreachable: string[] = []) {
-  const calls: { origin: string; path: string; method: string; body?: unknown }[] = [];
-  const call = vi.fn(async (origin: string, path: string, settings: RequestOptions = {}) => {
-    const method = settings.method ?? 'GET';
-    calls.push({ origin, path, method, body: settings.body });
-    const routes = servers[origin];
-    if (!routes) throw new TypeError('Failed to fetch');
-    const key = `${method} ${path}`;
-    if (!(key in routes)) throw Object.assign(new Error(`no route ${origin} ${key}`), { code: 'not_found' });
-    const value = routes[key];
-    return typeof value === 'function' ? value() : value;
-  });
-  const api: ServerApi = { call: call as ServerApi['call'], signedIn: () => Object.keys(servers), unreachable: () => unreachable };
-  return { api, calls };
-}
-
-const page = <T,>(items: T[]) => ({ items, nextCursor: null });
-const me = (id: string) => ({ id, username: id, displayName: id.toUpperCase(), isInstanceAdmin: false, bot: false });
 const community = (id: string, name: string, ownerId = 'u-owner') => ({
   id, name, tag: 'HGN', description: 'd', ownerId, status: 'active', recruitment: 'open', applicationQuestions: [],
   memberCount: 3, createdAt: '2026-12-01T00:00:00Z', deletesAt: null,
@@ -156,7 +134,10 @@ describe('communities from the real server', () => {
   it('marks a channel read on its own server', async () => {
     const { communities, calls } = setup({ [A]: { 'POST /channels/c1/read': undefined } });
     await communities.markRead(tag(A, 'c1'));
-    expect(calls).toEqual([{ origin: A, path: '/channels/c1/read', method: 'POST', body: undefined }]);
+    // The server only takes JSON here: an empty body is refused with 415.
+    expect(calls).toMatchObject([{ origin: A, path: '/channels/c1/read', method: 'POST' }]);
+    expect(calls[0]?.body).toStrictEqual({});
+    expect(calls).toHaveLength(1);
   });
 
   it('refuses plain ids before calling any server', async () => {

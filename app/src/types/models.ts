@@ -100,7 +100,10 @@ export type MessageMarkup = 'markdown' | 'bbcode';
 export interface Message {
   id: Id;
   channelId: Id;
-  authorId: Id;
+  /** `null` for a deleted account, a webhook or an automation (see `authorName`). */
+  authorId: Id | null;
+  /** Who posted it when no account did: a webhook's or an automation's name. */
+  authorName?: string;
   body: string;
   markup: MessageMarkup;
   createdAt: IsoDateTime;

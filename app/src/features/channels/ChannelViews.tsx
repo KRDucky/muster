@@ -22,13 +22,13 @@ export function AnnouncementView({ channel }: { channel: Channel }) {
   return (
     <div className="mu-panel mu-panel-scroll" style={{ padding: 12, gap: 10 }}>
       <QueryState query={query} isEmpty={(d) => !d.items.length} empty={{ title: 'No announcements', body: 'Officers post here; everyone acknowledges.' }}>
-        {(d) => <>{d.items.map((m) => { const ack = m.reactions.find((r) => r.emoji === '✓'); return (
+        {(d) => <>{d.items.map((m) => { const ack = m.reactions.find((r) => r.emoji === '✅'); return (
           <article key={m.id} style={{ border: '1px solid var(--mu-line)', borderRadius: 5, padding: '12px 14px', maxWidth: 760 }}>
             <div style={{ fontSize: 11, color: 'var(--mu-text-3)' }}>{new Date(m.createdAt).toLocaleString()}</div>
             <Prose markdown={m.body} />
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--mu-text-3)' }}>
               <span style={{ flex: 1 }}>{ack?.count ?? 0} members acknowledged</span>
-              <Button icon={Check} variant={ack?.byMe ? undefined : 'primary'} onClick={() => services().messaging.toggleReaction(m.id, '✓').then(() => qc.invalidateQueries({ queryKey: qk.messages(channel.id) }))}>{ack?.byMe ? 'Acknowledged' : 'Acknowledge'}</Button>
+              <Button icon={Check} variant={ack?.byMe ? undefined : 'primary'} onClick={() => services().messaging.setReaction(m.id, '✅', !ack?.byMe).then(() => qc.invalidateQueries({ queryKey: qk.messages(channel.id) }))}>{ack?.byMe ? 'Acknowledged' : 'Acknowledge'}</Button>
             </div>
           </article>); })}</>}
       </QueryState>
