@@ -40,13 +40,17 @@ export interface CommunityService {
 }
 
 export interface MessagingService {
+  /** Newest first; `cursor` is the previous page's `nextCursor`, for older messages. */
   listMessages(channelId: Id, cursor?: string): Promise<Page<Message>>;
   send(channelId: Id, body: string, opts?: { replyToId?: Id; markup?: Message['markup'] }): Promise<Message>;
   edit(messageId: Id, body: string): Promise<Message>;
   remove(messageId: Id): Promise<void>;
-  toggleReaction(messageId: Id, emoji: string): Promise<Message>;
+  /** Adds (`on`) or removes my reaction; never a blind toggle, so a retry cannot undo itself. */
+  setReaction(messageId: Id, emoji: string, on: boolean): Promise<Message>;
   setPinned(messageId: Id, pinned: boolean): Promise<Message>;
   search(channelId: Id, query: string): Promise<Message[]>;
+  /** Says I am writing in the channel (others see a typing indicator). */
+  typing(channelId: Id): Promise<void>;
 }
 
 export interface VoiceDirectoryService {

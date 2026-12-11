@@ -19,9 +19,9 @@ const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-di
 export function ChatView({ channel }: { channel: Channel }) {
   const query = useMessages(channel.id);
   const me = useMeFor(channel.id).data;
-  const authorIds = useMemo(() => [...new Set(query.data?.items.map((m) => m.authorId) ?? [])], [query.data]);
+  const authorIds = useMemo(() => [...new Set(query.data?.items.flatMap((m) => (m.authorId ? [m.authorId] : [])) ?? [])], [query.data]);
   const users = useUsers(authorIds).data ?? [];
-  const nameOf = (id: string) => users.find((u) => u.id === id)?.displayName ?? id;
+  const nameOf = (id: string | null) => (id ? users.find((u) => u.id === id)?.displayName ?? id : 'Deleted account');
   const compact = useSettings((s) => s.compactConversations);
   const toast = useUi((s) => s.toast);
   const qc = useQueryClient();
@@ -76,13 +76,13 @@ export function ChatView({ channel }: { channel: Channel }) {
                       </div>
                       {m.reactions.length > 0 && (
                         <div style={{ display: 'flex', gap: 4, marginTop: 4 }}>
-                          {m.reactions.map((r) => <button key={r.emoji} type="button" className="mu-chip" aria-pressed={r.byMe} onClick={() => services().messaging.toggleReaction(m.id, r.emoji).then(refresh)}>{r.emoji} {r.count}</button>)}
+                          {m.reactions.map((r) => <button key={r.emoji} type="button" className="mu-chip" aria-pressed={r.byMe} onClick={() => services().messaging.setReaction(m.id, r.emoji, !r.byMe).then(refresh)}>{r.emoji} {r.count}</button>)}
                         </div>
                       )}
                       {m.threadReplyCount > 0 && <button type="button" className="mu-btn" data-variant="ghost" style={{ color: 'var(--mu-accent)', padding: 0 }}>{m.threadReplyCount} replies</button>}
                     </div>
                     <div className="mu-msg-tools" role="toolbar" aria-label="Message actions">
-                      <IconButton icon={SmilePlus} label="React" onClick={() => services().messaging.toggleReaction(m.id, '👍').then(refresh)} />
+                      <IconButton icon={SmilePlus} label="React" onClick={() => services().messaging.setReaction(m.id, '👍', !m.reactions.find((r) => r.emoji === '👍')?.byMe).then(refresh)} />
                       <IconButton icon={Reply} label="Reply" onClick={() => setReplyTo(m)} />
                       <IconButton icon={Pin} label={m.pinned ? 'Unpin' : 'Pin'} onClick={() => services().messaging.setPinned(m.id, !m.pinned).then(refresh)} />
                       {m.authorId === me?.id && <IconButton icon={Pencil} label="Edit" onClick={() => { setEditing(m); setDraft(m.body); }} />}

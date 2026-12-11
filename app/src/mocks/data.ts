@@ -71,7 +71,7 @@ export const messages: Message[] = [
   msg('hd-chat', 'pike', '@Kestrel you joining? We need a fourth.', 8),
   msg('media', 'sable', 'Hangar lineup before the op', 300, { attachments: [{ id: 'a1', name: 'hangar_lineup.png', sizeBytes: 2400000, kind: 'image', url: '' }] }),
   msg('media', 'mako', 'Eagle strike clip', 200, { attachments: [{ id: 'a2', name: 'eagle_strike.mp4', sizeBytes: 48200000, kind: 'video', url: '' }] }),
-  msg('announcements', 'rook', '**Fleet Week starts December 12.** Two days of joint operations; squad assignments go out on the 10th.', 120, { reactions: [{ emoji: '✓', count: 142, byMe: false }] }),
+  msg('announcements', 'rook', '**Fleet Week starts December 12.** Two days of joint operations; squad assignments go out on the 10th.', 120, { reactions: [{ emoji: '✅', count: 142, byMe: false }] }),
   msg('dm-rook', 'rook', 'Got a minute before the op? Want to walk through Bravo’s route.', 10),
   msg('gdm-squad', 'mako', 'Dropping in 10', 30),
 ];
