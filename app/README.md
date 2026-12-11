@@ -30,6 +30,8 @@ npm run typecheck
 npm run lint
 npm run test         # vitest (jsdom)
 npm run tauri dev    # desktop app; requires Rust + Tauri prerequisites and src-tauri/Cargo.toml (see docs/INTEGRATION.md)
+# The desktop icons are generated, not committed; make them once before tauri dev/build:
+#   python3 ../scripts/make-icon.py /path/to/icon.png && npx tauri icon /path/to/icon.png
 ```
 
 Live server mode (`VITE_API_MODE=http`): server connections, capabilities, password sign-in with
