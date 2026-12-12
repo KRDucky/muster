@@ -20,10 +20,12 @@ const useScope = () => useUi((s) => s.overviewScope);
 const KIND_ICON: Record<NotificationKind, typeof Bell> = { mention: AtSign, dm: MessageSquare, event: CalendarDays, 'event-invite': CalendarDays, approval: BadgeCheck, announcement: Megaphone, live: Radio, document: FileText, task: ListTodo, 'friend-request': UserPlus, 'community-invite': Mail };
 
 function openTarget(n: AppNotification) {
-  if (n.target.channelId) openChannel(n.target.channelId);
+  if (n.target.documentId) {
+    useUi.getState().set({ selectedDocument: { id: n.target.documentId, channelId: n.target.channelId ?? null } });
+    if (n.target.channelId) openChannel(n.target.channelId); else openModule('document-editor');
+  } else if (n.target.channelId) openChannel(n.target.channelId);
   else if (n.target.eventId) { useUi.getState().set({ selectedOccurrence: { eventId: n.target.eventId, occurrence: '' } }); openModule('event-details'); }
   else if (n.target.streamId) { useSession.getState().watch(n.target.streamId); openModule('stream-player'); }
-  else if (n.target.documentId) { useUi.getState().set({ selectedDocumentId: n.target.documentId }); openModule('document-editor'); }
 }
 
 export function NotificationsPanel({ kinds, title = 'Notifications' }: { kinds?: NotificationKind[]; title?: string }) {

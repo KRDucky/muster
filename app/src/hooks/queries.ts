@@ -112,9 +112,9 @@ export const useRevision = (id: Id, revision: number | null) => useQuery({ query
 export const useChannelPage = (channelId: Id) => useQuery({ queryKey: qk.page(channelId), queryFn: () => services().pages.getPage(channelId), refetchInterval: 60_000 });
 /** My effective permissions in a community (`['*']` as its owner). */
 export const useMyPermissions = (communityId: Id | null | undefined) => useQuery({ queryKey: qk.permissions(communityId ?? ''), queryFn: () => services().communities.getMyPermissions(communityId!), enabled: !!communityId, staleTime: 60_000 });
-export const useDocContent = (id: Id) => useQuery({ queryKey: qk.doc(id), queryFn: () => services().documents.getContent(id) });
-export const useRevisions = (id: Id) => useQuery({ queryKey: qk.revisions(id), queryFn: () => services().documents.listRevisions(id) });
-export const useDocComments = (id: Id) => useQuery({ queryKey: qk.comments(id), queryFn: () => services().documents.listComments(id) });
+export const useDocContent = (id: Id) => useQuery({ queryKey: qk.doc(id), queryFn: () => services().documents.getContent(id), enabled: !!id, refetchInterval: 60_000 });
+export const useRevisions = (id: Id) => useQuery({ queryKey: qk.revisions(id), queryFn: () => services().documents.listRevisions(id), enabled: !!id });
+export const useDocComments = (id: Id) => useQuery({ queryKey: qk.comments(id), queryFn: () => services().documents.listComments(id), enabled: !!id, refetchInterval: 60_000 });
 export const useMedia = (ch: Id, kind?: 'image' | 'video') => useQuery({ queryKey: qk.media(ch, kind), queryFn: () => services().files.listMedia(ch, kind) });
 export const useThreads = (ch: Id) => useQuery({ queryKey: qk.threads(ch), queryFn: () => services().collaboration.listThreads(ch) });
 export const useThread = (id: Id) => useQuery({ queryKey: qk.thread(id), queryFn: () => services().collaboration.getThread(id) });

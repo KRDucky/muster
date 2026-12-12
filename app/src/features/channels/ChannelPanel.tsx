@@ -46,7 +46,7 @@ export function ChannelBody({ channel, panel }: { channel: Channel; panel: IDock
     case 'poll': return <PollView key={channel.id} channel={channel} />;
     case 'media': return <MediaView key={channel.id} channel={channel} />;
     case 'list': return <TaskListView key={channel.id} channelId={channel.id} communityId={channel.communityId ?? undefined} />;
-    case 'documents': return <DocumentChannelView spaceId={channel.id} />;
+    case 'documents': return <DocumentChannelView channel={channel} />;
   }
 }
 

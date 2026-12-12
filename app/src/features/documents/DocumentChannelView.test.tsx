@@ -1,0 +1,101 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import * as Tooltip from '@radix-ui/react-tooltip';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Channel, DocumentNode } from '@/types/models';
+import { useUi } from '@/stores/uiStore';
+
+const A = 'https://a.example';
+const D = `${A}|d1`;
+const node = (id: string, extra: Partial<DocumentNode> = {}): DocumentNode => ({
+  id: `${A}|${id}`, spaceId: D, parentId: null, title: id, status: 'published', revision: 2, updatedAt: '2026-12-10T00:00:00Z', publishedAt: '2026-12-09T00:00:00Z', ...extra,
+});
+const tree = [node('Handbook'), node('Comms', { parentId: `${A}|Handbook` }), node('Radio', { parentId: `${A}|Comms` }), node('Orphan', { parentId: `${A}|hidden-draft` })];
+let perms: string[] = [];
+const documents = {
+  listTree: vi.fn(async () => tree),
+  getContent: vi.fn(async (id: string) => ({ id, markdown: `# ${id.split('|')[1]} text`, revision: 2 })),
+  createDocument: vi.fn(async (_c: string, input: { title: string }) => node('New', { title: input.title, status: 'draft' })),
+  updateDocument: vi.fn(async (id: string) => node(id.split('|')[1]!)),
+  publish: vi.fn(async (id: string) => node(id.split('|')[1]!)),
+  deleteDocument: vi.fn(async () => undefined),
+  save: vi.fn(),
+  listRevisions: vi.fn(async () => []),
+  listComments: vi.fn(async () => []),
+};
+vi.mock('@/services/container', () => ({
+  services: () => ({
+    documents,
+    communities: { getMyPermissions: async () => perms, listMyCommunities: async () => [], getChannels: async () => [] },
+    identity: { me: async () => ({ id: `${A}|u1` }), getUsers: async () => [] },
+    servers: { list: async () => [], state: () => 'authenticated' },
+  }),
+}));
+const { DocumentChannelView } = await import('./DocumentPanels');
+const channel = { id: D, name: 'wiki', type: 'documents', communityId: `${A}|k1` } as Channel;
+const show = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><Tooltip.Provider><DocumentChannelView channel={channel} /></Tooltip.Provider></QueryClientProvider>);
+const select = (id: string) => useUi.setState({ selectedDocument: { id: `${A}|${id}`, channelId: D } });
+
+beforeEach(() => { vi.clearAllMocks(); perms = []; select('Comms'); vi.spyOn(window, 'confirm').mockReturnValue(true); });
+
+describe('documents channel', () => {
+  it('shows a reader the page and the tree, with nothing to edit', async () => {
+    show();
+    expect(await screen.findByRole('heading', { name: 'Comms text' })).toBeTruthy();
+    const nav = screen.getByRole('navigation', { name: 'Documents' });
+    expect(within(nav).getByText('Orphan')).toBeTruthy();
+    for (const name of ['New page', 'Save', 'Publish', 'Rename', 'Move', 'Delete']) expect(screen.queryByRole('button', { name })).toBeNull();
+  });
+
+  it("shows a page whose parent can't be seen at the top level", async () => {
+    show();
+    const orphan = await screen.findByRole('button', { name: /Orphan/ });
+    expect(orphan.closest('[data-depth]')?.getAttribute('data-depth')).toBe('0');
+  });
+
+  it('lets an editor create a page under another and opens it', async () => {
+    perms = ['documents.edit'];
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'New page' }));
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Callsigns' } });
+    fireEvent.change(screen.getByLabelText('Under'), { target: { value: `${A}|Comms` } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create page' }));
+    await waitFor(() => expect(documents.createDocument).toHaveBeenCalledWith(D, { title: 'Callsigns', parentId: `${A}|Comms` }));
+    await waitFor(() => expect(useUi.getState().selectedDocument?.id).toBe(`${A}|New`));
+  });
+
+  it('refuses a title over 120 characters before sending', async () => {
+    perms = ['*'];
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'New page' }));
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'x'.repeat(121) } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create page' }));
+    expect(await screen.findByText('At most 120 characters')).toBeTruthy();
+    expect(documents.createDocument).not.toHaveBeenCalled();
+  });
+
+  it('moves a page, never under itself or a page below it', async () => {
+    perms = ['documents.edit'];
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Move' }));
+    const options = [...(screen.getByLabelText('Move under') as HTMLSelectElement).options].map((o) => o.textContent);
+    expect(options).toEqual(['Top level', 'Handbook', 'Orphan']);
+    fireEvent.change(screen.getByLabelText('Move under'), { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Move page' }));
+    await waitFor(() => expect(documents.updateDocument).toHaveBeenCalledWith(`${A}|Comms`, { parentId: null }));
+  });
+
+  it('renames, unpublishes and deletes after asking', async () => {
+    perms = ['documents.edit'];
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Rename' }));
+    fireEvent.change(screen.getByLabelText('New title'), { target: { value: 'Comms plan' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save title' }));
+    await waitFor(() => expect(documents.updateDocument).toHaveBeenCalledWith(`${A}|Comms`, { title: 'Comms plan' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Unpublish' }));
+    await waitFor(() => expect(documents.updateDocument).toHaveBeenCalledWith(`${A}|Comms`, { status: 'draft' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('and the pages below it'));
+    await waitFor(() => expect(documents.deleteDocument).toHaveBeenCalledWith(`${A}|Comms`));
+  });
+});

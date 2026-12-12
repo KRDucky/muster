@@ -6,11 +6,14 @@ import DOMPurify from 'dompurify';
 import bbobHTML from '@bbob/html';
 import presetHTML5 from '@bbob/preset-html5';
 import type { IDockviewPanelProps } from 'dockview-react';
-import { Bold, Code2, FileText, Folder, Heading1, Heading2, ImagePlus, Italic, Link2, List, Quote, Table2, Video as YoutubeIcon } from 'lucide-react';
-import type { DocumentNode } from '@/types/models';
+import { Bold, Code2, FileText, Plus, Folder, Heading1, Heading2, ImagePlus, Italic, Link2, List, Quote, Table2, Video as YoutubeIcon } from 'lucide-react';
+import type { Channel, DocumentNode } from '@/types/models';
 import type { ModuleParams } from '@/types/workspace';
 import { services } from '@/services/container';
-import { qk, useDocComments, useDocContent, useDocTree, useRevisions, useUsers } from '@/hooks/queries';
+import { qk, useChannel, useDocComments, useDocContent, useDocTree, useMyPermissions, useRevisions, useUsers } from '@/hooks/queries';
+import { can } from '@/lib/permissions';
+import { problemOf } from '@/lib/problem';
+import { useChannelsOfType } from '@/features/calendar/calendars';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, IconButton, Row, Section, Segmented } from '@/components/ui/primitives';
 import { QueryState, StateMessage } from '@/components/ui/QueryState';
@@ -20,18 +23,23 @@ import { documentExtensions } from './editorExtensions';
 const md = new MarkdownIt({ html: false, linkify: true });
 type Mode = 'rich' | 'markdown' | 'split';
 
-const useSelectedDoc = () => useUi((s) => s.selectedDocumentId);
-const selectDoc = (id: string) => useUi.getState().set({ selectedDocumentId: id });
+const useSelectedDoc = () => useUi((s) => s.selectedDocument?.id ?? '');
+const selectDoc = (id: string, channelId: string | null = useUi.getState().selectedDocument?.channelId ?? null) => useUi.getState().set({ selectedDocument: { id, channelId } });
+/** A document title: 1–120 characters on one line (API.md "Documents"). */
+export function titleProblem(title: string): string | null {
+  if (!title.trim()) return 'A title is required';
+  if (/[\r\n]/.test(title)) return 'One line only';
+  if ([...title].length > 120) return 'At most 120 characters';
+  return null;
+}
 
 /**
  * Rich text (Tiptap) ⇄ Markdown source ⇄ split live preview. BBCode can be imported.
  * Unsaved edits live in the persisted draft store, so switching documents, closing the panel or
  * a server refetch never discards them. A newer server revision raises a conflict instead of overwriting.
  */
-export function DocumentEditor({ docId }: { docId: string }) {
+export function DocumentEditor({ docId, node }: { docId: string; node?: DocumentNode }) {
   const query = useDocContent(docId);
-  const tree = useDocTree().data ?? [];
-  const node = tree.find((n) => n.id === docId);
   const qc = useQueryClient();
   const toast = useUi((s) => s.toast);
   const draft = useDocumentDrafts((s) => s.drafts[docId]);
@@ -157,43 +165,163 @@ export function DocumentEditor({ docId }: { docId: string }) {
 
 const getMd = (ed: Editor): string => ed.getMarkdown();
 
-export function DocumentEditorPanel({ params }: IDockviewPanelProps<ModuleParams>) {
-  const selected = useSelectedDoc();
-  return <DocumentEditor key={params.documentId ?? selected} docId={params.documentId ?? selected} />;
+/** Whether I may edit documents in a channel: `documents.edit` in its community (the server has the last word). */
+function useCanEditDocuments(communityId: string | null | undefined) {
+  return can(useMyPermissions(communityId).data, 'documents.edit');
 }
 
-function Tree({ nodes, current, space }: { nodes: DocumentNode[]; current: string; space?: string }) {
+/** A rendered document, for readers. */
+function DocumentReader({ docId }: { docId: string }) {
+  const query = useDocContent(docId);
+  return <div className="mu-panel-scroll" style={{ padding: '16px 22px' }}><QueryState query={query} isEmpty={(c) => !c.markdown} empty={{ title: 'This page is empty', body: 'Nothing has been written here yet.' }}>{(c) => <article className="mu-prose" style={{ maxWidth: 760 }} dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(md.render(c.markdown)) }} />}</QueryState></div>;
+}
+
+/** Pages below `id`, at any depth. */
+const below = (nodes: DocumentNode[], id: string): Set<string> => {
+  const out = new Set<string>();
+  for (let grew = true; grew;) { grew = false; for (const n of nodes) if (n.parentId && (n.parentId === id || out.has(n.parentId)) && !out.has(n.id)) { out.add(n.id); grew = true; } }
+  return out;
+};
+
+/** Rename, move, unpublish and delete one page (editors). Publishing is in the editor, after saving. */
+function PageActions({ node, nodes, channelId }: { node: DocumentNode; nodes: DocumentNode[]; channelId: string }) {
+  const qc = useQueryClient();
+  const [open, setOpen] = useState<'rename' | 'move' | null>(null);
+  const [title, setTitle] = useState(node.title);
+  const [parent, setParent] = useState(node.parentId ?? '');
+  const [problem, setProblem] = useState<string | null>(null);
+  const excluded = below(nodes, node.id).add(node.id);
+  const refresh = async () => { await qc.invalidateQueries({ queryKey: qk.docTree(channelId) }); await qc.invalidateQueries({ queryKey: qk.doc(node.id) }); };
+  const run = async (work: () => Promise<unknown>) => { try { await work(); setProblem(null); setOpen(null); } catch (e) { setProblem(problemOf(e)); } await refresh(); };
+  const rename = () => { const p = titleProblem(title); if (p) { setProblem(p); return; } void run(() => services().documents.updateDocument(node.id, { title: title.trim() })); };
+  const remove = () => {
+    if (!window.confirm(`Delete “${node.title}” and the pages below it? This cannot be undone.`)) return;
+    void run(async () => { await services().documents.deleteDocument(node.id); useUi.getState().set({ selectedDocument: null }); });
+  };
+  return (
+    <div style={{ display: 'grid', gap: 6, padding: '6px 10px', borderBottom: '1px solid var(--mu-line)' }}>
+      <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+        <strong style={{ flex: 1, minWidth: 0 }}>{node.title}</strong>
+        <Button variant="ghost" onClick={() => { setTitle(node.title); setOpen(open === 'rename' ? null : 'rename'); }}>Rename</Button>
+        <Button variant="ghost" onClick={() => { setParent(node.parentId ?? ''); setOpen(open === 'move' ? null : 'move'); }}>Move</Button>
+        {node.status === 'published' && <Button variant="ghost" onClick={() => void run(() => services().documents.updateDocument(node.id, { status: 'draft' }))}>Unpublish</Button>}
+        <Button variant="danger" onClick={remove}>Delete</Button>
+      </div>
+      {open === 'rename' && <div style={{ display: 'flex', gap: 6 }}><input className="mu-input" style={{ flex: 1 }} aria-label="New title" value={title} onChange={(e) => setTitle(e.target.value)} /><Button variant="primary" onClick={rename}>Save title</Button></div>}
+      {open === 'move' && (
+        <div style={{ display: 'flex', gap: 6 }}>
+          <select className="mu-input" style={{ flex: 1 }} aria-label="Move under" value={parent} onChange={(e) => setParent(e.target.value)}>
+            <option value="">Top level</option>
+            {nodes.filter((n) => !excluded.has(n.id)).map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
+          </select>
+          <Button variant="primary" onClick={() => void run(() => services().documents.updateDocument(node.id, { parentId: parent || null }))}>Move page</Button>
+        </div>
+      )}
+      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)', fontSize: 12 }}>{problem}</p>}
+    </div>
+  );
+}
+
+function NewPage({ nodes, channelId, onDone }: { nodes: DocumentNode[]; channelId: string; onDone: () => void }) {
+  const qc = useQueryClient();
+  const [title, setTitle] = useState('');
+  const [parent, setParent] = useState(useUi.getState().selectedDocument?.id ?? '');
+  const [problem, setProblem] = useState<string | null>(null);
+  const create = async () => {
+    const p = titleProblem(title);
+    if (p) { setProblem(p); return; }
+    try {
+      const made = await services().documents.createDocument(channelId, parent && nodes.some((n) => n.id === parent) ? { title: title.trim(), parentId: parent } : { title: title.trim() });
+      await qc.invalidateQueries({ queryKey: qk.docTree(channelId) });
+      selectDoc(made.id, channelId);
+      onDone();
+    } catch (e) { setProblem(problemOf(e)); }
+  };
+  return (
+    <div style={{ display: 'grid', gap: 6, padding: 8, borderBottom: '1px solid var(--mu-line)', fontSize: 12 }}>
+      <label style={{ display: 'grid', gap: 3 }}>Title<input className="mu-input" value={title} onChange={(e) => setTitle(e.target.value)} /></label>
+      <label style={{ display: 'grid', gap: 3 }}>Under<select className="mu-input" value={nodes.some((n) => n.id === parent) ? parent : ''} onChange={(e) => setParent(e.target.value)}><option value="">Top level</option>{nodes.map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}</select></label>
+      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+      <div style={{ display: 'flex', gap: 6 }}><Button variant="primary" onClick={() => void create()}>Create page</Button><Button variant="ghost" onClick={onDone}>Cancel</Button></div>
+    </div>
+  );
+}
+
+function Tree({ nodes, current, channelId }: { nodes: DocumentNode[]; current: string; channelId: string }) {
   const drafts = useDocumentDrafts((s) => s.drafts);
-  const render = (parent: string | null, depth: number): JSX.Element[] => nodes.filter((n) => n.parentId === parent && (!space || n.spaceId === space)).flatMap((n) => [
-    <Row key={n.id} indent={depth * 14} selected={n.id === current} onClick={() => selectDoc(n.id)} leading={nodes.some((c) => c.parentId === n.id) ? <Folder size={15} aria-hidden /> : <FileText size={15} aria-hidden />} title={n.title} trailing={drafts[n.id] ? <span className="mu-tag" style={{ color: 'var(--mu-warn)' }}>Unsaved</span> : n.status === 'draft' ? <span className="mu-tag" style={{ color: 'var(--mu-warn)' }}>Draft</span> : null} />,
+  const known = new Set(nodes.map((n) => n.id));
+  // A page whose parent I can't see (a draft, for readers) shows at the top level.
+  const parentOf = (n: DocumentNode) => (n.parentId && known.has(n.parentId) ? n.parentId : null);
+  const render = (parent: string | null, depth: number): JSX.Element[] => nodes.filter((n) => parentOf(n) === parent).flatMap((n) => [
+    <div key={n.id} data-depth={depth}>
+      <Row indent={depth * 14} selected={n.id === current} onClick={() => selectDoc(n.id, channelId)} leading={nodes.some((c) => parentOf(c) === n.id) ? <Folder size={15} aria-hidden /> : <FileText size={15} aria-hidden />}
+        title={n.title} trailing={drafts[n.id] ? <span className="mu-tag" style={{ color: 'var(--mu-warn)' }}>Unsaved</span> : n.status === 'draft' ? <span className="mu-tag">Draft</span> : null} />
+    </div>,
     ...render(n.id, depth + 1),
   ]);
   return <nav aria-label="Documents">{render(null, 0)}</nav>;
 }
 
-export function DocumentTreePanel() {
-  const query = useDocTree();
-  const current = useSelectedDoc();
-  const [q, setQ] = useState('');
+/** A documents channel: the tree beside the selected page, which editors edit and readers read. */
+export function DocumentChannelView({ channel }: { channel: Channel }) {
+  const query = useDocTree(channel.id);
+  const selected = useUi((s) => s.selectedDocument);
+  const canEdit = useCanEditDocuments(channel.communityId);
+  const [creating, setCreating] = useState(false);
+  const [filter, setFilter] = useState('');
   return (
-    <div className="mu-panel">
-      <div style={{ padding: 8 }}><input className="mu-input" style={{ width: '100%' }} aria-label="Search documents" placeholder="Search documents" value={q} onChange={(e) => setQ(e.target.value)} /></div>
-      <div className="mu-panel-scroll"><QueryState query={query}>{(nodes) => <Tree nodes={q ? nodes.filter((n) => n.title.toLowerCase().includes(q.toLowerCase())).map((n) => ({ ...n, parentId: null })) : nodes} current={current} />}</QueryState></div>
-    </div>
+    <QueryState query={query}>
+      {(nodes) => {
+        const docId = selected && nodes.some((n) => n.id === selected.id) ? selected.id : nodes[0]?.id;
+        const node = nodes.find((n) => n.id === docId);
+        const shown = filter ? nodes.filter((n) => n.title.toLowerCase().includes(filter.toLowerCase())).map((n) => ({ ...n, parentId: null })) : nodes;
+        return (
+          <div className="mu-panel" style={{ flexDirection: 'row' }}>
+            <div style={{ width: 'clamp(160px, 26%, 240px)', borderRight: '1px solid var(--mu-line)', overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
+              <div style={{ display: 'flex', gap: 4, padding: 8 }}>
+                <input className="mu-input" style={{ flex: 1, minWidth: 0 }} aria-label="Search documents" placeholder="Search" value={filter} onChange={(e) => setFilter(e.target.value)} />
+                {canEdit && <Button icon={Plus} onClick={() => setCreating(!creating)}>New page</Button>}
+              </div>
+              {creating && <NewPage nodes={nodes} channelId={channel.id} onDone={() => setCreating(false)} />}
+              <Tree nodes={shown} current={docId ?? ''} channelId={channel.id} />
+            </div>
+            <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+              {!node ? <StateMessage title="No pages yet" body={canEdit ? 'Create the first page with New page.' : 'Nothing has been published here yet.'} />
+                : canEdit ? <><PageActions key={node.id} node={node} nodes={nodes} channelId={channel.id} /><DocumentEditor key={node.id} docId={node.id} node={node} /></>
+                : <DocumentReader key={node.id} docId={node.id} />}
+            </div>
+          </div>
+        );
+      }}
+    </QueryState>
   );
 }
 
-/** Document channel = tree + editor in one panel, scoped to the channel's space. */
-export function DocumentChannelView({ spaceId }: { spaceId: string }) {
-  const query = useDocTree(spaceId);
-  const current = useSelectedDoc();
+/** Workspace panel: the selected document, editable when I may edit its channel. */
+export function DocumentEditorPanel({ params }: IDockviewPanelProps<ModuleParams>) {
+  const selected = useUi((s) => s.selectedDocument);
+  const docId = params.documentId ?? selected?.id ?? '';
+  const channel = useChannel(selected?.channelId ?? undefined).data;
+  const node = useDocTree(channel?.id).data?.find((n) => n.id === docId);
+  const canEdit = useCanEditDocuments(channel?.communityId);
+  if (!docId) return <StateMessage title="No document selected" body="Choose a page in a documents channel." />;
+  return canEdit && node ? <DocumentEditor key={docId} docId={docId} node={node} /> : <DocumentReader key={docId} docId={docId} />;
+}
+
+/** Workspace panel: one documents channel, chosen from mine. */
+export function DocumentTreePanel() {
+  const channels = useChannelsOfType('documents');
+  const [picked, setPicked] = useState(() => useUi.getState().selectedDocument?.channelId ?? '');
+  const chosen = channels.find((c) => c.channel.id === picked) ?? channels[0];
   return (
-    <QueryState query={query} isEmpty={(n) => n.length === 0} empty={{ title: 'No documents yet', body: 'Create the first page from a template.' }}>
-      {(nodes) => {
-        const docId = nodes.some((n) => n.id === current) ? current : nodes[0]!.id;
-        return <div className="mu-panel" style={{ flexDirection: 'row' }}><div style={{ width: 'clamp(160px, 26%, 240px)', borderRight: '1px solid var(--mu-line)', overflow: 'auto' }}><Tree nodes={nodes} current={docId} space={spaceId} /></div><div style={{ flex: 1, minWidth: 0 }}><DocumentEditor key={docId} docId={docId} /></div></div>;
-      }}
-    </QueryState>
+    <div className="mu-panel">
+      <label style={{ display: 'flex', gap: 6, alignItems: 'center', padding: 8, fontSize: 12 }}>Documents channel
+        <select className="mu-input" value={chosen?.channel.id ?? ''} onChange={(e) => setPicked(e.target.value)}>
+          {channels.map((c) => <option key={c.channel.id} value={c.channel.id}>{c.channel.name} · {c.community.name}</option>)}
+        </select>
+      </label>
+      {chosen ? <DocumentChannelView key={chosen.channel.id} channel={chosen.channel} /> : <StateMessage title="No documents channels" body="None of your communities has a documents channel yet." />}
+    </div>
   );
 }
 
@@ -227,6 +355,6 @@ export function DocumentCommentsPanel() {
 export function DocumentRelatedPanel() {
   const docId = useSelectedDoc();
   const content = useDocContent(docId);
-  const tree = useDocTree().data ?? [];
+  const tree = useDocTree(useUi((s) => s.selectedDocument?.channelId ?? undefined)).data ?? [];
   return <div className="mu-panel mu-panel-scroll"><QueryState query={content}>{(c) => { const links = [...c.markdown.matchAll(/\]\(doc:([\w-]+)\)/g)].map((m) => m[1]!); return <Section label="Links from this page">{links.length ? links.map((id) => <Row key={id} title={tree.find((n) => n.id === id)?.title ?? `Missing page: ${id}`} onClick={() => selectDoc(id)} />) : <Row title="No internal links" />}</Section>; }}</QueryState></div>;
 }
