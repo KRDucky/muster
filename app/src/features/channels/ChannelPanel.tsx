@@ -11,7 +11,8 @@ import { VoiceChannelView } from '@/features/voice/VoicePanels';
 import { StreamPlayerPanel } from '@/features/streaming/StreamingPanels';
 import { CalendarPanel, AvailabilityPanel } from '@/features/calendar/CalendarPanels';
 import { DocumentChannelView } from '@/features/documents/DocumentPanels';
-import { AnnouncementView, FormView, ForumView, MediaView, PageView, PollView, TaskListView } from './ChannelViews';
+import { AnnouncementView, ForumView, MediaView, PageView, PollView, TaskListView } from './ChannelViews';
+import { FormView } from './FormViews';
 import { CHANNEL_TYPE_META } from './channelTypes';
 import { CHANNEL_MODULE } from '@/types/capabilities';
 import { ServerGate } from '@/components/ui/ServerGates';
@@ -41,7 +42,7 @@ export function ChannelBody({ channel, panel }: { channel: Channel; panel: IDock
     case 'welcome': case 'rules': case 'blog': return <PageView channel={channel} />;
     case 'calendar': return <CalendarPanel {...panel} />;
     case 'scheduling': return <AvailabilityPanel />;
-    case 'application': case 'form': return <FormView channel={channel} />;
+    case 'application': case 'form': return <FormView key={channel.id} channel={channel} />;
     case 'poll': return <PollView channel={channel} />;
     case 'media': return <MediaView key={channel.id} channel={channel} />;
     case 'list': return <TaskListView key={channel.id} channelId={channel.id} communityId={channel.communityId ?? undefined} />;

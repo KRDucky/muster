@@ -24,7 +24,7 @@ interface DialogProps { open: boolean; onOpenChange: (open: boolean) => void }
 export const canManageStructure = (community: Community | undefined) => community?.myRole === 'Owner';
 
 /** Types the web client can open live today; the rest are offered once their screens are wired. */
-const OPENABLE = new Set<ChannelType>(['text', 'announcement', 'forum', 'media']);
+const OPENABLE = new Set<ChannelType>(['text', 'announcement', 'forum', 'media', 'poll', 'list', 'form', 'application']);
 const COMMUNITY_TYPES = CHANNEL_TYPES.filter((t) => t !== 'dm' && t !== 'group-dm');
 const isPseudo = (id: Id) => id.endsWith('#uncategorized');
 const realCategories = (group: GameGroup | undefined): Category[] => (group?.categories ?? []).filter((c) => !isPseudo(c.id));

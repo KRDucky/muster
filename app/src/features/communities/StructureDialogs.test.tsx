@@ -75,8 +75,9 @@ describe('community structure', () => {
     expect(byValue.announcement?.disabled).toBe(false);
     expect(byValue.forum?.disabled).toBe(false);
     expect(byValue.media?.disabled).toBe(false);
-    expect(byValue.poll?.disabled).toBe(true);
-    expect(byValue.poll?.textContent).toBe('Polls — coming to the web client');
+    for (const t of ['poll', 'list', 'form', 'application']) expect(byValue[t]?.disabled).toBe(false);
+    expect(byValue.calendar?.disabled).toBe(true);
+    expect(byValue.calendar?.textContent).toMatch(/coming to the web client/);
     expect(byValue.dm).toBeUndefined();
   });
 

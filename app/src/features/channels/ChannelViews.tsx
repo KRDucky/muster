@@ -3,10 +3,10 @@ import { useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Check, CheckSquare, Lock, LockOpen, Pencil, Pin, Plus, Reply, Square, Trash2, Upload } from 'lucide-react';
 import MarkdownIt from 'markdown-it';
 import DOMPurify from 'dompurify';
-import type { Channel, FormDefinition, TaskItem } from '@/types/models';
+import type { Channel, TaskItem } from '@/types/models';
 import { services } from '@/services/container';
 import { ApiError } from '@/services/http/client';
-import { qk, useCommunities, useDocContent, useForm, useMedia, useMeFor, useMembers, useMessages, usePolls, useServers, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
+import { qk, useCommunities, useDocContent, useMedia, useMeFor, useMembers, useMessages, usePolls, useServers, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
 import { renderMessage } from '@/features/messaging/markup';
 import { AttachmentList, MediaPreview } from '@/features/messaging/Attachments';
 import { useEmoteImages } from '@/features/messaging/emotes';
@@ -365,40 +365,6 @@ function NewPoll({ channelId, onDone }: { channelId: string; onDone: () => void 
   );
 }
 
-/** Application questionnaires and forms: one schema-driven renderer with validation from the service. */
-export function FormView({ channel }: { channel: Channel }) {
-  const query = useForm(channel.id);
-  const qc = useQueryClient();
-  const [answers, setAnswers] = useState<Record<string, string>>({});
-  const [error, setError] = useState<string | null>(null);
-  const submit = async (f: FormDefinition) => {
-    try { await services().collaboration.submitForm(f.channelId, answers); setError(null); await qc.invalidateQueries({ queryKey: qk.form(channel.id) }); }
-    catch (e) { setError((e as Error).message); }
-  };
-  return (
-    <div className="mu-panel mu-panel-scroll" style={{ padding: '18px 22px' }}>
-      <QueryState query={query} isEmpty={(f) => f === null} empty={{ title: 'No form yet', body: 'Moderators have not set up this form.' }}>{(found) => { const f = found!; return (
-        <form style={{ maxWidth: 620, display: 'grid', gap: 14 }} onSubmit={(e) => { e.preventDefault(); void submit(f); }}>
-          <div><h2 style={{ margin: 0, fontSize: 19 }}>{f.title}</h2><p style={{ margin: '4px 0 0', color: 'var(--mu-text-2)' }}>{f.description}</p></div>
-          {f.myResponse && <output style={{ margin: 0, color: 'var(--mu-ok)' }}>{f.kind === 'application' ? 'Application submitted, pending review.' : 'Response recorded. You can update it until the form closes.'}</output>}
-          {f.fields.map((field) => (
-            <label key={field.id} style={{ display: 'grid', gap: 5, fontWeight: 600, fontSize: 12.5 }}>
-              <span>{field.label}{field.required && <span aria-hidden style={{ color: 'var(--mu-err)' }}> *</span>}</span>
-              {field.help && <span style={{ fontWeight: 400, color: 'var(--mu-text-3)' }}>{field.help}</span>}
-              {field.kind === 'choice'
-                ? <Segmented label={field.label} value={answers[field.id] ?? ''} onChange={(v) => setAnswers({ ...answers, [field.id]: v })} options={(field.options ?? []).map((o) => ({ value: o, label: o }))} />
-                : field.kind === 'textarea'
-                  ? <textarea className="mu-input" style={{ height: 'auto', padding: 8 }} rows={3} required={field.required} value={answers[field.id] ?? ''} onChange={(e) => setAnswers({ ...answers, [field.id]: e.target.value })} />
-                  : <input className="mu-input" required={field.required} value={answers[field.id] ?? ''} onChange={(e) => setAnswers({ ...answers, [field.id]: e.target.value })} />}
-            </label>
-          ))}
-          {error && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{error}</p>}
-          <div><Button variant="primary" type="submit">{f.kind === 'application' ? 'Submit application' : 'Submit response'}</Button></div>
-        </form>
-      ); }}</QueryState>
-    </div>
-  );
-}
 
 export function MemberAvatarList({ ids }: { ids: string[] }) {
   const users = useUsers(ids).data ?? [];
