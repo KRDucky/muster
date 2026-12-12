@@ -115,7 +115,8 @@ export function CallPanel(props: IDockviewPanelProps<ModuleParams>) {
   const people = useUsers(s.call?.participantIds ?? []).data ?? [];
   // The way back to the conversation: the call keeps running (the voice bar shows it).
   const community = useUi((x) => x.activeCommunityId);
-  const backId = useShell((x) => x.lastText[community]);
+  const lastText = useShell((x) => x.lastText[community]);
+  const backId = s.call?.from ?? lastText;
   const back = useChannel(backId).data;
   if (!s.call) return <StateMessage title="No active call" body="Start a call from a direct message or a voice room. Calls keep running if you close this panel." action={<Button variant="primary" icon={Video} onClick={() => s.startCall('Alpha Squad', ['rook', 'ash'], true)}>Start a test call</Button>} />;
   return (

@@ -265,6 +265,10 @@ export function createCommunities(
       return toCommunity(origin, joined, await myId(origin));
     },
 
+    async leaveCommunity(communityId: Id) {
+      const { origin, id } = untag(communityId);
+      await api.call(origin, `/communities/${id}/leave`, { method: 'POST', body: {} });
+    },
     async markRead(channelId: Id) {
       const { origin, id } = untag(channelId);
       await api.call(origin, `/channels/${id}/read`, { method: 'POST', body: {} });

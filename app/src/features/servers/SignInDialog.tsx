@@ -204,7 +204,8 @@ function SignInFlow({ serverId, host, invite, onDone }: { serverId: Id; host: st
         <Field label="Password" type="password" autoComplete="new-password" required
           hint={`${passwordLength(form.password)} characters · at least ${PASSWORD_MIN}, no other rules`} error={fieldError('password') ?? (form.password && passwordIssue ? passwordIssue : null)} {...field('password')} />
         <meter min={0} max={PASSWORD_MIN} value={Math.min(passwordLength(form.password), PASSWORD_MIN)} aria-label="Password length" style={{ width: '100%' }} />
-        {registration === 'application' && <Field label="Message to the administrators (optional)" hint="Who you are, or who invited you" error={fieldError('message')} {...field('message')} />}
+        {/* An invite link is the approval (design 2026-12-12 invite joins): nothing to tell the administrators. */}
+        {registration === 'application' && !invite && <Field label="Message to the administrators (optional)" hint="Who you are, or who invited you" error={fieldError('message')} {...field('message')} />}
         <Field label={needsInvite ? 'Invite code' : 'Invite code (optional)'} className="mu-input mu-mono" autoCapitalize="none" spellCheck={false}
           hint={needsInvite ? 'Required on this server. 32 hex characters.' : registration === 'application' ? 'An invite makes the account active at once, and a community invite joins you to it.' : '32 hex characters'}
           error={fieldError('inviteCode') ?? (inviteOk ? null : 'Must be 32 hex characters')} {...field('invite')} />

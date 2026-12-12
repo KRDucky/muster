@@ -100,6 +100,7 @@ export function createMockServices(): Services {
         const c = db.communities.find((x) => x.id === invites.get(code)) ?? notFound('Invite');
         return { communityName: c.name, communityTag: c.tag ?? '', serverName: 'Muster', registration: 'open', usable: true };
       }),
+      leaveCommunity: (cid) => call('communities', () => { db.communities = db.communities.filter((c) => c.id !== cid); }),
       joinByInvite: (input) => call('communities', () => {
         const invite = parseInvite(input);
         const id = invite ? invites.get(invite.code) : undefined;
@@ -461,7 +462,7 @@ export function createMockServices(): Services {
       saveRole: (role) => call('admin', () => { const i = db.roles.findIndex((r) => r.id === role.id); if (i >= 0) db.roles[i] = role; else db.roles.push(role); return role; }),
       reorderRoles: (_c, ids) => call('admin', () => { ids.forEach((id, position) => { const r = db.roles.find((x) => x.id === id); if (r) r.position = position; }); }),
       listApplications: (cid) => call('admin', () => db.applications.filter((a) => a.communityId === cid)),
-      decideApplication: (id, decision) => call('admin', () => { const a = db.applications.find((x) => x.id === id) ?? notFound('Application'); a.status = decision; return a; }),
+      decideApplication: (id, decision) => call('admin', () => { const a = db.applications.find((x) => x.id === id) ?? notFound('Application'); a.status = decision; }),
       moderationLog: () => call('admin', () => db.modLog),
       kick: () => call('admin', () => undefined),
       ban: () => call('admin', () => undefined),

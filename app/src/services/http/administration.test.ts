@@ -47,7 +47,7 @@ describe('administration (live part)', () => {
     } });
     const admin = createAdministration(api, { updateChannel: vi.fn() });
     const [listed] = await admin.listApplications(k1);
-    await expect(admin.decideApplication(listed!.id, 'approved')).resolves.toMatchObject({ applicantName: 'Kestrel', status: 'approved' });
+    await admin.decideApplication(listed!.id, 'approved');
     expect(calls.at(-1)).toMatchObject({ origin: A, method: 'POST', path: '/communities/k1/applications/a1/approve' });
     await admin.decideApplication(listed!.id, 'denied');
     expect(calls.at(-1)).toMatchObject({ path: '/communities/k1/applications/a1/deny' });

@@ -155,6 +155,14 @@ describe('server access', () => {
     expect(servers.state(OTHER)).toBe('signed-out');
   });
 
+  it('signs every call in unless it asks not to, even when it names no preference', async () => {
+    const { fetcher, requests } = fakeNetwork({ [ORIGIN]: standardServer({ 'GET /api/v1/thing': () => json({}) }) });
+    const { accounts, api } = createServerAccess({ fetcher, primaryOrigin: ORIGIN });
+    await accounts.signIn(ORIGIN, { username: 'kestrel', password: 'x'.repeat(15) });
+    await api.call(ORIGIN, '/thing', { auth: undefined });
+    expect(requests.at(-1)).toMatchObject({ path: '/api/v1/thing', auth: 'Bearer tok-1' });
+  });
+
   it('maps pending accounts, rate limits and field errors', async () => {
     const { fetcher } = fakeNetwork({
       [ORIGIN]: standardServer({

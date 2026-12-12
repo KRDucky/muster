@@ -99,10 +99,16 @@ export function ChatView({ channel }: { channel: Channel }) {
 
   // Reading the newest message moves my read position (unread counts elsewhere clear).
   const newestId = query.data?.items.at(-1)?.id;
+  // A failure is said once per channel: every new message would otherwise repeat it.
+  const readFailed = useRef<string | null>(null);
   useEffect(() => {
     if (!newestId || document.visibilityState === 'hidden') return;
-    void services().communities.markRead(channel.id).catch(() => undefined);
-  }, [newestId, channel.id]);
+    services().communities.markRead(channel.id).then(() => { readFailed.current = null; }, (error: unknown) => {
+      if (readFailed.current === channel.id) return;
+      readFailed.current = channel.id;
+      useUi.getState().toast(`Couldn't mark #${channel.name} as read: ${error instanceof Error ? error.message : 'try again later'}`);
+    });
+  }, [newestId, channel.id, channel.name]);
 
   const lastTyping = useRef(0);
   const onDraft = (value: string) => {

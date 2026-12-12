@@ -31,25 +31,19 @@ function toApplication(origin: string, w: unknown): MemberApplication {
 
 /** What has landed of community administration: Discord import, channel archiving, and applications. */
 export function createAdministration(api: ServerApi, communities: Pick<CommunityService, 'updateChannel'>) {
-  const listed = new Map<Id, MemberApplication>();
   return {
     async listApplications(communityId: Id): Promise<MemberApplication[]> {
       const { origin, id } = untag(communityId);
       const result = await api.call<unknown>(origin, `/communities/${id}/applications`, { query: new URLSearchParams({ status: 'pending' }) });
       const items = Array.isArray(result) ? result : (result as { items?: unknown } | null)?.items;
       if (!Array.isArray(items)) throw new ApiError('invalid_response', 'The server sent an unexpected answer.');
-      const list = items.map((w) => toApplication(origin, w));
-      for (const a of list) listed.set(a.id, a);
-      return list;
+      return items.map((w) => toApplication(origin, w));
     },
-    async decideApplication(applicationId: Id, decision: 'approved' | 'denied'): Promise<MemberApplication> {
+    async decideApplication(applicationId: Id, decision: 'approved' | 'denied') {
       const { origin, id } = untag(applicationId);
       const [community, application] = id.split(':');
       if (!community || !application) throw new ApiError('invalid_id', 'That application is not from a Muster server.');
       await api.call<unknown>(origin, `/communities/${community}/applications/${application}/${decision === 'approved' ? 'approve' : 'deny'}`, { method: 'POST' });
-      // The server answers 204: the decision is the listed application with its new status.
-      const known = listed.get(applicationId);
-      return { ...(known ?? { id: applicationId, communityId: tag(origin, community), applicantName: '', game: '', timezone: '', submittedAt: '', answers: [] }), status: decision };
     },
     async importDiscordTemplate(communityId: Id, url: string) {
       const { origin, id } = untag(communityId);

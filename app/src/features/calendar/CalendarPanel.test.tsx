@@ -43,6 +43,21 @@ describe('calendar views', () => {
     expect(screen.queryByRole('button', { name: /social · Wing/ })).toBeNull();
   });
 
+  it('a calendar card pointed at one calendar offers the way back to all of them', async () => {
+    const updateParameters = vi.fn();
+    render(<QueryClientProvider client={new QueryClient()}><Tooltip.Provider>
+      <CalendarPanel {...({ params: { channelId: `${A}|cal1` }, api: { updateParameters } } as unknown as Parameters<typeof CalendarPanel>[0])} />
+    </Tooltip.Provider></QueryClientProvider>);
+    fireEvent.click(await screen.findByRole('button', { name: 'All calendars' }));
+    expect(updateParameters).toHaveBeenCalledWith({ channelId: undefined });
+  });
+
+  it("a calendar channel's own view has no all-calendars button", async () => {
+    show({ id: `${A}|cal1`, name: 'social', type: 'calendar', communityId: `${A}|k1` } as Channel);
+    await waitFor(() => expect(calendar.listEvents).toHaveBeenCalled());
+    expect(screen.queryByRole('button', { name: 'All calendars' })).toBeNull();
+  });
+
   it("asks every server for the month grid's range, at most 100 days", async () => {
     show();
     await waitFor(() => expect(calendar.listEvents).toHaveBeenCalled());
