@@ -8440,6 +8440,7 @@ async fn forum_board_summaries() {
         .find(|f| f["channelId"] == empty.as_str())
         .unwrap();
     assert_eq!(archived["archived"], true);
+    h.cleanup().await;
 }
 
 #[tokio::test]
