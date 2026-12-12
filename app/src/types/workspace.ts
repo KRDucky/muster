@@ -51,20 +51,9 @@ export interface PresetGroup { size: number; panels: PresetPanel[] }
 export interface PresetColumn { size: number; groups: PresetGroup[] }
 export interface WorkspacePreset { id: string; name: string; icon: LucideIcon; description: string; columns: PresetColumn[] }
 
-export const WORKSPACE_FORMAT = 'muster.workspace' as const;
-export const WORKSPACE_FORMAT_VERSION = 1 as const;
-
-/** Versioned, portable workspace document used for persistence, import/export and sharing. */
-export interface WorkspaceDocument {
-  format: typeof WORKSPACE_FORMAT;
-  version: typeof WORKSPACE_FORMAT_VERSION;
-  id: string;
-  name: string;
-  basePresetId: string | null;
-  /** Opens automatically for this community or game group. */
-  assignment: { communityId?: Id; groupId?: Id } | null;
-  locked: boolean;
-  /** Output of DockviewApi.toJSON(); null means "use the preset". */
-  layout: unknown | null;
-  updatedAt: string;
-}
+/** The four fixed layouts, picked with the tabs in the top bar. */
+export type PresetId = 'community' | 'operations' | 'events' | 'streaming';
+/** What the dock shows: a preset for the active community, or Home (DMs, friends, overview). */
+export type ShellView = PresetId | 'home';
+/** The active community's channels a preset is built around; null when it has none. */
+export interface PresetContext { textChannelId: Id | null; voiceChannelId: Id | null }
