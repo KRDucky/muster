@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Check, CheckSquare, Lock, LockOpen, Pencil, Pin, Plus, Reply, Square, Trash2, Upload } from 'lucide-react';
+import { ArrowLeft, Check, CheckSquare, LayoutList, Lock, LockOpen, Pencil, Pin, Plus, Reply, Square, Trash2, Upload } from 'lucide-react';
+import { openModule } from '@/features/workspaces/actions';
 import MarkdownIt from 'markdown-it';
 import DOMPurify from 'dompurify';
 import type { Channel, TaskItem } from '@/types/models';
@@ -85,15 +86,17 @@ export function ForumView({ channel }: { channel: Channel }) {
   const [composing, setComposing] = useState(false);
   const authors = useUsers([...new Set((query.data ?? []).flatMap((t) => (t.authorId ? [t.authorId] : [])))]).data ?? [];
   const nameOf = (id: string | null) => (id ? authors.find((u) => u.id === id)?.displayName ?? 'Someone' : 'Deleted account');
+  // As in Guilded, a forum channel is one sub-forum of the community's board.
+  const allForums = channel.communityId ? <Button icon={LayoutList} variant="ghost" onClick={() => openModule('forum-board', { communityScope: channel.communityId! })}>All forums</Button> : null;
   if (open) return <ThreadView threadId={open} channel={channel} onBack={() => setOpen(null)} />;
   if (composing) return <NewThread channelId={channel.id} onDone={(id) => { setComposing(false); if (id) setOpen(id); }} />;
   return (
     <div className="mu-panel">
-      <QueryState query={query} isEmpty={(t) => !t.length} empty={{ title: 'No threads yet', body: 'Start a thread for long-form questions, guides and bug reports.', action: <Button icon={Plus} variant="primary" onClick={() => setComposing(true)}>New thread</Button> }}>
+      <QueryState query={query} isEmpty={(t) => !t.length} empty={{ title: 'No threads yet', body: 'Start a thread for long-form questions, guides and bug reports.', action: <div style={{ display: 'flex', gap: 6 }}><Button icon={Plus} variant="primary" onClick={() => setComposing(true)}>New thread</Button>{allForums}</div> }}>
         {(threads) => <>
           <div style={{ display: 'flex', gap: 4, padding: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             <Chip pressed={!tag} onClick={() => setTag(null)}>All</Chip>{[...new Set(threads.flatMap((t) => t.tags))].map((t) => <Chip key={t} pressed={tag === t} onClick={() => setTag(t)}>{t}</Chip>)}
-            <span style={{ flex: 1 }} /><Button icon={Plus} onClick={() => setComposing(true)}>New thread</Button>
+            <span style={{ flex: 1 }} />{allForums}<Button icon={Plus} onClick={() => setComposing(true)}>New thread</Button>
           </div>
           <div className="mu-panel-scroll">{threads.filter((t) => !tag || t.tags.includes(tag)).sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.lastActivityAt.localeCompare(a.lastActivityAt)).map((t) => <Row key={t.id} leading={t.pinned ? <Pin size={16} color="var(--mu-accent)" aria-label="Pinned" /> : t.locked ? <Lock size={16} aria-label="Locked" /> : null} title={t.title} sub={`${t.tags.length ? `${t.tags.join(', ')} · ` : ''}by ${nameOf(t.authorId)}`} meta={`${t.replyCount} replies`} onClick={() => setOpen(t.id)} />)}</div>
         </>}
