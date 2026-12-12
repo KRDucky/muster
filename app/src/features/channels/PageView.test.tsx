@@ -4,6 +4,7 @@ import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Channel, ChannelPage } from '@/types/models';
 import { ApiError } from '@/services/http/client';
+import { useDocumentDrafts } from '@/stores/documentDraftStore';
 
 const A = 'https://a.example';
 const R = `${A}|r1`;
@@ -22,21 +23,24 @@ vi.mock('@/services/container', () => ({
     communities: { getMyPermissions: async () => perms },
     identity: { getUsers: async () => [{ id: BOB, displayName: 'Bob' }] },
   }),
+  desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
 }));
 const { PageView } = await import('./PageView');
-const show = (type: 'rules' | 'welcome' = 'rules') => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><Tooltip.Provider>
-  <PageView channel={{ id: R, name: type, type, communityId: `${A}|k1` } as Channel} />
-</Tooltip.Provider></QueryClientProvider>);
+const tree = (id: string, type: 'rules' | 'welcome' = 'rules') => <QueryClientProvider client={client}><Tooltip.Provider>
+  <PageView channel={{ id, name: type, type, communityId: `${A}|k1` } as Channel} />
+</Tooltip.Provider></QueryClientProvider>;
+let client = new QueryClient();
+const show = (type: 'rules' | 'welcome' = 'rules') => render(tree(R, type));
 
-beforeEach(() => { vi.clearAllMocks(); perms = []; pages.getPage.mockResolvedValue(rules()); });
+beforeEach(() => { vi.clearAllMocks(); perms = []; pages.getPage.mockResolvedValue(rules()); client = new QueryClient({ defaultOptions: { queries: { retry: false } } }); useDocumentDrafts.setState({ drafts: {} }); vi.spyOn(window, 'confirm').mockReturnValue(false); });
 
 describe('welcome and rules pages', () => {
   it("shows the server's page, and says when it was never written", async () => {
     show();
     expect(await screen.findByRole('heading', { name: 'Rules' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Edit page' })).toBeNull();
-    pages.getPage.mockResolvedValue({ channelId: R, markdown: '', revision: 0, updatedAt: null });
-    show('welcome');
+    pages.getPage.mockResolvedValue({ channelId: `${A}|w1`, markdown: '', revision: 0, updatedAt: null });
+    render(tree(`${A}|w1`, 'welcome'));
     expect(await screen.findByText('Nothing here yet')).toBeTruthy();
   });
 
@@ -73,5 +77,42 @@ describe('welcome and rules pages', () => {
     const list = await screen.findByRole('list', { name: 'Who accepted' });
     expect(await within(list).findByText(/Bob/)).toBeTruthy();
     expect(within(list).getByText(/revision 2 · before the latest/)).toBeTruthy();
+  });
+
+  it("never carries one channel's edit into another", async () => {
+    perms = ['channels.manage'];
+    const view = show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit page' }));
+    fireEvent.change(screen.getByLabelText('Page text'), { target: { value: 'Text for A' } });
+    pages.getPage.mockResolvedValue({ channelId: `${A}|w2`, markdown: '# Welcome B', revision: 1, updatedAt: null });
+    view.rerender(tree(`${A}|w2`, 'welcome'));
+    expect(await screen.findByRole('heading', { name: 'Welcome B' })).toBeTruthy();
+    expect(screen.queryByLabelText('Page text')).toBeNull();
+  });
+
+  it('keeps an unsaved page edit across a remount, and asks before Cancel drops it', async () => {
+    perms = ['channels.manage'];
+    const view = show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit page' }));
+    fireEvent.change(screen.getByLabelText('Page text'), { target: { value: 'Half-written rules' } });
+    view.unmount();
+    show();
+    expect(((await screen.findByLabelText('Page text')) as HTMLTextAreaElement).value).toBe('Half-written rules');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(window.confirm).toHaveBeenCalled();
+    expect((screen.getByLabelText('Page text') as HTMLTextAreaElement).value).toBe('Half-written rules');
+  });
+
+  it('shows the other version after a conflict without dropping mine', async () => {
+    perms = ['channels.manage'];
+    pages.savePage.mockRejectedValueOnce(new ApiError('revision_conflict', 'Changed', 409));
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit page' }));
+    fireEvent.change(screen.getByLabelText('Page text'), { target: { value: 'Mine' } });
+    pages.getPage.mockResolvedValue(rules({ markdown: 'Their rules', revision: 4 }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save page' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Show their version' }));
+    expect(await screen.findByText('Their rules')).toBeTruthy();
+    expect((screen.getByLabelText('Page text') as HTMLTextAreaElement).value).toBe('Mine');
   });
 });

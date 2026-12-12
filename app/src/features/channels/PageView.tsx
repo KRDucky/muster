@@ -10,6 +10,7 @@ import { can } from '@/lib/permissions';
 import { problemOf } from '@/lib/problem';
 import { ApiError } from '@/services/http/client';
 import { Button, Row, Section } from '@/components/ui/primitives';
+import { useDocumentDrafts } from '@/stores/documentDraftStore';
 import { QueryState, StateMessage } from '@/components/ui/QueryState';
 
 const md = new MarkdownIt({ html: false, linkify: true });
@@ -17,10 +18,21 @@ const LIMIT = 100_000;
 
 /** A welcome or rules channel's page. Members accept the rules they read; managers edit the page. */
 export function PageView({ channel }: { channel: Channel }) {
+  // Keyed by channel: nothing on screen (an edit above all) carries into another channel.
+  return <ChannelPage key={channel.id} channel={channel} />;
+}
+
+function ChannelPage({ channel }: { channel: Channel }) {
   const query = useChannelPage(channel.id);
   const canManage = can(useMyPermissions(channel.communityId).data, 'channels.manage');
   const qc = useQueryClient();
-  const [editing, setEditing] = useState<{ text: string; base: number } | null>(null);
+  // An unsaved edit lives in the persisted draft store, like a document's: a reload or closed panel keeps it.
+  const draftKey = `page:${channel.id}`;
+  const draft = useDocumentDrafts((st) => st.drafts[draftKey]);
+  const editing = draft ? { text: draft.markdown, base: draft.baseRevision } : null;
+  const setEditing = (e: { text: string; base: number } | null) => { if (e) useDocumentDrafts.getState().setDraft(draftKey, e.text, e.base); else useDocumentDrafts.getState().clearDraft(draftKey); };
+  const [theirs, setTheirs] = useState<string | null>(null);
+  const [showTheirs, setShowTheirs] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const refresh = () => qc.invalidateQueries({ queryKey: qk.page(channel.id) });
   const save = async () => {
@@ -28,13 +40,14 @@ export function PageView({ channel }: { channel: Channel }) {
     if (editing.text.length > LIMIT) { setProblem('Too long: at most 100 000 characters'); return; }
     try {
       await services().pages.savePage(channel.id, editing.text, editing.base);
-      setEditing(null); setProblem(null);
+      setEditing(null); setProblem(null); setTheirs(null); setShowTheirs(false);
     } catch (e) {
       if (e instanceof ApiError && e.code === 'revision_conflict') {
         // Their change is on the server now: saving again replaces it knowingly, Cancel shows it.
         const latest = await services().pages.getPage(channel.id).catch(() => null);
         setEditing({ text: editing.text, base: latest?.revision ?? editing.base });
-        setProblem('Someone changed this page; your text is kept. Save again to replace their version, or Cancel to see it.');
+        setTheirs(latest?.markdown ?? null);
+        setProblem('Someone changed this page; your text is kept. Compare with their version, then save again to replace it.');
       } else setProblem(problemOf(e));
     }
     await refresh();
@@ -52,7 +65,15 @@ export function PageView({ channel }: { channel: Channel }) {
             {editing ? (
               <>
                 <textarea className="mu-input" aria-label="Page text" spellCheck rows={18} value={editing.text} onChange={(e) => setEditing({ ...editing, text: e.target.value })} style={{ fontFamily: 'var(--mu-mono, monospace)' }} />
-                <div style={{ display: 'flex', gap: 6 }}><Button variant="primary" onClick={() => void save()}>Save page</Button><Button variant="ghost" onClick={() => { setEditing(null); setProblem(null); }}>Cancel</Button></div>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <Button variant="primary" onClick={() => void save()}>Save page</Button>
+                  {theirs !== null && <Button variant="ghost" aria-expanded={showTheirs} onClick={() => setShowTheirs(!showTheirs)}>{showTheirs ? 'Hide their version' : 'Show their version'}</Button>}
+                  <Button variant="ghost" onClick={() => {
+                    if (editing.text !== page.markdown && !window.confirm('Discard your changes to this page?')) return;
+                    setEditing(null); setProblem(null); setTheirs(null); setShowTheirs(false);
+                  }}>Cancel</Button>
+                </div>
+                {showTheirs && theirs !== null && <section aria-label="Their version" style={{ border: '1px solid var(--mu-line)', borderRadius: 6, padding: 10 }}><article className="mu-prose" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(md.render(theirs)) }} /></section>}
               </>
             ) : (
               <>

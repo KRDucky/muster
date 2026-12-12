@@ -209,7 +209,12 @@ function PageActions({ node, nodes, channelId, nestable = true }: { node: Docume
   const rename = () => { const p = titleProblem(title); if (p) { setProblem(p); return; } void run(() => services().documents.updateDocument(node.id, { title: title.trim() })); };
   const remove = () => {
     if (!window.confirm(`Delete “${node.title}” and the pages below it? This cannot be undone.`)) return;
-    void run(async () => { await services().documents.deleteDocument(node.id); useUi.getState().set({ selectedDocument: null }); });
+    void run(async () => {
+      await services().documents.deleteDocument(node.id);
+      // Their unsaved drafts can never be saved or discarded now; keeping them would warn on every close.
+      for (const id of [node.id, ...below(nodes, node.id)]) useDocumentDrafts.getState().clearDraft(id);
+      useUi.getState().set({ selectedDocument: null });
+    });
   };
   return (
     <div style={{ display: 'grid', gap: 6, padding: '6px 10px', borderBottom: '1px solid var(--mu-line)' }}>
@@ -276,7 +281,7 @@ function Tree({ nodes, current, channelId }: { nodes: DocumentNode[]; current: s
 }
 
 /** A documents channel: the tree beside the selected page, which editors edit and readers read. */
-export function DocumentChannelView({ channel }: { channel: Channel }) {
+export function DocumentChannelView({ channel, treeOnly = false }: { channel: Channel; treeOnly?: boolean }) {
   const query = useDocTree(channel.id);
   const selected = useUi((s) => s.selectedDocument);
   const canEdit = useCanEditDocuments(channel.communityId);
@@ -290,7 +295,7 @@ export function DocumentChannelView({ channel }: { channel: Channel }) {
         const shown = filter ? nodes.filter((n) => n.title.toLowerCase().includes(filter.toLowerCase())).map((n) => ({ ...n, parentId: null })) : nodes;
         return (
           <div className="mu-panel" style={{ flexDirection: 'row' }}>
-            <div style={{ width: 'clamp(160px, 26%, 240px)', borderRight: '1px solid var(--mu-line)', overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
+            <div style={{ width: treeOnly ? '100%' : 'clamp(160px, 26%, 240px)', borderRight: treeOnly ? 0 : '1px solid var(--mu-line)', overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
               <div style={{ display: 'flex', gap: 4, padding: 8 }}>
                 <input className="mu-input" style={{ flex: 1, minWidth: 0 }} aria-label="Search documents" placeholder="Search" value={filter} onChange={(e) => setFilter(e.target.value)} />
                 {canEdit && <Button icon={Plus} onClick={() => setCreating(!creating)}>New page</Button>}
@@ -298,10 +303,10 @@ export function DocumentChannelView({ channel }: { channel: Channel }) {
               {creating && <NewPage nodes={nodes} channelId={channel.id} onDone={() => setCreating(false)} />}
               <Tree nodes={shown} current={docId ?? ''} channelId={channel.id} />
             </div>
-            <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+            {!treeOnly && <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
               {!node ? <StateMessage title="No pages yet" body={canEdit ? 'Create the first page with New page.' : 'Nothing has been published here yet.'} />
                 : <DocumentPage key={node.id} node={node} nodes={nodes} channelId={channel.id} canEdit={canEdit} />}
-            </div>
+            </div>}
           </div>
         );
       }}
@@ -312,7 +317,8 @@ export function DocumentChannelView({ channel }: { channel: Channel }) {
 /** Workspace panel: the selected document, editable when I may edit its channel. */
 export function DocumentEditorPanel({ params }: IDockviewPanelProps<ModuleParams>) {
   const selected = useUi((s) => s.selectedDocument);
-  const docId = params.documentId ?? selected?.id ?? '';
+  // A saved layout's id that names no server (mock-era layouts) is ignored in favour of the selection.
+  const docId = (params.documentId?.includes('|') ? params.documentId : undefined) ?? selected?.id ?? '';
   const channel = useChannel(selected?.channelId ?? undefined).data;
   const node = useDocTree(channel?.id).data?.find((n) => n.id === docId);
   const canEdit = useCanEditDocuments(channel?.communityId);
@@ -332,7 +338,7 @@ export function DocumentTreePanel() {
           {channels.map((c) => <option key={c.channel.id} value={c.channel.id}>{c.channel.name} · {c.community.name}</option>)}
         </select>
       </label>
-      {chosen ? <DocumentChannelView key={chosen.channel.id} channel={chosen.channel} /> : <StateMessage title="No documents channels" body="None of your communities has a documents channel yet." />}
+      {chosen ? <DocumentChannelView key={chosen.channel.id} channel={chosen.channel} treeOnly /> : <StateMessage title="No documents channels" body="None of your communities has a documents channel yet." />}
     </div>
   );
 }
@@ -357,7 +363,7 @@ export function DocumentPage({ node, nodes, channelId, canEdit, nestable = true 
         <span style={{ flex: 1 }} />
         {tab === 'page' && (
           <Button variant="ghost" onMouseDown={(e) => { e.preventDefault(); quote.current = window.getSelection()?.toString().trim() ?? ''; }}
-            onClick={() => { setAnchor([...quote.current].slice(0, 200).join('')); quote.current = ''; setTab('comments'); }}>Comment on selection</Button>
+            onClick={() => { setAnchor([...quote.current.replace(/\s+/g, ' ').trim()].slice(0, 200).join('')); quote.current = ''; setTab('comments'); }}>Comment on selection</Button>
         )}
       </div>
       {tab === 'page' && (canEdit ? <DocumentEditor docId={node.id} node={node} /> : <DocumentReader docId={node.id} />)}

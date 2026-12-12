@@ -4,6 +4,7 @@ import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Channel, DocumentNode } from '@/types/models';
 import { useUi } from '@/stores/uiStore';
+import { useDocumentDrafts } from '@/stores/documentDraftStore';
 
 const A = 'https://a.example';
 const D = `${A}|d1`;
@@ -30,6 +31,7 @@ vi.mock('@/services/container', () => ({
     identity: { me: async () => ({ id: `${A}|u1` }), getUsers: async () => [] },
     servers: { list: async () => [], state: () => 'authenticated' },
   }),
+  desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
 }));
 const { DocumentChannelView } = await import('./DocumentPanels');
 const channel = { id: D, name: 'wiki', type: 'documents', communityId: `${A}|k1` } as Channel;
@@ -97,5 +99,15 @@ describe('documents channel', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
     expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('and the pages below it'));
     await waitFor(() => expect(documents.deleteDocument).toHaveBeenCalledWith(`${A}|Comms`));
+  });
+
+  it("drops the deleted pages' unsaved drafts, and only theirs", async () => {
+    perms = ['documents.edit'];
+    const draft = { markdown: 'x', baseRevision: 2, updatedAt: '' };
+    useDocumentDrafts.setState({ drafts: { [`${A}|Comms`]: draft, [`${A}|Radio`]: draft, [`${A}|Handbook`]: draft } });
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(documents.deleteDocument).toHaveBeenCalled());
+    await waitFor(() => expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([`${A}|Handbook`]));
   });
 });

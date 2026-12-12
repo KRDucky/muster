@@ -115,4 +115,15 @@ describe('document comments', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Comment' }));
     expect(await screen.findByText('Too many comments; wait a minute')).toBeTruthy();
   });
+
+  it('quotes a selection spanning lines on one line', async () => {
+    show();
+    await screen.findByText('Use the radio nets.');
+    vi.spyOn(window, 'getSelection').mockReturnValue({ toString: () => 'Comms\n\nUse the   radio\tnets' } as Selection);
+    fireEvent.mouseDown(screen.getByRole('button', { name: 'Comment on selection' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Comment on selection' }));
+    fireEvent.change(await screen.findByLabelText('Add a comment'), { target: { value: 'Hm' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Comment' }));
+    await waitFor(() => expect(documents.addComment).toHaveBeenCalledWith(DOC, 'Comms Use the radio nets', 'Hm'));
+  });
 });

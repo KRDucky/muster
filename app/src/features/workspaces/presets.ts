@@ -37,7 +37,7 @@ export const PRESETS: WorkspacePreset[] = [
   ] },
   { id: 'docs', name: 'Documentation', icon: BookOpen, description: 'Knowledge base with outline, comments and history.', columns: [
     { size: 0.62, groups: [{ size: 1, panels: [{ module: 'document-tree' }] }] },
-    { size: 2, groups: [{ size: 1, panels: [{ module: 'document-editor', params: { documentId: 'comms' } }] }] },
+    { size: 2, groups: [{ size: 1, panels: [{ module: 'document-editor' }] }] },
     { size: 0.8, groups: [{ size: 0.55, panels: [{ module: 'document-outline' }] }, { size: 1, panels: [{ module: 'document-comments' }, { module: 'document-revisions' }] }, { size: 0.55, panels: [{ module: 'document-related' }] }] },
   ] },
   { id: 'admin', name: 'Community Admin', icon: Shield, description: 'Members, roles, channels and moderation.', columns: [{ size: 1, groups: [{ size: 1, panels: [{ module: 'administration' }] }] }] },
