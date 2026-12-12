@@ -26,6 +26,8 @@ vi.mock('@/services/container', () => ({
     servers: { capabilities: async () => ({ features: ['forums'] }) },
   }),
 }));
+const actions = { openChannel: vi.fn(), openModule: vi.fn(), openForumBoard: vi.fn() };
+vi.mock('@/features/workspaces/actions', () => actions);
 const { ForumView } = await import('./ChannelViews');
 
 const channel = { id: `${A}|f1`, name: 'guides', type: 'forum', communityId: `${A}|k1` } as Channel;
@@ -69,5 +71,11 @@ describe('forum', () => {
     fireEvent.change(screen.getByLabelText('Thread tags, comma separated'), { target: { value: 'Guide, C2' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(collaboration.updateThread).toHaveBeenCalledWith(`${A}|t1`, { title: 'C2 loadouts', tags: ['Guide', 'C2'] }));
+  });
+
+  it('goes back to the forums board', async () => {
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'All forums' }));
+    expect(actions.openForumBoard).toHaveBeenCalledWith(`${A}|k1`);
   });
 });

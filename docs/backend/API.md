@@ -1643,6 +1643,16 @@ against the message rate limit.
   message, as sending a message (`Idempotency-Key` included); `replyToId`
   must be a post in the same thread. Moves the thread's `lastActivityAt`.
 
+- `GET /api/v1/communities/{id}/forums` (members): the forum board. One
+  entry per `forum` channel the caller can view, archived ones included, in
+  channel order; channels they cannot view are left out entirely:
+  `{ "channelId", "archived", "threadCount", "postCount", "lastActivityAt",
+  "latestThread": { "id", "title", "authorId", "lastActivityAt" } }`.
+  `postCount` includes opening posts; `lastActivityAt` and `latestThread`
+  (the most recently active thread) are `null` for a forum with no threads.
+  As in Guilded, sections and sub-forums of a board are the community's
+  groups, categories and forum channels.
+
 Events go to members who can view the channel: `forum.thread.created` and
 then `message.created` for a new thread, `message.created` for replies,
 `forum.thread.updated` for `PATCH`, and `forum.thread.deleted`. Clients
@@ -2213,6 +2223,7 @@ was created with: editing the message does not change it.
 | `GET …/applications`; `POST …/applications/{applicationId}/approve`, `…/deny` | member (+ `applications.review`) | Backend 03 |
 | `GET`, `POST …/groups`; `PUT`, `DELETE …/groups/{groupId}`; `GET`, `PUT …/groups/{groupId}/overrides` | member (+ `channels.manage`) | Backend 03 |
 | `GET`, `POST …/categories`; `PUT`, `DELETE …/categories/{categoryId}` | member (+ `channels.manage`) | Backend 03 |
+| `GET …/forums` | member (forums they can view) | Forum board |
 | `GET`, `POST …/channels`; `GET`, `PUT`, `DELETE …/channels/{channelId}`; `GET`, `PUT …/channels/{channelId}/overrides` | member who can view (+ `channels.manage`) | Backend 03 |
 | `GET`, `PUT …/categories/{categoryId}/overrides` | `channels.manage` there | Backend 09 |
 | `GET /api/v1/admin/communities`; `DELETE …/{id}`; `POST …/{id}/suspend`, `…/restore`, `…/owner` | instance admin | Backend 03 |

@@ -109,6 +109,24 @@ describe('bindRealtime', () => {
     expect(keys()).toEqual(expect.arrayContaining([JSON.stringify(qk.threads('f1')), JSON.stringify(qk.thread('t3'))]));
   });
 
+  it('a forum thread event or a thread post refreshes the forum board', () => {
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+    bindRealtime(qc);
+    const keys = () => spy.mock.calls.map(([f]) => JSON.stringify(f?.queryKey));
+    push({ type: 'forum.thread.created', thread: { id: 't1', channelId: 'f1', title: 'T', tags: [], authorId: null, replyCount: 0, lastActivityAt: '2026-12-11T10:00:00Z', pinned: false, locked: false } });
+    expect(keys()).toContain(JSON.stringify(['forumSummaries']));
+    spy.mockClear();
+    push({ type: 'forum.thread.deleted', threadId: 't2', channelId: 'f1' });
+    expect(keys()).toContain(JSON.stringify(['forumSummaries']));
+    spy.mockClear();
+    push({ type: 'message.created', message: { ...message('f1', 'u2'), threadId: 't3' } });
+    expect(keys()).toContain(JSON.stringify(['forumSummaries']));
+    spy.mockClear();
+    push({ type: 'message.created', message: message('c9', 'u2') });
+    expect(keys()).not.toContain(JSON.stringify(['forumSummaries']));
+  });
+
   it('refreshes conversations, notifications and members when a server signs in or out', () => {
     const qc = new QueryClient();
     const spy = vi.spyOn(qc, 'invalidateQueries');

@@ -54,6 +54,7 @@ export function bindRealtime(qc: QueryClient): () => void {
         if (m.threadId) {
           void qc.invalidateQueries({ queryKey: qk.thread(m.threadId) });
           void qc.invalidateQueries({ queryKey: qk.threads(m.channelId) });
+          void qc.invalidateQueries({ queryKey: ['forumSummaries'] });
         }
         break;
       }
@@ -61,10 +62,12 @@ export function bindRealtime(qc: QueryClient): () => void {
       case 'forum.thread.updated':
         void qc.invalidateQueries({ queryKey: qk.threads(e.thread.channelId) });
         void qc.invalidateQueries({ queryKey: qk.thread(e.thread.id) });
+        void qc.invalidateQueries({ queryKey: ['forumSummaries'] });
         break;
       case 'forum.thread.deleted':
         void qc.invalidateQueries({ queryKey: qk.threads(e.channelId) });
         void qc.invalidateQueries({ queryKey: qk.thread(e.threadId) });
+        void qc.invalidateQueries({ queryKey: ['forumSummaries'] });
         break;
       case 'message.updated':
         patchMessages(qc, e.message.channelId, (items) => items.map((x) => (x.id === e.message.id ? e.message : x)));

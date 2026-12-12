@@ -219,6 +219,11 @@ export interface ChannelPage { channelId: Id; markdown: string; revision: number
 export interface RulesAcceptance { userId: Id; revision: number; acceptedAt: IsoDateTime }
 
 /** `authorId` is `null` once the author's account is deleted. */
+/** One forum channel on a community's forum board (Guilded style: groups and categories are its areas and sections). */
+export interface ForumSummary {
+  channelId: Id; archived: boolean; threadCount: number; postCount: number; lastActivityAt: IsoDateTime | null;
+  latestThread: { id: Id; title: string; authorId: Id | null; lastActivityAt: IsoDateTime } | null;
+}
 export interface ForumThread { id: Id; channelId: Id; title: string; tags: string[]; authorId: Id | null; replyCount: number; lastActivityAt: IsoDateTime; pinned: boolean; locked: boolean }
 /** First post of a thread is the opening post. */
 export interface ForumPost { id: Id; threadId: Id; authorId: Id | null; body: string; markup: MessageMarkup; createdAt: IsoDateTime; editedAt: IsoDateTime | null; replyToId: Id | null; attachments?: Attachment[] }

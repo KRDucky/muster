@@ -46,6 +46,15 @@ export function openConversation(channelId: Id) {
   openModule('direct-messages', { channelId });
 }
 
+/** Shows a community's forums board: the open board is pointed at it (there is one board panel), else one opens. */
+export function openForumBoard(communityId: Id) {
+  const api = current;
+  if (!api) return;
+  const panel = api.panels.find((p) => p.api.component === 'forum-board');
+  if (panel) { panel.api.updateParameters({ communityScope: communityId }); panel.api.setActive(); return; }
+  openModule('forum-board', { communityScope: communityId });
+}
+
 /** Keyboard alternative to drag-and-drop: move the active panel to a neighbouring group. */
 export function moveActivePanel(direction: 'left' | 'right' | 'above' | 'below') {
   const api = current;

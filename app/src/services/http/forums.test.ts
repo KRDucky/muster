@@ -52,4 +52,28 @@ describe('live forums', () => {
     await forums.deleteThread(tag(A, 't1'));
     expect(calls[1]).toMatchObject({ method: 'DELETE', path: '/threads/t1' });
   });
+
+  it("reads a community's forum summaries, tagging every id", async () => {
+    const { api, calls } = fakeApi({ [A]: { 'GET /communities/k1/forums': [
+      { channelId: 'c1', archived: false, threadCount: 2, postCount: 4, lastActivityAt: '2026-12-12T10:00:00Z', latestThread: { id: 't1', title: 'Loadouts', authorId: null, lastActivityAt: '2026-12-12T10:00:00Z' } },
+      { channelId: 'c2', archived: true, threadCount: 0, postCount: 0, lastActivityAt: null, latestThread: null },
+    ] } });
+    const list = await createForums(api).getForumSummaries(tag(A, 'k1'));
+    expect(calls).toHaveLength(1);
+    expect(list).toEqual([
+      { channelId: tag(A, 'c1'), archived: false, threadCount: 2, postCount: 4, lastActivityAt: '2026-12-12T10:00:00Z', latestThread: { id: tag(A, 't1'), title: 'Loadouts', authorId: null, lastActivityAt: '2026-12-12T10:00:00Z' } },
+      { channelId: tag(A, 'c2'), archived: true, threadCount: 0, postCount: 0, lastActivityAt: null, latestThread: null },
+    ]);
+  });
+
+  it('refuses a community id that names no server before asking', async () => {
+    const { api, calls } = fakeApi({ [A]: {} });
+    await expect(createForums(api).getForumSummaries('k1')).rejects.toMatchObject({ code: 'invalid_id' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('says the answer was unexpected when the summaries are not a list', async () => {
+    const { api } = fakeApi({ [A]: { 'GET /communities/k1/forums': { items: [] } } });
+    await expect(createForums(api).getForumSummaries(tag(A, 'k1'))).rejects.toMatchObject({ code: 'invalid_response' });
+  });
 });

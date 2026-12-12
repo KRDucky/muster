@@ -1,6 +1,6 @@
 import {
   AudioLines, Bell, BookOpen, Calendar, CalendarCheck, CalendarClock, Cast, CheckSquare, Compass, Crosshair, Flag, FolderTree,
-  GitCommitVertical, Hash, Headphones, Inbox, Link2, ListTree, Mail, Megaphone, MessageCircle, MessageSquare, Network, Radio,
+  GitCommitVertical, Hash, Headphones, Inbox, Link2, ListTree, Mail, Megaphone, MessageCircle, MessageSquare, MessagesSquare, Network, Radio,
   RadioTower, Server, Shield, SlidersHorizontal, Tv, UserRound, Users, Video, Eye, Zap, PlaySquare, Gamepad2,
 } from 'lucide-react';
 import type { ModuleDefinition, ModuleId } from '@/types/workspace';
@@ -14,6 +14,7 @@ import type { ModuleDefinition, ModuleId } from '@/types/workspace';
 export const MODULES: ModuleDefinition[] = [
   { id: 'navigator', title: 'Navigator', description: 'Groups, categories and channels for a community.', icon: ListTree, category: 'Navigation', multiInstance: false, minWidth: 220, minHeight: 200 },
   { id: 'channel', title: 'Channel', description: 'Any channel type. Open as many as you like.', icon: Hash, category: 'Communication', multiInstance: true, minWidth: 320, minHeight: 220, getTitle: (p) => p.channelId ?? 'Channel' },
+  { id: 'forum-board', title: 'Forums', description: 'Forum board: sections, sub-forums and their latest threads.', icon: MessagesSquare, category: 'Communication', multiInstance: false, minWidth: 320, minHeight: 220 },
   { id: 'direct-messages', title: 'Direct messages', description: 'Private and group conversations.', icon: MessageCircle, category: 'Communication', multiInstance: true, minWidth: 340, minHeight: 240 },
   { id: 'voice-room', title: 'Voice room', description: 'One room with participants, volume and whisper.', icon: Headphones, category: 'Voice & video', multiInstance: true, minWidth: 240, minHeight: 160, getTitle: (p) => p.roomId ?? 'Room' },
   { id: 'transmit-targets', title: 'Transmit targets', description: 'Hold-to-talk targets: rooms, people, roles, broadcast.', icon: RadioTower, category: 'Voice & video', multiInstance: false, minWidth: 260, minHeight: 200 },

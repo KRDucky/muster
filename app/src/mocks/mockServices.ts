@@ -117,6 +117,10 @@ export function createMockServices(): Services {
         if (patch.name !== undefined) c.name = patch.name;
         if (patch.topic !== undefined) c.topic = patch.topic;
         if (patch.archived !== undefined) c.archived = patch.archived;
+        if (patch.position !== undefined) {
+          const cat = db.groups.flatMap((g) => g.categories).find((x) => x.channelIds.includes(c.id));
+          if (cat) { cat.channelIds = cat.channelIds.filter((id) => id !== c.id); cat.channelIds.splice(patch.position, 0, c.id); }
+        }
         if (patch.categoryId !== undefined) {
           for (const g of db.groups) for (const cat of g.categories) cat.channelIds = cat.channelIds.filter((id) => id !== c.id);
           const target = db.groups.flatMap((g) => g.categories).find((x) => x.id === patch.categoryId);
@@ -138,6 +142,12 @@ export function createMockServices(): Services {
       renameCategory: (_communityId, categoryId, name) => call('communities', () => {
         const cat = db.groups.flatMap((g) => g.categories).find((x) => x.id === categoryId) ?? notFound('Category');
         cat.name = name;
+      }),
+      moveCategory: (_communityId, categoryId, position) => call('communities', () => {
+        const g = db.groups.find((x) => x.categories.some((c) => c.id === categoryId)) ?? notFound('Category');
+        const cat = g.categories.find((c) => c.id === categoryId)!;
+        g.categories = g.categories.filter((c) => c.id !== categoryId);
+        g.categories.splice(position, 0, cat);
       }),
       deleteCategory: (_communityId, categoryId) => call('communities', () => {
         for (const g of db.groups) g.categories = g.categories.filter((x) => x.id !== categoryId);
@@ -280,6 +290,12 @@ export function createMockServices(): Services {
     },
     collaboration: {
       listThreads: (cid) => call('collaboration', () => db.threads.filter((t) => t.channelId === cid)),
+      getForumSummaries: (communityId) => call('collaboration', () => db.channels.filter((c) => c.type === 'forum' && c.communityId === communityId).map((c) => {
+        const threads = db.threads.filter((t) => t.channelId === c.id).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+        const latest = threads[0];
+        return { channelId: c.id, archived: c.archived, threadCount: threads.length, postCount: threads.reduce((n, t) => n + 1 + t.replyCount, 0), lastActivityAt: latest?.lastActivityAt ?? null,
+          latestThread: latest ? { id: latest.id, title: latest.title, authorId: latest.authorId, lastActivityAt: latest.lastActivityAt } : null };
+      })),
       getThread: (tid) => call('collaboration', () => ({ thread: db.threads.find((t) => t.id === tid) ?? notFound('Thread'), posts: db.forumPosts.filter((p) => p.threadId === tid) })),
       reply: (tid, body, opts) => call('collaboration', () => {
         const t = db.threads.find((x) => x.id === tid) ?? notFound('Thread');

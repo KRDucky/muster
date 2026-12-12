@@ -8,6 +8,7 @@ export type ModuleId =
   | 'invitations' | 'announcements' | 'my-tasks' | 'notifications'
   | 'stream-player' | 'stream-chat' | 'stream-browser' | 'viewers' | 'broadcast'
   | 'calendar' | 'availability' | 'event-details' | 'operation' | 'objectives'
+  | 'forum-board'
   | 'document-tree' | 'document-editor' | 'document-outline' | 'document-revisions' | 'document-comments' | 'document-related'
   | 'administration' | 'discover' | 'connections' | 'capabilities' | 'steam-friends' | 'transmit-targets';
 

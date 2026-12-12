@@ -8286,6 +8286,165 @@ async fn direct_messages() {
 
 #[tokio::test]
 #[ignore = "requires a dedicated PostgreSQL test database"]
+async fn forum_board_summaries() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 68]).await;
+    let (_, owner_name) = h.account("fb_owner", false).await;
+    let (_, member_name) = h.account("fb_member", false).await;
+    let (_, outsider_name) = h.account("fb_outsider", false).await;
+    let owner = h.login(&owner_name).await;
+    let member = h.login(&member_name).await;
+    let outsider = h.login(&outsider_name).await;
+
+    let unit = community(&h, &owner, "Board Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, category) = h
+        .call(
+            Method::POST,
+            &format!("{base}/categories"),
+            Some(&owner),
+            Some(json!({ "name": "Officers" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{category}");
+    let category = category["id"].as_str().unwrap().to_owned();
+    let channel = |kind: &'static str, name: &'static str, category: Option<String>| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    &format!("{base}/channels"),
+                    Some(owner),
+                    Some(json!({ "type": kind, "name": name, "categoryId": category })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let help = channel("forum", "help", None).await;
+    let empty = channel("forum", "empty", None).await;
+    let secret = channel("forum", "secret", Some(category.clone())).await;
+    let _general = channel("text", "general", None).await;
+    let everyone = role_id(&roles(&h, &owner, &unit).await, "everyone");
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/categories/{category}/overrides"),
+            Some(&owner),
+            Some(json!({ "roleId": everyone, "deny": ["channels.view"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let post = |token: String, path: String, body: Value| {
+        let h = &h;
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&token), Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let threads = format!("/api/v1/channels/{help}/threads");
+    let a = post(
+        member.clone(),
+        threads.clone(),
+        json!({ "title": "Thread A", "body": "a" }),
+    )
+    .await;
+    let _b = post(
+        member.clone(),
+        threads.clone(),
+        json!({ "title": "Thread B", "body": "b" }),
+    )
+    .await;
+    for text in ["one", "two"] {
+        post(
+            owner.clone(),
+            format!("/api/v1/threads/{a}/posts"),
+            json!({ "body": text }),
+        )
+        .await;
+    }
+
+    let forums = format!("{base}/forums");
+    let (status, _, list) = h.call(Method::GET, &forums, Some(&member), None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let ids: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["channelId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![help.as_str(), empty.as_str()]);
+    let first = &list[0];
+    assert_eq!(first["threadCount"], 2);
+    assert_eq!(first["postCount"], 4);
+    assert_eq!(first["archived"], false);
+    assert_eq!(first["latestThread"]["id"], a.as_str());
+    assert_eq!(first["latestThread"]["title"], "Thread A");
+    assert_eq!(
+        first["lastActivityAt"],
+        first["latestThread"]["lastActivityAt"]
+    );
+    let second = &list[1];
+    assert_eq!(second["threadCount"], 0);
+    assert_eq!(second["postCount"], 0);
+    assert_eq!(second["lastActivityAt"], Value::Null);
+    assert_eq!(second["latestThread"], Value::Null);
+
+    let (status, _, list) = h.call(Method::GET, &forums, Some(&owner), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["channelId"] == secret.as_str())
+    );
+
+    let (status, _, _) = h.call(Method::GET, &forums, Some(&outsider), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{empty}"),
+            Some(&owner),
+            Some(json!({ "name": "empty", "topic": "", "categoryId": null, "position": 0, "archived": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, list) = h.call(Method::GET, &forums, Some(&member), None).await;
+    let archived = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["channelId"] == empty.as_str())
+        .unwrap();
+    assert_eq!(archived["archived"], true);
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
 async fn forum_threads() {
     let _serial = serial().await;
     let mut h = Harness::new([127, 0, 1, 67]).await;

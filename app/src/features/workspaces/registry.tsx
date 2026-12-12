@@ -19,6 +19,7 @@ import { ObjectivesPanel, OperationPanel } from '@/features/operations/Operation
 import { DiscoverPanel } from '@/features/discovery/DiscoverPanel';
 import { CapabilitiesPanel, ConnectionsPanel, SteamFriendsPanel } from '@/features/servers/ServerPanels';
 import { AdministrationPanel } from '@/features/administration/AdministrationPanel';
+import { ForumBoardPanel } from '@/features/forums/ForumBoard';
 
 type PanelProps = IDockviewPanelProps<ModuleParams>;
 type PanelComponent = FunctionComponent<PanelProps>;
@@ -38,6 +39,7 @@ const PANELS: Record<ModuleId, ComponentType<PanelProps> | ComponentType> = {
   'stream-player': StreamPlayerPanel, 'stream-chat': StreamChatPanel, 'stream-browser': StreamBrowserPanel, viewers: ViewersPanel, broadcast: BroadcastPanel,
   calendar: CalendarPanel, availability: AvailabilityPanel, 'event-details': EventDetailsPanel,
   operation: OperationPanel, objectives: ObjectivesPanel,
+  'forum-board': ForumBoardPanel,
   'document-tree': DocumentTreePanel, 'document-editor': DocumentEditorPanel, 'document-outline': DocumentOutlinePanel,
   'document-revisions': DocumentRevisionsPanel, 'document-comments': DocumentCommentsPanel, 'document-related': DocumentRelatedPanel,
   administration: AdministrationPanel, discover: DiscoverPanel, connections: ConnectionsPanel, capabilities: CapabilitiesPanel,

@@ -28,6 +28,7 @@ export const CHANNEL_MODULE: Record<ChannelType, ServerModule | null> = {
 
 /** Which server module a workspace panel needs. Panels not listed are always available. */
 export const PANEL_MODULE: Partial<Record<ModuleId, ServerModule>> = {
+  'forum-board': 'forums',
   'document-tree': 'documents', 'document-editor': 'documents', 'document-outline': 'documents',
   'document-revisions': 'documents', 'document-comments': 'documents', 'document-related': 'documents',
   calendar: 'calendar', 'event-details': 'calendar', availability: 'scheduling',
