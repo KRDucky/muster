@@ -349,8 +349,15 @@ async fn register(
     let label = label_of(input.label.as_deref())?;
     let mut tx = state.db.begin().await?;
     proven.spend(&mut tx).await?;
-    let registered =
-        registration::create_account(&mut tx, &state.db, client, &account, None).await?;
+    let registered = registration::create_account(
+        &mut tx,
+        &state.db,
+        state.instance_id,
+        client,
+        &account,
+        None,
+    )
+    .await?;
     insert_key(&mut tx, registered.id, &proven, &label).await?;
     let session = if registered.status == "active" {
         Some(signed_in_tx(&mut tx, &state.db, registered.id, &headers, client).await?)

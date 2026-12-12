@@ -4,6 +4,7 @@
 
 use axum::{extract::State, http::StatusCode};
 use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -196,72 +197,106 @@ pub(super) async fn join(
     let user = user.person()?;
     let hash = invite_code::hash(&input.code).ok_or_else(ApiError::not_found)?;
     let mut tx = state.db.begin().await?;
-    // Locks are taken community first, then invite: the order every other
-    // route uses, so a concurrent revoke cannot deadlock with a join, and a
-    // concurrent suspension is seen before anyone joins.
-    let community: Option<Uuid> =
-        sqlx::query_scalar("SELECT community_id FROM community_invites WHERE code_hash = $1")
-            .bind(&hash)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let community = community.ok_or_else(ApiError::not_found)?;
-    let active: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM communities WHERE id = $1 AND status = 'active' AND deleting_at IS NULL
-         FOR UPDATE",
-    )
-    .bind(community)
-    .fetch_optional(&mut *tx)
-    .await?;
-    active.ok_or_else(ApiError::not_found)?;
-    let invite_id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM community_invites
-         WHERE code_hash = $1 AND revoked_at IS NULL AND expires_at > now() AND uses < max_uses
-         FOR UPDATE",
-    )
-    .bind(&hash)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let invite_id = invite_id.ok_or_else(ApiError::not_found)?;
+    let (community, invite_id) = lock_usable_invite(&mut tx, &hash)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
     // Only a usable code reveals a ban, so an unusable one says nothing
     // about which community it belonged to.
     if bans::is_banned(&mut tx, community, user.user_id).await? {
         return Err(bans::banned());
     }
+    admit(
+        &mut tx,
+        state.instance_id,
+        community,
+        Some(invite_id),
+        user.user_id,
+        "invite",
+    )
+    .await?;
+    let membership = permissions::check(&mut tx, community, user.user_id, Need::View).await?;
+    let detail = detail(&mut tx, &membership).await?;
+    tx.commit().await?;
+    Ok(Json(detail))
+}
+
+/// Locks a usable invite's community and then the invite itself: the order
+/// every other route uses, so a concurrent revoke cannot deadlock with a
+/// join, and a concurrent suspension is seen before anyone joins. Returns
+/// `(community, invite)`, or `None` when the code is unknown, revoked,
+/// expired or used up, or its community is suspended or being deleted.
+pub(crate) async fn lock_usable_invite(
+    conn: &mut PgConnection,
+    hash: &[u8],
+) -> Result<Option<(Uuid, Uuid)>, sqlx::Error> {
+    let community: Option<Uuid> =
+        sqlx::query_scalar("SELECT community_id FROM community_invites WHERE code_hash = $1")
+            .bind(hash)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(community) = community else {
+        return Ok(None);
+    };
+    let active: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM communities WHERE id = $1 AND status = 'active' AND deleting_at IS NULL
+         FOR UPDATE",
+    )
+    .bind(community)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if active.is_none() {
+        return Ok(None);
+    }
+    let invite: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM community_invites
+         WHERE code_hash = $1 AND revoked_at IS NULL AND expires_at > now() AND uses < max_uses
+         FOR UPDATE",
+    )
+    .bind(hash)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(invite.map(|invite| (community, invite)))
+}
+
+/// Makes `user` a member of `community`. When they were not one already:
+/// the `member.joined` webhook (`via`), one use of `invite` if given, and
+/// the `member.join` audit entry. Returns whether they joined. Callers
+/// check bans first.
+pub(crate) async fn admit(
+    conn: &mut PgConnection,
+    instance_id: Uuid,
+    community: Uuid,
+    invite: Option<Uuid>,
+    user: Uuid,
+    via: &'static str,
+) -> Result<bool, sqlx::Error> {
     let joined = sqlx::query(
         "INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)
          ON CONFLICT DO NOTHING",
     )
     .bind(community)
-    .bind(user.user_id)
-    .execute(&mut *tx)
+    .bind(user)
+    .execute(&mut *conn)
     .await?
     .rows_affected()
         > 0;
     if joined {
         crate::webhooks::outbox::member(
-            &mut tx,
-            state.instance_id,
+            conn,
+            instance_id,
             community,
-            user.user_id,
+            user,
             "member.joined",
-            ("via", "invite"),
+            ("via", via),
         )
         .await?;
-        sqlx::query("UPDATE community_invites SET uses = uses + 1 WHERE id = $1")
-            .bind(invite_id)
-            .execute(&mut *tx)
-            .await?;
-        record(
-            &mut tx,
-            community,
-            user.user_id,
-            "member.join",
-            Some(invite_id),
-        )
-        .await?;
+        if let Some(invite) = invite {
+            sqlx::query("UPDATE community_invites SET uses = uses + 1 WHERE id = $1")
+                .bind(invite)
+                .execute(&mut *conn)
+                .await?;
+        }
+        record(conn, community, user, "member.join", invite).await?;
     }
-    let membership = permissions::check(&mut tx, community, user.user_id, Need::View).await?;
-    let detail = detail(&mut tx, &membership).await?;
-    tx.commit().await?;
-    Ok(Json(detail))
+    Ok(joined)
 }

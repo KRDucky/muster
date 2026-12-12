@@ -23552,3 +23552,213 @@ async fn announces_when_public_listing_changes() {
     announcer.abort();
     h.cleanup().await;
 }
+
+/// Creates a community invite and returns its code and id.
+async fn community_invite(
+    h: &Harness,
+    token: &str,
+    community: &str,
+    max_uses: i64,
+) -> (String, Uuid) {
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/communities/{community}/invites"),
+            Some(token),
+            Some(json!({ "maxUses": max_uses })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    (
+        body["code"].as_str().unwrap().to_owned(),
+        body["id"].as_str().unwrap().parse().unwrap(),
+    )
+}
+
+async fn is_member(h: &Harness, community: &str, user: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM community_members WHERE community_id = $1 AND user_id = $2)",
+    )
+    .bind(community.parse::<Uuid>().unwrap())
+    .bind(user.parse::<Uuid>().unwrap())
+    .fetch_one(&h.pool)
+    .await
+    .unwrap()
+}
+
+async fn invite_uses(h: &Harness, invite: Uuid) -> i32 {
+    sqlx::query_scalar("SELECT uses FROM community_invites WHERE id = $1")
+        .bind(invite)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn community_invite_registers_an_active_member() {
+    let _serial = serial().await;
+    let mut h = Harness::behind([127, 0, 9, 1], "127.0.0.0/8").await;
+    let (_, admin) = h.account("ci_admin", true).await;
+    let token = h.login(&admin).await;
+    let id = community(&h, &token, "Invite Wing").await;
+    let (code, invite) = community_invite(&h, &token, &id, 10).await;
+    for (n, policy) in ["invite", "application", "open"].into_iter().enumerate() {
+        h.set_policy(&token, policy).await;
+        let name = unique("ci_new");
+        let (status, body) = h
+            .register(&format!("127.0.9.{}", 10 + n), signup(&name, Some(&code)))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{policy}: {body}");
+        assert_eq!(body["status"], "active", "{policy}: {body}");
+        assert_eq!(body["joinedCommunityId"], id.as_str(), "{policy}: {body}");
+        assert!(
+            is_member(&h, &id, body["id"].as_str().unwrap()).await,
+            "{policy}"
+        );
+        assert_eq!(invite_uses(&h, invite).await, n as i32 + 1);
+        h.login(&name).await;
+    }
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn community_invite_cannot_pass_closed_registration() {
+    let _serial = serial().await;
+    let mut h = Harness::behind([127, 0, 9, 2], "127.0.0.0/8").await;
+    let (_, admin) = h.account("ci_admin", true).await;
+    let token = h.login(&admin).await;
+    let id = community(&h, &token, "Closed Wing").await;
+    let (code, invite) = community_invite(&h, &token, &id, 10).await;
+    h.set_policy(&token, "closed").await;
+    let (status, body) = h
+        .register("127.0.9.20", signup(&unique("ci_new"), Some(&code)))
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "registration_closed");
+    assert_eq!(invite_uses(&h, invite).await, 0);
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn unusable_community_invite_creates_no_account() {
+    let _serial = serial().await;
+    let mut h = Harness::behind([127, 0, 9, 3], "127.0.0.0/8").await;
+    let (_, admin) = h.account("ci_admin", true).await;
+    let token = h.login(&admin).await;
+    h.set_policy(&token, "application").await;
+    let cases = [
+        (
+            "revoked",
+            "UPDATE community_invites SET revoked_at = now() WHERE id = $1",
+            false,
+        ),
+        (
+            "expired",
+            "UPDATE community_invites SET created_at = now() - interval '2 minutes', expires_at = now() - interval '1 minute' WHERE id = $1",
+            false,
+        ),
+        (
+            "used up",
+            "UPDATE community_invites SET uses = max_uses WHERE id = $1",
+            false,
+        ),
+        (
+            "suspended",
+            "UPDATE communities SET status = 'suspended' WHERE id = (SELECT community_id FROM community_invites WHERE id = $1)",
+            true,
+        ),
+        (
+            "deleting",
+            "UPDATE communities SET deleting_at = now() WHERE id = (SELECT community_id FROM community_invites WHERE id = $1)",
+            true,
+        ),
+    ];
+    for (n, (case, sql, _)) in cases.into_iter().enumerate() {
+        let id = community(&h, &token, &format!("Unusable {n}")).await;
+        let (code, invite) = community_invite(&h, &token, &id, 10).await;
+        sqlx::query(sql)
+            .bind(invite)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        let name = unique("ci_bad");
+        let (status, body) = h
+            .register(&format!("127.0.9.{}", 30 + n), signup(&name, Some(&code)))
+            .await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+        assert!(
+            body.to_string()
+                .contains("Invalid, expired or already used up"),
+            "{case}: {body}"
+        );
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE username = $1)")
+                .bind(&name)
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+        assert!(!exists, "{case}: no account");
+    }
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn last_community_invite_use_goes_to_one_registration() {
+    let _serial = serial().await;
+    let mut h = Harness::behind([127, 0, 9, 4], "127.0.0.0/8").await;
+    let (_, admin) = h.account("ci_admin", true).await;
+    let token = h.login(&admin).await;
+    h.set_policy(&token, "application").await;
+    let id = community(&h, &token, "Last Seat").await;
+    let (code, invite) = community_invite(&h, &token, &id, 1).await;
+    let send = |client: &'static str, name: String| {
+        let app = h.app.clone();
+        let body = signup(&name, Some(&code));
+        async move {
+            let request = Request::post("/api/v1/auth/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", client)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        }
+    };
+    let (a, b) = tokio::join!(
+        send("127.0.9.40", unique("ci_race")),
+        send("127.0.9.41", unique("ci_race"))
+    );
+    for (_, body) in [&a, &b] {
+        if let Some(id) = body["id"].as_str() {
+            h.users.push(id.parse().unwrap());
+        }
+    }
+    let created = [a.0, b.0]
+        .iter()
+        .filter(|s| **s == StatusCode::CREATED)
+        .count();
+    assert_eq!(created, 1, "{a:?} {b:?}");
+    let refused = if a.0 == StatusCode::CREATED { &b } else { &a };
+    assert_error(
+        refused.0,
+        &refused.1,
+        StatusCode::BAD_REQUEST,
+        "validation_failed",
+    );
+    assert_eq!(invite_uses(&h, invite).await, 1);
+    let members: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM community_members WHERE community_id = $1")
+            .bind(id.parse::<Uuid>().unwrap())
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(members, 2, "owner and one newcomer");
+    h.cleanup().await;
+}

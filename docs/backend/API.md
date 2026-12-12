@@ -349,19 +349,27 @@ There is no intermediate token to steal or expire.
 ### Registration
 
 `POST /api/v1/auth/register` with `{ username, displayName, email?, password,
-inviteCode?, message? }` returns `201 { id, status }`. A `status` of `active`
+inviteCode?, message? }` returns `201 { id, status, joinedCommunityId? }`. A `status` of `active`
 means the user can sign in now; `pending` means an administrator must approve
 the account first. Registering never signs the user in; the client calls
 login next.
 
 The instance's policy is advertised as `registration` in `/api/capabilities`:
 
-| Policy | Without an invite | With a valid invite |
-| --- | --- | --- |
-| `closed` (default) | `403 registration_closed`; administrators create accounts | same |
-| `invite` | `validation_failed` on `inviteCode` | active |
-| `application` | pending, with `message` shown to administrators | active |
-| `open` | active | active |
+| Policy | Without an invite | With a server invite | With a community invite |
+| --- | --- | --- | --- |
+| `closed` (default) | `403 registration_closed`; administrators create accounts | same | same |
+| `invite` | `validation_failed` on `inviteCode` | active | active and a member |
+| `application` | pending, with `message` shown to administrators | active | active and a member |
+| `open` | active | active | active and a member |
+
+- `inviteCode` is looked up as a server invite first, then as a community
+  invite. A community invite is the approval: the account is active and
+  already a member of that community (`joinedCommunityId`), whatever the
+  community's `recruitment`. Its use, the `member.join` audit entry and the
+  `member.joined` webhook (`via: invite`) happen in the account's
+  transaction. A community invite is unusable while its community is
+  suspended or being deleted.
 
 - Invite codes are 32 hex characters, shown to the administrator once; only a
   hash is stored. An invite has 1–1000 uses and expires after 1–720 hours

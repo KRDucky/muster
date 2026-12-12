@@ -7,7 +7,7 @@ pub(crate) mod bans;
 mod channels;
 pub mod discord;
 mod groups;
-mod invites;
+pub(crate) mod invites;
 pub(crate) mod levels;
 pub(crate) mod members;
 mod overrides;
