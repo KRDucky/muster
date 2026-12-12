@@ -107,8 +107,9 @@ permissions! {
 }
 
 /// Permissions the default role starts with in a new community.
+/// No `members.invite`: an invite link skips approval, so owners grant it
+/// to the roles they trust.
 pub const DEFAULT_ROLE_PERMISSIONS: &[Permission] = &[
-    Permission::MembersInvite,
     Permission::ChannelsView,
     Permission::MessagesSend,
     Permission::MessagesReact,

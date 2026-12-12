@@ -20,9 +20,15 @@ implements them, through a recorded Weft decision.
   "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.address-bans", "admin.addresses", "admin.web", "availability", "blogs", "calendar", "communities", "documents", "emotes", "files", "forms", "import.discord", "levels", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks", "webhooks.incoming", "webhooks.outgoing", "bots", "automations"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
-  "signIn": { "steam": false, "keys": true }
+  "signIn": { "steam": false, "keys": true },
+  "singleCommunity": true,
+  "hasCommunity": false
 }
 ```
+
+- `singleCommunity`: the server holds one community, created by an instance
+  administrator (see Communities); `hasCommunity` says whether one exists yet,
+  so a client can offer "Create community" only when it can succeed.
 
 - A client connects to a server URL, reads this document, and picks the newest
   API version it understands. All other routes live under `/api/<version>/`.
@@ -570,9 +576,13 @@ GET /api/v1/admin/audit?limit=50&cursor=<opaque>
 
 ## Communities — Implemented (Backend 03)
 
-Any active account may create a community (`POST /api/v1/communities` with
-`{ "name", "tag", "description" }`) and becomes its owner; an account owns at
-most 10. `tag` is 1–4 letters or digits, stored uppercase. A community is
+A server holds one community. An instance administrator creates it
+(`POST /api/v1/communities` with `{ "name", "tag", "description" }`) and
+becomes its owner; anyone else gets `403 forbidden`. Once the server has a
+community, including a suspended one or one in its deletion grace period,
+creating another is `409 community_exists`; after the old one is deleted, an
+administrator can create a new one. Servers that already held several keep
+them. (An account owns at most 10.) `tag` is 1–4 letters or digits, stored uppercase. A community is
 returned as:
 
 ```json
@@ -593,9 +603,12 @@ description and `channelScoped`: `community.manage`, `roles.manage`,
 `voice.connect` (community-wide), and `voice.speak`, `voice.whisper`,
 `voice.broadcast`, `voice.video`, `voice.share`, `voice.moderate`, `stream.live`,
 `net.monitor` and `net.transmit` (channel-scoped). Later increments add more. New communities give the default
-role `members.invite`, `channels.view`, `messages.send`, `messages.react`, `voice.connect`,
+role `channels.view`, `messages.send`, `messages.react`, `voice.connect`,
 `voice.speak`, `voice.video`, `voice.share`, `net.monitor` and `net.transmit` (migrations
 0017, 0018, 0044, 0046, 0047 and 0049 added the last eight to existing default roles). The
+default role does not make invites: an invite link lets people in without
+approval, so owners grant `members.invite` to the roles they trust (migration
+0057 removed it from existing default roles). The
 owner holds everything everywhere; for everyone else, see "Permission model"
 in ARCHITECTURE.md: community-wide roles, plus group roles inside their group,
 adjusted by group and channel overrides.

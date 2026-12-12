@@ -82,6 +82,10 @@ pub struct Capabilities {
     registration: registration::Policy,
     /// Sign-in methods besides passwords that the administrator turned on.
     sign_in: steam::Methods,
+    /// The server holds one community, made by an administrator.
+    single_community: bool,
+    /// Whether that community (or any) exists yet.
+    has_community: bool,
 }
 
 /// `FEATURES`, with the media ones when the media engine runs, and
@@ -114,5 +118,9 @@ pub(crate) async fn capabilities(State(state): State<AppState>) -> ApiResult<Jso
         instance: instance::identity(&state.db).await?,
         registration: registration::policy(&state.db).await?,
         sign_in: steam::methods(&state).await?,
+        single_community: state.single_community,
+        has_community: sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM communities)")
+            .fetch_one(&state.db)
+            .await?,
     }))
 }

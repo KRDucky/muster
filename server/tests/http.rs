@@ -112,7 +112,9 @@ impl Harness {
                 .with_steam_endpoint(endpoint)
                 .with_public_url(Some(reqwest::Url::parse(STEAM_TEST_ORIGIN).unwrap()));
         }
-        let state = configure(state);
+        // Most tests make several communities; the one-community rule has
+        // tests of its own that turn it back on.
+        let state = configure(state.with_single_community(false));
         let app = muster_server::app(state.clone())
             .layer(MockConnectInfo(SocketAddr::from((peer, 40000))));
         Self {
@@ -2754,7 +2756,6 @@ async fn community_roles_hierarchy_and_membership() {
         assert_eq!(
             joined["permissions"],
             json!([
-                "members.invite",
                 "channels.view",
                 "messages.send",
                 "messages.react",
@@ -2842,7 +2843,6 @@ async fn community_roles_hierarchy_and_membership() {
                 "everyone",
                 0,
                 json!([
-                    "members.invite",
                     "channels.view",
                     "messages.send",
                     "messages.react",
@@ -2982,7 +2982,7 @@ async fn community_roles_hierarchy_and_membership() {
     let (status, _, body) = edit(
         &moderator_token,
         &everyone,
-        json!({ "name": "everyone", "permissions": ["members.invite"], "position": 1 }),
+        json!({ "name": "everyone", "permissions": ["channels.view"], "position": 1 }),
     )
     .await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
@@ -3060,6 +3060,14 @@ async fn community_roles_hierarchy_and_membership() {
 
     // Invites: creators revoke their own while they may invite; anyone with
     // community.manage revokes any.
+    // The default role no longer invites; the owner grants it here.
+    let (status, _, _) = edit(
+        &owner,
+        &everyone,
+        json!({ "name": "everyone", "permissions": ["members.invite"], "position": 0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     let (_, _, own_invite) = h
         .call(
             Method::POST,
@@ -3494,7 +3502,6 @@ async fn instance_admin_community_powers_are_minimal() {
     assert_eq!(
         shown["permissions"],
         json!([
-            "members.invite",
             "channels.view",
             "messages.send",
             "messages.react",
@@ -15414,7 +15421,6 @@ async fn discord_template_import() {
     assert_eq!(
         default_role["permissions"],
         json!([
-            "members.invite",
             "channels.view",
             "messages.send",
             "messages.react",
@@ -23809,5 +23815,135 @@ async fn invite_preview_names_the_community() {
         .call(Method::GET, "/api/v1/invites/not-a-code", None, None)
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    h.cleanup().await;
+}
+
+async fn create_community(h: &Harness, token: &str, name: &str) -> (StatusCode, Value) {
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities",
+            Some(token),
+            Some(json!({ "name": name, "tag": "one" })),
+        )
+        .await;
+    (status, body)
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn one_community_per_server_made_by_an_admin() {
+    let _serial = serial().await;
+    let mut h =
+        Harness::build_with([127, 0, 9, 6], "", None, |s| s.with_single_community(true)).await;
+    let (_, admin) = h.account("one_admin", true).await;
+    let (_, member) = h.account("one_member", false).await;
+    let admin = h.login(&admin).await;
+    let member = h.login(&member).await;
+
+    let (status, _, body) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["singleCommunity"], true, "{body}");
+    assert_eq!(body["hasCommunity"], false, "{body}");
+
+    let (status, body) = create_community(&h, &member, "Not Yours").await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = create_community(&h, &admin, "The Wing").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_owned();
+    let (status, body) = create_community(&h, &admin, "Second Wing").await;
+    assert_error(status, &body, StatusCode::CONFLICT, "community_exists");
+    assert_eq!(body["message"], "This server already has its community");
+
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/admin/communities/{id}/suspend"),
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = create_community(&h, &admin, "Second Wing").await;
+    assert_error(status, &body, StatusCode::CONFLICT, "community_exists");
+
+    let (_, _, body) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert_eq!(body["hasCommunity"], true, "{body}");
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn first_community_is_created_once_under_concurrency() {
+    let _serial = serial().await;
+    let mut h =
+        Harness::build_with([127, 0, 9, 7], "", None, |s| s.with_single_community(true)).await;
+    let (_, a) = h.account("race_a", true).await;
+    let (_, b) = h.account("race_b", true).await;
+    let a = h.login(&a).await;
+    let b = h.login(&b).await;
+    let send = |token: String, name: &'static str| {
+        let app = h.app.clone();
+        async move {
+            let request = Request::post("/api/v1/communities")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": name, "tag": "r" }).to_string()))
+                .unwrap();
+            app.oneshot(request).await.unwrap().status()
+        }
+    };
+    let (x, y) = tokio::join!(send(a, "Race A"), send(b, "Race B"));
+    let mut statuses = [x, y];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT]);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM communities")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn new_members_cannot_make_invites_by_default() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 9, 8]).await;
+    let (_, owner) = h.account("trust_owner", false).await;
+    let (_, member) = h.account("trust_member", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let id = community(&h, &owner, "Trust Wing").await;
+    let permissions: Vec<String> = sqlx::query_scalar(
+        "SELECT permissions FROM community_roles WHERE community_id = $1 AND is_default",
+    )
+    .bind(id.parse::<Uuid>().unwrap())
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!(
+        !permissions.contains(&"members.invite".to_owned()),
+        "{permissions:?}"
+    );
+    let (code, _) = community_invite(&h, &owner, &id, 2).await;
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": code })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/communities/{id}/invites"),
+            Some(&member),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
     h.cleanup().await;
 }
