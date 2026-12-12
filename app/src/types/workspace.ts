@@ -4,7 +4,7 @@ import type { Id } from './models';
 /** Every dockable panel type is registered once under a stable id. */
 export type ModuleId =
   | 'navigator' | 'channel' | 'direct-messages' | 'voice-room' | 'call' | 'members' | 'friends'
-  | 'communities' | 'activity' | 'unread' | 'upcoming-events' | 'active-voice' | 'live-now'
+  | 'communities' | 'activity' | 'unread' | 'upcoming-events' | 'home-overview' | 'active-voice' | 'live-now'
   | 'invitations' | 'announcements' | 'my-tasks' | 'notifications'
   | 'stream-player' | 'stream-chat' | 'stream-browser' | 'viewers' | 'broadcast'
   | 'calendar' | 'availability' | 'event-details' | 'operation' | 'objectives'

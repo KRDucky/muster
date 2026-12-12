@@ -19,6 +19,11 @@ describe('shell presets', () => {
     expect(ps.find((p) => p.module === 'channel')?.params?.channelId).toBe('t1');
   });
 
+  it('Home builds DMs beside the overview', () => {
+    const home = buildPreset('home', { textChannelId: null, voiceChannelId: null });
+    expect(home.columns.map((c) => c.groups.map((g) => g.panels[0]!.module))).toEqual([['direct-messages'], ['home-overview']]);
+  });
+
   it('live mode leaves out cards without a backend', () => {
     const mods = (live: boolean) => panels(buildPreset('operations', { textChannelId: 't1', voiceChannelId: 'v1', live })).map((p) => p.module);
     expect(mods(true)).not.toContain('objectives');

@@ -17,9 +17,9 @@ import { selectOccurrence } from '@/features/calendar/CalendarPanels';
 const inScope = (communityId: string | null) => { const s = useUi.getState().overviewScope; return s === 'all' || communityId === null || communityId === s; };
 const useScope = () => useUi((s) => s.overviewScope);
 
-const KIND_ICON: Record<NotificationKind, typeof Bell> = { mention: AtSign, dm: MessageSquare, event: CalendarDays, 'event-invite': CalendarDays, approval: BadgeCheck, announcement: Megaphone, live: Radio, document: FileText, task: ListTodo, 'friend-request': UserPlus, 'community-invite': Mail };
+export const KIND_ICON: Record<NotificationKind, typeof Bell> = { mention: AtSign, dm: MessageSquare, event: CalendarDays, 'event-invite': CalendarDays, approval: BadgeCheck, announcement: Megaphone, live: Radio, document: FileText, task: ListTodo, 'friend-request': UserPlus, 'community-invite': Mail };
 
-function openTarget(n: AppNotification) {
+export function openTarget(n: AppNotification) {
   if (n.target.documentId) {
     useUi.getState().set({ selectedDocument: { id: n.target.documentId, channelId: n.target.channelId ?? null } });
     if (n.target.channelId) openChannel(n.target.channelId); else openModule('document-editor');

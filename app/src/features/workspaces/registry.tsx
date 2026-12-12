@@ -19,6 +19,7 @@ import { ActiveVoicePanel, ActivityPanel, AnnouncementsWidget, FriendsPanel, Inv
 import { ObjectivesPanel, OperationPanel } from '@/features/operations/OperationPanels';
 import { DiscoverPanel } from '@/features/discovery/DiscoverPanel';
 import { CapabilitiesPanel, ConnectionsPanel, SteamFriendsPanel } from '@/features/servers/ServerPanels';
+import { HomeOverviewPanel } from '@/features/overview/HomeOverview';
 import { AdministrationPanel } from '@/features/administration/AdministrationPanel';
 import { ForumBoardPanel } from '@/features/forums/ForumBoard';
 
@@ -34,7 +35,7 @@ const PANELS: Record<ModuleId, ComponentType<PanelProps> | ComponentType> = {
   navigator: NavigatorPanel, channel: ChannelPanel, 'direct-messages': DirectMessagesPanel,
   'voice-room': VoiceRoomPanel, 'transmit-targets': TransmitTargetsPanel, call: CallPanel,
   members: MembersPanel, friends: FriendsPanel, 'steam-friends': SteamFriendsPanel, communities: CommunitiesPanel,
-  activity: ActivityPanel, unread: UnreadPanel, 'upcoming-events': UpcomingEventsPanel, 'active-voice': ActiveVoicePanel,
+  activity: ActivityPanel, unread: UnreadPanel, 'upcoming-events': UpcomingEventsPanel, 'home-overview': HomeOverviewPanel, 'active-voice': ActiveVoicePanel,
   'live-now': LiveNowPanel, invitations: InvitationsPanel, announcements: AnnouncementsWidget, 'my-tasks': MyTasksPanel,
   notifications: () => <NotificationsPanel />,
   'stream-player': StreamPlayerPanel, 'stream-chat': StreamChatPanel, 'stream-browser': StreamBrowserPanel, viewers: ViewersPanel, broadcast: BroadcastPanel,

@@ -25,6 +25,7 @@ export const MODULES: ModuleDefinition[] = [
   { id: 'communities', title: 'Communities', description: 'Your communities, grouped by server.', icon: Network, category: 'Overview', multiInstance: false, minWidth: 240, minHeight: 160 },
   { id: 'activity', title: 'Activity', description: 'Recent happenings across communities.', icon: Zap, category: 'Overview', multiInstance: false, minWidth: 260, minHeight: 160 },
   { id: 'unread', title: 'Unread', description: 'Conversations with unread messages.', icon: Inbox, category: 'Overview', multiInstance: false, minWidth: 240, minHeight: 160 },
+  { id: 'home-overview', title: 'Overview', description: 'Unread, upcoming events, invitations and your tasks.', icon: CalendarClock, category: 'Overview', multiInstance: false, minWidth: 260, minHeight: 160 },
   { id: 'upcoming-events', title: 'Upcoming events', description: 'Next events and your RSVP.', icon: CalendarClock, category: 'Overview', multiInstance: false, minWidth: 260, minHeight: 160 },
   { id: 'active-voice', title: 'Active voice rooms', description: 'Rooms with people in them now.', icon: AudioLines, category: 'Overview', multiInstance: false, minWidth: 260, minHeight: 140 },
   { id: 'live-now', title: 'Live now', description: 'Broadcasts from your communities.', icon: Radio, category: 'Overview', multiInstance: false, minWidth: 260, minHeight: 140 },
