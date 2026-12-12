@@ -26,15 +26,46 @@ export function useObjectUrl(blob: Blob | undefined): string | undefined {
 export const useFile = (fileId: Id, enabled = true) =>
   useQuery({ queryKey: qk.file(fileId), queryFn: () => services().files.download(fileId), enabled, staleTime: Infinity, gcTime: 5 * 60_000 });
 
-/** An image or video, shown from its downloaded bytes. */
+/** What may be shown inline: the types the server serves inline (API.md "Downloading"); anything else is only offered as a download. */
+const INLINE: Record<'image' | 'video', ReadonlySet<string>> = {
+  image: new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']),
+  video: new Set(['video/mp4', 'video/webm']),
+};
+
+/** True once the element has come into view (always, where the browser cannot tell). */
+function useInView<T extends Element>(): [(el: T | null) => void, boolean] {
+  const [el, setEl] = useState<T | null>(null);
+  const [seen, setSeen] = useState(typeof IntersectionObserver === 'undefined');
+  useEffect(() => {
+    if (seen || !el) return undefined;
+    const watcher = new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting)) setSeen(true); }, { rootMargin: '200px' });
+    watcher.observe(el);
+    return () => watcher.disconnect();
+  }, [el, seen]);
+  return [setEl, seen];
+}
+
+/**
+ * An image or video, shown from its downloaded bytes. Images load when they scroll into view;
+ * videos (up to the upload limit each) only when asked to play. Bytes that are not a picture or
+ * video of an inline type are never shown or opened in the app: they are offered as a download.
+ */
 export function MediaPreview({ attachment, height = 220 }: { attachment: Attachment; height?: number }) {
-  const file = useFile(attachment.id);
-  const url = useObjectUrl(file.data);
+  const kind = attachment.kind === 'video' ? 'video' : 'image';
+  const [play, setPlay] = useState(false);
+  const [spot, inView] = useInView<HTMLDivElement>();
+  const file = useFile(attachment.id, kind === 'video' ? play : inView);
+  const safe = file.data && INLINE[kind].has(file.data.type) ? file.data : undefined;
+  const url = useObjectUrl(safe);
   const box = { maxWidth: '100%', maxHeight: height, borderRadius: 4, display: 'block' } as const;
   if (file.isError) return <span className="mu-tag" role="note">{attachment.name} could not be loaded</span>;
-  if (!url) return <div className="mu-placeholder" style={{ width: 200, height: Math.min(height, 120) }} aria-busy="true">{attachment.name}</div>;
-  return attachment.kind === 'video'
-    ? <video controls src={url} aria-label={attachment.name} style={box} />
+  if (file.data && !safe) return <FileDownload attachment={attachment} />;
+  if (kind === 'video' && !play) {
+    return <button type="button" className="mu-placeholder" style={{ width: 200, height: Math.min(height, 120), cursor: 'pointer' }} onClick={() => setPlay(true)} aria-label={`Play ${attachment.name} (${formatBytes(attachment.sizeBytes)})`}>▶ {attachment.name}</button>;
+  }
+  if (!url) return <div ref={spot} className="mu-placeholder" style={{ width: 200, height: Math.min(height, 120) }} aria-busy="true">{attachment.name}</div>;
+  return kind === 'video'
+    ? <video controls autoPlay src={url} aria-label={attachment.name} style={box} />
     : <a href={url} target="_blank" rel="noreferrer"><img src={url} alt={attachment.name} style={box} /></a>;
 }
 

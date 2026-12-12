@@ -130,7 +130,8 @@ export function ChatView({ channel }: { channel: Channel }) {
   const submit = async () => {
     const body = draft.trim();
     const files = editing ? [] : pending;
-    if (!body && !files.length) return;
+    // Enter while a file is uploading waits for it, like the Send button.
+    if (uploading > 0 || (!body && !files.length)) return;
     try {
       if (editing) await services().messaging.edit(editing.id, body);
       else await services().messaging.send(channel.id, body, { replyToId: replyTo?.id, markup: /\[\/?\w+\]/.test(body) ? 'bbcode' : 'markdown', ...(files.length ? { attachmentIds: files.map((f) => f.id) } : {}) });
