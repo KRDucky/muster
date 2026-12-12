@@ -1,14 +1,14 @@
 import { Fragment, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { IDockviewPanelProps } from 'dockview-react';
-import { ChevronLeft, ChevronRight, Download, Pencil, Plus } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Download, Pencil, Plus, Sparkles } from 'lucide-react';
 import type { CalendarEvent, Channel, RsvpChoice } from '@/types/models';
 import type { ModuleParams } from '@/types/workspace';
 import { services } from '@/services/container';
 import { originOf } from '@/services/http/scopedId';
 import { downloadText } from '@/lib/download';
 import { problemOf } from '@/lib/problem';
-import { qk, useCommunities, useEvents, useMeFor, useUsers } from '@/hooks/queries';
+import { qk, useAvailability, useCommunities, useEvents, useMeFor, useUsers } from '@/hooks/queries';
 import { canManageStructure } from '@/features/communities/StructureDialogs';
 import { useUi } from '@/stores/uiStore';
 import { openModule } from '@/features/workspaces/actions';
@@ -246,7 +246,99 @@ function Answers({ event: e }: { event: CalendarEvent }) {
   );
 }
 
-/** Scheduling: when members of a scheduling channel are free, by the hour. */
+const HOUR = 3_600_000;
+/** The UTC hour an hour cell stands for (in zones offset by part of an hour, the UTC hour it starts in). */
+const utcHour = (local: Date) => Math.floor(local.getTime() / HOUR) * HOUR;
+const mondayOf = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate() - ((d.getDay() + 6) % 7));
+
+/** Scheduling: how many members of a scheduling channel are free each hour of a week, in my time. */
 export function AvailabilityPanel({ channel }: { channel?: Channel }) {
-  return <StateMessage title="Availability" body={channel ? `Free hours for #${channel.name} are being wired.` : 'Choose a scheduling channel.'} />;
+  const scheduling = useChannelsOfType('scheduling');
+  const [picked, setPicked] = useState('');
+  const channelId = channel?.id ?? picked;
+  return (
+    <div className="mu-panel mu-panel-scroll" style={{ padding: 12, gap: 10 }}>
+      {!channel && (
+        <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 }}>Scheduling channel
+          <select className="mu-input" value={picked} onChange={(e) => setPicked(e.target.value)}>
+            <option value="">Choose…</option>
+            {scheduling.map((c) => <option key={c.channel.id} value={c.channel.id}>{c.channel.name} · {c.community.name}</option>)}
+          </select>
+        </label>
+      )}
+      {channelId ? <AvailabilityWeek key={channelId} channelId={channelId} communityId={channel?.communityId ?? scheduling.find((c) => c.channel.id === channelId)?.community.id} />
+        : <StateMessage title="Find a time" body={scheduling.length ? 'Choose a scheduling channel to see when members are free.' : 'None of your communities has a scheduling channel yet.'} />}
+    </div>
+  );
+}
+
+function AvailabilityWeek({ channelId, communityId }: { channelId: string; communityId?: string | null }) {
+  const qc = useQueryClient();
+  const [week, setWeek] = useState(() => mondayOf(new Date()));
+  const [scheduling, setScheduling] = useState<Date | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const calendars = useChannelsOfType('calendar');
+  const days = Array.from({ length: 7 }, (_, i) => new Date(week.getFullYear(), week.getMonth(), week.getDate() + i));
+  const from = week.toISOString();
+  const to = new Date(week.getFullYear(), week.getMonth(), week.getDate() + 7).toISOString();
+  const query = useAvailability(channelId, from, to);
+  const toggle = async (hour: number, free: boolean) => {
+    try { await services().calendar.setAvailability(channelId, [new Date(hour).toISOString()], free); setProblem(null); } catch (e) { setProblem(problemOf(e)); }
+    await qc.invalidateQueries({ queryKey: ['availability', channelId] });
+  };
+  const move = (dir: number) => setWeek(new Date(week.getFullYear(), week.getMonth(), week.getDate() + dir * 7));
+  return (
+    <>
+      <div role="toolbar" aria-label="Week" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+        <IconButton icon={ChevronLeft} label="Previous week" onClick={() => move(-1)} />
+        <Button onClick={() => setWeek(mondayOf(new Date()))}>This week</Button>
+        <IconButton icon={ChevronRight} label="Next week" onClick={() => move(1)} />
+        <strong>Week of {week.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}</strong>
+        <span style={{ flex: 1 }} />
+        <span style={{ fontSize: 11.5, color: 'var(--mu-text-3)' }}>Your time. Select an hour to mark yourself free or not.</span>
+      </div>
+      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+      <QueryState query={query}>
+        {(a) => {
+          const byHour = new Map(a.slots.map((sl) => [Date.parse(sl.hour), sl]));
+          const now = Date.now();
+          const best = a.slots.filter((sl) => Date.parse(sl.hour) > now && sl.availableCount > 0).sort((x, y) => y.availableCount - x.availableCount || x.hour.localeCompare(y.hour)).slice(0, 3);
+          return (
+            <>
+              <section aria-label="Availability" style={{ display: 'grid', gridTemplateColumns: `44px repeat(7, minmax(0, 1fr))`, gap: 2, fontSize: 10.5 }}>
+                <span />{days.map((d) => <span key={d.toISOString()} style={{ textAlign: 'center', color: 'var(--mu-text-3)' }}>{d.toLocaleDateString([], { weekday: 'short', day: 'numeric' })}</span>)}
+                {Array.from({ length: 24 }, (_, h) => [
+                  <span key={`h${h}`} className="mu-mono" style={{ color: 'var(--mu-text-3)' }}>{String(h).padStart(2, '0')}:00</span>,
+                  ...days.map((d) => {
+                    const local = new Date(d.getFullYear(), d.getMonth(), d.getDate(), h);
+                    const hour = utcHour(local);
+                    const slot = byHour.get(hour);
+                    const count = slot?.availableCount ?? 0;
+                    const mine = slot?.mine ?? false;
+                    const alpha = 0.06 + (a.memberCount ? count / a.memberCount : 0) * 0.8;
+                    return <button key={`${d.getDate()}-${h}`} type="button" aria-pressed={mine}
+                      aria-label={`${d.toLocaleDateString([], { weekday: 'short', day: 'numeric' })} ${String(h).padStart(2, '0')}:00, ${count} of ${a.memberCount} free${mine ? ', including you' : ''}`}
+                      onClick={() => void toggle(hour, !mine)}
+                      style={{ height: 20, borderRadius: 3, border: `1px solid ${mine ? 'var(--mu-text)' : 'transparent'}`, background: `oklch(var(--mu-accent-l) var(--mu-accent-c) var(--mu-h) / ${alpha.toFixed(2)})`, fontSize: 10 }}>{count || ''}</button>;
+                  }),
+                ])}
+              </section>
+              <Section label="Suggested times">
+                {best.length ? (
+                  <ul aria-label="Suggested times" style={{ margin: 0, padding: 0, listStyle: 'none' }}>
+                    {best.map((sl) => (
+                      <li key={sl.hour}><Row leading={<Sparkles size={16} color="var(--mu-accent)" aria-hidden />} title={new Date(sl.hour).toLocaleString([], { weekday: 'long', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} sub={`${sl.availableCount} of ${a.memberCount} free`}
+                        trailing={<Button variant="primary" onClick={() => setScheduling(new Date(sl.hour))}>Schedule</Button>} /></li>
+                    ))}
+                  </ul>
+                ) : <p style={{ margin: '4px 0', fontSize: 12, color: 'var(--mu-text-3)' }}>Nobody has marked a free hour ahead in this week yet.</p>}
+              </Section>
+            </>
+          );
+        }}
+      </QueryState>
+      <EventEditorDialog open={scheduling !== null} onOpenChange={(o) => { if (!o) setScheduling(null); }} defaultStart={scheduling ?? undefined}
+        defaultChannelId={calendars.find((c) => c.community.id === communityId)?.channel.id} />
+    </>
+  );
 }
