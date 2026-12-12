@@ -17,6 +17,9 @@ vi.mock('@/services/container', () => ({
   desktop: () => ({ isNative: false, storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
 }));
 
+const openModule = vi.fn();
+vi.mock('@/features/workspaces/actions', async (orig) => ({ ...(await orig<object>()), openModule: (...a: unknown[]) => openModule(...a) }));
+
 const { TitleBar } = await import('./TitleBar');
 const { PresetTabs } = await import('./PresetTabs');
 const { AccountMenu } = await import('./AccountMenu');
@@ -75,6 +78,15 @@ describe('account menu', () => {
     fireEvent.pointerDown(await screen.findByRole('button', { name: 'Account menu' }), { button: 0, ctrlKey: false });
     expect(await screen.findByRole('menuitem', { name: 'Preferences' })).toBeTruthy();
     expect(screen.queryByRole('menuitem', { name: 'Server admin dashboard' })).toBeNull();
+  });
+});
+
+describe('account menu servers', () => {
+  it('the account menu opens the servers list', async () => {
+    wrap(<AccountMenu serverId={A} />);
+    fireEvent.pointerDown(await screen.findByRole('button', { name: 'Account menu' }), { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Servers' }));
+    expect(openModule).toHaveBeenCalledWith('connections');
   });
 });
 

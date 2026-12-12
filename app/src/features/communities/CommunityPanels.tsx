@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronRight, LayoutList, LogIn, MoreHorizontal, Plus, UserPlus } from 'lucide-react';
 import { CreateCommunityDialog, InviteDialog, JoinCommunityDialog } from './CommunityDialogs';
+import { CommunityMenu } from './CommunityMenu';
 import { canManageStructure, CategorySettingsDialog, ChannelSettingsDialog, GroupSettingsDialog, StructureMenu } from './StructureDialogs';
 import type { Category, Channel, GameGroup } from '@/types/models';
 import type { IDockviewPanelProps } from 'dockview-react';
@@ -65,6 +66,7 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
   return (
     <div className="mu-panel">
       <div style={{ padding: 8, display: 'grid', gap: 6 }}>
+        {community && <CommunityMenu community={community} />}
         <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
           <input className="mu-input" style={{ flex: 1 }} aria-label="Filter channels" placeholder="Filter channels" value={q} onChange={(e) => setQ(e.target.value)} />
           {owner && <StructureMenu community={community} groups={groups.data ?? []} caps={caps} />}

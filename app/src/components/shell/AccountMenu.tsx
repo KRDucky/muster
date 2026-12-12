@@ -1,5 +1,6 @@
 import * as Menu from '@radix-ui/react-dropdown-menu';
-import { Settings, ShieldCheck } from 'lucide-react';
+import { Server, Settings, ShieldCheck } from 'lucide-react';
+import { openModule } from '@/features/workspaces/actions';
 import type { Id } from '@/types/models';
 import { useAccount, useCapabilities, useMe } from '@/hooks/queries';
 import { hasFeature } from '@/types/capabilities';
@@ -24,6 +25,7 @@ export function AccountMenu({ serverId }: { serverId: Id | undefined }) {
         <Menu.Content className="mu-menu" sideOffset={4} align="end" style={{ minWidth: 220, padding: 4 }}>
           {account && <Menu.Label className="mu-section-label" style={{ padding: '6px 8px' }}>{account.displayName} · @{account.username}</Menu.Label>}
           <Menu.Item className="mu-row" onSelect={() => useUi.getState().set({ preferencesOpen: true })}><Settings size={15} aria-hidden />Preferences</Menu.Item>
+          <Menu.Item className="mu-row" onSelect={() => openModule('connections')}><Server size={15} aria-hidden />Servers</Menu.Item>
           {admin && (
             <Menu.Item className="mu-row" asChild>
               <a href={new URL('/admin', serverId).toString()} target="_blank" rel="noopener noreferrer"><ShieldCheck size={15} aria-hidden />Server admin dashboard</a>
