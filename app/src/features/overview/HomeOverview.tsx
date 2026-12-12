@@ -4,7 +4,8 @@ import { CalendarDays, ListTodo } from 'lucide-react';
 import type { AppNotification, NotificationKind } from '@/types/models';
 import { services } from '@/services/container';
 import { qk, useCommunities, useDirectChannels, useEvents, useNotifications, useTasks } from '@/hooks/queries';
-import { Row, Section } from '@/components/ui/primitives';
+import { Button, Row, Section } from '@/components/ui/primitives';
+import { LeftOutNotice } from '@/components/ui/LeftOutNotice';
 import { StateMessage } from '@/components/ui/QueryState';
 import { openChannel, openModule } from '@/features/workspaces/actions';
 import { selectOccurrence } from '@/features/calendar/CalendarPanels';
@@ -27,7 +28,8 @@ const KINDS: [string, NotificationKind[]][] = [
 export function HomeOverviewPanel() {
   const range = useMemo(() => { const now = new Date(); now.setMinutes(0, 0, 0); return { from: now.toISOString(), to: new Date(now.getTime() + UPCOMING_DAYS * 864e5).toISOString() }; }, []);
   const dms = useDirectChannels();
-  const communities = useCommunities().data ?? [];
+  const communityList = useCommunities();
+  const communities = communityList.data ?? [];
   const channelLists = useQueries({ queries: communities.map((c) => ({ queryKey: qk.channels(c.id), queryFn: () => services().communities.getChannels(c.id) })) });
   const events = useEvents(range);
   const notes = useNotifications();
@@ -39,12 +41,17 @@ export function HomeOverviewPanel() {
   const fresh = (notes.data ?? []).filter((n) => !n.read && !isSnoozed(n));
   const byKind = KINDS.map(([label, kinds]) => [label, fresh.filter((n) => kinds.includes(n.kind))] as const);
   const open = (tasks.data ?? []).filter((t) => !t.done);
-  const settled = [dms, events, notes, tasks, ...channelLists].every((q) => !q.isPending);
+  const sources = [communityList, dms, events, notes, tasks, ...channelLists];
+  const settled = sources.every((q) => !q.isPending);
+  // A source that failed may hold what needs me: never call that "caught up".
+  const failed = sources.some((q) => q.isError);
+  const retry = () => sources.filter((q) => q.isError).forEach((q) => void q.refetch());
   const any = unreadDms.length + unreadChannels.length + upcoming.length + fresh.length + open.length > 0;
 
   const note = (n: AppNotification) => { const Icon = KIND_ICON[n.kind]; return <Row key={n.id} onClick={() => { void services().notifications.markRead([n.id], true); openTarget(n); }} leading={<Icon size={18} aria-hidden />} title={n.title} sub={n.body} />; };
   return (
     <div className="mu-panel mu-panel-scroll">
+      <LeftOutNotice list="events" queryKey={qk.events} />
       {unreadDms.length + unreadChannels.length > 0 && (
         <Section label="Unread">
           {unreadDms.map((c) => <Row key={c.id} title={c.name} trailing={<span className="mu-badge">{c.unreadCount}</span>} onClick={() => openChannel(c.id)} />)}
@@ -61,7 +68,8 @@ export function HomeOverviewPanel() {
       {open.length > 0 && (
         <Section label="My tasks">{open.slice(0, ROWS).map((t) => <Row key={t.id} onClick={() => openModule('my-tasks')} leading={<ListTodo size={18} aria-hidden />} title={t.title} sub={t.due ?? undefined} />)}</Section>
       )}
-      {settled && !any && <StateMessage title="All caught up" body="Unread messages, events, invitations and tasks show up here." />}
+      {settled && failed && <StateMessage title="Some of your overview couldn't load" body="What's shown may be missing items." action={<Button onClick={retry}>Retry</Button>} />}
+      {settled && !failed && !any && <StateMessage title="All caught up" body="Unread messages, events, invitations and tasks show up here." />}
     </div>
   );
 }

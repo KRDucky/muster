@@ -37,7 +37,7 @@ export function buildPreset(view: ShellView, ctx: PresetContext): WorkspacePrese
   const voice = ctx.voiceChannelId ? card(1, 'voice-room', { channelId: ctx.voiceChannelId }) : null;
   const navigator = column(0.62, card(1, 'navigator'));
   const columns: (PresetColumn | null)[] = {
-    home: [column(1.6, card(1, 'direct-messages')), column(1, card(1, 'home-overview'))],
+    home: [column(1.6, card(1, 'direct-messages')), column(1, card(1, 'home-overview'), card(0.8, 'friends'))],
     community: [navigator, column(1.9, text), column(0.7, card(1, 'members'))],
     operations: [navigator, column(1.5, voice, text && { ...text, size: 1.2 }), column(0.9, card(1, 'transmit-targets'), card(1, 'operation'), card(1, 'objectives'))],
     events: [navigator, column(1.6, card(1, 'calendar')), column(1, card(1, 'event-details'), card(1, 'availability'))],

@@ -3,13 +3,14 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const A = 'https://a.example';
+const fail = { notes: false };
 const data = { dms: [] as object[], events: [] as object[], notes: [] as object[], tasks: [] as object[], channels: [] as object[] };
 vi.mock('@/features/workspaces/actions', () => ({ openModule: vi.fn(), openChannel: vi.fn() }));
 vi.mock('@/services/container', () => ({
   services: () => ({
     communities: { listMyCommunities: async () => [{ id: `${A}|k1`, name: 'Wing', instanceId: A }], getChannels: async () => data.channels, listDirectChannels: async () => data.dms },
     calendar: { listEvents: async () => data.events },
-    notifications: { list: async () => data.notes },
+    notifications: { list: async () => { if (fail.notes) throw new Error('down'); return data.notes; } },
     collaboration: { listTasks: async () => data.tasks },
   }),
   desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
@@ -18,7 +19,7 @@ const { HomeOverviewPanel } = await import('./HomeOverview');
 const show = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><HomeOverviewPanel /></QueryClientProvider>);
 const HEADINGS = ['Unread', 'Upcoming', 'Invitations', 'Announcements', 'Activity', 'My tasks'];
 
-beforeEach(() => { data.dms = []; data.events = []; data.notes = []; data.tasks = []; data.channels = []; });
+beforeEach(() => { fail.notes = false; data.dms = []; data.events = []; data.notes = []; data.tasks = []; data.channels = []; });
 
 describe('Home overview', () => {
   it('shows only sections that have something', async () => {
@@ -40,5 +41,14 @@ describe('Home overview', () => {
     expect(await screen.findByText('All caught up')).toBeTruthy();
     await waitFor(() => expect(screen.getAllByText('All caught up')).toHaveLength(1));
     for (const h of HEADINGS) expect(screen.queryByRole('region', { name: h })).toBeNull();
+  });
+});
+
+describe('Home overview when a source fails', () => {
+  it('does not claim All caught up when something could not load', async () => {
+    fail.notes = true;
+    show();
+    expect(await screen.findByText("Some of your overview couldn't load")).toBeTruthy();
+    expect(screen.queryByText('All caught up')).toBeNull();
   });
 });

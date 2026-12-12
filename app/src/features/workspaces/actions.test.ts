@@ -168,6 +168,11 @@ describe('review follow-ups', () => {
 });
 
 describe('each layout opens what belongs to it', () => {
+  it('a call opens in whatever layout you are on', () => {
+    expect(routeOpen('events', 'call', { existing: false, content: true })).toBe('content');
+    expect(routeOpen('home', 'call', { existing: false, content: true })).toBe('content');
+  });
+
   it('moduleHome maps every module', () => {
     const table: Record<string, string> = {
       'direct-messages': 'home', friends: 'home', 'steam-friends': 'home',

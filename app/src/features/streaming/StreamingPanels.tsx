@@ -67,7 +67,10 @@ export function StreamPlayerPanel({ params, api }: IDockviewPanelProps<ModulePar
   const [side, setSide] = useState<(typeof SIDE)[number]>('stream-chat');
   const show = (m: (typeof SIDE)[number]) => { const next = side === m ? 'stream-chat' : m; setSide(next); replaceCard(next, SIDE); };
   return <QueryState query={live}>{(list) => {
-    const st = list.find((x) => x.id === (params.streamId ?? watching));
+    // A stream asked for, else the stream of the channel shown, else the one I'm watching.
+    const st = (params.streamId ? list.find((x) => x.id === params.streamId) : undefined)
+      ?? (params.channelId ? list.find((x) => x.channelId === params.channelId) : undefined)
+      ?? list.find((x) => x.id === watching);
     if (!st) return list.length ? <StreamBrowserPanel /> : <StateMessage title="Nobody is live" body="Live broadcasts from your communities appear here." />;
     return (
       <div style={{ height: '100%', position: 'relative' }}>

@@ -84,14 +84,22 @@ export function VoiceChannelView({ channel }: { channel: Channel }) {
   );
 }
 
+/** Operations' voice card: the room I'm in (or the one asked for), else the channel's rooms to join. */
 export function VoiceRoomPanel({ params }: IDockviewPanelProps<ModuleParams>) {
   const query = useRooms(params.channelId ?? '');
+  const voice = useSession((x) => x.voice);
+  const roomId = params.roomId ?? (voice?.channelId === params.channelId ? voice?.roomId : undefined);
   return (
     <div className="mu-panel">
       <VoiceControls channelId={params.channelId ?? ''} />
       <div className="mu-panel-scroll" style={{ padding: 10 }}>
         <QueryState query={query}>
-          {(rooms) => { const r = rooms.find((x) => x.id === params.roomId); return r ? <RoomCard room={r} detailed /> : <StateMessage title="Room closed" body="Temporary rooms close when empty." />; }}
+          {(rooms) => {
+            const r = rooms.find((x) => x.id === roomId);
+            if (r) return <RoomCard room={r} detailed />;
+            if (!rooms.length) return <StateMessage title="No rooms" body="Create a temporary room to start talking." />;
+            return <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 8 }}>{rooms.map((x) => <RoomCard key={x.id} room={x} detailed={false} />)}</div>;
+          }}
         </QueryState>
       </div>
     </div>

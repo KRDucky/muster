@@ -45,7 +45,8 @@ export const moduleHome = (module: ModuleId): ShellView => HOMES[module] ?? 'com
  */
 export function routeOpen(view: ShellView, module: ModuleId, on: { existing: boolean; content: boolean }): 'existing' | 'content' | { view: ShellView } {
   if (on.existing) return 'existing';
-  const target = moduleHome(module);
+  // A call opens in whatever layout you are on (decision 8).
+  const target = module === 'call' ? view : moduleHome(module);
   return view === target && on.content ? 'content' : { view: target };
 }
 

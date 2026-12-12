@@ -7,7 +7,7 @@ import type { ModuleParams } from '@/types/workspace';
 import { useSession } from '@/stores/sessionStore';
 
 const A = 'https://a.example';
-const stream = (id: string, title: string) => ({ id: `${A}|${id}`, title, broadcasterId: `${A}|u1`, communityId: `${A}|k1`, channelId: null, game: 'Ops', provider: 'p2p', viewerCount: 3, method: 'p2p', startedAt: '2026-12-12T00:00:00Z' });
+const stream = (id: string, title: string) => ({ id: `${A}|${id}`, title, broadcasterId: `${A}|u1`, communityId: `${A}|k1`, channelId: `${A}|ch-${id}`, game: 'Ops', provider: 'p2p', viewerCount: 3, method: 'p2p', startedAt: '2026-12-12T00:00:00Z' });
 vi.mock('@/features/workspaces/actions', () => ({ openModule: vi.fn(), replaceCard: vi.fn() }));
 vi.mock('@/services/container', () => ({
   services: () => ({ streaming: { listLive: async () => [stream('s1', 'Night ops'), stream('s2', 'Mining run')] } }),
@@ -26,6 +26,12 @@ describe('stream player', () => {
     expect(await screen.findByText('Night ops')).toBeTruthy();
     expect(screen.getByText('Mining run')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Theater mode' })).toBeNull();
+  });
+
+  it("a stream channel's player shows that channel's stream", async () => {
+    render(<QueryClientProvider client={new QueryClient()}><Tooltip.Provider><StreamPlayerPanel {...({ ...props, params: { channelId: `${A}|ch-s2` } } as IDockviewPanelProps<ModuleParams>)} /></Tooltip.Provider></QueryClientProvider>);
+    expect(await screen.findByRole('button', { name: 'Theater mode' })).toBeTruthy();
+    expect(screen.queryByText('Night ops')).toBeNull();
   });
 
   it('offers Go live and Viewers with sample data', async () => {
