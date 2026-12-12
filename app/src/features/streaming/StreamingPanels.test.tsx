@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -34,6 +34,14 @@ describe('stream player', () => {
     expect(screen.queryByText('Night ops')).toBeNull();
     // The chat card follows the session's stream, so the player makes its stream the watched one.
     expect(useSession.getState().watchingStreamId).toBe(`${A}|s2`);
+  });
+
+  it('a stream picked elsewhere is not undone by a player showing a channel', async () => {
+    render(<QueryClientProvider client={new QueryClient()}><Tooltip.Provider><StreamPlayerPanel {...({ ...props, params: { channelId: `${A}|ch-s2` } } as IDockviewPanelProps<ModuleParams>)} /></Tooltip.Provider></QueryClientProvider>);
+    await screen.findByRole('button', { name: 'Theater mode' });
+    act(() => useSession.getState().watch(`${A}|s1`));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(useSession.getState().watchingStreamId).toBe(`${A}|s1`);
   });
 
   it('offers Go live and Viewers with sample data', async () => {

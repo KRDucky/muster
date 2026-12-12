@@ -71,8 +71,10 @@ export function StreamPlayerPanel({ params, api }: IDockviewPanelProps<ModulePar
   const shown = (params.streamId ? list.find((x) => x.id === params.streamId) : undefined)
     ?? (params.channelId ? list.find((x) => x.channelId === params.channelId) : undefined)
     ?? list.find((x) => x.id === watching);
-  // The chat card follows the session's stream: make the shown stream the watched one.
-  useEffect(() => { if (shown && shown.id !== watching) useSession.getState().watch(shown.id); }, [shown, watching]);
+  // The chat card follows the session's stream: when this card starts showing a stream, make it the
+  // watched one. Only on that change, so a stream picked elsewhere afterwards is not undone.
+  const shownId = shown?.id;
+  useEffect(() => { if (shownId && shownId !== useSession.getState().watchingStreamId) useSession.getState().watch(shownId); }, [shownId]);
   return <QueryState query={live}>{(list) => {
     const st = shown;
     if (!st) return list.length ? <StreamBrowserPanel /> : <StateMessage title="Nobody is live" body="Live broadcasts from your communities appear here." />;
