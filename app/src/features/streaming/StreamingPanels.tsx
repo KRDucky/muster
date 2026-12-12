@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import type { IDockviewPanelProps } from 'dockview-react';
-import { Globe, Lock, PictureInPicture2, Maximize2 } from 'lucide-react';
+import { Globe, Lock, PictureInPicture2, Maximize2, Radio, Users } from 'lucide-react';
+import { replaceCard } from '@/features/workspaces/actions';
+import { isShown, liveMode } from '@/features/workspaces/presets';
 import type { LiveStream, StreamProvider } from '@/types/models';
 import type { ModuleParams } from '@/types/workspace';
 import { services } from '@/services/container';
@@ -56,10 +58,28 @@ export function StreamPlayer({ stream }: { stream: LiveStream }) {
   );
 }
 
+const SIDE = ['stream-chat', 'viewers', 'broadcast'] as const;
+
+/** The stream being watched; with none picked, the streams to pick from (Streaming's empty state). */
 export function StreamPlayerPanel({ params, api }: IDockviewPanelProps<ModuleParams>) {
   const live = useLive();
   const watching = useSession((s) => s.watchingStreamId);
-  return <QueryState query={live}>{(list) => { const st = list.find((x) => x.id === (params.streamId ?? watching)) ?? list[0]; return st ? <div style={{ height: '100%', position: 'relative' }}><StreamPlayer stream={st} /><span style={{ position: 'absolute', right: 8, top: 8 }}><IconButton icon={Maximize2} label="Theater mode" onClick={() => (api.isGroupActive && api.group.api.isMaximized() ? api.group.api.exitMaximized() : api.group.api.maximize())} /></span></div> : <StateMessage title="Nobody is live" body="Live broadcasts from your communities appear here." />; }}</QueryState>;
+  const [side, setSide] = useState<(typeof SIDE)[number]>('stream-chat');
+  const show = (m: (typeof SIDE)[number]) => { const next = side === m ? 'stream-chat' : m; setSide(next); replaceCard(next, SIDE); };
+  return <QueryState query={live}>{(list) => {
+    const st = list.find((x) => x.id === (params.streamId ?? watching));
+    if (!st) return list.length ? <StreamBrowserPanel /> : <StateMessage title="Nobody is live" body="Live broadcasts from your communities appear here." />;
+    return (
+      <div style={{ height: '100%', position: 'relative' }}>
+        <StreamPlayer stream={st} />
+        <span style={{ position: 'absolute', right: 8, top: 8, display: 'flex', gap: 4 }}>
+          {isShown('broadcast', liveMode()) && <Button icon={Radio} aria-pressed={side === 'broadcast'} onClick={() => show('broadcast')}>Go live</Button>}
+          {isShown('viewers', liveMode()) && <Button icon={Users} aria-pressed={side === 'viewers'} onClick={() => show('viewers')}>Viewers</Button>}
+          <IconButton icon={Maximize2} label="Theater mode" onClick={() => (api.isGroupActive && api.group.api.isMaximized() ? api.group.api.exitMaximized() : api.group.api.maximize())} />
+        </span>
+      </div>
+    );
+  }}</QueryState>;
 }
 
 export function StreamBrowserPanel() {

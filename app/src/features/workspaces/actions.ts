@@ -74,6 +74,19 @@ function showInView(api: DockviewApi, module: ModuleId, params: ModuleParams) {
   return panel;
 }
 
+/** Puts `module` in the card now holding any of `among` (e.g. the stream's side card), replacing it; elsewhere it opens as usual. */
+export function replaceCard(module: ModuleId, among: readonly ModuleId[]) {
+  const api = current;
+  if (!api) return;
+  const group = api.groups.find((g) => g.panels.some((p) => among.includes(p.api.component as ModuleId)));
+  if (!group) { openModule(module); return; }
+  const already = group.panels.find((p) => p.api.component === module);
+  if (already) { already.api.setActive(); return; }
+  const before = [...group.panels];
+  const panel = addModulePanel(api, module, {}, { referenceGroup: group, direction: 'within' });
+  before.filter((p) => p !== panel).forEach((p) => p.api.close());
+}
+
 /** Opens what was queued for a view, once that view has been built (WorkspaceHost). */
 export const applyPending = (api: DockviewApi, open: PendingOpen) => showInView(api, open.module, open.params);
 
