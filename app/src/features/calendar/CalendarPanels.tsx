@@ -15,7 +15,7 @@ import { openModule } from '@/features/workspaces/actions';
 import { Button, Chip, IconButton, Row, Section, Segmented } from '@/components/ui/primitives';
 import { QueryState, StateMessage } from '@/components/ui/QueryState';
 import { LeftOutNotice } from '@/components/ui/LeftOutNotice';
-import { AGENDA_DAYS, dayOffsets, monthGrid, myTimeZone, occurrencesOn, rangeDays, rangeFor } from './dates';
+import { AGENDA_DAYS, dayOffsets, fromZonedInput, monthGrid, myTimeZone, occurrencesOn, rangeDays, rangeFor } from './dates';
 import { calendarColor, useChannelsOfType } from './calendars';
 import { EventEditorDialog } from './EventEditorDialog';
 
@@ -37,13 +37,13 @@ export function CalendarPanel({ params, api, channel }: IDockviewPanelProps<Modu
   const [cursor, setCursor] = useState(() => new Date());
   const [tz, setTz] = useState<string>('local');
   const [hidden, setHidden] = useState<Set<string>>(new Set());
-  const [creating, setCreating] = useState<Date | null>(null);
+  const [creating, setCreating] = useState<{ start: Date; zone: string } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const range = useMemo(() => rangeFor(view, cursor), [view, cursor]);
   const query = useEvents(range, channel?.id);
   const calendars = useChannelsOfType('calendar');
   const changeView = (v: View) => { setView(v); api.updateParameters({ calendarView: v }); };
-  const step = (dir: number) => { const d = new Date(cursor); if (view === 'month') d.setMonth(d.getMonth() + dir); else d.setDate(d.getDate() + dir * (view === 'day' ? 1 : view === 'agenda' ? AGENDA_DAYS : 7)); setCursor(d); };
+  const step = (dir: number) => { const d = new Date(cursor); if (view === 'month') { d.setDate(1); d.setMonth(d.getMonth() + dir); } else d.setDate(d.getDate() + dir * (view === 'day' ? 1 : view === 'agenda' ? AGENDA_DAYS : 7)); setCursor(d); };
   const chips = channel ? [] : [...calendars.map((c) => ({ key: c.channel.id, label: `${c.channel.name} · ${c.community.name}` })), { key: 'personal', label: 'Personal' }];
   const visible = (query.data ?? []).filter((e) => !hidden.has(keyOf(e)));
   /** One iCalendar file per server: an export names events on one server only. */
@@ -65,7 +65,7 @@ export function CalendarPanel({ params, api, channel }: IDockviewPanelProps<Modu
         <span style={{ flex: 1 }} />
         <Segmented label="View" value={view} onChange={changeView} options={[{ value: 'month', label: 'Month' }, { value: 'week', label: 'Week' }, { value: 'day', label: 'Day' }, { value: 'agenda', label: 'Agenda' }]} />
         <select className="mu-input" aria-label="Time zone" value={tz} onChange={(e) => setTz(e.target.value)}>{zones().map((z) => <option key={z} value={z}>{z === 'local' ? 'Local time' : z}</option>)}</select>
-        <Button icon={Plus} onClick={() => setCreating(cursor)}>New event</Button>
+        <Button icon={Plus} onClick={() => setCreating({ start: cursor, zone: tz === 'local' ? myTimeZone() : tz })}>New event</Button>
         <IconButton icon={Download} label="Export iCalendar (.ics)" onClick={() => void exportVisible()} />
       </div>
       {chips.length > 1 && (
@@ -82,7 +82,7 @@ export function CalendarPanel({ params, api, channel }: IDockviewPanelProps<Modu
           return <TimeGrid events={visible} days={rangeDays(cursor, view)} tz={tz} onCreate={setCreating} />;
         }}
       </QueryState>
-      <EventEditorDialog open={creating !== null} onOpenChange={(o) => { if (!o) setCreating(null); }} defaultStart={creating ?? undefined} defaultChannelId={channel?.id} />
+      <EventEditorDialog open={creating !== null} onOpenChange={(o) => { if (!o) setCreating(null); }} defaultStart={creating?.start} defaultTimeZone={creating?.zone} defaultChannelId={channel?.id} />
     </div>
   );
 }
@@ -107,7 +107,10 @@ function Month({ events, cursor, tz }: { events: CalendarEvent[]; cursor: Date; 
 
 const HOUR_PX = 36;
 /** Week and day views: a 24 h time grid per day. Select an empty hour to create an event there. */
-function TimeGrid({ events, days, tz, onCreate }: { events: CalendarEvent[]; days: Date[]; tz: string; onCreate: (d: Date) => void }) {
+function TimeGrid({ events, days, tz, onCreate }: { events: CalendarEvent[]; days: Date[]; tz: string; onCreate: (slot: { start: Date; zone: string }) => void }) {
+  // The rows are hours of the zone the calendar is shown in, so a slot is that hour there.
+  const zone = tz === 'local' ? myTimeZone() : tz;
+  const pad = (n: number) => String(n).padStart(2, '0');
   return (
     <section className="mu-panel-scroll" aria-label={days.length === 1 ? 'Day' : 'Week'}>
       <div style={{ display: 'grid', gridTemplateColumns: `44px repeat(${days.length}, minmax(0, 1fr))`, position: 'sticky', top: 0, background: 'var(--mu-bg-1)', zIndex: 1, borderBottom: '1px solid var(--mu-line)' }}>
@@ -118,8 +121,8 @@ function TimeGrid({ events, days, tz, onCreate }: { events: CalendarEvent[]; day
         {days.map((d) => (
           <div key={d.toISOString()} style={{ position: 'relative', borderLeft: '1px solid var(--mu-line)' }}>
             {Array.from({ length: 24 }, (_, hour) => {
-              const start = new Date(d.getFullYear(), d.getMonth(), d.getDate(), hour);
-              return <button key={hour} type="button" aria-label={`Create event at ${start.toLocaleString()}`} onClick={() => onCreate(start)}
+              const at = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(hour)}:00`;
+              return <button key={hour} type="button" aria-label={`Create event on ${at.replace('T', ' at ')}`} onClick={() => onCreate({ start: new Date(fromZonedInput(at, zone)), zone })}
                 style={{ display: 'block', width: '100%', height: HOUR_PX, border: 0, borderTop: '1px solid var(--mu-line)', background: 'transparent' }} />;
             })}
             {occurrencesOn(events, d, tz).map((e) => { const o = dayOffsets(e, tz); return (
@@ -131,7 +134,7 @@ function TimeGrid({ events, days, tz, onCreate }: { events: CalendarEvent[]; day
           </div>
         ))}
       </div>
-      <p style={{ margin: 0, padding: '6px 10px', fontSize: 11.5, color: 'var(--mu-text-3)' }}>Select a time slot to create an event. Hours are shown in your time; events show in the time zone chosen above.</p>
+      <p style={{ margin: 0, padding: '6px 10px', fontSize: 11.5, color: 'var(--mu-text-3)' }}>Select a time slot to create an event. Hours and events are shown in the time zone chosen above.</p>
     </section>
   );
 }
@@ -167,7 +170,9 @@ export function EventDetailsPanel() {
   return (
     <QueryState query={query}>
       {(events) => {
-        const e = events.find((x) => x.id === selected.eventId && (!selected.occurrence || x.occurrenceStart === selected.occurrence));
+        const mine = events.filter((x) => x.id === selected.eventId);
+        const at = selected.occurrence ? Date.parse(selected.occurrence) : NaN;
+        const e = Number.isNaN(at) ? mine[0] : mine.find((x) => Date.parse(x.occurrenceStart) === at) ?? [...mine].sort((x, y) => Math.abs(Date.parse(x.occurrenceStart) - at) - Math.abs(Date.parse(y.occurrenceStart) - at))[0];
         if (!e) return <StateMessage title="Event not found" body="It may have been deleted or moved." />;
         const zonesShown = [...new Set(['local', e.timeZone, 'UTC'])];
         const full = e.participantLimit !== null && e.goingCount >= e.participantLimit && e.myRsvp !== 'going';
@@ -197,7 +202,12 @@ export function EventDetailsPanel() {
               {zonesShown.map((z) => <Fragment key={z}><dt style={{ color: 'var(--mu-text-3)' }}>{z === 'local' ? 'Your time' : z === e.timeZone ? `${z} (event)` : z}</dt><dd className="mu-mono" style={{ margin: 0 }}>{fmtTime(e.occurrenceStart, z)}</dd></Fragment>)}
             </dl>
             {e.channelId && <Answers event={e} />}
-            <EventEditorDialog open={editing} onOpenChange={setEditing} event={e} />
+            <EventEditorDialog open={editing} onOpenChange={setEditing} event={e} onSaved={(patch) => {
+              // A moved series moves this occurrence by as much: keep showing it.
+              if (patch.start === undefined) return;
+              const moved = new Date(Date.parse(e.occurrenceStart) + Date.parse(patch.start) - Date.parse(e.start)).toISOString().replace('.000Z', 'Z');
+              useUi.getState().set({ selectedOccurrence: { eventId: e.id, occurrence: moved } });
+            }} />
           </div>
         );
       }}

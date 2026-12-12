@@ -75,4 +75,19 @@ describe('calendar views', () => {
     show();
     expect((await screen.findByRole('status')).textContent).toContain("b.example didn't answer");
   });
+
+  it('creates from a time slot at that hour in the time zone the calendar is shown in', async () => {
+    show();
+    fireEvent.click(screen.getByRole('button', { name: 'Week' }));
+    fireEvent.change(screen.getByLabelText('Time zone'), { target: { value: 'America/Chicago' } });
+    fireEvent.click(await screen.findByRole('button', { name: 'Create event on 2026-11-15 at 19:00' }));
+    expect(((await screen.findByLabelText('Starts (America/Chicago)')) as HTMLInputElement).value).toBe('2026-11-15T19:00');
+  });
+
+  it('steps from the last day of a month to the next month', async () => {
+    vi.setSystemTime(new Date(2027, 0, 31, 12));
+    show();
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(await screen.findByText('February 2027')).toBeTruthy();
+  });
 });
