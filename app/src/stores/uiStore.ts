@@ -5,7 +5,8 @@ import type { Id } from '@/types/models';
 export interface UiState {
   activeCommunityId: Id;
   overviewScope: Id | 'all';
-  selectedEventId: Id;
+  /** The occurrence the event details panel shows. */
+  selectedOccurrence: { eventId: Id; occurrence: string } | null;
   selectedDocumentId: Id;
   paletteOpen: boolean;
   libraryOpen: boolean;
@@ -19,7 +20,7 @@ let toastId = 0;
 export const useUi = create<UiState>()((set, get) => ({
   activeCommunityId: 'vgc',
   overviewScope: 'all',
-  selectedEventId: 'e1',
+  selectedOccurrence: null,
   selectedDocumentId: 'comms',
   paletteOpen: false,
   libraryOpen: false,

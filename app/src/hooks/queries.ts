@@ -23,8 +23,10 @@ export const qk = {
   rooms: (ch: Id) => ['rooms', ch] as const,
   users: (ids: Id[]) => ['users', [...ids].sort().join(',')] as const,
   live: (c?: Id) => ['live', c ?? 'all'] as const,
+  /** Prefix of every calendar listing; `eventsIn` adds the window and channel. */
   events: ['events'] as const,
-  availability: (g: Id) => ['availability', g] as const,
+  eventsIn: (from: string, to: string, channelId?: Id) => ['events', from, to, channelId ?? 'all'] as const,
+  availability: (channelId: Id, from: string) => ['availability', channelId, from] as const,
   docTree: (s?: Id) => ['docTree', s ?? 'all'] as const,
   doc: (id: Id) => ['doc', id] as const,
   revisions: (id: Id) => ['revisions', id] as const,
@@ -97,8 +99,9 @@ export function useMessageSearch(ch: Id, raw: string) {
 }
 export const useRooms = (ch: Id) => useQuery({ queryKey: qk.rooms(ch), queryFn: () => services().voiceDirectory.listRooms(ch) });
 export const useLive = (c?: Id) => useQuery({ queryKey: qk.live(c), queryFn: () => services().streaming.listLive(c) });
-export const useEvents = () => useQuery({ queryKey: qk.events, queryFn: () => services().calendar.listEvents({ from: '2026-11-30', to: '2027-01-31' }) });
-export const useAvailability = (g: Id) => useQuery({ queryKey: qk.availability(g), queryFn: () => services().calendar.getAvailability(g, 'week') });
+/** Occurrences in a window (≤ 100 days), one channel's or all; calendars send no realtime events, so refresh each minute. */
+export const useEvents = (range: { from: string; to: string }, channelId?: Id) => useQuery({ queryKey: qk.eventsIn(range.from, range.to, channelId), queryFn: () => services().calendar.listEvents(range, channelId), refetchInterval: 60_000 });
+export const useAvailability = (channelId: Id, from: string, to: string) => useQuery({ queryKey: qk.availability(channelId, from), queryFn: () => services().calendar.getAvailability(channelId, from, to), enabled: !!channelId, refetchInterval: 60_000 });
 export const useDocTree = (space?: Id) => useQuery({ queryKey: qk.docTree(space), queryFn: () => services().documents.listTree(space) });
 export const useDocContent = (id: Id) => useQuery({ queryKey: qk.doc(id), queryFn: () => services().documents.getContent(id) });
 export const useRevisions = (id: Id) => useQuery({ queryKey: qk.revisions(id), queryFn: () => services().documents.listRevisions(id) });

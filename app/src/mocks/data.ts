@@ -93,12 +93,18 @@ export const streams: LiveStream[] = [
   { id: 's4', title: 'Squad 1 dive, screen share', broadcasterId: 'mako', communityId: 'vgc', channelId: null, method: 'p2p', provider: 'p2p', publicOnProvider: false, embedUrl: null, viewerCount: 3, game: 'Helldivers 2', startedAt: iso(1, 9, 40) },
 ];
 
+/** One occurrence as the server lists it (mock events don't repeat beyond the one shown). */
+const occ = (e: Omit<CalendarEvent, 'occurrenceStart' | 'occurrenceEnd' | 'waitlistCount' | 'myWaitlistPosition' | 'channelId' | 'timeZone'> & { channelId?: string | null }): CalendarEvent => ({
+  channelId: 'events', timeZone: 'Europe/Berlin', waitlistCount: 0, myWaitlistPosition: null, ...e,
+  occurrenceStart: e.start, occurrenceEnd: new Date(Date.parse(e.start) + e.durationMinutes * 60_000).toISOString(),
+});
+const weekly = { frequency: 'weekly' as const, interval: 1, until: null, count: null };
 export const events: CalendarEvent[] = [
-  { id: 'e1', title: 'Op Silent Anvil', description: 'Combined fleet escort from Stanton to Pyro II.', communityId: 'vgc', calendar: 'Star Citizen', start: iso(3, 19), durationMinutes: 180, recurrence: 'none', location: 'Fleet Comms · Command', hostId: 'rook', participantLimit: 24, goingCount: 17, maybeCount: 4, myRsvp: 'going' },
-  { id: 'e2', title: 'Reforger CQB training', description: 'Room clearing drills.', communityId: 'vgc', calendar: 'Arma Reforger', start: iso(5, 17), durationMinutes: 120, recurrence: 'weekly', location: 'Platoon Net', hostId: 'vesper', participantLimit: 16, goingCount: 11, maybeCount: 2, myRsvp: null },
-  { id: 'e3', title: 'Major Order push', description: 'Two squads back-to-back.', communityId: 'vgc', calendar: 'Helldivers 2', start: iso(1, 20), durationMinutes: 120, recurrence: 'none', location: 'Dive Squad', hostId: 'mako', participantLimit: 8, goingCount: 6, maybeCount: 1, myRsvp: 'maybe' },
-  { id: 'e4', title: 'Build night #12', description: 'Spawn rebuild, phase 3.', communityId: 'blk', calendar: 'Blockhaus', start: iso(4, 18, 30), durationMinutes: 180, recurrence: 'weekly', location: 'Build crew', hostId: 'wren', participantLimit: null, goingCount: 9, maybeCount: 3, myRsvp: null },
-  { id: 'e7', title: 'Fleet Week · Day 1', description: 'Joint operations across all game groups.', communityId: 'vgc', calendar: 'Community', start: iso(12, 17), durationMinutes: 300, recurrence: 'none', location: 'Fleet Comms', hostId: 'rook', participantLimit: 60, goingCount: 44, maybeCount: 9, myRsvp: null },
+  occ({ id: 'e1', title: 'Op Silent Anvil', description: 'Combined fleet escort from Stanton to Pyro II.', communityId: 'vgc', start: iso(3, 19), durationMinutes: 180, recurrence: null, location: 'Fleet Comms · Command', hostId: 'rook', participantLimit: 24, goingCount: 17, maybeCount: 4, myRsvp: 'going' }),
+  occ({ id: 'e2', title: 'Reforger CQB training', description: 'Room clearing drills.', communityId: 'vgc', start: iso(5, 17), durationMinutes: 120, recurrence: weekly, location: 'Platoon Net', hostId: 'vesper', participantLimit: 16, goingCount: 11, maybeCount: 2, myRsvp: null }),
+  occ({ id: 'e3', title: 'Major Order push', description: 'Two squads back-to-back.', communityId: 'vgc', start: iso(1, 20), durationMinutes: 120, recurrence: null, location: 'Dive Squad', hostId: 'mako', participantLimit: 8, goingCount: 6, maybeCount: 1, myRsvp: 'maybe' }),
+  occ({ id: 'e4', title: 'Build night #12', description: 'Spawn rebuild, phase 3.', communityId: 'blk', channelId: 'blk-events', start: iso(4, 18, 30), durationMinutes: 180, recurrence: weekly, location: 'Build crew', hostId: 'wren', participantLimit: null, goingCount: 9, maybeCount: 3, myRsvp: null }),
+  occ({ id: 'e7', title: 'Fleet Week · Day 1', description: 'Joint operations across all game groups.', communityId: 'vgc', start: iso(12, 17), durationMinutes: 300, recurrence: null, location: 'Fleet Comms', hostId: 'rook', participantLimit: 60, goingCount: 44, maybeCount: 9, myRsvp: null }),
 ];
 
 export const documents: DocumentNode[] = [

@@ -1,36 +1,60 @@
 import { Fragment, useMemo, useState } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { IDockviewPanelProps } from 'dockview-react';
 import { ChevronLeft, ChevronRight, Download, Pencil, Plus, Sparkles } from 'lucide-react';
-import type { CalendarEvent, Rsvp } from '@/types/models';
+import type { CalendarEvent, Channel, RsvpChoice } from '@/types/models';
 import type { ModuleParams } from '@/types/workspace';
 import { services } from '@/services/container';
+import { originOf } from '@/services/http/scopedId';
 import { downloadText } from '@/lib/download';
-import { qk, useAvailability, useEvents } from '@/hooks/queries';
+import { problemOf } from '@/lib/problem';
+import { qk, useAvailability, useCommunities, useEvents, useMeFor, useUsers } from '@/hooks/queries';
+import { canManageStructure } from '@/features/communities/StructureDialogs';
 import { useUi } from '@/stores/uiStore';
+import { openModule } from '@/features/workspaces/actions';
 import { Button, Chip, IconButton, Row, Section, Segmented } from '@/components/ui/primitives';
 import { QueryState, StateMessage } from '@/components/ui/QueryState';
-import { dayOffsets, expandOccurrences, monthGrid, rangeDays } from './dates';
+import { LeftOutNotice } from '@/components/ui/LeftOutNotice';
+import { AGENDA_DAYS, dayOffsets, fromZonedInput, monthGrid, myTimeZone, occurrencesOn, rangeDays, rangeFor } from './dates';
+import { calendarColor, useChannelsOfType } from './calendars';
 import { EventEditorDialog } from './EventEditorDialog';
 
-const CAL_COLOR: Record<string, string> = { Community: 'var(--mu-accent)', 'Star Citizen': 'oklch(0.74 0.11 250)', 'Arma Reforger': 'oklch(0.74 0.11 130)', 'Helldivers 2': 'oklch(0.8 0.12 85)', Blockhaus: 'oklch(0.74 0.1 165)', Personal: 'oklch(0.74 0.11 320)' };
-const TIMEZONES = ['local', 'UTC', 'America/New_York', 'America/Los_Angeles', 'Asia/Tokyo'] as const;
 type View = NonNullable<ModuleParams['calendarView']>;
+const keyOf = (e: CalendarEvent) => e.channelId ?? 'personal';
+const occKey = (e: CalendarEvent) => `${e.id}@${e.occurrenceStart}`;
+export const fmtTime = (iso: string, tz: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', ...(tz === 'local' ? {} : { timeZone: tz }) });
+const zones = () => [...new Set(['local', 'UTC', myTimeZone(), 'America/New_York', 'America/Chicago', 'America/Los_Angeles', 'Europe/London', 'Europe/Berlin', 'Asia/Tokyo', 'Australia/Sydney'])];
 
-const fmtTime = (iso: string, tz: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', ...(tz === 'local' ? {} : { timeZone: tz }) });
+/** Shows an occurrence in the event details panel. */
+export function selectOccurrence(e: Pick<CalendarEvent, 'id' | 'occurrenceStart'>) {
+  useUi.getState().set({ selectedOccurrence: { eventId: e.id, occurrence: e.occurrenceStart } });
+  openModule('event-details');
+}
 
-/** Month / week / day / agenda over the aggregated personal + community calendars. */
-export function CalendarPanel({ params, api }: IDockviewPanelProps<ModuleParams>) {
-  const query = useEvents();
+/** Month / week / day / agenda over the occurrences in view: one calendar channel's, or every calendar I can see. */
+export function CalendarPanel({ params, api, channel }: IDockviewPanelProps<ModuleParams> & { channel?: Channel }) {
   const [view, setView] = useState<View>(params.calendarView ?? 'month');
-  const [cursor, setCursor] = useState(new Date(2026, 11, 1));
+  const [cursor, setCursor] = useState(() => new Date());
   const [tz, setTz] = useState<string>('local');
   const [hidden, setHidden] = useState<Set<string>>(new Set());
-  const [creating, setCreating] = useState<Date | null>(null);
-  const selectEvent = (id: string) => useUi.getState().set({ selectedEventId: id });
+  const [creating, setCreating] = useState<{ start: Date; zone: string } | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const range = useMemo(() => rangeFor(view, cursor), [view, cursor]);
+  const query = useEvents(range, channel?.id);
+  const calendars = useChannelsOfType('calendar');
   const changeView = (v: View) => { setView(v); api.updateParameters({ calendarView: v }); };
-  const step = (dir: number) => { const d = new Date(cursor); if (view === 'month') d.setMonth(d.getMonth() + dir); else d.setDate(d.getDate() + dir * (view === 'day' ? 1 : 7)); setCursor(d); };
-
+  const step = (dir: number) => { const d = new Date(cursor); if (view === 'month') { d.setDate(1); d.setMonth(d.getMonth() + dir); } else d.setDate(d.getDate() + dir * (view === 'day' ? 1 : view === 'agenda' ? AGENDA_DAYS : 7)); setCursor(d); };
+  const chips = channel ? [] : [...calendars.map((c) => ({ key: c.channel.id, label: `${c.channel.name} · ${c.community.name}` })), { key: 'personal', label: 'Personal' }];
+  const visible = (query.data ?? []).filter((e) => !hidden.has(keyOf(e)));
+  /** One iCalendar file per server: an export names events on one server only. */
+  const exportVisible = async () => {
+    const byServer = new Map<string, string[]>();
+    for (const e of visible) { const o = originOf(e.id) ?? ''; if (!byServer.has(o)) byServer.set(o, []); if (!byServer.get(o)!.includes(e.id)) byServer.get(o)!.push(e.id); }
+    try {
+      for (const [origin, ids] of byServer) downloadText(`muster-${new URL(origin).host}.ics`, await services().calendar.exportIcs(ids.slice(0, 100)), 'text/calendar');
+      setProblem(byServer.size ? null : 'No events in view to export.');
+    } catch (e) { setProblem(problemOf(e)); }
+  };
   return (
     <div className="mu-panel">
       <div role="toolbar" aria-label="Calendar" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', padding: '8px 10px', borderBottom: '1px solid var(--mu-line)' }}>
@@ -40,36 +64,40 @@ export function CalendarPanel({ params, api }: IDockviewPanelProps<ModuleParams>
         <strong style={{ margin: '0 6px' }}>{view === 'day' ? cursor.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }) : view === 'week' ? `Week of ${rangeDays(cursor, 'week')[0]!.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}` : cursor.toLocaleDateString([], { month: 'long', year: 'numeric' })}</strong>
         <span style={{ flex: 1 }} />
         <Segmented label="View" value={view} onChange={changeView} options={[{ value: 'month', label: 'Month' }, { value: 'week', label: 'Week' }, { value: 'day', label: 'Day' }, { value: 'agenda', label: 'Agenda' }]} />
-        <select className="mu-input" aria-label="Time zone" value={tz} onChange={(e) => setTz(e.target.value)}>{TIMEZONES.map((z) => <option key={z} value={z}>{z === 'local' ? 'Local time' : z}</option>)}</select>
-        <Button icon={Plus} onClick={() => setCreating(cursor)}>New event</Button>
-        <IconButton icon={Download} label="Export iCalendar (.ics)" onClick={async () => { const ics = await services().calendar.exportIcs((query.data ?? []).map((e) => e.id)); downloadText('muster-events.ics', ics, 'text/calendar'); }} />
+        <select className="mu-input" aria-label="Time zone" value={tz} onChange={(e) => setTz(e.target.value)}>{zones().map((z) => <option key={z} value={z}>{z === 'local' ? 'Local time' : z}</option>)}</select>
+        <Button icon={Plus} onClick={() => setCreating({ start: cursor, zone: tz === 'local' ? myTimeZone() : tz })}>New event</Button>
+        <IconButton icon={Download} label="Export iCalendar (.ics)" onClick={() => void exportVisible()} />
       </div>
-      <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', padding: '6px 10px', borderBottom: '1px solid var(--mu-line)' }}>
-        {Object.keys(CAL_COLOR).map((c) => <Chip key={c} pressed={!hidden.has(c)} onClick={() => { const n = new Set(hidden); if (n.has(c)) n.delete(c); else n.add(c); setHidden(n); }}><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: CAL_COLOR[c], marginRight: 5 }} />{c}</Chip>)}
-      </div>
+      {chips.length > 1 && (
+        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', padding: '6px 10px', borderBottom: '1px solid var(--mu-line)' }}>
+          {chips.map((c) => <Chip key={c.key} pressed={!hidden.has(c.key)} onClick={() => { const n = new Set(hidden); if (n.has(c.key)) n.delete(c.key); else n.add(c.key); setHidden(n); }}><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: calendarColor(c.key), marginRight: 5 }} />{c.label}</Chip>)}
+        </div>
+      )}
+      {!channel && <LeftOutNotice list="events" queryKey={qk.events} />}
+      {problem && <p role="alert" style={{ margin: '6px 10px', color: 'var(--mu-err)' }}>{problem}</p>}
       <QueryState query={query}>
-        {(events) => {
-          const visible = events.filter((e) => !hidden.has(e.calendar));
-          if (view === 'agenda') return <Agenda events={visible} from={cursor} tz={tz} onSelect={selectEvent} />;
-          if (view === 'month') return <Month events={visible} cursor={cursor} tz={tz} onSelect={selectEvent} />;
-          return <TimeGrid events={visible} days={rangeDays(cursor, view)} tz={tz} onSelect={selectEvent} onCreate={setCreating} />;
+        {() => {
+          if (view === 'agenda') return <Agenda events={visible} from={cursor} tz={tz} />;
+          if (view === 'month') return <Month events={visible} cursor={cursor} tz={tz} />;
+          return <TimeGrid events={visible} days={rangeDays(cursor, view)} tz={tz} onCreate={setCreating} />;
         }}
       </QueryState>
-      <EventEditorDialog open={creating !== null} onOpenChange={(o) => { if (!o) setCreating(null); }} defaultStart={creating ?? undefined} />
+      <EventEditorDialog open={creating !== null} onOpenChange={(o) => { if (!o) setCreating(null); }} defaultStart={creating?.start} defaultTimeZone={creating?.zone} defaultChannelId={channel?.id} />
     </div>
   );
 }
 
-function Month({ events, cursor, tz, onSelect }: { events: CalendarEvent[]; cursor: Date; tz: string; onSelect: (id: string) => void }) {
+function Month({ events, cursor, tz }: { events: CalendarEvent[]; cursor: Date; tz: string }) {
   const days = useMemo(() => monthGrid(cursor), [cursor]);
   return (
     <section aria-label="Month" style={{ flex: 1, minHeight: 0, display: 'grid', gridTemplateColumns: 'repeat(7, minmax(0, 1fr))', gridTemplateRows: `repeat(${days.length / 7}, minmax(0, 1fr))` }}>
       {days.map(({ date, inMonth }) => {
-        const evs = expandOccurrences(events, date);
+        const evs = occurrencesOn(events, date, tz);
         return (
-          <div key={date.toISOString()} style={{ borderRight: '1px solid var(--mu-line)', borderBottom: '1px solid var(--mu-line)', padding: 4, minHeight: 0, overflow: 'hidden', background: inMonth ? undefined : 'var(--mu-bg-0)' }}>
+          <div key={date.toISOString()} aria-label={date.toDateString()} style={{ borderRight: '1px solid var(--mu-line)', borderBottom: '1px solid var(--mu-line)', padding: 4, minHeight: 0, overflow: 'hidden', background: inMonth ? undefined : 'var(--mu-bg-0)' }}>
             <span className="mu-mono" style={{ fontSize: 11.5, color: inMonth ? 'var(--mu-text)' : 'var(--mu-text-3)' }}>{date.getDate()}</span>
-            {evs.slice(0, 3).map((e) => <button key={e.id} type="button" onClick={() => onSelect(e.id)} style={{ display: 'block', width: '100%', marginTop: 2, padding: '1px 4px', border: 0, borderRadius: 3, background: 'var(--mu-bg-2)', boxShadow: `inset 2px 0 0 ${CAL_COLOR[e.calendar]}`, fontSize: 11, textAlign: 'left', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}><span className="mu-mono" style={{ color: 'var(--mu-text-2)', fontSize: 10 }}>{fmtTime(e.start, tz)}</span> {e.title}</button>)}
+            {evs.slice(0, 3).map((e) => <button key={occKey(e)} type="button" onClick={() => selectOccurrence(e)} style={{ display: 'block', width: '100%', marginTop: 2, padding: '1px 4px', border: 0, borderRadius: 3, background: 'var(--mu-bg-2)', boxShadow: `inset 2px 0 0 ${calendarColor(keyOf(e))}`, fontSize: 11, textAlign: 'left', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}><span className="mu-mono" style={{ color: 'var(--mu-text-2)', fontSize: 10 }}>{fmtTime(e.occurrenceStart, tz)}</span> {e.title}</button>)}
+            {evs.length > 3 && <span style={{ fontSize: 10.5, color: 'var(--mu-text-3)' }}>+{evs.length - 3} more</span>}
           </div>
         );
       })}
@@ -78,8 +106,11 @@ function Month({ events, cursor, tz, onSelect }: { events: CalendarEvent[]; curs
 }
 
 const HOUR_PX = 36;
-/** Week and day views: a 24 h time grid per day. Click an empty slot to create an event there. */
-function TimeGrid({ events, days, tz, onSelect, onCreate }: { events: CalendarEvent[]; days: Date[]; tz: string; onSelect: (id: string) => void; onCreate: (d: Date) => void }) {
+/** Week and day views: a 24 h time grid per day. Select an empty hour to create an event there. */
+function TimeGrid({ events, days, tz, onCreate }: { events: CalendarEvent[]; days: Date[]; tz: string; onCreate: (slot: { start: Date; zone: string }) => void }) {
+  // The rows are hours of the zone the calendar is shown in, so a slot is that hour there.
+  const zone = tz === 'local' ? myTimeZone() : tz;
+  const pad = (n: number) => String(n).padStart(2, '0');
   return (
     <section className="mu-panel-scroll" aria-label={days.length === 1 ? 'Day' : 'Week'}>
       <div style={{ display: 'grid', gridTemplateColumns: `44px repeat(${days.length}, minmax(0, 1fr))`, position: 'sticky', top: 0, background: 'var(--mu-bg-1)', zIndex: 1, borderBottom: '1px solid var(--mu-line)' }}>
@@ -90,54 +121,93 @@ function TimeGrid({ events, days, tz, onSelect, onCreate }: { events: CalendarEv
         {days.map((d) => (
           <div key={d.toISOString()} style={{ position: 'relative', borderLeft: '1px solid var(--mu-line)' }}>
             {Array.from({ length: 24 }, (_, hour) => {
-              const start = new Date(d.getFullYear(), d.getMonth(), d.getDate(), hour);
-              return <button key={hour} type="button" aria-label={`Create event at ${start.toLocaleString()}`}
-                onClick={() => onCreate(start)}
+              const at = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(hour)}:00`;
+              return <button key={hour} type="button" aria-label={`Create event on ${at.replace('T', ' at ')}`} onClick={() => onCreate({ start: new Date(fromZonedInput(at, zone)), zone })}
                 style={{ display: 'block', width: '100%', height: HOUR_PX, border: 0, borderTop: '1px solid var(--mu-line)', background: 'transparent' }} />;
             })}
-            {expandOccurrences(events, d).map((e) => { const o = dayOffsets(e); return (
-              <button key={e.id} type="button" onClick={() => onSelect(e.id)} title={e.title}
-                style={{ position: 'absolute', left: 2, right: 2, top: `${o.top * 100}%`, height: `${o.height * 100}%`, padding: '2px 4px', border: 0, borderRadius: 3, background: 'var(--mu-bg-2)', boxShadow: `inset 2px 0 0 ${CAL_COLOR[e.calendar]}`, textAlign: 'left', overflow: 'hidden', fontSize: 11 }}>
-                <span className="mu-mono" style={{ display: 'block', fontSize: 10, color: 'var(--mu-text-2)' }}>{fmtTime(e.start, tz)}</span>{e.title}
+            {occurrencesOn(events, d, tz).map((e) => { const o = dayOffsets(e, tz); return (
+              <button key={occKey(e)} type="button" onClick={() => selectOccurrence(e)} title={e.title}
+                style={{ position: 'absolute', left: 2, right: 2, top: `${o.top * 100}%`, height: `${o.height * 100}%`, padding: '2px 4px', border: 0, borderRadius: 3, background: 'var(--mu-bg-2)', boxShadow: `inset 2px 0 0 ${calendarColor(keyOf(e))}`, textAlign: 'left', overflow: 'hidden', fontSize: 11 }}>
+                <span className="mu-mono" style={{ display: 'block', fontSize: 10, color: 'var(--mu-text-2)' }}>{fmtTime(e.occurrenceStart, tz)}</span>{e.title}
               </button>
             ); })}
           </div>
         ))}
       </div>
-      <p style={{ margin: 0, padding: '6px 10px', fontSize: 11.5, color: 'var(--mu-text-3)' }}>Select a time slot to create an event.</p>
+      <p style={{ margin: 0, padding: '6px 10px', fontSize: 11.5, color: 'var(--mu-text-3)' }}>Select a time slot to create an event. Hours and events are shown in the time zone chosen above.</p>
     </section>
   );
 }
 
-function Agenda({ events, from, days = 21, tz, onSelect }: { events: CalendarEvent[]; from: Date; days?: number; tz: string; onSelect: (id: string) => void }) {
-  const out = Array.from({ length: days }, (_, i) => { const d = new Date(from); d.setDate(from.getDate() + i); return { d, evs: expandOccurrences(events, d) }; }).filter((x) => x.evs.length);
-  if (!out.length) return <StateMessage title="Nothing scheduled" body="No events in this range for the selected calendars." />;
-  return <div className="mu-panel-scroll">{out.map(({ d, evs }) => <Section key={d.toISOString()} label={d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })}>{evs.map((e) => <Row key={e.id} onClick={() => onSelect(e.id)} leading={<span style={{ width: 3, alignSelf: 'stretch', borderRadius: 2, background: CAL_COLOR[e.calendar] }} />} title={e.title} sub={`${e.calendar} · ${e.location}`} meta={fmtTime(e.start, tz)} />)}</Section>)}</div>;
+function Agenda({ events, from, tz }: { events: CalendarEvent[]; from: Date; tz: string }) {
+  const out = Array.from({ length: AGENDA_DAYS }, (_, i) => { const d = new Date(from.getFullYear(), from.getMonth(), from.getDate() + i); return { d, evs: occurrencesOn(events, d, tz) }; }).filter((x) => x.evs.length);
+  if (!out.length) return <StateMessage title="Nothing scheduled" body="No events in these three weeks for the selected calendars." />;
+  return <div className="mu-panel-scroll">{out.map(({ d, evs }) => <Section key={d.toISOString()} label={d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })}>{evs.map((e) => <Row key={occKey(e)} onClick={() => selectOccurrence(e)} leading={<span style={{ width: 3, alignSelf: 'stretch', borderRadius: 2, background: calendarColor(keyOf(e)) }} />} title={e.title} sub={[e.location, e.channelId ? null : 'Personal'].filter(Boolean).join(' · ')} meta={fmtTime(e.occurrenceStart, tz)} />)}</Section>)}</div>;
 }
 
+/** The selected occurrence: when, where, my answer, who is coming, and (host, after it starts) who came. */
 export function EventDetailsPanel() {
-  const query = useEvents();
+  const selected = useUi((s) => s.selectedOccurrence);
   const qc = useQueryClient();
-  const selected = useUi((s) => s.selectedEventId);
   const [editing, setEditing] = useState(false);
-  const setRsvp = async (id: string, r: Rsvp) => { await services().calendar.setRsvp(id, r); await qc.invalidateQueries({ queryKey: qk.events }); };
+  const [problem, setProblem] = useState<string | null>(null);
+  // The day around the occurrence, or (opened from a notification without one) the next 90 days.
+  const range = useMemo(() => {
+    const at = selected?.occurrence ? Date.parse(selected.occurrence) : Date.now();
+    return { from: new Date(at - 864e5).toISOString(), to: new Date(at + (selected?.occurrence ? 1 : 90) * 864e5).toISOString() };
+  }, [selected]);
+  const query = useQuery({ queryKey: [...qk.eventsIn(range.from, range.to), 'details'], queryFn: () => services().calendar.listEvents(range), enabled: !!selected, refetchInterval: 60_000 });
+  if (!selected) return <StateMessage title="No event selected" body="Choose an event in the calendar." />;
+  const answer = async (e: CalendarEvent, status: RsvpChoice) => {
+    try { await services().calendar.setRsvp(e.id, e.occurrenceStart, status); setProblem(null); } catch (err) { setProblem(problemOf(err)); }
+    await qc.invalidateQueries({ queryKey: qk.events });
+    await qc.invalidateQueries({ queryKey: ['rsvps', e.id] });
+  };
+  const exportOne = async (e: CalendarEvent) => {
+    try { downloadText(`${e.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'event'}.ics`, await services().calendar.exportIcs([e.id]), 'text/calendar'); setProblem(null); }
+    catch (err) { setProblem(problemOf(err)); }
+  };
   return (
     <QueryState query={query}>
       {(events) => {
-        const e = events.find((x) => x.id === selected) ?? events[0];
-        if (!e) return <StateMessage title="No event selected" body="Choose an event in the calendar." />;
+        const mine = events.filter((x) => x.id === selected.eventId);
+        const at = selected.occurrence ? Date.parse(selected.occurrence) : NaN;
+        const e = Number.isNaN(at) ? mine[0] : mine.find((x) => Date.parse(x.occurrenceStart) === at) ?? [...mine].sort((x, y) => Math.abs(Date.parse(x.occurrenceStart) - at) - Math.abs(Date.parse(y.occurrenceStart) - at))[0];
+        if (!e) return <StateMessage title="Event not found" body="It may have been deleted or moved." />;
+        const zonesShown = [...new Set(['local', e.timeZone, 'UTC'])];
         const full = e.participantLimit !== null && e.goingCount >= e.participantLimit && e.myRsvp !== 'going';
         return (
           <div className="mu-panel mu-panel-scroll" style={{ padding: 14, gap: 12 }}>
-            <div><div style={{ fontSize: 11, fontWeight: 600, color: CAL_COLOR[e.calendar], textTransform: 'uppercase' }}>{e.calendar}{e.recurrence !== 'none' && ` · repeats ${e.recurrence}`}</div><h2 style={{ margin: '3px 0', fontSize: 18, display: 'flex', alignItems: 'center', gap: 6 }}><span style={{ flex: 1 }}>{e.title}</span><IconButton icon={Pencil} label="Edit event" onClick={() => setEditing(true)} /></h2><div style={{ fontSize: 12.5, color: 'var(--mu-text-2)' }}>{new Date(e.start).toLocaleString([], { dateStyle: 'full', timeStyle: 'short' })} · {e.durationMinutes / 60} h</div></div>
-            <Segmented label="RSVP" value={e.myRsvp ?? 'none'} onChange={(v) => void setRsvp(e.id, v === 'none' ? null : (v as Rsvp))} options={[{ value: 'going', label: full ? 'Full · waitlist' : 'Going' }, { value: 'maybe', label: 'Maybe' }, { value: 'declined', label: 'Can’t go' }]} />
-            <div style={{ fontSize: 12 }}>{e.goingCount} going · {e.maybeCount} maybe {e.participantLimit && `· limit ${e.participantLimit}`}</div>
-            <p style={{ margin: 0, color: 'var(--mu-text-2)' }}>{e.description}</p>
+            <div>
+              <div style={{ fontSize: 11, fontWeight: 600, color: calendarColor(keyOf(e)), textTransform: 'uppercase' }}>{e.channelId ? 'Calendar' : 'Personal'}{e.recurrence && ` · repeats ${e.recurrence.interval > 1 ? `every ${e.recurrence.interval} ` : ''}${e.recurrence.frequency}`}</div>
+              <h2 style={{ margin: '3px 0', fontSize: 18, display: 'flex', alignItems: 'center', gap: 6 }}><span style={{ flex: 1 }}>{e.title}</span><IconButton icon={Download} label="Export to calendar app" onClick={() => void exportOne(e)} /><IconButton icon={Pencil} label="Edit event" onClick={() => setEditing(true)} /></h2>
+              <div style={{ fontSize: 12.5, color: 'var(--mu-text-2)' }}>{new Date(e.occurrenceStart).toLocaleString([], { dateStyle: 'full', timeStyle: 'short' })} · {e.durationMinutes >= 60 ? `${+(e.durationMinutes / 60).toFixed(2)} h` : `${e.durationMinutes} min`}</div>
+            </div>
+            {e.channelId && <>
+              <fieldset aria-label="RSVP" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, border: 0, padding: 0, margin: 0 }}>
+                <Button variant={e.myRsvp === 'going' || e.myRsvp === 'waitlisted' ? 'primary' : undefined} aria-pressed={e.myRsvp === 'going' || e.myRsvp === 'waitlisted'} onClick={() => void answer(e, 'going')}>{full && e.myRsvp !== 'waitlisted' ? 'Join waitlist' : 'Going'}</Button>
+                <Button variant={e.myRsvp === 'maybe' ? 'primary' : undefined} aria-pressed={e.myRsvp === 'maybe'} onClick={() => void answer(e, 'maybe')}>Maybe</Button>
+                <Button variant={e.myRsvp === 'declined' ? 'primary' : undefined} aria-pressed={e.myRsvp === 'declined'} onClick={() => void answer(e, 'declined')}>Can’t go</Button>
+                {e.myRsvp && <Button variant="ghost" onClick={() => void answer(e, null)}>Withdraw answer</Button>}
+              </fieldset>
+              <div style={{ fontSize: 12 }}>
+                {e.myRsvp === 'waitlisted' && <strong style={{ color: 'var(--mu-warn)' }}>Waitlisted — place {e.myWaitlistPosition ?? '?'} · </strong>}
+                {e.goingCount}{e.participantLimit !== null && ` of ${e.participantLimit}`} going · {e.maybeCount} maybe{e.waitlistCount > 0 && ` · ${e.waitlistCount} waiting`}
+              </div>
+            </>}
+            {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+            {e.description && <p style={{ margin: 0, color: 'var(--mu-text-2)', whiteSpace: 'pre-wrap' }}>{e.description}</p>}
             <dl style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '4px 12px', fontSize: 12, margin: 0 }}>
-              <dt style={{ color: 'var(--mu-text-3)' }}>Location</dt><dd style={{ margin: 0 }}>{e.location}</dd>
-              {TIMEZONES.map((z) => <Fragment key={z}><dt style={{ color: 'var(--mu-text-3)' }}>{z === 'local' ? 'Your time' : z}</dt><dd className="mu-mono" style={{ margin: 0 }}>{fmtTime(e.start, z)}</dd></Fragment>)}
+              {e.location && <><dt style={{ color: 'var(--mu-text-3)' }}>Location</dt><dd style={{ margin: 0 }}>{e.location}</dd></>}
+              {zonesShown.map((z) => <Fragment key={z}><dt style={{ color: 'var(--mu-text-3)' }}>{z === 'local' ? 'Your time' : z === e.timeZone ? `${z} (event)` : z}</dt><dd className="mu-mono" style={{ margin: 0 }}>{fmtTime(e.occurrenceStart, z)}</dd></Fragment>)}
             </dl>
-            <EventEditorDialog open={editing} onOpenChange={setEditing} event={e} />
+            {e.channelId && <Answers event={e} />}
+            <EventEditorDialog open={editing} onOpenChange={setEditing} event={e} onSaved={(patch) => {
+              // A moved series moves this occurrence by as much: keep showing it.
+              if (patch.start === undefined) return;
+              const moved = new Date(Date.parse(e.occurrenceStart) + Date.parse(patch.start) - Date.parse(e.start)).toISOString().replace('.000Z', 'Z');
+              useUi.getState().set({ selectedOccurrence: { eventId: e.id, occurrence: moved } });
+            }} />
           </div>
         );
       }}
@@ -145,36 +215,140 @@ export function EventDetailsPanel() {
   );
 }
 
-/** Scheduling: member availability heatmap with suggested slots that create calendar events. */
-export function AvailabilityPanel() {
-  const groupId = 'vgc-sc';
-  const query = useAvailability(groupId);
+/** Who answered this occurrence, in line order; the host marks attendance once it has started. */
+function Answers({ event: e }: { event: CalendarEvent }) {
   const qc = useQueryClient();
-  const toast = useUi((s) => s.toast);
+  const rsvps = useQuery({ queryKey: ['rsvps', e.id, e.occurrenceStart], queryFn: () => services().calendar.listRsvps(e.id, e.occurrenceStart), refetchInterval: 60_000 });
+  const me = useMeFor(e.id).data;
+  const owner = canManageStructure(useCommunities().data?.find((c) => c.id === e.communityId));
+  const marks = !!me && (e.hostId === me.id || owner) && Date.parse(e.occurrenceStart) <= Date.now();
+  const attendance = useQuery({ queryKey: ['attendance', e.id, e.occurrenceStart], queryFn: () => services().calendar.listAttendance(e.id, e.occurrenceStart), enabled: marks });
+  const lists = rsvps.data;
+  const users = useUsers(lists ? [...lists.going, ...lists.waitlist, ...lists.maybe, ...lists.declined] : []).data ?? [];
+  const [problem, setProblem] = useState<string | null>(null);
+  if (!lists) return null;
+  const name = (id: string) => users.find((u) => u.id === id)?.displayName ?? 'A member';
+  const mark = async (userId: string, attended: boolean) => {
+    try { await services().calendar.setAttendance(e.id, e.occurrenceStart, userId, attended); setProblem(null); } catch (err) { setProblem(problemOf(err)); }
+    await qc.invalidateQueries({ queryKey: ['attendance', e.id, e.occurrenceStart] });
+  };
+  const groups = [['Going', lists.going], ['Waiting', lists.waitlist], ['Maybe', lists.maybe], ['Can’t go', lists.declined]] as const;
   return (
-    <div className="mu-panel mu-panel-scroll" style={{ padding: 12 }}>
+    <div style={{ display: 'grid', gap: 8, fontSize: 12.5 }}>
+      {groups.filter(([, ids]) => ids.length).map(([label, ids]) => (
+        <section key={label}>
+          <h3 style={{ margin: '0 0 4px', fontSize: 11, textTransform: 'uppercase', color: 'var(--mu-text-3)' }}>{label} ({ids.length})</h3>
+          <ul aria-label={label} style={{ margin: 0, padding: 0, listStyle: 'none', display: 'grid', gap: 3 }}>
+            {ids.map((id, i) => (
+              <li key={id} style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                {label === 'Waiting' && <span className="mu-mono" style={{ color: 'var(--mu-text-3)' }}>{i + 1}.</span>}
+                {label === 'Going' && marks
+                  ? <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}><input type="checkbox" aria-label={`${name(id)} attended`} checked={attendance.data?.includes(id) ?? false} disabled={!attendance.data} onChange={(ev) => void mark(id, ev.target.checked)} />{name(id)}</label>
+                  : <span>{name(id)}</span>}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
+      {marks && lists.going.length > 0 && <p style={{ margin: 0, fontSize: 11.5, color: 'var(--mu-text-3)' }}>Tick who attended this occurrence.</p>}
+      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+    </div>
+  );
+}
+
+const HOUR = 3_600_000;
+/** The UTC hour an hour cell stands for (in zones offset by part of an hour, the UTC hour it starts in). */
+const utcHour = (local: Date) => Math.floor(local.getTime() / HOUR) * HOUR;
+const mondayOf = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate() - ((d.getDay() + 6) % 7));
+
+/** Scheduling: how many members of a scheduling channel are free each hour of a week, in my time. */
+export function AvailabilityPanel({ channel }: { channel?: Channel }) {
+  const scheduling = useChannelsOfType('scheduling');
+  const [picked, setPicked] = useState('');
+  const channelId = channel?.id ?? picked;
+  return (
+    <div className="mu-panel mu-panel-scroll" style={{ padding: 12, gap: 10 }}>
+      {!channel && (
+        <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 }}>Scheduling channel
+          <select className="mu-input" value={picked} onChange={(e) => setPicked(e.target.value)}>
+            <option value="">Choose…</option>
+            {scheduling.map((c) => <option key={c.channel.id} value={c.channel.id}>{c.channel.name} · {c.community.name}</option>)}
+          </select>
+        </label>
+      )}
+      {channelId ? <AvailabilityWeek key={channelId} channelId={channelId} communityId={channel?.communityId ?? scheduling.find((c) => c.channel.id === channelId)?.community.id} />
+        : <StateMessage title="Find a time" body={scheduling.length ? 'Choose a scheduling channel to see when members are free.' : 'None of your communities has a scheduling channel yet.'} />}
+    </div>
+  );
+}
+
+function AvailabilityWeek({ channelId, communityId }: { channelId: string; communityId?: string | null }) {
+  const qc = useQueryClient();
+  const [week, setWeek] = useState(() => mondayOf(new Date()));
+  const [scheduling, setScheduling] = useState<Date | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const calendars = useChannelsOfType('calendar');
+  const days = Array.from({ length: 7 }, (_, i) => new Date(week.getFullYear(), week.getMonth(), week.getDate() + i));
+  const from = week.toISOString();
+  const to = new Date(week.getFullYear(), week.getMonth(), week.getDate() + 7).toISOString();
+  const query = useAvailability(channelId, from, to);
+  const toggle = async (hour: number, free: boolean) => {
+    try { await services().calendar.setAvailability(channelId, [new Date(hour).toISOString()], free); setProblem(null); } catch (e) { setProblem(problemOf(e)); }
+    await qc.invalidateQueries({ queryKey: ['availability', channelId] });
+  };
+  const move = (dir: number) => setWeek(new Date(week.getFullYear(), week.getMonth(), week.getDate() + dir * 7));
+  return (
+    <>
+      <div role="toolbar" aria-label="Week" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+        <IconButton icon={ChevronLeft} label="Previous week" onClick={() => move(-1)} />
+        <Button onClick={() => setWeek(mondayOf(new Date()))}>This week</Button>
+        <IconButton icon={ChevronRight} label="Next week" onClick={() => move(1)} />
+        <strong>Week of {week.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}</strong>
+        <span style={{ flex: 1 }} />
+        <span style={{ fontSize: 11.5, color: 'var(--mu-text-3)' }}>Your time. Select an hour to mark yourself free or not.</span>
+      </div>
+      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
       <QueryState query={query}>
-        {(slots) => {
-          const days = [...new Set(slots.map((s) => s.day))];
-          const hours = [...new Set(slots.map((s) => s.hour))];
-          const best = [...slots].sort((a, b) => b.availableCount - a.availableCount).slice(0, 3);
+        {(a) => {
+          const byHour = new Map(a.slots.map((sl) => [Date.parse(sl.hour), sl]));
+          const now = Date.now();
+          const best = a.slots.filter((sl) => Date.parse(sl.hour) > now && sl.availableCount > 0).sort((x, y) => y.availableCount - x.availableCount || x.hour.localeCompare(y.hour)).slice(0, 3);
           return (
             <>
-              <section aria-label="Availability" style={{ display: 'grid', gridTemplateColumns: `52px repeat(${days.length}, minmax(0, 1fr))`, gap: 2, fontSize: 10.5 }}>
-                <span />{days.map((d) => <span key={d} style={{ textAlign: 'center', color: 'var(--mu-text-3)' }}>{d}</span>)}
-                {hours.map((h) => [<span key={`h${h}`} className="mu-mono" style={{ color: 'var(--mu-text-3)' }}>{h}:00</span>, ...days.map((d) => {
-                  const s = slots.find((x) => x.day === d && x.hour === h)!;
-                  const a = 0.08 + (s.availableCount / s.memberCount) * 0.75;
-                  return <button key={`${d}${h}`} type="button" aria-label={`${d} ${h}:00, ${s.availableCount} of ${s.memberCount} available${s.mine ? ', including you' : ''}`} aria-pressed={s.mine} onClick={async () => { await services().calendar.toggleMyAvailability(groupId, d, h); await qc.invalidateQueries({ queryKey: qk.availability(groupId) }); }} style={{ height: 24, borderRadius: 3, border: `1px solid ${s.mine ? 'var(--mu-text)' : 'transparent'}`, background: `oklch(var(--mu-accent-l) var(--mu-accent-c) var(--mu-h) / ${a.toFixed(2)})`, fontSize: 10 }}>{s.availableCount}</button>;
-                })])}
+              <section aria-label="Availability" style={{ display: 'grid', gridTemplateColumns: `44px repeat(7, minmax(0, 1fr))`, gap: 2, fontSize: 10.5 }}>
+                <span />{days.map((d) => <span key={d.toISOString()} style={{ textAlign: 'center', color: 'var(--mu-text-3)' }}>{d.toLocaleDateString([], { weekday: 'short', day: 'numeric' })}</span>)}
+                {Array.from({ length: 24 }, (_, h) => [
+                  <span key={`h${h}`} className="mu-mono" style={{ color: 'var(--mu-text-3)' }}>{String(h).padStart(2, '0')}:00</span>,
+                  ...days.map((d) => {
+                    const local = new Date(d.getFullYear(), d.getMonth(), d.getDate(), h);
+                    const hour = utcHour(local);
+                    const slot = byHour.get(hour);
+                    const count = slot?.availableCount ?? 0;
+                    const mine = slot?.mine ?? false;
+                    const alpha = 0.06 + (a.memberCount ? count / a.memberCount : 0) * 0.8;
+                    return <button key={`${d.getDate()}-${h}`} type="button" aria-pressed={mine}
+                      aria-label={`${d.toLocaleDateString([], { weekday: 'short', day: 'numeric' })} ${String(h).padStart(2, '0')}:00, ${count} of ${a.memberCount} free${mine ? ', including you' : ''}`}
+                      onClick={() => void toggle(hour, !mine)}
+                      style={{ height: 20, borderRadius: 3, border: `1px solid ${mine ? 'var(--mu-text)' : 'transparent'}`, background: `oklch(var(--mu-accent-l) var(--mu-accent-c) var(--mu-h) / ${alpha.toFixed(2)})`, fontSize: 10 }}>{count || ''}</button>;
+                  }),
+                ])}
               </section>
               <Section label="Suggested times">
-                {best.map((s) => <Row key={`${s.day}${s.hour}`} leading={<Sparkles size={16} color="var(--mu-accent)" aria-hidden />} title={`${s.day} at ${s.hour}:00`} sub={`${s.availableCount} of ${s.memberCount} free`} trailing={<Button variant="primary" onClick={async () => { await services().calendar.createEvent({ title: 'Fleet Week rehearsal', description: 'Scheduled from availability.', communityId: 'vgc', calendar: 'Star Citizen', start: new Date().toISOString(), durationMinutes: 120, recurrence: 'none', location: 'Fleet Comms', hostId: 'kestrel', participantLimit: 24 }); await qc.invalidateQueries({ queryKey: qk.events }); toast('Event created and invitations queued.'); }}>Schedule</Button>} />)}
+                {best.length ? (
+                  <ul aria-label="Suggested times" style={{ margin: 0, padding: 0, listStyle: 'none' }}>
+                    {best.map((sl) => (
+                      <li key={sl.hour}><Row leading={<Sparkles size={16} color="var(--mu-accent)" aria-hidden />} title={new Date(sl.hour).toLocaleString([], { weekday: 'long', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} sub={`${sl.availableCount} of ${a.memberCount} free`}
+                        trailing={<Button variant="primary" onClick={() => setScheduling(new Date(sl.hour))}>Schedule</Button>} /></li>
+                    ))}
+                  </ul>
+                ) : <p style={{ margin: '4px 0', fontSize: 12, color: 'var(--mu-text-3)' }}>Nobody has marked a free hour ahead in this week yet.</p>}
               </Section>
             </>
           );
         }}
       </QueryState>
-    </div>
+      <EventEditorDialog open={scheduling !== null} onOpenChange={(o) => { if (!o) setScheduling(null); }} defaultStart={scheduling ?? undefined}
+        defaultChannelId={calendars.find((c) => c.community.id === communityId)?.channel.id} />
+    </>
   );
 }

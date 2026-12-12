@@ -40,8 +40,8 @@ export function ChannelBody({ channel, panel }: { channel: Channel; panel: IDock
     case 'voice': return <VoiceChannelView channel={channel} />;
     case 'stream': return <StreamPlayerPanel {...panel} />;
     case 'welcome': case 'rules': case 'blog': return <PageView channel={channel} />;
-    case 'calendar': return <CalendarPanel {...panel} />;
-    case 'scheduling': return <AvailabilityPanel />;
+    case 'calendar': return <CalendarPanel key={channel.id} {...panel} channel={channel} />;
+    case 'scheduling': return <AvailabilityPanel key={channel.id} channel={channel} />;
     case 'application': case 'form': return <FormView key={channel.id} channel={channel} />;
     case 'poll': return <PollView key={channel.id} channel={channel} />;
     case 'media': return <MediaView key={channel.id} channel={channel} />;
