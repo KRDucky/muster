@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { AtSign, Bell, CalendarDays, FileText, ListTodo, MessageSquare, Radio, UserPlus, Mail, BadgeCheck, Megaphone, Phone, Play } from 'lucide-react';
 import type { AppNotification, NotificationKind } from '@/types/models';
@@ -10,6 +11,7 @@ import { QueryState } from '@/components/ui/QueryState';
 import { TaskListView } from '@/features/channels/ChannelViews';
 import { openChannel, openModule } from '@/features/workspaces/actions';
 import { isSnoozed } from '@/lib/notifications';
+import { selectOccurrence } from '@/features/calendar/CalendarPanels';
 
 /** Overview widgets. Each respects the Overview scope (all communities or one). */
 const inScope = (communityId: string | null) => { const s = useUi.getState().overviewScope; return s === 'all' || communityId === null || communityId === s; };
@@ -19,7 +21,7 @@ const KIND_ICON: Record<NotificationKind, typeof Bell> = { mention: AtSign, dm: 
 
 function openTarget(n: AppNotification) {
   if (n.target.channelId) openChannel(n.target.channelId);
-  else if (n.target.eventId) { useUi.getState().set({ selectedEventId: n.target.eventId }); openModule('event-details'); }
+  else if (n.target.eventId) { useUi.getState().set({ selectedOccurrence: { eventId: n.target.eventId, occurrence: '' } }); openModule('event-details'); }
   else if (n.target.streamId) { useSession.getState().watch(n.target.streamId); openModule('stream-player'); }
   else if (n.target.documentId) { useUi.getState().set({ selectedDocumentId: n.target.documentId }); openModule('document-editor'); }
 }
@@ -67,14 +69,17 @@ function UnreadForCommunity({ communityId, name }: { communityId: string; name: 
   return <Section label={name}>{list.map((c) => <Row key={c.id} title={`#${c.name}`} onClick={() => openChannel(c.id)} trailing={<span className="mu-badge" data-tone={c.mentionCount ? 'accent' : undefined}>{c.mentionCount ? '@' : c.unreadCount}</span>} />)}</Section>;
 }
 
+const UPCOMING_DAYS = 14;
+/** The next two weeks of occurrences in the communities shown (and my personal events). */
 export function UpcomingEventsPanel() {
   useScope();
-  const query = useEvents();
+  const range = useMemo(() => { const now = new Date(); now.setMinutes(0, 0, 0); return { from: now.toISOString(), to: new Date(now.getTime() + UPCOMING_DAYS * 864e5).toISOString() }; }, []);
+  const query = useEvents(range);
   return (
     <div className="mu-panel mu-panel-scroll">
-      <QueryState query={query}>{(evs) => <Section label="Next 3 weeks">{evs.filter((e) => inScope(e.communityId)).sort((a, b) => a.start.localeCompare(b.start)).map((e) => (
-        <Row key={e.id} onClick={() => { useUi.getState().set({ selectedEventId: e.id }); openModule('event-details'); }} leading={<CalendarDays size={18} aria-hidden />} title={e.title} sub={`${new Date(e.start).toLocaleString([], { weekday: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })} · ${e.calendar}`}
-          meta={e.participantLimit ? `${e.goingCount}/${e.participantLimit}` : `${e.goingCount} going`} trailing={e.myRsvp ? <span className="mu-tag" style={{ color: e.myRsvp === 'going' ? 'var(--mu-ok)' : 'var(--mu-warn)' }}>{e.myRsvp}</span> : null} />
+      <QueryState query={query} isEmpty={(evs) => !evs.length} empty={{ title: 'Nothing coming up', body: 'Events in the next two weeks appear here.' }}>{(evs) => <Section label="Next 2 weeks">{evs.filter((e) => e.communityId === null || inScope(e.communityId)).map((e) => (
+        <Row key={`${e.id}@${e.occurrenceStart}`} onClick={() => selectOccurrence(e)} leading={<CalendarDays size={18} aria-hidden />} title={e.title} sub={`${new Date(e.occurrenceStart).toLocaleString([], { weekday: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}${e.communityId ? '' : ' · Personal'}`}
+          meta={e.participantLimit !== null ? `${e.goingCount}/${e.participantLimit}` : `${e.goingCount} going`} trailing={e.myRsvp ? <span className="mu-tag" style={{ color: e.myRsvp === 'going' ? 'var(--mu-ok)' : 'var(--mu-warn)' }}>{e.myRsvp}</span> : null} />
       ))}</Section>}</QueryState>
     </div>
   );
