@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -20,11 +20,18 @@ let channels: Channel[] = [];
 let summaries: ForumSummary[] = [];
 const sum = (c: Channel, extra: Partial<ForumSummary> = {}): ForumSummary =>
   ({ channelId: c.id, archived: c.archived, threadCount: 0, postCount: 0, lastActivityAt: null, latestThread: null, ...extra });
+let perms: string[] = [];
+const communities = {
+  getGroups: vi.fn(async () => groups), getChannels: vi.fn(async () => channels), getMyPermissions: vi.fn(async () => perms),
+  listMyCommunities: async () => [{ id: K, name: 'Wing', instanceId: A, myRole: 'Owner' }],
+  updateChannel: vi.fn(async (_c: string, _id: string, _p: unknown) => ({})), moveCategory: vi.fn(async (_c: string, _id: string, _p: number) => undefined), createCategory: vi.fn(), createChannel: vi.fn(),
+};
 const people: User[] = [{ id: `${A}|u1`, handle: 'alice', instanceHost: 'a.example', displayName: 'Alice', presence: 'online', activity: null }];
 
 vi.mock('@/services/container', () => ({
   services: () => ({
-    communities: { getGroups: async () => groups, getChannels: async () => channels, getMyPermissions: async () => [] },
+    communities,
+    servers: { capabilities: async () => undefined },
     collaboration: { getForumSummaries: async () => summaries },
     identity: { getUsers: async (ids: string[]) => people.filter((u) => ids.includes(u.id)) },
   }),
@@ -33,10 +40,13 @@ const actions = { openChannel: vi.fn(), openModule: vi.fn() };
 vi.mock('@/features/workspaces/actions', () => actions);
 const { ForumBoard, buildBoard } = await import('./ForumBoard');
 
-const show = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><Tooltip.Provider><ForumBoard communityId={K} /></Tooltip.Provider></QueryClientProvider>);
+let client = new QueryClient();
+const show = () => render(<QueryClientProvider client={client}><Tooltip.Provider><ForumBoard communityId={K} /></Tooltip.Provider></QueryClientProvider>);
 
 beforeEach(() => {
   vi.clearAllMocks();
+  perms = [];
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   groups = [
     { id: WIDE, communityId: K, name: 'Community', game: null, categories: [
       { id: `${A}|cat1`, name: 'Strategy', channelIds: [fleet.id, chat.id, orphanAuthor.id, unseen.id] },
@@ -102,5 +112,79 @@ describe('ForumBoard', () => {
     summaries = [];
     show();
     expect(await screen.findByText('No forums yet')).toBeTruthy();
+  });
+});
+
+describe('managing the board', () => {
+  const manage = async () => {
+    perms = ['channels.manage'];
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage forums' }));
+  };
+
+  it('is offered only to members who may manage channels', async () => {
+    show();
+    await screen.findByRole('heading', { name: 'Strategy' });
+    expect(screen.queryByRole('button', { name: 'Manage forums' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Move fleet-ops down' })).toBeNull();
+  });
+
+  it('adds a section to an area and a sub-forum to a section, preselected', async () => {
+    await manage();
+    fireEvent.click(screen.getByRole('button', { name: 'New section in Squads' }));
+    const sectionDialog = await screen.findByRole('dialog', { name: 'New category' });
+    expect((within(sectionDialog).getByLabelText('Place') as HTMLSelectElement).value).toBe(`${A}|g1`);
+    fireEvent.click(within(sectionDialog).getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'New sub-forum in Strategy' }));
+    const forumDialog = await screen.findByRole('dialog', { name: 'New channel' });
+    expect((within(forumDialog).getByLabelText('Type') as HTMLSelectElement).value).toBe('forum');
+    expect((within(forumDialog).getByLabelText('Place') as HTMLSelectElement).value).toBe(WIDE);
+    expect((within(forumDialog).getByLabelText('Category') as HTMLSelectElement).value).toBe(`${A}|cat1`);
+  });
+
+  it('offers no move past either end', async () => {
+    await manage();
+    expect(screen.queryByRole('button', { name: 'Move fleet-ops up' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Move fleet-ops down' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Move trade-routes up' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Move trade-routes down' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Move Strategy up' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Move Other forums up' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Edit Other forums' })).toBeNull();
+  });
+
+  it("moves a sub-forum up, renumbering its section's channels and keeping the others' order", async () => {
+    await manage();
+    const spy = vi.spyOn(client, 'invalidateQueries');
+    fireEvent.click(screen.getByRole('button', { name: 'Move trade-routes up' }));
+    // Section order is fleet-ops, general, trade-routes, hidden: trade-routes goes where fleet-ops was.
+    await waitFor(() => expect(communities.updateChannel).toHaveBeenCalledTimes(3));
+    expect(communities.updateChannel.mock.calls.map((c) => [c[1], c[2]])).toEqual([
+      [orphanAuthor.id, { position: 0 }], [fleet.id, { position: 1 }], [chat.id, { position: 2 }],
+    ]);
+    await waitFor(() => expect(spy.mock.calls.map(([f]) => JSON.stringify(f?.queryKey))).toEqual(expect.arrayContaining(['["groups"]', '["channels"]', '["forumSummaries"]'])));
+  });
+
+  it("moves a section among its area's categories", async () => {
+    groups[1]!.categories = [{ id: `${A}|cat2`, name: 'Ops', channelIds: [old.id] }, { id: `${A}|cat5`, name: 'Logistics', channelIds: [misc.id] }];
+    groups[0]!.categories = groups[0]!.categories.filter((c) => c.id === `${A}|cat1`);
+    await manage();
+    fireEvent.click(screen.getByRole('button', { name: 'Move Logistics up' }));
+    await waitFor(() => expect(communities.moveCategory).toHaveBeenCalledTimes(2));
+    expect(communities.moveCategory.mock.calls.map((c) => [c[1], c[2]])).toEqual([[`${A}|cat5`, 0], [`${A}|cat2`, 1]]);
+  });
+
+  it("shows the server's refusal", async () => {
+    await manage();
+    communities.updateChannel.mockRejectedValueOnce(Object.assign(new Error('You may not manage channels here'), { code: 'forbidden' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Move fleet-ops down' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('You may not manage channels here');
+  });
+
+  it('opens the settings of a section or a sub-forum', async () => {
+    await manage();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit fleet-ops' }));
+    expect(await screen.findByRole('dialog')).toBeTruthy();
+    expect((screen.getByLabelText('Topic') as HTMLInputElement).value).toBe('Planning ops');
   });
 });

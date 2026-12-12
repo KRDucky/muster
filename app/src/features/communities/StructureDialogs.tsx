@@ -87,11 +87,11 @@ const CategorySelect = ({ group, value, onChange }: { group: GameGroup | undefin
   </Select>
 );
 
-export function NewChannelDialog({ community, groups, caps, open, onOpenChange }: DialogProps & { community: Community; groups: GameGroup[]; caps: ServerCapabilities | undefined }) {
+export function NewChannelDialog({ community, groups, caps, open, onOpenChange, initial }: DialogProps & { community: Community; groups: GameGroup[]; caps: ServerCapabilities | undefined; initial?: { type?: ChannelType; groupId?: Id; categoryId?: Id } }) {
   const [name, setName] = useState('');
-  const [type, setType] = useState<ChannelType>('text');
-  const [place, setPlace] = useState<Id>(groups[0]?.id ?? '');
-  const [category, setCategory] = useState<Id | ''>('');
+  const [type, setType] = useState<ChannelType>(initial?.type ?? 'text');
+  const [place, setPlace] = useState<Id>(initial?.groupId ?? groups[0]?.id ?? '');
+  const [category, setCategory] = useState<Id | ''>(initial?.categoryId ?? '');
   const change = useChange(community.id, ['name', 'categoryId']);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -120,9 +120,9 @@ export function NewChannelDialog({ community, groups, caps, open, onOpenChange }
   );
 }
 
-export function NewCategoryDialog({ community, groups, open, onOpenChange }: DialogProps & { community: Community; groups: GameGroup[] }) {
+export function NewCategoryDialog({ community, groups, open, onOpenChange, initialGroupId }: DialogProps & { community: Community; groups: GameGroup[]; initialGroupId?: Id }) {
   const [name, setName] = useState('');
-  const [place, setPlace] = useState<Id>(groups[0]?.id ?? '');
+  const [place, setPlace] = useState<Id>(initialGroupId ?? groups[0]?.id ?? '');
   const change = useChange(community.id, ['name']);
   const submit = async (e: FormEvent) => {
     e.preventDefault();

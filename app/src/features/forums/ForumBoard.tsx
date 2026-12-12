@@ -1,9 +1,17 @@
+import { useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import type { IDockviewPanelProps } from 'dockview-react';
-import { MessagesSquare } from 'lucide-react';
-import type { Channel, ForumSummary, GameGroup, Id } from '@/types/models';
+import { ArrowDown, ArrowUp, FolderPlus, MessagesSquare, Pencil, Plus, Settings2 } from 'lucide-react';
+import type { Category, Channel, ForumSummary, GameGroup, Id } from '@/types/models';
+import { Button, IconButton } from '@/components/ui/primitives';
+import { CategorySettingsDialog, ChannelSettingsDialog, NewCategoryDialog, NewChannelDialog } from '@/features/communities/StructureDialogs';
+import { services } from '@/services/container';
+import { can } from '@/lib/permissions';
+import { problemOf } from '@/lib/problem';
+import { reorderPositions } from '@/lib/reorder';
 import type { ModuleParams } from '@/types/workspace';
 import { QueryState, StateMessage } from '@/components/ui/QueryState';
-import { useChannels, useForumSummaries, useGroups, useUsers } from '@/hooks/queries';
+import { useCapabilities, useChannels, useCommunities, useForumSummaries, useGroups, useMyPermissions, useUsers } from '@/hooks/queries';
 import { useUi } from '@/stores/uiStore';
 import { openChannel } from '@/features/workspaces/actions';
 
@@ -35,34 +43,100 @@ export function buildBoard(groups: GameGroup[], channels: Channel[], summaries: 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
 const when = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
+type Dialog =
+  | { kind: 'section'; groupId: Id }
+  | { kind: 'forum'; groupId: Id; categoryId: Id | undefined }
+  | { kind: 'edit-section'; category: Category }
+  | { kind: 'edit-forum'; channel: Channel };
+
 /** A community's forums board: areas, sections and sub-forums with their counts and latest thread. */
 export function ForumBoard({ communityId }: { communityId: Id }) {
   const groups = useGroups(communityId);
   const channels = useChannels(communityId);
   const summaries = useForumSummaries(communityId);
+  const qc = useQueryClient();
+  const community = useCommunities().data?.find((c) => c.id === communityId);
+  const caps = useCapabilities(community?.instanceId).data;
+  const canManage = can(useMyPermissions(communityId).data, 'channels.manage');
+  const [managing, setManaging] = useState(false);
+  const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const editing = canManage && managing;
+  /** Runs moves one after another; the first refusal stops the rest. The board refetches either way. */
+  const move = async (steps: (() => Promise<unknown>)[]) => {
+    setBusy(true);
+    setProblem(null);
+    try { for (const step of steps) await step(); }
+    catch (e) { setProblem(problemOf(e)); }
+    finally {
+      setBusy(false);
+      await Promise.all([['groups'], ['channels'], ['forumSummaries']].map((queryKey) => qc.invalidateQueries({ queryKey })));
+    }
+  };
+  /**
+   * Moves item `id` to where `target` is among `ids` (a section's channels, or an area's categories, hidden ones included,
+   * so their relative order holds). Every sibling the member can see gets its new index, so positions that tie still reorder.
+   */
+  const reorder = (ids: Id[], id: Id, target: Id, visible: (id: Id) => boolean, send: (id: Id, position: number) => Promise<unknown>) =>
+    void move(reorderPositions(ids, ids.indexOf(id), ids.indexOf(target)).filter((e) => visible(e.id)).map((e) => () => send(e.id, e.position)));
+  const moveButtons = (label: string, prev: Id | undefined, next: Id | undefined, go: (target: Id) => void) => <>
+    {prev && <IconButton icon={ArrowUp} label={`Move ${label} up`} disabled={busy} onClick={() => go(prev)} />}
+    {next && <IconButton icon={ArrowDown} label={`Move ${label} down`} disabled={busy} onClick={() => go(next)} />}
+  </>;
   const authorIds = [...new Set((summaries.data ?? []).flatMap((s) => (s.latestThread?.authorId ? [s.latestThread.authorId] : [])))];
   const authors = useUsers(authorIds).data ?? [];
   const nameOf = (id: Id | null) => (id ? authors.find((u) => u.id === id)?.displayName ?? 'Someone' : 'Deleted account');
   return (
     <div className="mu-panel">
+      {canManage && <div style={{ display: 'flex', gap: 6, padding: 8, alignItems: 'center' }}>
+        <span style={{ flex: 1 }} />
+        <Button icon={Settings2} variant={managing ? 'primary' : undefined} aria-pressed={managing} onClick={() => setManaging(!managing)}>Manage forums</Button>
+      </div>}
+      {problem && <div role="alert" className="mu-problem" style={{ margin: '0 8px' }}>{problem}</div>}
       <div className="mu-panel-scroll">
         <QueryState query={groups}>
           {(gs) => <QueryState query={channels}>
             {(cs) => <QueryState query={summaries}>
               {(ss) => {
                 const board = buildBoard(gs, cs, ss);
+                const allGroups = gs;
+                const visible = new Set(cs.map((c) => c.id));
                 if (!board.length) return <StateMessage icon={<MessagesSquare size={20} aria-hidden />} title="No forums yet" body="Forum channels appear here, grouped by game group and category." />;
                 return board.map((area) => (
                   <section key={area.id} aria-labelledby={`${area.id}-h`} style={{ padding: '8px 12px' }}>
-                    <h2 id={`${area.id}-h`} style={{ fontSize: 15, margin: '8px 0' }}>{area.name}</h2>
-                    {area.sections.map((section) => (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <h2 id={`${area.id}-h`} style={{ fontSize: 15, margin: '8px 0', flex: 1 }}>{area.name}</h2>
+                      {editing && <Button icon={FolderPlus} variant="ghost" aria-label={`New section in ${area.name}`} onClick={() => setDialog({ kind: 'section', groupId: area.id })}>New section</Button>}
+                    </div>
+                    {area.sections.map((section) => {
+                      const loose = isLoose(section.id);
+                      const categories = (allGroups.find((g) => g.id === area.id)?.categories ?? []).filter((c) => !isLoose(c.id));
+                      const category = categories.find((c) => c.id === section.id);
+                      const shownSections = area.sections.filter((x) => !isLoose(x.id));
+                      const at = shownSections.findIndex((x) => x.id === section.id);
+                      const sectionIds = allGroups.find((g) => g.id === area.id)?.categories.find((c) => c.id === section.id)?.channelIds ?? [];
+                      return (
                       <section key={section.id} aria-labelledby={`${section.id}-h`} style={{ marginBottom: 12 }}>
-                        <h3 id={`${section.id}-h`} className="mu-section-label" style={{ margin: '6px 0' }}>{section.name}</h3>
-                        {section.forums.map(({ channel, summary }) => (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                          <h3 id={`${section.id}-h`} className="mu-section-label" style={{ margin: '6px 0', flex: 1 }}>{section.name}</h3>
+                          {editing && <>
+                            {!loose && moveButtons(section.name, shownSections[at - 1]?.id, shownSections[at + 1]?.id,
+                              (target) => reorder(categories.map((c) => c.id), section.id, target, () => true, (id, position) => services().communities.moveCategory(communityId, id, position)))}
+                            {category && <IconButton icon={Settings2} label={`Edit ${section.name}`} onClick={() => setDialog({ kind: 'edit-section', category })} />}
+                            <IconButton icon={Plus} label={`New sub-forum in ${section.name}`} onClick={() => setDialog({ kind: 'forum', groupId: area.id, categoryId: loose ? undefined : section.id })} />
+                          </>}
+                        </div>
+                        {section.forums.map(({ channel, summary }, fi) => (
                           <article key={channel.id} aria-label={channel.name} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: 8, padding: '8px 10px', border: '1px solid var(--mu-line)', borderRadius: 6, marginBottom: 6 }}>
                             <div style={{ minWidth: 0 }}>
                               <button type="button" aria-label={`Open ${channel.name}`} onClick={() => openChannel(channel.id)} style={{ all: 'unset', cursor: 'pointer', fontWeight: 600 }}>{channel.name}</button>
                               {summary.archived && <span className="mu-badge" style={{ marginLeft: 6 }}>Archived</span>}
+                              {editing && <span style={{ marginLeft: 6, display: 'inline-flex', gap: 2, verticalAlign: 'middle' }}>
+                                {moveButtons(channel.name, section.forums[fi - 1]?.channel.id, section.forums[fi + 1]?.channel.id,
+                                  (target) => reorder(sectionIds, channel.id, target, (id) => visible.has(id), (id, position) => services().communities.updateChannel(communityId, id, { position })))}
+                                <IconButton icon={Pencil} label={`Edit ${channel.name}`} onClick={() => setDialog({ kind: 'edit-forum', channel })} />
+                              </span>}
                               {channel.topic && <div style={{ fontSize: 12, color: 'var(--mu-text-2)' }}>{channel.topic}</div>}
                               <div style={{ fontSize: 12, color: 'var(--mu-text-3)' }}>{plural(summary.threadCount, 'thread')} · {plural(summary.postCount, 'post')}</div>
                             </div>
@@ -75,7 +149,7 @@ export function ForumBoard({ communityId }: { communityId: Id }) {
                           </article>
                         ))}
                       </section>
-                    ))}
+                      ); })}
                   </section>
                 ));
               }}
@@ -83,6 +157,10 @@ export function ForumBoard({ communityId }: { communityId: Id }) {
           </QueryState>}
         </QueryState>
       </div>
+      {dialog?.kind === 'section' && community && <NewCategoryDialog community={community} groups={groups.data ?? []} initialGroupId={dialog.groupId} open onOpenChange={(o) => { if (!o) setDialog(null); }} />}
+      {dialog?.kind === 'forum' && community && <NewChannelDialog community={community} groups={groups.data ?? []} caps={caps} initial={{ type: 'forum', groupId: dialog.groupId, categoryId: dialog.categoryId }} open onOpenChange={(o) => { if (!o) setDialog(null); }} />}
+      {dialog?.kind === 'edit-section' && <CategorySettingsDialog communityId={communityId} category={dialog.category} open onOpenChange={(o) => { if (!o) setDialog(null); }} />}
+      {dialog?.kind === 'edit-forum' && <ChannelSettingsDialog communityId={communityId} channel={dialog.channel} groups={groups.data ?? []} open onOpenChange={(o) => { if (!o) setDialog(null); }} />}
     </div>
   );
 }
