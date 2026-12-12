@@ -8,6 +8,7 @@ import { acrossServers, readAllPages } from './acrossServers';
 import { notAvailable } from './notAvailable';
 import { sameServer, tag, tagOrNull, untag } from './scopedId';
 import { inviteLink, parseInvite } from '@/lib/inviteLink';
+import { isRec, num, str, strOrNull } from './guards';
 
 /** API.md "Communities": what the server sends, checked before use. */
 interface WireCommunity { id: string; name: string; tag: string; description: string; ownerId: string; recruitment: string; memberCount: number }
@@ -19,11 +20,6 @@ interface WireChannel {
 }
 interface WireMember { userId: string; username: string; displayName: string }
 
-type Rec = Record<string, unknown>;
-const isRec = (v: unknown): v is Rec => typeof v === 'object' && v !== null && !Array.isArray(v);
-const str = (v: unknown): v is string => typeof v === 'string';
-const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
-const strOrNull = (v: unknown): v is string | null => v === null || str(v);
 
 const isCommunity = (v: unknown): v is WireCommunity => isRec(v) && str(v.id) && str(v.name) && str(v.tag) && str(v.description) && str(v.ownerId) && num(v.memberCount);
 const isGroup = (v: unknown): v is WireGroup => isRec(v) && str(v.id) && str(v.name) && strOrNull(v.game) && num(v.position);

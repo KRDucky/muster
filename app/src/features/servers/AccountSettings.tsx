@@ -13,11 +13,9 @@ import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { ConnectionStateBadge } from '@/components/ui/ServerGates';
 import { toProblem } from '@/services/http/serverAccess';
 import { describeProblem } from './authForms';
+import { formatDateTime } from '@/lib/dates';
 
-const when = (iso: string) => {
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-};
+const when = formatDateTime;
 
 /** Every remembered server with its own account. Signing in to one never signs you in to another. */
 export function AccountSettings() {

@@ -23,6 +23,9 @@ function split(id: string): { origin: string; id: string } | undefined {
 
 export const tag = (origin: string, id: string): Id => `${origin}|${id}`;
 
+/** `https://a.example:8781` → `a.example:8781`, as people see a server named. */
+export const hostOf = (origin: string): string => new URL(origin).host;
+
 export const tagOrNull = (origin: string, id: string | null): Id | null => (id === null ? null : tag(origin, id));
 
 export function untag(id: Id): { origin: string; id: string } {

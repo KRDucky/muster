@@ -64,7 +64,7 @@ function ChannelPage({ channel }: { channel: Channel }) {
             {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
             {editing ? (
               <>
-                <textarea className="mu-input" aria-label="Page text" spellCheck rows={18} value={editing.text} onChange={(e) => setEditing({ ...editing, text: e.target.value })} style={{ fontFamily: 'var(--mu-mono, monospace)' }} />
+                <textarea className="mu-input mu-mono" aria-label="Page text" spellCheck rows={18} value={editing.text} onChange={(e) => setEditing({ ...editing, text: e.target.value })} />
                 <div style={{ display: 'flex', gap: 6 }}>
                   <Button variant="primary" onClick={() => void save()}>Save page</Button>
                   {theirs !== null && <Button variant="ghost" aria-expanded={showTheirs} onClick={() => setShowTheirs(!showTheirs)}>{showTheirs ? 'Hide their version' : 'Show their version'}</Button>}

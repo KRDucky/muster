@@ -1,4 +1,4 @@
-import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import type { Id, Message } from '@/types/models';
 import { services } from '@/services/container';
 import { originOf } from '@/services/http/scopedId';
@@ -127,9 +127,3 @@ export const useNotifications = () => useQuery({ queryKey: qk.notifications, que
 export const useRoles = (c: Id) => useQuery({ queryKey: qk.roles(c), queryFn: () => services().administration.listRoles(c) });
 export const useApplications = (c: Id) => useQuery({ queryKey: qk.applications(c), queryFn: () => services().administration.listApplications(c) });
 export const useModLog = (c: Id) => useQuery({ queryKey: qk.modLog(c), queryFn: () => services().administration.moderationLog(c) });
-
-/** Mutation that invalidates the given keys on success. */
-export function useInvalidatingMutation<A, R>(fn: (a: A) => Promise<R>, keys: readonly (readonly unknown[])[]) {
-  const qc = useQueryClient();
-  return useMutation({ mutationFn: fn, onSuccess: () => keys.forEach((k) => qc.invalidateQueries({ queryKey: k })) });
-}

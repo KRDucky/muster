@@ -3,10 +3,8 @@ import type { NotificationService, Page } from '../types';
 import type { ServerApi } from './serverAccess';
 import { acrossServers, readAllPages } from './acrossServers';
 import { tag, untag } from './scopedId';
+import { isRec, str } from './guards';
 
-type Rec = Record<string, unknown>;
-const isRec = (v: unknown): v is Rec => typeof v === 'object' && v !== null && !Array.isArray(v);
-const str = (v: unknown): v is string => typeof v === 'string';
 
 /** Kinds the server sends today (API.md "Notifications"); anything else is left out. */
 const KINDS = new Set(['mention', 'event', 'task']);

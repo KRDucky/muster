@@ -5,11 +5,8 @@ import { ApiError } from './client';
 import { readAllPages } from './acrossServers';
 import { sameServer } from './messages';
 import { tag, tagOrNull, untag } from './scopedId';
+import { isRec, num, str, strOrNull } from './guards';
 
-const isRec = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
-const str = (v: unknown): v is string => typeof v === 'string';
-const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
-const strOrNull = (v: unknown): v is string | null => v === null || str(v);
 const unexpected = () => new ApiError('invalid_response', 'The server sent an unexpected answer.');
 const items = (w: unknown): unknown[] => { if (!isRec(w) || !Array.isArray(w.items)) throw unexpected(); return w.items; };
 const nextOf = (w: unknown) => (isRec(w) && str(w.nextCursor) ? w.nextCursor : null);

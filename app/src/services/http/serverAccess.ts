@@ -8,6 +8,7 @@ import type {
 import {
   ApiError, createHttpClient, isInstanceCapabilities, negotiateApiVersion, normalizeServerOrigin, type InstanceCapabilities, type RequestOptions,
 } from './client';
+import { hostOf } from './scopedId';
 
 /**
  * Real server connections and accounts (API.md "Authentication", "Session lifecycle",
@@ -93,10 +94,6 @@ export function memoryStore(): KeyValueStore & SecretStore {
     async set<T>(key: string, value: T) { map.set(key, value); },
     async remove(key: string) { map.delete(key); },
   };
-}
-
-export function hostOf(origin: string): string {
-  return new URL(origin).host;
 }
 
 const blank = (origin: string): StoredServer => ({ origin, name: hostOf(origin), version: '', favorite: false, trusted: false, pending: false });

@@ -4,14 +4,11 @@ import type { ServerApi } from './serverAccess';
 import { ApiError } from './client';
 import { tag, tagOrNull, untag } from './scopedId';
 import { toAttachment } from './files';
+import { isRec, num, str, strOrNull } from './guards';
 
 /** Messages per request: a list page, or the first page of search results. */
 const PAGE = '50';
 
-const isRec = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
-const str = (v: unknown): v is string => typeof v === 'string';
-const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
-const strOrNull = (v: unknown): v is string | null => v === null || str(v);
 /** `webhook` / `automation` (API.md "Messages"): `null`, or who posted it. */
 const poster = (v: unknown): v is { name: string } | null => v === null || v === undefined || (isRec(v) && str(v.name));
 const isReaction = (v: unknown): v is Reaction => isRec(v) && str(v.emoji) && num(v.count) && typeof v.byMe === 'boolean';

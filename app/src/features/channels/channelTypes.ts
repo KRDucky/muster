@@ -1,4 +1,4 @@
-import { AudioLines, BookOpen, Calendar, CalendarCheck, CheckSquare, ClipboardList, FileText, Gavel, Hand, Hash, Image, ListChecks, Megaphone, MessageSquare, MessagesSquare, Tv, User, Users, Vote, type LucideIcon } from 'lucide-react';
+import { AudioLines, BookOpen, Calendar, CalendarCheck, CheckSquare, ClipboardList, FileText, Gavel, Hand, Hash, Image, ListChecks, Megaphone, MessagesSquare, Tv, User, Users, Vote, type LucideIcon } from 'lucide-react';
 import type { ChannelType } from '@/types/models';
 
 /** One icon and label per channel type, used everywhere a channel is shown. */
@@ -22,4 +22,3 @@ export const CHANNEL_TYPE_META: Record<ChannelType, { icon: LucideIcon; label: s
   dm: { icon: User, label: 'Direct message' },
   'group-dm': { icon: Users, label: 'Group message' },
 };
-export const DM_ICON = MessageSquare;

@@ -1,6 +1,7 @@
 import type { DirectoryListing, DirectoryQuery, Indexer } from '../types';
 import type { RegistrationPolicy } from '@/types/capabilities';
 import { ApiError, createHttpClient, normalizeServerOrigin } from './client';
+import { hostOf } from './scopedId';
 import { memoryStore, type KeyValueStore } from './serverAccess';
 
 /**
@@ -39,7 +40,6 @@ export function isDirectoryEntry(v: unknown): v is DirectoryEntry {
     && typeof e.version === 'string' && typeof e.recruitingCommunities === 'number';
 }
 
-const hostOf = (origin: string) => new URL(origin).host;
 const notAnIndexer = (origin: string) => new ApiError('not_an_indexer', `${hostOf(origin)} is not a Muster indexer.`);
 
 export function toListing(entry: DirectoryEntry, indexerOrigin: string): DirectoryListing | null {

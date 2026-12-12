@@ -40,8 +40,6 @@ export const VOICE_PROFILES = [
   { id: 'studio', label: 'Studio stereo', kbps: 256, channels: 2 },
 ] as const;
 export type VoiceProfileId = (typeof VOICE_PROFILES)[number]['id'];
-export const AUDIO_SAMPLE_RATE = 48_000;
-
 export interface AudioProcessing {
   noiseSuppression: boolean;
   echoCancellation: boolean;

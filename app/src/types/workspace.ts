@@ -12,8 +12,6 @@ export type ModuleId =
   | 'document-tree' | 'document-editor' | 'document-outline' | 'document-revisions' | 'document-comments' | 'document-related'
   | 'administration' | 'discover' | 'connections' | 'capabilities' | 'steam-friends' | 'transmit-targets';
 
-export type ModuleCategory = 'Overview' | 'Navigation' | 'Communication' | 'Voice & video' | 'People' | 'Streaming' | 'Planning' | 'Operations' | 'Documents' | 'Management';
-
 /** Per-instance configuration stored in the layout (Dockview panel params). */
 export interface ModuleParams {
   channelId?: Id;
@@ -28,14 +26,11 @@ export interface ModuleParams {
 
 /**
  * Panel metadata only. Components are attached in features/workspaces/registry.tsx so that
- * layout code, presets, the palette and the library never import panel components (no cycles).
+ * layout code and presets never import panel components (no cycles).
  */
 export interface ModuleDefinition {
   id: ModuleId;
   title: string;
-  description: string;
-  icon: LucideIcon;
-  category: ModuleCategory;
   /** Allow several panels of this module in one workspace (e.g. two chat channels). */
   multiInstance: boolean;
   minWidth: number;

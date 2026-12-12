@@ -3,7 +3,7 @@ import type { IdentityService } from '../types';
 import type { ServerApi } from './serverAccess';
 import { ApiError } from './client';
 import { notAvailable } from './notAvailable';
-import { originOf, tag, untag } from './scopedId';
+import { hostOf, originOf, tag, untag } from './scopedId';
 
 /** The user fields every source carries: `/auth/me`, members lists, DM participants. */
 export interface WireUser { id: string; username: string; displayName: string }
@@ -12,8 +12,6 @@ export interface UserDirectory {
   put(origin: string, wire: WireUser, presence?: User['presence']): User;
   get(id: Id): User | undefined;
 }
-
-const hostOf = (origin: string) => new URL(origin).host;
 
 /** Someone this client has not seen: shown, never looked up (there is no lookup route). */
 function unknown(id: Id): User {

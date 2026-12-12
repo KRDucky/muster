@@ -8,7 +8,7 @@ import { problemOf } from '@/lib/problem';
 import { useUi } from '@/stores/uiStore';
 import { Button } from '@/components/ui/primitives';
 import { useSignedInServers } from '@/components/ui/ServerPicker';
-import { fromZonedInput, myTimeZone, toZonedInput, validateEventInput } from './dates';
+import { COMMON_ZONES, fromZonedInput, myTimeZone, toZonedInput, validateEventInput } from './dates';
 import { useChannelsOfType } from './calendars';
 
 /** Create (event undefined) or edit an event series. Delete is offered when editing. */
@@ -36,7 +36,7 @@ const same = (a: unknown, b: unknown) => {
   return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
 };
 const FIELDS = ['title', 'description', 'location', 'start', 'durationMinutes', 'timeZone', 'recurrence', 'participantLimit'] as const;
-const zoneChoices = (current: string) => [...new Set([current, myTimeZone(), 'UTC', 'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles', 'Europe/London', 'Europe/Berlin', 'Europe/Moscow', 'Asia/Tokyo', 'Australia/Sydney'])];
+const zoneChoices = (current: string) => [...new Set([current, myTimeZone(), ...COMMON_ZONES])];
 
 function EventForm({ event, defaultStart, defaultTimeZone, defaultChannelId, onSaved, onDone }: { event?: CalendarEvent; defaultStart?: Date; defaultTimeZone?: string; defaultChannelId?: string; onSaved?: (patch: Partial<EventInput>) => void; onDone: () => void }) {
   const qc = useQueryClient();

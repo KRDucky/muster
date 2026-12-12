@@ -17,6 +17,7 @@ import { QueryState } from '@/components/ui/QueryState';
 import { LeftOutNotice } from '@/components/ui/LeftOutNotice';
 import { useSignedInServers } from '@/components/ui/ServerPicker';
 import { problemOf } from '@/lib/problem';
+import { formatDateTime } from '@/lib/dates';
 
 /** Purpose-built, non-chat channel views. Each takes the channel and reads via query hooks. */
 
@@ -342,7 +343,7 @@ export function PollView({ channel }: { channel: Channel }) {
               );
             })}
             <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 8, fontSize: 12, color: 'var(--mu-text-3)' }}>
-              <span style={{ flex: 1 }}>{p.totalVotes} {p.totalVotes === 1 ? 'vote' : 'votes'} · {p.closed ? 'Closed' : p.closesAt ? `Closes ${new Date(p.closesAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` : 'Open'}{!p.closed && p.myVote !== null && ' · click your choice again to withdraw'}</span>
+              <span style={{ flex: 1 }}>{p.totalVotes} {p.totalVotes === 1 ? 'vote' : 'votes'} · {p.closed ? 'Closed' : p.closesAt ? `Closes ${formatDateTime(p.closesAt)}` : 'Open'}{!p.closed && p.myVote !== null && ' · click your choice again to withdraw'}</span>
               {mine && !p.closed && <Button variant="ghost" onClick={() => void run(() => services().collaboration.closePoll(p.id))}>Close poll</Button>}
               {mine && <Button variant="ghost" onClick={() => { if (window.confirm(`Delete the poll “${p.question}”?`)) void run(() => services().collaboration.deletePoll(p.id)); }}>Delete poll</Button>}
             </div>
@@ -379,7 +380,3 @@ function NewPoll({ channelId, onDone }: { channelId: string; onDone: () => void 
 }
 
 
-export function MemberAvatarList({ ids }: { ids: string[] }) {
-  const users = useUsers(ids).data ?? [];
-  return <>{users.map((u) => <Avatar key={u.id} name={u.displayName} presence={u.presence} />)}</>;
-}
