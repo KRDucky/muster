@@ -5,8 +5,7 @@ import MarkdownIt from 'markdown-it';
 import DOMPurify from 'dompurify';
 import type { Channel, TaskItem } from '@/types/models';
 import { services } from '@/services/container';
-import { ApiError } from '@/services/http/client';
-import { qk, useCommunities, useDocContent, useMedia, useMeFor, useMembers, useMessages, usePolls, useServers, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
+import { qk, useCommunities, useDocContent, useMedia, useMeFor, useMembers, useMessages, usePolls, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
 import { renderMessage } from '@/features/messaging/markup';
 import { AttachmentList, MediaPreview } from '@/features/messaging/Attachments';
 import { useEmoteImages } from '@/features/messaging/emotes';
@@ -15,6 +14,8 @@ import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, Chip, IconButton, Row, Section, Segmented } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
 import { LeftOutNotice } from '@/components/ui/LeftOutNotice';
+import { useSignedInServers } from '@/components/ui/ServerPicker';
+import { problemOf } from '@/lib/problem';
 
 /** Purpose-built, non-chat channel views. Each takes the channel and reads via query hooks. */
 
@@ -238,17 +239,17 @@ export function TaskListView({ channelId, communityId }: { channelId: string | n
   const qc = useQueryClient();
   const members = useMembers(communityId ?? '').data ?? [];
   const users = useUsers(query.data?.flatMap((t) => (t.assigneeId ? [t.assigneeId] : [])) ?? []).data ?? [];
-  const me = useMeFor(channelId ?? undefined).data;
-  const servers = useServers().data ?? [];
+  const servers = useSignedInServers();
   const moderator = canManageStructure(useCommunities().data?.find((c) => c.id === communityId));
   const [problem, setProblem] = useState<string | null>(null);
   const [draft, setDraft] = useState({ title: '', assigneeId: '', due: '', priority: 'medium' as TaskItem['priority'], server: '' });
-  const refresh = () => qc.invalidateQueries({ queryKey: qk.tasks(channelId) });
+  // Lists and My tasks share tasks: refresh them all.
+  const refresh = () => qc.invalidateQueries({ queryKey: ['tasks'] });
   const run = async (change: () => Promise<unknown>) => {
-    try { await change(); setProblem(null); } catch (e) { setProblem((e as Error).message); }
+    try { await change(); setProblem(null); } catch (e) { setProblem(problemOf(e)); }
     await refresh();
   };
-  const update = (t: TaskItem, patch: Parameters<ReturnType<typeof services>['collaboration']['updateTask']>[1]) => run(() => services().collaboration.updateTask(t.id, patch));
+  const update = (t: TaskItem, patch: TaskPatch) => run(() => services().collaboration.updateTask(t.id, patch));
   const add = () => {
     const title = draft.title.trim();
     if (!title) return;
@@ -273,24 +274,48 @@ export function TaskListView({ channelId, communityId }: { channelId: string | n
       </form>
       {problem && <p role="alert" style={{ margin: '6px 12px', color: 'var(--mu-err)' }}>{problem}</p>}
       <QueryState query={query} isEmpty={(t) => !t.length} empty={{ title: 'No tasks', body: channelId ? 'Add the first task above.' : 'Your personal tasks and tasks assigned to you appear here.' }}>
-        {(tasks) => <>{(['Open', 'Done'] as const).map((label) => <Section key={label} label={label}>{tasks.filter((t) => t.done === (label === 'Done')).map((t) => {
-          const mayDelete = moderator || (!!me && t.creatorId === me.id);
-          const inList = !!channelId && t.channelId !== null;
-          return (
-            <Row key={t.id} leading={<button type="button" className="mu-icon-btn" aria-label={t.done ? `Reopen ${t.title}` : `Complete ${t.title}`} onClick={() => void update(t, { done: !t.done })}>{t.done ? <CheckSquare size={18} color="var(--mu-accent)" /> : <Square size={18} />}</button>}
-              title={<span style={{ textDecoration: t.done ? 'line-through' : undefined }}>{t.title}</span>}
-              sub={inList ? undefined : t.channelId === null ? 'Personal' : t.assigneeId ? `Assigned to ${nameOf(t.assigneeId)}` : 'Unassigned'}
-              trailing={<span style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
-                {inList && <select className="mu-input" aria-label={`Assignee for ${t.title}`} value={t.assigneeId ?? ''} onChange={(e) => void update(t, { assigneeId: e.target.value || null })}><option value="">Unassigned</option>{members.map((u) => <option key={u.id} value={u.id}>{u.displayName}</option>)}{t.assigneeId && !members.some((u) => u.id === t.assigneeId) && <option value={t.assigneeId}>{nameOf(t.assigneeId)}</option>}</select>}
-                <input className="mu-input" type="date" aria-label={`Due day for ${t.title}`} value={t.due ?? ''} onChange={(e) => void update(t, { due: e.target.value || null })} />
-                <select className="mu-input" aria-label={`Priority for ${t.title}`} style={{ color: PRIORITY_COLOR[t.priority] }} value={t.priority} onChange={(e) => void update(t, { priority: e.target.value as TaskItem['priority'] })}>{PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}</select>
-                {mayDelete && <IconButton icon={Trash2} label={`Delete ${t.title}`} onClick={() => { if (window.confirm(`Delete the task “${t.title}”?`)) void run(() => services().collaboration.deleteTask(t.id)); }} />}
-              </span>} />
-          );
-        })}</Section>)}</>}
+        {(tasks) => <>{(['Open', 'Done'] as const).map((label) => <Section key={label} label={label}>{tasks.filter((t) => t.done === (label === 'Done')).map((t) => (
+          <TaskRow key={t.id} task={t} inList={!!channelId && t.channelId !== null} members={members} moderator={moderator} nameOf={nameOf} update={update} remove={() => run(() => services().collaboration.deleteTask(t.id))} />
+        ))}</Section>)}</>}
       </QueryState>
     </div>
   );
+}
+
+type TaskPatch = Parameters<ReturnType<typeof services>['collaboration']['updateTask']>[1];
+
+/** One task. "Mine" is judged against my account on the task's own server; a personal task is always mine. */
+function TaskRow({ task: t, inList, members, moderator, nameOf, update, remove }: {
+  task: TaskItem; inList: boolean; members: { id: string; displayName: string }[]; moderator: boolean;
+  nameOf: (id: string) => string; update: (t: TaskItem, patch: TaskPatch) => Promise<void>; remove: () => Promise<void>;
+}) {
+  const me = useMeFor(t.id).data;
+  const mayDelete = moderator || t.channelId === null || (!!me && t.creatorId === me.id);
+  return (
+    <Row leading={<button type="button" className="mu-icon-btn" aria-label={t.done ? `Reopen ${t.title}` : `Complete ${t.title}`} onClick={() => void update(t, { done: !t.done })}>{t.done ? <CheckSquare size={18} color="var(--mu-accent)" /> : <Square size={18} />}</button>}
+      title={<span style={{ textDecoration: t.done ? 'line-through' : undefined }}>{t.title}</span>}
+      sub={inList ? undefined : t.channelId === null ? 'Personal' : t.assigneeId ? `Assigned to ${nameOf(t.assigneeId)}` : 'Unassigned'}
+      trailing={<span style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center', justifyContent: 'flex-end' }}>
+        {inList && <select className="mu-input" aria-label={`Assignee for ${t.title}`} value={t.assigneeId ?? ''} onChange={(e) => void update(t, { assigneeId: e.target.value || null })}><option value="">Unassigned</option>{members.map((u) => <option key={u.id} value={u.id}>{u.displayName}</option>)}{t.assigneeId && !members.some((u) => u.id === t.assigneeId) && <option value={t.assigneeId}>{nameOf(t.assigneeId)}</option>}</select>}
+        <DueDay label={`Due day for ${t.title}`} value={t.due} onSave={(due) => void update(t, { due })} />
+        <select className="mu-input" aria-label={`Priority for ${t.title}`} style={{ color: PRIORITY_COLOR[t.priority] }} value={t.priority} onChange={(e) => void update(t, { priority: e.target.value as TaskItem['priority'] })}>{PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}</select>
+        {mayDelete && <IconButton icon={Trash2} label={`Delete ${t.title}`} onClick={() => { if (window.confirm(`Delete the task “${t.title}”?`)) void remove(); }} />}
+      </span>} />
+  );
+}
+
+/** A due day saved when the field is left, so a year typed digit by digit is not saved along the way. */
+function DueDay({ label, value, onSave }: { label: string; value: string | null; onSave: (due: string | null) => void }) {
+  const [draft, setDraft] = useState(value ?? '');
+  const [prev, setPrev] = useState(value);
+  if (prev !== value) { setPrev(value); setDraft(value ?? ''); }
+  const commit = () => {
+    const next = draft || null;
+    if (next === value) return;
+    if (next && Number(next.slice(0, 4)) < 1900) { setDraft(value ?? ''); return; }
+    onSave(next);
+  };
+  return <input className="mu-input" type="date" aria-label={label} value={draft} onChange={(e) => setDraft(e.target.value)} onBlur={commit} onKeyDown={(e) => { if (e.key === 'Enter') commit(); }} />;
 }
 
 export function PollView({ channel }: { channel: Channel }) {
@@ -302,7 +327,7 @@ export function PollView({ channel }: { channel: Channel }) {
   const [problem, setProblem] = useState<string | null>(null);
   /** A poll change; a refusal (closed, archived, not allowed) shows in the server's words. */
   const run = async (change: () => Promise<unknown>) => {
-    try { await change(); setProblem(null); } catch (e) { setProblem((e as Error).message); }
+    try { await change(); setProblem(null); } catch (e) { setProblem(problemOf(e)); }
     await qc.invalidateQueries({ queryKey: qk.polls(channel.id) });
   };
   return (
@@ -350,8 +375,7 @@ function NewPoll({ channelId, onDone }: { channelId: string; onDone: () => void 
       await services().collaboration.createPoll(channelId, { question: form.question.trim(), options, closesAt: form.closes ? new Date(form.closes).toISOString() : null });
       onDone();
     } catch (e) {
-      const fields = e instanceof ApiError && e.fields ? Object.values(e.fields) : [];
-      setProblem(fields.length ? fields.join(' ') : (e as Error).message);
+      setProblem(problemOf(e));
     }
   };
   return (

@@ -53,7 +53,9 @@ function AnswerForm({ form: f }: { form: FormDefinition }) {
   const decided = f.myStatus === 'approved' || f.myStatus === 'denied';
   const submit = async () => {
     try {
-      await services().collaboration.submitForm(f.channelId, answers);
+      // Only the fields the form has now: an answer to a removed field would be refused.
+      const current = Object.fromEntries(f.fields.flatMap((x) => (answers[x.id] !== undefined ? [[x.id, answers[x.id]!]] : [])));
+      await services().collaboration.submitForm(f.channelId, current);
       setProblem(null); setFieldErrors({});
       await qc.invalidateQueries({ queryKey: qk.form(f.channelId) });
     } catch (e) {

@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Channel, Poll } from '@/types/models';
+import { ApiError } from '@/services/http/client';
 
 const A = 'https://a.example';
 const ME = `${A}|u1`;
@@ -22,6 +23,7 @@ vi.mock('@/services/container', () => ({
   }),
 }));
 const { PollView } = await import('./ChannelViews');
+const { ChannelBody } = await import('./ChannelPanel');
 const channel = { id: `${A}|p1`, name: 'polls', type: 'poll', communityId: `${A}|k1` } as Channel;
 const show = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><Tooltip.Provider><PollView channel={channel} /></Tooltip.Provider></QueryClientProvider>);
 
@@ -64,5 +66,23 @@ describe('polls', () => {
     show();
     expect((await screen.findByRole('button', { name: /Arland/ })).hasAttribute('disabled')).toBe(true);
     expect(screen.getByText(/Closed/)).toBeTruthy();
+  });
+
+  it("shows the server's reason when a vote is refused", async () => {
+    collaboration.vote.mockRejectedValueOnce(new ApiError('validation_failed', 'One or more fields are invalid', 400, { option: 'Not one of the options' }));
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: /Arland/ }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Not one of the options');
+  });
+
+  it('does not carry a half-written poll into another poll channel', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const tree = (c: Channel) => <QueryClientProvider client={client}><Tooltip.Provider><ChannelBody channel={c} panel={{} as never} /></Tooltip.Provider></QueryClientProvider>;
+    const view = render(tree(channel));
+    fireEvent.click(await screen.findByRole('button', { name: 'New poll' }));
+    fireEvent.change(screen.getByLabelText('Question'), { target: { value: 'For channel one' } });
+    view.rerender(tree({ ...channel, id: `${A}|p2`, name: 'other' } as Channel));
+    await screen.findByRole('button', { name: 'New poll' });
+    expect(screen.queryByLabelText('Question')).toBeNull();
   });
 });

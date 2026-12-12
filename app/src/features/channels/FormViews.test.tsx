@@ -90,4 +90,11 @@ describe('forms', () => {
     fireEvent.click(within(row).getByRole('button', { name: 'Approve' }));
     await waitFor(() => expect(collaboration.decideResponse).toHaveBeenCalledWith(`${A}|r1`, 'approve'));
   });
+
+  it('sends only answers to the fields the form has now', async () => {
+    collaboration.getForm.mockResolvedValue(form({ myResponse: { name: 'Alice', tz: 'CET' }, myStatus: 'pending' }));
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Update response' }));
+    await waitFor(() => expect(collaboration.submitForm).toHaveBeenCalledWith(channel.id, { name: 'Alice' }));
+  });
 });
