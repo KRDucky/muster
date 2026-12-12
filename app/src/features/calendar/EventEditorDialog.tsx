@@ -12,13 +12,17 @@ import { fromZonedInput, myTimeZone, toZonedInput, validateEventInput } from './
 import { useChannelsOfType } from './calendars';
 
 /** Create (event undefined) or edit an event series. Delete is offered when editing. */
-export function EventEditorDialog({ open, onOpenChange, event, defaultStart, defaultChannelId }: { open: boolean; onOpenChange: (o: boolean) => void; event?: CalendarEvent; defaultStart?: Date; defaultChannelId?: string }) {
+export function EventEditorDialog({ open, onOpenChange, event, defaultStart, defaultTimeZone, defaultChannelId, onSaved }: {
+  open: boolean; onOpenChange: (o: boolean) => void; event?: CalendarEvent; defaultStart?: Date; defaultTimeZone?: string; defaultChannelId?: string;
+  /** After an edit is saved, with the fields it sent. */
+  onSaved?: (patch: Partial<EventInput>) => void;
+}) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="mu-overlay" />
         <Dialog.Content className="mu-dialog" style={{ width: 'min(560px, 94vw)', padding: 16, gap: 10 }} aria-describedby={undefined}>
-          {open && <EventForm event={event} defaultStart={defaultStart} defaultChannelId={defaultChannelId} onDone={() => onOpenChange(false)} />}
+          {open && <EventForm event={event} defaultStart={defaultStart} defaultTimeZone={defaultTimeZone} defaultChannelId={defaultChannelId} onSaved={onSaved} onDone={() => onOpenChange(false)} />}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
@@ -26,16 +30,21 @@ export function EventEditorDialog({ open, onOpenChange, event, defaultStart, def
 }
 
 type Ends = 'never' | 'on' | 'after';
+/** Field values compared regardless of key order (a repeat rule is an object). */
+const same = (a: unknown, b: unknown) => {
+  const norm = (v: unknown) => (v && typeof v === 'object' ? Object.entries(v).sort(([x], [y]) => x.localeCompare(y)) : v);
+  return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
+};
 const FIELDS = ['title', 'description', 'location', 'start', 'durationMinutes', 'timeZone', 'recurrence', 'participantLimit'] as const;
 const zoneChoices = (current: string) => [...new Set([current, myTimeZone(), 'UTC', 'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles', 'Europe/London', 'Europe/Berlin', 'Europe/Moscow', 'Asia/Tokyo', 'Australia/Sydney'])];
 
-function EventForm({ event, defaultStart, defaultChannelId, onDone }: { event?: CalendarEvent; defaultStart?: Date; defaultChannelId?: string; onDone: () => void }) {
+function EventForm({ event, defaultStart, defaultTimeZone, defaultChannelId, onSaved, onDone }: { event?: CalendarEvent; defaultStart?: Date; defaultTimeZone?: string; defaultChannelId?: string; onSaved?: (patch: Partial<EventInput>) => void; onDone: () => void }) {
   const qc = useQueryClient();
   const toast = useUi((s) => s.toast);
   const calendars = useChannelsOfType('calendar');
   const servers = useSignedInServers();
-  const [f, setF] = useState(() => {
-    const tz = event?.timeZone ?? myTimeZone();
+  const [initial] = useState(() => {
+    const tz = event?.timeZone ?? defaultTimeZone ?? myTimeZone();
     const r = event?.recurrence ?? null;
     return {
       title: event?.title ?? '', description: event?.description ?? '', location: event?.location ?? '', tz,
@@ -45,17 +54,20 @@ function EventForm({ event, defaultStart, defaultChannelId, onDone }: { event?: 
       ends: (r?.until ? 'on' : r?.count ? 'after' : 'never') as Ends, lastDay: r?.until ? toZonedInput(r.until, tz).slice(0, 10) : '', count: String(r?.count ?? 10),
     };
   });
+  const [f, setF] = useState(initial);
+  // An edit keeps the stored start and end day unless the field (or the zone it is read in) changed.
+  const kept = (field: 'start' | 'lastDay') => !!event && f[field] === initial[field] && f.tz === initial.tz;
   const [submitted, setSubmitted] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const target = f.target || calendars[0]?.channel.id || `server:${servers[0]?.id ?? ''}`;
   const recurrence: Recurrence = f.repeats === 'never' ? null : {
     frequency: f.repeats, interval: Math.max(1, Math.round(Number(f.every) || 1)),
     // The last moment an occurrence may start: the end of the chosen day in the event's zone.
-    until: f.ends === 'on' && f.lastDay ? fromZonedInput(`${f.lastDay}T23:59`, f.tz) : null,
+    until: f.ends === 'on' && f.lastDay ? (kept('lastDay') && event?.recurrence?.until ? event.recurrence.until : fromZonedInput(`${f.lastDay}T23:59`, f.tz)) : null,
     count: f.ends === 'after' ? Math.max(1, Math.round(Number(f.count) || 1)) : null,
   };
   const input: EventInput = {
-    title: f.title, description: f.description, location: f.location, start: fromZonedInput(f.start, f.tz), durationMinutes: Math.round(Number(f.hours) * 60),
+    title: f.title, description: f.description, location: f.location, start: kept('start') ? event!.start : fromZonedInput(f.start, f.tz), durationMinutes: Math.round(Number(f.hours) * 60),
     timeZone: f.tz, recurrence, participantLimit: f.limit ? Number(f.limit) : null,
   };
   const errors = validateEventInput(input);
@@ -68,8 +80,9 @@ function EventForm({ event, defaultStart, defaultChannelId, onDone }: { event?: 
       if (event) {
         // Only what changed: the server checks the result as a whole, and untouched fields stay as they are.
         const patch: Partial<EventInput> = {};
-        for (const k of FIELDS) if (JSON.stringify(input[k]) !== JSON.stringify(k === 'start' ? new Date(event.start).toISOString() : event[k])) (patch as Record<string, unknown>)[k] = input[k];
+        for (const k of FIELDS) if (!same(input[k], event[k])) (patch as Record<string, unknown>)[k] = input[k];
         if (Object.keys(patch).length) await services().calendar.updateEvent(event.id, patch);
+        onSaved?.(patch);
         await done('Event updated.');
       } else {
         await services().calendar.createEvent(target.startsWith('server:') ? { serverId: target.slice(7) } : { channelId: target }, input);

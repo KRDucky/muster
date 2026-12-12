@@ -23,6 +23,7 @@ const calendar = {
   listAttendance: vi.fn(async (): Promise<string[]> => []),
   setAttendance: vi.fn(async () => undefined),
   exportIcs: vi.fn(async () => 'BEGIN:VCALENDAR'),
+  updateEvent: vi.fn(async () => undefined),
 };
 vi.mock('@/services/container', () => ({
   services: () => ({
@@ -95,5 +96,17 @@ describe('event details', () => {
       expect(calendar.listEvents.mock.calls.length).toBeGreaterThan(events);
       expect(calendar.listRsvps.mock.calls.length).toBeGreaterThan(answers);
     } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps showing the event after I move its start', async () => {
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit event' }));
+    calendar.listEvents.mockResolvedValue([occ({ start: '2030-01-04T20:00:00Z', occurrenceStart: '2030-01-11T20:00:00Z', occurrenceEnd: '2030-01-11T22:00:00Z' })]);
+    fireEvent.change(await screen.findByLabelText(/^Starts/), { target: { value: '2030-01-04T20:00' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(calendar.updateEvent).toHaveBeenCalledWith(`${A}|e1`, { start: '2030-01-04T20:00:00.000Z' }));
+    await waitFor(() => expect(screen.queryByText('Event not found')).toBeNull());
+    expect(await screen.findByRole('heading', { name: /Op Anvil/ })).toBeTruthy();
+    expect(useUi.getState().selectedOccurrence?.occurrence).toBe('2030-01-11T20:00:00Z');
   });
 });

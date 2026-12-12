@@ -92,4 +92,11 @@ describe('event dialog', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     expect((await screen.findByRole('alert')).textContent).toContain('Not a known time zone');
   });
+
+  it('leaves an end day and start it did not change alone, wherever they fall', async () => {
+    show({ event: series({ start: '2026-10-24T00:00:30Z', recurrence: { frequency: 'weekly', interval: 1, until: '2026-12-20T18:00:00Z', count: null } }) });
+    set('Title', 'CQB drills');
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(calendar.updateEvent).toHaveBeenCalledWith(`${A}|e1`, { title: 'CQB drills' }));
+  });
 });
