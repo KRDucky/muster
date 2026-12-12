@@ -87,5 +87,5 @@ export function createForums(api: ServerApi): Forums {
   };
 }
 
-/** Forums are live; the rest of collaboration (tasks, polls, forms) waits for its server wiring. */
-export const liveCollaboration = (mock: CollaborationService, forums: Forums): CollaborationService => ({ ...notAvailable(mock), ...forums });
+/** Collaboration over HTTP: forums with the rest (polls, tasks, forms); anything missing stays `not_available`. */
+export const liveCollaboration = (mock: CollaborationService, forums: Forums, rest: Omit<CollaborationService, keyof Forums>): CollaborationService => ({ ...notAvailable(mock), ...forums, ...rest });

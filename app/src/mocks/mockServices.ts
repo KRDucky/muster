@@ -1,5 +1,5 @@
 import type { AccountSession, Services, RealtimeEvent, ConnectionState, RegisterResult, ServerAccount, SignInResult, SteamState } from '@/services/types';
-import type { Attachment, AvailabilitySlot, CalendarEvent, Channel, Community, Emote, Message } from '@/types/models';
+import type { Attachment, AvailabilitySlot, CalendarEvent, Channel, Community, Emote, FormDefinition, Message, Poll, TaskItem } from '@/types/models';
 import { isCompatible, type ServerConnectionState } from '@/types/capabilities';
 import * as d from './data';
 import * as srv from './serverData';
@@ -241,12 +241,48 @@ export function createMockServices(): Services {
       }),
       updateThread: (tid, patch) => call('collaboration', () => Object.assign(db.threads.find((t) => t.id === tid) ?? notFound('Thread'), patch)),
       deleteThread: (tid) => call('collaboration', () => { db.threads = db.threads.filter((t) => t.id !== tid); db.forumPosts = db.forumPosts.filter((p) => p.threadId !== tid); }),
-      listTasks: (cid) => call('collaboration', () => db.tasks.filter((t) => cid === null ? t.assigneeId === d.ME_ID : t.channelId === cid)),
+      listTasks: (cid) => call('collaboration', () => db.tasks.filter((t) => cid === null ? t.assigneeId === d.ME_ID || (t.channelId === null && t.creatorId === d.ME_ID) : t.channelId === cid)),
+      createTask: (cid, input) => call('collaboration', () => {
+        const t: TaskItem = { id: nextId('task'), channelId: cid, creatorId: d.ME_ID, title: input.title, assigneeId: input.assigneeId ?? (cid === null ? d.ME_ID : null), due: input.due ?? null, priority: input.priority ?? 'medium', done: false };
+        db.tasks.push(t);
+        return t;
+      }),
       updateTask: (id, patch) => call('collaboration', () => Object.assign(db.tasks.find((t) => t.id === id) ?? notFound('Task'), patch)),
+      deleteTask: (id) => call('collaboration', () => { db.tasks = db.tasks.filter((t) => t.id !== id); }),
       listPolls: (cid) => call('collaboration', () => db.polls.filter((p) => p.channelId === cid)),
-      vote: (id, i) => call('collaboration', () => { const p = db.polls.find((x) => x.id === id) ?? notFound('Poll'); p.myVote = i; return p; }),
-      getForm: (cid) => call('collaboration', () => db.forms.find((f) => f.channelId === cid) ?? notFound('Form')),
-      submitForm: (id, answers) => call('collaboration', () => { const f = db.forms.find((x) => x.id === id) ?? notFound('Form'); for (const field of f.fields) { const v = answers[field.id]?.trim() ?? ''; if (field.required && !v) throw new Error(`${field.label} is required`); if (field.minLength && v.length < field.minLength) throw new Error(`${field.label} needs at least ${field.minLength} characters`); } f.myResponse = answers; f.responseCount++; return f; }),
+      createPoll: (cid, input) => call('collaboration', () => {
+        const p: Poll = { id: nextId('poll'), channelId: cid, authorId: d.ME_ID, question: input.question, options: input.options.map((label) => ({ label, votes: 0 })), totalVotes: 0, myVote: null, closesAt: input.closesAt ?? null, closed: false };
+        db.polls.unshift(p);
+        return p;
+      }),
+      vote: (id, i) => call('collaboration', () => {
+        const p = db.polls.find((x) => x.id === id) ?? notFound('Poll');
+        if (p.closed) throw new Error('This poll is closed.');
+        // Counts include my vote, as on the server.
+        if (p.myVote !== null) { p.options[p.myVote]!.votes--; p.totalVotes--; }
+        if (i !== null) { p.options[i]!.votes++; p.totalVotes++; }
+        p.myVote = i;
+        return p;
+      }),
+      closePoll: (id) => call('collaboration', () => Object.assign(db.polls.find((x) => x.id === id) ?? notFound('Poll'), { closed: true })),
+      deletePoll: (id) => call('collaboration', () => { db.polls = db.polls.filter((x) => x.id !== id); }),
+      getForm: (cid) => call('collaboration', () => db.forms.find((f) => f.channelId === cid) ?? null),
+      saveForm: (cid, input) => call('collaboration', () => {
+        const existing = db.forms.find((f) => f.channelId === cid);
+        if (existing) return Object.assign(existing, input);
+        const f: FormDefinition = { id: cid, channelId: cid, kind: db.channels.find((c) => c.id === cid)?.type === 'application' ? 'application' : 'form', myResponse: null, myStatus: null, responseCount: 0, ...input };
+        db.forms.push(f);
+        return f;
+      }),
+      submitForm: (cid, answers) => call('collaboration', () => {
+        const f = db.forms.find((x) => x.channelId === cid) ?? notFound('Form');
+        for (const field of f.fields) { const v = answers[field.id]?.trim() ?? ''; if (field.required && !v) throw new Error(`${field.label} is required`); if (field.minLength && v.length < field.minLength) throw new Error(`${field.label} needs at least ${field.minLength} characters`); }
+        if (!f.myResponse) f.responseCount++;
+        f.myResponse = answers; f.myStatus = f.kind === 'application' ? 'pending' : 'submitted';
+        return f;
+      }),
+      listResponses: (cid) => call('collaboration', () => { const f = db.forms.find((x) => x.channelId === cid); return f?.myResponse ? [{ id: `resp-${cid}`, channelId: cid, userId: d.ME_ID, fields: f.fields, answers: f.myResponse, status: f.myStatus ?? 'submitted', reviewerId: null, createdAt: new Date().toISOString() }] : []; }),
+      decideResponse: (rid, decision) => call('collaboration', () => { const f = db.forms.find((x) => `resp-${x.channelId}` === rid); if (f) f.myStatus = decision === 'approve' ? 'approved' : 'denied'; }),
     },
     discovery: {
       listIndexers: () => call('discovery', () => db.indexers),

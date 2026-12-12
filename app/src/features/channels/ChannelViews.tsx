@@ -267,12 +267,12 @@ export function FormView({ channel }: { channel: Channel }) {
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const submit = async (f: FormDefinition) => {
-    try { await services().collaboration.submitForm(f.id, answers); setError(null); await qc.invalidateQueries({ queryKey: qk.form(channel.id) }); }
+    try { await services().collaboration.submitForm(f.channelId, answers); setError(null); await qc.invalidateQueries({ queryKey: qk.form(channel.id) }); }
     catch (e) { setError((e as Error).message); }
   };
   return (
     <div className="mu-panel mu-panel-scroll" style={{ padding: '18px 22px' }}>
-      <QueryState query={query}>{(f) => (
+      <QueryState query={query} isEmpty={(f) => f === null} empty={{ title: 'No form yet', body: 'Moderators have not set up this form.' }}>{(found) => { const f = found!; return (
         <form style={{ maxWidth: 620, display: 'grid', gap: 14 }} onSubmit={(e) => { e.preventDefault(); void submit(f); }}>
           <div><h2 style={{ margin: 0, fontSize: 19 }}>{f.title}</h2><p style={{ margin: '4px 0 0', color: 'var(--mu-text-2)' }}>{f.description}</p></div>
           {f.myResponse && <output style={{ margin: 0, color: 'var(--mu-ok)' }}>{f.kind === 'application' ? 'Application submitted, pending review.' : 'Response recorded. You can update it until the form closes.'}</output>}
@@ -290,7 +290,7 @@ export function FormView({ channel }: { channel: Channel }) {
           {error && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{error}</p>}
           <div><Button variant="primary" type="submit">{f.kind === 'application' ? 'Submit application' : 'Submit response'}</Button></div>
         </form>
-      )}</QueryState>
+      ); }}</QueryState>
     </div>
   );
 }

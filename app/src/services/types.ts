@@ -1,5 +1,5 @@
 import type {
-  AppNotification, Attachment, AvailabilitySlot, Emote, FormDefinition, CalendarEvent, CalendarEventInput, Category, Channel, ChannelType, Community, DocumentComment, DocumentContent,
+  AppNotification, Attachment, AvailabilitySlot, Emote, FormDefinition, FormField, FormResponse, CalendarEvent, CalendarEventInput, Category, Channel, ChannelType, Community, DocumentComment, DocumentContent,
   DocumentNode, DocumentRevision, ForumPost, ForumThread, GameGroup, Id, Instance, LiveStream, MemberApplication, Message, MessageMarkup,
   MediaItem, ModerationLogEntry, Poll, StorageUse, Role, Rsvp, TaskItem, User, VoiceRoom,
 } from '@/types/models';
@@ -119,6 +119,9 @@ export interface DocumentService {
   addComment(docId: Id, anchor: string, body: string): Promise<DocumentComment>;
 }
 
+/** A task's editable fields. */
+export interface TaskInput { title: string; assigneeId?: Id | null; due?: string | null; priority?: TaskItem['priority'] }
+
 export interface CollaborationService {
   listThreads(channelId: Id): Promise<ForumThread[]>;
   getThread(threadId: Id): Promise<{ thread: ForumThread; posts: ForumPost[] }>;
@@ -128,12 +131,25 @@ export interface CollaborationService {
   updateThread(threadId: Id, patch: { title?: string; tags?: string[]; pinned?: boolean; locked?: boolean }): Promise<ForumThread>;
   /** Deletes the thread with all its posts. */
   deleteThread(threadId: Id): Promise<void>;
+  /** A list channel's tasks, or (`null`) my personal tasks and those assigned to me on every signed-in server. */
   listTasks(channelId: Id | null): Promise<TaskItem[]>;
-  updateTask(id: Id, patch: Partial<TaskItem>): Promise<TaskItem>;
+  /** In a list channel, or (`null`) a personal task on `serverId`. */
+  createTask(channelId: Id | null, input: TaskInput, serverId?: string): Promise<TaskItem>;
+  updateTask(id: Id, patch: Partial<TaskInput & { done: boolean }>): Promise<TaskItem>;
+  deleteTask(id: Id): Promise<void>;
   listPolls(channelId: Id): Promise<Poll[]>;
+  createPoll(channelId: Id, input: { question: string; options: string[]; closesAt?: string | null }): Promise<Poll>;
+  /** My vote, an index into the options, replacing any earlier one; `null` withdraws it. */
   vote(pollId: Id, optionIndex: number | null): Promise<Poll>;
-  getForm(channelId: Id): Promise<FormDefinition>;
-  submitForm(formId: Id, answers: Record<string, string>): Promise<FormDefinition>;
+  closePoll(pollId: Id): Promise<Poll>;
+  deletePoll(pollId: Id): Promise<void>;
+  /** The channel's form, or `null` until one is saved. */
+  getForm(channelId: Id): Promise<FormDefinition | null>;
+  saveForm(channelId: Id, input: { title: string; description: string; fields: FormField[] }): Promise<FormDefinition>;
+  /** Saves my response, replacing an earlier one; refusals name fields as `answers.<field id>`. */
+  submitForm(channelId: Id, answers: Record<string, string>): Promise<FormDefinition>;
+  listResponses(channelId: Id): Promise<FormResponse[]>;
+  decideResponse(responseId: Id, decision: 'approve' | 'deny'): Promise<void>;
 }
 
 // ---------- discovery (optional, independent indexers; no central infrastructure) ----------
