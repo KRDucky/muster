@@ -33,6 +33,8 @@ export function selectOccurrence(e: Pick<CalendarEvent, 'id' | 'occurrenceStart'
 
 /** Month / week / day / agenda over the occurrences in view: one calendar channel's, or every calendar I can see. */
 export function CalendarPanel({ params, api, channel }: IDockviewPanelProps<ModuleParams> & { channel?: Channel }) {
+  // A calendar channel's body passes the channel; the calendar card on Events is pointed at one by params.
+  const scope = channel?.id ?? params.channelId;
   const [view, setView] = useState<View>(params.calendarView ?? 'month');
   const [cursor, setCursor] = useState(() => new Date());
   const [tz, setTz] = useState<string>('local');
@@ -40,11 +42,11 @@ export function CalendarPanel({ params, api, channel }: IDockviewPanelProps<Modu
   const [creating, setCreating] = useState<{ start: Date; zone: string } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const range = useMemo(() => rangeFor(view, cursor), [view, cursor]);
-  const query = useEvents(range, channel?.id);
+  const query = useEvents(range, scope);
   const calendars = useChannelsOfType('calendar');
   const changeView = (v: View) => { setView(v); api.updateParameters({ calendarView: v }); };
   const step = (dir: number) => { const d = new Date(cursor); if (view === 'month') { d.setDate(1); d.setMonth(d.getMonth() + dir); } else d.setDate(d.getDate() + dir * (view === 'day' ? 1 : view === 'agenda' ? AGENDA_DAYS : 7)); setCursor(d); };
-  const chips = channel ? [] : [...calendars.map((c) => ({ key: c.channel.id, label: `${c.channel.name} · ${c.community.name}` })), { key: 'personal', label: 'Personal' }];
+  const chips = scope ? [] : [...calendars.map((c) => ({ key: c.channel.id, label: `${c.channel.name} · ${c.community.name}` })), { key: 'personal', label: 'Personal' }];
   const visible = (query.data ?? []).filter((e) => !hidden.has(keyOf(e)));
   /** One iCalendar file per server: an export names events on one server only. */
   const exportVisible = async () => {
@@ -73,7 +75,7 @@ export function CalendarPanel({ params, api, channel }: IDockviewPanelProps<Modu
           {chips.map((c) => <Chip key={c.key} pressed={!hidden.has(c.key)} onClick={() => { const n = new Set(hidden); if (n.has(c.key)) n.delete(c.key); else n.add(c.key); setHidden(n); }}><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: calendarColor(c.key), marginRight: 5 }} />{c.label}</Chip>)}
         </div>
       )}
-      {!channel && <LeftOutNotice list="events" queryKey={qk.events} />}
+      {!scope && <LeftOutNotice list="events" queryKey={qk.events} />}
       {problem && <p role="alert" style={{ margin: '6px 10px', color: 'var(--mu-err)' }}>{problem}</p>}
       <QueryState query={query}>
         {() => {
@@ -82,7 +84,7 @@ export function CalendarPanel({ params, api, channel }: IDockviewPanelProps<Modu
           return <TimeGrid events={visible} days={rangeDays(cursor, view)} tz={tz} onCreate={setCreating} />;
         }}
       </QueryState>
-      <EventEditorDialog open={creating !== null} onOpenChange={(o) => { if (!o) setCreating(null); }} defaultStart={creating?.start} defaultTimeZone={creating?.zone} defaultChannelId={channel?.id} />
+      <EventEditorDialog open={creating !== null} onOpenChange={(o) => { if (!o) setCreating(null); }} defaultStart={creating?.start} defaultTimeZone={creating?.zone} defaultChannelId={scope} />
     </div>
   );
 }

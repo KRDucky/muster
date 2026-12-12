@@ -1,5 +1,5 @@
 import type { DockviewApi } from 'dockview';
-import type { Id } from '@/types/models';
+import type { ChannelType, Id } from '@/types/models';
 import type { ModuleId, ModuleParams, ShellView } from '@/types/workspace';
 import { services } from '@/services/container';
 import { useShell, type PendingOpen } from '@/stores/shellStore';
@@ -26,18 +26,35 @@ export function contentGroup<G extends GroupLike>(groups: readonly G[]): G | und
     ?? groups.filter((g) => !has(g, 'navigator')).sort((a, b) => b.width * b.height - a.width * a.height)[0];
 }
 
+const HOMES: Partial<Record<ModuleId, ShellView>> = {
+  'direct-messages': 'home', friends: 'home', 'steam-friends': 'home',
+  'voice-room': 'operations', 'transmit-targets': 'operations', operation: 'operations', objectives: 'operations',
+  calendar: 'events', 'event-details': 'events', availability: 'events',
+  'stream-player': 'streaming', 'stream-chat': 'streaming', 'stream-browser': 'streaming', viewers: 'streaming', broadcast: 'streaming',
+};
+
+/** The layout a module belongs to: where it opens when the current layout has no card for it. */
+export const moduleHome = (module: ModuleId): ShellView => HOMES[module] ?? 'community';
+
 /**
  * Where something opens. Cards have no tabs, so nothing may be stacked out of sight:
  * - a single-instance panel already on screen is shown (and pointed at the new params);
- * - on Community (Home for direct messages) it replaces the content card;
- * - anywhere else the shell switches to Community (Home for direct messages) and opens it there,
- *   as Guilded does: the layouts' own cards are never taken over.
+ * - on the module's own layout (moduleHome) it replaces the content card;
+ * - anywhere else the shell switches to the module's layout and opens it there, as Guilded does:
+ *   other layouts' cards are never taken over.
  */
 export function routeOpen(view: ShellView, module: ModuleId, on: { existing: boolean; content: boolean }): 'existing' | 'content' | { view: ShellView } {
   if (on.existing) return 'existing';
-  const target: ShellView = module === 'direct-messages' ? 'home' : 'community';
+  const target = moduleHome(module);
   return view === target && on.content ? 'content' : { view: target };
 }
+
+/** Which card shows a channel of a given type, per layout. Community shows every type in its channel card. */
+const CHANNEL_CARDS: Partial<Record<ShellView, Partial<Record<ChannelType, ModuleId>>>> = {
+  operations: { text: 'channel', voice: 'voice-room' },
+  events: { calendar: 'calendar' },
+  streaming: { stream: 'stream-player' },
+};
 
 const existingPanel = (api: DockviewApi, module: ModuleId) => (getModule(module).multiInstance ? undefined : api.panels.find((p) => p.api.component === module));
 
@@ -69,8 +86,8 @@ export function openModule(module: ModuleId, params: ModuleParams = {}) {
 }
 
 /**
- * Shows a channel in the channel card: reuses the card already showing it, else retargets the
- * channel card. A view without a channel card sends it to Community (see routeOpen).
+ * Shows a channel where the current layout shows that type (CHANNEL_CARDS): reuses the card already
+ * showing it, else retargets that card. A layout with no card for the type sends it to Community.
  */
 export async function openChannel(channelId: Id) {
   if (!current) {
@@ -85,11 +102,15 @@ export async function openChannel(channelId: Id) {
   // The dock may have been replaced while the channel loaded: use the one bound now.
   const api = current;
   if (!api) return;
-  const existing = api.panels.find((p) => p.api.component === 'channel' && (p.params as ModuleParams | undefined)?.channelId === channelId);
+  const view = useShell.getState().view;
+  const card = view === 'community' ? 'channel' : CHANNEL_CARDS[view]?.[channel.type];
+  const cards = card ? api.panels.filter((p) => p.api.component === card) : [];
+  const existing = cards.find((p) => (p.params as ModuleParams | undefined)?.channelId === channelId);
   if (existing) { existing.api.setActive(); return; }
-  const target = api.panels.find((p) => p.api.component === 'channel' && p.api.isActive) ?? api.panels.find((p) => p.api.component === 'channel');
+  const target = cards.find((p) => p.api.isActive) ?? cards[0];
   if (target) { target.api.updateParameters({ channelId }); target.api.setTitle(channel.name); target.api.setActive(); return; }
-  openModule('channel', { channelId });
+  if (view === 'community') openModule('channel', { channelId });
+  else useShell.getState().openIn('community', { module: 'channel', params: { channelId } });
 }
 
 /** A channel card showing a channel that was archived or deleted moves to `fallback` (no rebuild). */
