@@ -1,6 +1,13 @@
 import { CalendarDays, Crosshair, MessagesSquare, Radio, type LucideIcon } from 'lucide-react';
 import type { Channel, Id } from '@/types/models';
-import type { PresetColumn, PresetContext, PresetGroup, PresetId, ShellView, WorkspacePreset } from '@/types/workspace';
+import type { ModuleId, PresetColumn, PresetContext, PresetGroup, PresetId, ShellView, WorkspacePreset } from '@/types/workspace';
+
+/** Talking to a real server (VITE_API_MODE=http) rather than the built-in sample data. */
+export const liveMode = () => import.meta.env.VITE_API_MODE === 'http';
+
+/** Modules that only have sample data: no server backs them yet, so a live client never shows them as real. */
+export const MOCK_ONLY: ReadonlySet<ModuleId> = new Set<ModuleId>(['operation', 'objectives', 'friends', 'steam-friends', 'active-voice', 'live-now', 'viewers', 'broadcast']);
+export const isShown = (module: ModuleId, live: boolean) => !(live && MOCK_ONLY.has(module));
 
 /** The preset tabs in the top bar, in order. Home is not a tab: it is reached from the rail. */
 export const PRESET_TABS: { id: PresetId; name: string; icon: LucideIcon }[] = [
@@ -13,7 +20,7 @@ export const PRESET_TABS: { id: PresetId; name: string; icon: LucideIcon }[] = [
 export const isPresetId = (v: unknown): v is PresetId => PRESET_TABS.some((t) => t.id === v);
 
 type Card = PresetGroup | null;
-const card = (size: number, module: PresetGroup['panels'][number]['module'], params?: PresetGroup['panels'][number]['params']): PresetGroup => ({ size, panels: [{ module, ...(params ? { params } : {}) }] });
+const pcard = (size: number, module: ModuleId, params?: PresetGroup['panels'][number]['params']): PresetGroup => ({ size, panels: [{ module, ...(params ? { params } : {}) }] });
 /** A column of cards; cards with nothing to show are left out, and so is a column left empty. */
 const column = (size: number, ...cards: Card[]): PresetColumn | null => {
   const groups = cards.filter((c): c is PresetGroup => c !== null);
@@ -25,13 +32,14 @@ const column = (size: number, ...cards: Card[]): PresetColumn | null => {
  * does not have are omitted rather than shown empty.
  */
 export function buildPreset(view: ShellView, ctx: PresetContext): WorkspacePreset {
+  const card = (size: number, module: ModuleId, params?: PresetGroup['panels'][number]['params']): Card => (isShown(module, !!ctx.live) ? pcard(size, module, params) : null);
   const text = ctx.textChannelId ? card(1, 'channel', { channelId: ctx.textChannelId }) : null;
   const voice = ctx.voiceChannelId ? card(1, 'voice-room', { channelId: ctx.voiceChannelId }) : null;
   const navigator = column(0.62, card(1, 'navigator'));
   const columns: (PresetColumn | null)[] = {
     home: [column(1.6, card(1, 'direct-messages')), column(1, card(1, 'unread'), card(1, 'upcoming-events'))],
     community: [navigator, column(1.9, text), column(0.7, card(1, 'members'))],
-    operations: [navigator, column(1.5, voice, text && { ...text, size: 1.2 }), column(0.9, card(1, 'transmit-targets'), card(1, 'objectives'))],
+    operations: [navigator, column(1.5, voice, text && { ...text, size: 1.2 }), column(0.9, card(1, 'transmit-targets'), card(1, 'operation'), card(1, 'objectives'))],
     events: [navigator, column(1.6, card(1, 'calendar')), column(1, card(1, 'event-details'), card(1, 'availability'))],
     streaming: [column(2, card(1, 'stream-player')), column(0.8, card(1, 'stream-chat'))],
   }[view];
@@ -40,12 +48,13 @@ export function buildPreset(view: ShellView, ctx: PresetContext): WorkspacePrese
 }
 
 /** The text and voice channel a community's presets open: the last text channel used, else the first of each. */
-export function presetContext(channels: Channel[], lastTextChannelId?: Id | null): PresetContext {
-  const live = channels.filter((c) => !c.archived);
-  const last = live.find((c) => c.id === lastTextChannelId && c.type === 'text');
+export function presetContext(channels: Channel[], lastTextChannelId?: Id | null, live = false): PresetContext {
+  const open = channels.filter((c) => !c.archived);
+  const last = open.find((c) => c.id === lastTextChannelId && c.type === 'text');
   return {
-    textChannelId: (last ?? live.find((c) => c.type === 'text'))?.id ?? null,
-    voiceChannelId: live.find((c) => c.type === 'voice')?.id ?? null,
+    textChannelId: (last ?? open.find((c) => c.type === 'text'))?.id ?? null,
+    voiceChannelId: open.find((c) => c.type === 'voice')?.id ?? null,
+    live,
   };
 }
 

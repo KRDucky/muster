@@ -2,7 +2,8 @@ import type { ComponentType, FunctionComponent } from 'react';
 import type { IDockviewPanelProps } from 'dockview-react';
 import type { ModuleId, ModuleParams } from '@/types/workspace';
 import { PANEL_MODULE } from '@/types/capabilities';
-import { PanelErrorBoundary } from '@/components/ui/QueryState';
+import { PanelErrorBoundary, StateMessage } from '@/components/ui/QueryState';
+import { liveMode, MOCK_ONLY } from './presets';
 import { ServerGate } from '@/components/ui/ServerGates';
 import { useCommunities } from '@/hooks/queries';
 import { useUi } from '@/stores/uiStore';
@@ -56,7 +57,10 @@ const guard = (id: ModuleId, C: ComponentType<PanelProps> | ComponentType): Pane
   const module = PANEL_MODULE[id];
   const Guarded = (p: PanelProps) => {
     const serverId = useActiveServerId();
-    const body = <C {...p} />;
+    // Sample-data modules are never shown as real on a live server.
+    const body = MOCK_ONLY.has(id) && liveMode()
+      ? <StateMessage title="Not available on this server yet" body="Muster servers don't provide this yet." />
+      : <C {...p} />;
     return <PanelErrorBoundary>{module ? <ServerGate serverId={serverId} module={module}>{body}</ServerGate> : body}</PanelErrorBoundary>;
   };
   Guarded.displayName = `Guarded(${C.displayName ?? C.name})`;

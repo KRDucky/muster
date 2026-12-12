@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Channel } from '@/types/models';
 import type { ShellView, WorkspacePreset } from '@/types/workspace';
-import { PRESET_TABS, buildPreset, layoutKey, presetContext } from './presets';
+import { PRESET_TABS, buildPreset, isShown, layoutKey, presetContext } from './presets';
 import { getModule } from './modules';
 
 const panels = (p: WorkspacePreset) => p.columns.flatMap((c) => c.groups.flatMap((g) => g.panels));
@@ -17,6 +17,17 @@ describe('shell presets', () => {
     const ps = panels(buildPreset('operations', { textChannelId: 't1', voiceChannelId: 'v1' }));
     expect(ps.find((p) => p.module === 'voice-room')?.params?.channelId).toBe('v1');
     expect(ps.find((p) => p.module === 'channel')?.params?.channelId).toBe('t1');
+  });
+
+  it('live mode leaves out cards without a backend', () => {
+    const mods = (live: boolean) => panels(buildPreset('operations', { textChannelId: 't1', voiceChannelId: 'v1', live })).map((p) => p.module);
+    expect(mods(true)).not.toContain('objectives');
+    expect(mods(true)).not.toContain('operation');
+    expect(mods(true)).toContain('transmit-targets');
+    expect(mods(false)).toEqual(expect.arrayContaining(['transmit-targets', 'operation', 'objectives']));
+    expect(isShown('objectives', true)).toBe(false);
+    expect(isShown('objectives', false)).toBe(true);
+    expect(isShown('channel', true)).toBe(true);
   });
 
   it('omits cards with nothing to show', () => {
@@ -38,10 +49,10 @@ describe('shell presets', () => {
 
   it('presetContext prefers the last text channel, else the first by position', () => {
     const list = [ch('old', 'text', true), ch('v1', 'voice'), ch('a', 'text'), ch('b', 'text'), ch('v2', 'voice')];
-    expect(presetContext(list)).toEqual({ textChannelId: 'a', voiceChannelId: 'v1' });
-    expect(presetContext(list, 'b')).toEqual({ textChannelId: 'b', voiceChannelId: 'v1' });
+    expect(presetContext(list)).toEqual({ textChannelId: 'a', voiceChannelId: 'v1', live: false });
+    expect(presetContext(list, 'b')).toEqual({ textChannelId: 'b', voiceChannelId: 'v1', live: false });
     expect(presetContext(list, 'v2').textChannelId).toBe('a');
-    expect(presetContext([])).toEqual({ textChannelId: null, voiceChannelId: null });
+    expect(presetContext([])).toEqual({ textChannelId: null, voiceChannelId: null, live: false });
   });
 });
 

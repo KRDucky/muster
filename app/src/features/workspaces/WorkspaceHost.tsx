@@ -7,7 +7,7 @@ import { useShell } from '@/stores/shellStore';
 import { useUi } from '@/stores/uiStore';
 import { dockviewComponents } from './registry';
 import { applyPreset } from './layout';
-import { buildPreset, layoutKey, presetContext } from './presets';
+import { buildPreset, layoutKey, liveMode, presetContext } from './presets';
 import { applyPending, bindDockviewApi, retargetStaleChannel, unbindDockviewApi } from './actions';
 import { useNarrow } from './narrow';
 
@@ -45,7 +45,7 @@ export function WorkspaceHost() {
   const channels = useChannels(community).data;
   const narrow = useNarrow();
   const [readyApi, setReadyApi] = useState<DockviewApi | null>(null);
-  const ctx = presetContext(channels ?? [], lastText[community]);
+  const ctx = presetContext(channels ?? [], lastText[community], liveMode());
   const key = layoutKey(view, community, channels, ctx, nonce);
 
   const build = useCallback((api: DockviewApi) => {
