@@ -75,9 +75,9 @@ describe('community structure', () => {
     expect(byValue.announcement?.disabled).toBe(false);
     expect(byValue.forum?.disabled).toBe(false);
     expect(byValue.media?.disabled).toBe(false);
-    for (const t of ['poll', 'list', 'form', 'application']) expect(byValue[t]?.disabled).toBe(false);
-    expect(byValue.calendar?.disabled).toBe(true);
-    expect(byValue.calendar?.textContent).toMatch(/coming to the web client/);
+    for (const t of ['poll', 'list', 'form', 'application', 'calendar', 'scheduling']) expect(byValue[t]?.disabled).toBe(false);
+    expect(byValue.voice?.disabled).toBe(true);
+    expect(byValue.voice?.textContent).toMatch(/coming to the web client/);
     expect(byValue.dm).toBeUndefined();
   });
 

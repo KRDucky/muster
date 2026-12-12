@@ -1,5 +1,5 @@
 import type { AccountSession, Services, RealtimeEvent, ConnectionState, RegisterResult, ServerAccount, SignInResult, SteamState } from '@/services/types';
-import type { Attachment, AvailabilitySlot, CalendarEvent, Channel, Community, Emote, FormDefinition, Message, Poll, TaskItem } from '@/types/models';
+import type { Attachment, Availability, Channel, Community, Emote, FormDefinition, Message, Poll, TaskItem } from '@/types/models';
 import { isCompatible, type ServerConnectionState } from '@/types/capabilities';
 import * as d from './data';
 import * as srv from './serverData';
@@ -40,7 +40,8 @@ export function createMockServices(): Services {
   const accounts = new Map<string, ServerAccount>(['opsnet', 'frontier', 'home'].map((id) => [id, mockAccount(id, 'kestrel', 'Kestrel', id === 'opsnet')]));
   let steam: SteamState = 'disconnected';
   const hostOf = (input: string) => input.trim().replace(/^https?:\/\//, '').split('/')[0]?.toLowerCase() ?? '';
-  const availability = new Map<string, AvailabilitySlot>();
+  const availability = new Map<string, Set<string>>();
+  const attendance = new Map<string, Set<string>>();
   const listeners = new Set<(e: RealtimeEvent) => void>();
   let conn: ConnectionState = 'online';
   let acceptNewDirect = true;
@@ -184,31 +185,58 @@ export function createMockServices(): Services {
       getIngest: (_cid, provider) => call('streaming', () => ({ serverUrl: provider === 'twitch' ? 'rtmp://live.twitch.tv/app' : 'rtmp://relay.opsnet.eu/live', streamKey: 'live_mock_key' })),
     },
     calendar: {
-      listEvents: () => call('calendar', () => db.events),
-      setRsvp: (id, rsvp) => call('calendar', () => { const e = db.events.find((x) => x.id === id) ?? notFound('Event'); if (e.myRsvp === 'going') e.goingCount--; if (rsvp === 'going') e.goingCount++; e.myRsvp = rsvp; return e; }),
-      createEvent: (input) => call('calendar', () => {
+      listEvents: (range, channelId) => call('calendar', () => db.events.filter((e) => (!channelId || e.channelId === channelId) && e.occurrenceEnd > range.from && e.occurrenceStart < range.to)),
+      createEvent: (target, input) => call('calendar', () => {
         if (!input.title.trim()) throw new Error('Title is required');
-        if (input.durationMinutes <= 0) throw new Error('Duration must be longer than zero');
-        const e = { ...input, id: nextId('e'), goingCount: 1, maybeCount: 0, myRsvp: 'going' as const }; db.events.push(e); return e;
+        const channelId = 'channelId' in target ? target.channelId : null;
+        db.events.push({ ...input, id: nextId('e'), channelId, communityId: channelId ? db.channels.find((c) => c.id === channelId)?.communityId ?? null : null, hostId: d.ME_ID,
+          occurrenceStart: input.start, occurrenceEnd: new Date(Date.parse(input.start) + input.durationMinutes * 60_000).toISOString(), goingCount: 0, maybeCount: 0, waitlistCount: 0, myRsvp: null, myWaitlistPosition: null });
       }),
-      getAvailability: (groupId, weekStart) => call('calendar', () => {
-        const out: AvailabilitySlot[] = [];
-        ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].forEach((day, di) => { for (let hour = 17; hour < 24; hour++) {
-          const key = `${groupId}:${weekStart}:${day}:${hour}`;
-          out.push(availability.get(key) ?? { day, hour, availableCount: (di * 7 + hour * 3) % 12 + (hour >= 19 && hour <= 21 ? 5 : 0), memberCount: 19, mine: false });
-        } });
-        return out;
+      updateEvent: (id, patch) => call('calendar', () => {
+        const e = db.events.find((x) => x.id === id) ?? notFound('Event');
+        Object.assign(e, patch);
+        if (patch.start) e.occurrenceStart = patch.start;
+        e.occurrenceEnd = new Date(Date.parse(e.occurrenceStart) + e.durationMinutes * 60_000).toISOString();
       }),
-      toggleMyAvailability: (groupId, day, hour) => call('calendar', () => {
-        const key = `${groupId}:week:${day}:${hour}`;
-        const cur = availability.get(key) ?? { day, hour, availableCount: 6, memberCount: 19, mine: false };
-        const next = { ...cur, mine: !cur.mine, availableCount: cur.availableCount + (cur.mine ? -1 : 1) };
-        availability.set(key, next);
-        return next;
-      }),
-      updateEvent: (id, patch) => call('calendar', () => Object.assign(db.events.find((x) => x.id === id) ?? notFound('Event'), patch) as CalendarEvent),
       deleteEvent: (id) => call('calendar', () => { db.events = db.events.filter((e) => e.id !== id); }),
-      exportIcs: (ids) => call('calendar', () => ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Muster//EN', ...db.events.filter((e) => ids.includes(e.id)).flatMap((e) => ['BEGIN:VEVENT', `UID:${e.id}@muster`, `DTSTART:${e.start.replace(/[-:]/g, '').slice(0, 15)}Z`, `SUMMARY:${e.title}`, e.recurrence !== 'none' ? `RRULE:FREQ=${e.recurrence.toUpperCase()}` : '', 'END:VEVENT'].filter(Boolean)), 'END:VCALENDAR'].join('\r\n')),
+      setRsvp: (id, _occurrence, status) => call('calendar', () => {
+        const e = db.events.find((x) => x.id === id) ?? notFound('Event');
+        if (e.myRsvp === 'going') e.goingCount--;
+        if (e.myRsvp === 'waitlisted') e.waitlistCount--;
+        if (e.myRsvp === 'maybe') e.maybeCount--;
+        const full = e.participantLimit !== null && e.goingCount >= e.participantLimit;
+        e.myRsvp = status === 'going' && full ? 'waitlisted' : status;
+        e.myWaitlistPosition = e.myRsvp === 'waitlisted' ? e.waitlistCount + 1 : null;
+        if (e.myRsvp === 'going') e.goingCount++;
+        if (e.myRsvp === 'waitlisted') e.waitlistCount++;
+        if (e.myRsvp === 'maybe') e.maybeCount++;
+        return { myRsvp: e.myRsvp, myWaitlistPosition: e.myWaitlistPosition };
+      }),
+      listRsvps: (id) => call('calendar', () => { const e = db.events.find((x) => x.id === id) ?? notFound('Event'); return { going: e.myRsvp === 'going' ? [d.ME_ID] : [], waitlist: e.myRsvp === 'waitlisted' ? [d.ME_ID] : [], maybe: e.myRsvp === 'maybe' ? [d.ME_ID] : [], declined: e.myRsvp === 'declined' ? [d.ME_ID] : [] }; }),
+      listAttendance: (id, occurrence) => call('calendar', () => [...(attendance.get(`${id}@${occurrence}`) ?? [])]),
+      setAttendance: (id, occurrence, userId, attended) => call('calendar', () => {
+        const key = `${id}@${occurrence}`;
+        const set = attendance.get(key) ?? new Set<string>();
+        if (attended) set.add(userId); else set.delete(userId);
+        attendance.set(key, set);
+      }),
+      exportIcs: (ids) => call('calendar', () => ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Muster//EN', ...db.events.filter((e) => ids.includes(e.id)).flatMap((e) => ['BEGIN:VEVENT', `UID:${e.id}@muster`, `SUMMARY:${e.title}`, `DTSTART:${e.start.replace(/[-:]/g, '').replace(/\.\d+/, '')}`, 'END:VEVENT']), 'END:VCALENDAR'].join('\r\n')),
+      getAvailability: (channelId, from, to) => call('calendar', () => {
+        const slots: Availability['slots'] = [];
+        for (let t = Date.parse(from); t < Date.parse(to); t += 3_600_000) {
+          const hour = new Date(t).toISOString();
+          const h = new Date(t).getUTCHours();
+          const base = h >= 17 && h <= 22 ? (h * 3 + new Date(t).getUTCDate()) % 9 + 2 : 0;
+          const mine = availability.get(channelId)?.has(hour) ?? false;
+          if (base || mine) slots.push({ hour, availableCount: base + (mine ? 1 : 0), mine });
+        }
+        return { memberCount: 19, slots };
+      }),
+      setAvailability: (channelId, hours, available) => call('calendar', () => {
+        const set = availability.get(channelId) ?? new Set<string>();
+        for (const h of hours) { if (available) set.add(h); else set.delete(h); }
+        availability.set(channelId, set);
+      }),
     },
     documents: {
       listTree: (space) => call('documents', () => db.documents.filter((x) => !space || x.spaceId === space)),
