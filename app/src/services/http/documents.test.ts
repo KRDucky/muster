@@ -11,8 +11,8 @@ const node = (id: string, extra: object = {}) => ({
 });
 
 describe('live documents', () => {
-  it("lists a channel's tree from its server, tagged", async () => {
-    const { api, calls } = fakeApi({ [A]: { 'GET /channels/d1/documents': { items: [node('p1'), node('p2', { parentId: 'p1', status: 'draft', publishedAt: null })] } } });
+  it("lists a channel's tree (a plain list) from its server, tagged", async () => {
+    const { api, calls } = fakeApi({ [A]: { 'GET /channels/d1/documents': [node('p1'), node('p2', { parentId: 'p1', status: 'draft', publishedAt: null })] } });
     const [p1, p2] = await createDocuments(api).listTree(tag(A, 'd1'));
     expect(calls[0]?.origin).toBe(A);
     expect([p1?.id, p1?.spaceId, p1?.parentId, p1?.revision, p1?.publishedAt]).toEqual([tag(A, 'p1'), tag(A, 'd1'), null, 2, '2026-12-09T00:00:00Z']);
@@ -61,10 +61,10 @@ describe('live documents', () => {
     expect(calls.at(-1)?.path).toBe('/documents/p1/revisions/1/restore');
   });
 
-  it('lists, adds, edits and deletes comments', async () => {
+  it('lists every page of comments, adds, edits and deletes them', async () => {
     const c = { id: 'c1', authorId: 'u1', anchor: 'radio', body: 'Which net?', createdAt: '2026-12-10T00:00:00Z' };
     const { api, calls } = fakeApi({ [A]: {
-      'GET /documents/p1/comments': { items: [c, { ...c, id: 'c2', authorId: null }] }, 'POST /documents/p1/comments': c,
+      'GET /documents/p1/comments': (q: URLSearchParams) => q.get('cursor') ? { items: [{ ...c, id: 'c2', authorId: null }], nextCursor: null } : { items: [c], nextCursor: 'c1' }, 'POST /documents/p1/comments': c,
       'PUT /document-comments/c1': { ...c, body: 'Edited' }, 'DELETE /document-comments/c1': null,
     } });
     const docs = createDocuments(api);
@@ -73,7 +73,7 @@ describe('live documents', () => {
     await docs.addComment(tag(A, 'p1'), 'radio', 'Which net?');
     expect((await docs.editComment(tag(A, 'c1'), 'Edited')).body).toBe('Edited');
     await docs.deleteComment(tag(A, 'c1'));
-    expect(calls.slice(1).map((x) => [x.method, x.path, x.body])).toEqual([
+    expect(calls.slice(2).map((x) => [x.method, x.path, x.body])).toEqual([
       ['POST', '/documents/p1/comments', { anchor: 'radio', body: 'Which net?' }],
       ['PUT', '/document-comments/c1', { body: 'Edited' }],
       ['DELETE', '/document-comments/c1', undefined],

@@ -52,7 +52,10 @@ export function createDocuments(api: ServerApi): DocumentService {
   return {
     async listTree(channelId) {
       const { origin, id } = untag(channelId);
-      return items(await api.call(origin, `/channels/${id}/documents`)).map((n) => toNode(origin, n));
+      // A plain list (at most 1000 per channel), not a page.
+      const w = await api.call(origin, `/channels/${id}/documents`);
+      if (!Array.isArray(w)) throw unexpected();
+      return w.map((n) => toNode(origin, n));
     },
     async listPosts(channelId) { const { origin, id } = untag(channelId); return paged(origin, `/channels/${id}/posts`, toNode); },
     async createDocument(channelId, input) {
@@ -88,7 +91,7 @@ export function createDocuments(api: ServerApi): DocumentService {
       const { origin, id } = untag(docId);
       return toContent(origin, await api.call(origin, `/documents/${id}/revisions/${revision}/restore`, { method: 'POST' }));
     },
-    async listComments(docId) { const { origin, id } = untag(docId); return items(await api.call(origin, `/documents/${id}/comments`)).map((c) => toComment(origin, c)); },
+    async listComments(docId) { const { origin, id } = untag(docId); return paged(origin, `/documents/${id}/comments`, toComment); },
     async addComment(docId, anchor, body) {
       const { origin, id } = untag(docId);
       return toComment(origin, await api.call(origin, `/documents/${id}/comments`, { method: 'POST', body: { anchor, body } }));
