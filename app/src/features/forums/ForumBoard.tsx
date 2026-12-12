@@ -14,6 +14,7 @@ import { QueryState, StateMessage } from '@/components/ui/QueryState';
 import { useCapabilities, useChannels, useCommunities, useForumSummaries, useGroups, useMyPermissions, useUsers } from '@/hooks/queries';
 import { useUi } from '@/stores/uiStore';
 import { openChannel } from '@/features/workspaces/actions';
+import { formatDateTime } from '@/lib/dates';
 
 export interface BoardForum { channel: Channel; summary: ForumSummary }
 export interface BoardSection { id: Id; name: string; forums: BoardForum[] }
@@ -42,7 +43,7 @@ export function buildBoard(groups: GameGroup[], channels: Channel[], summaries: 
 }
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
-const when = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+const when = formatDateTime;
 
 type Dialog =
   | { kind: 'section'; groupId: Id }

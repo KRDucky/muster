@@ -81,6 +81,8 @@ export const toZonedInput = (iso: string, tz: string) => { const p = parts(iso, 
 
 /** This device's IANA time zone. */
 export const myTimeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+/** Time zones offered in pickers after mine: one list, so the calendar and the event editor agree. */
+export const COMMON_ZONES = ['UTC', 'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles', 'Europe/London', 'Europe/Berlin', 'Europe/Moscow', 'Asia/Tokyo', 'Australia/Sydney'];
 
 type Checked = Pick<EventInput, 'title' | 'start' | 'durationMinutes' | 'participantLimit'>;
 /** Field errors for the event editor against the server's limits. Empty object = valid; the server checks again. */

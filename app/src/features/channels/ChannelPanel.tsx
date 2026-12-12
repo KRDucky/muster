@@ -1,10 +1,9 @@
 import type { IDockviewPanelProps } from 'dockview-react';
-import { ChevronRight, Star } from 'lucide-react';
+import { ChevronRight } from 'lucide-react';
 import type { ReactNode } from 'react';
 import type { Channel } from '@/types/models';
 import type { ModuleParams } from '@/types/workspace';
 import { useChannel, useCommunities, useGroups, useInstances } from '@/hooks/queries';
-import { IconButton } from '@/components/ui/primitives';
 import { QueryState, StateMessage } from '@/components/ui/QueryState';
 import { ChatView } from '@/features/messaging/ChatView';
 import { VoiceChannelView } from '@/features/voice/VoicePanels';
@@ -74,7 +73,6 @@ export function ChannelPanel(props: IDockviewPanelProps<ModuleParams>) {
                 <Breadcrumbs channel={channel} />
                 <h2 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 7, fontSize: 14 }}><meta.icon size={17} aria-hidden />{channel.name}<span className="mu-tag" style={{ color: 'var(--mu-text-2)', fontWeight: 400 }}>{meta.label}</span><span style={{ fontWeight: 400, fontSize: 12, color: 'var(--mu-text-3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{channel.topic}</span></h2>
               </div>
-              {channel.communityId && <IconButton icon={Star} label="Add to favorites" />}
             </header>
             <div style={{ flex: 1, minHeight: 0 }}><ChannelServerGate channel={channel}><ChannelBody channel={channel} panel={props} /></ChannelServerGate></div>
           </div>

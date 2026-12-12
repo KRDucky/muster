@@ -5,12 +5,8 @@ import { ApiError } from './client';
 import { acrossServers } from './acrossServers';
 import { sameServer } from './messages';
 import { tag, tagOrNull, untag } from './scopedId';
+import { isRec, num, numOrNull, str, strOrNull } from './guards';
 
-const isRec = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
-const str = (v: unknown): v is string => typeof v === 'string';
-const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
-const strOrNull = (v: unknown): v is string | null => v === null || str(v);
-const numOrNull = (v: unknown): v is number | null => v === null || num(v);
 const unexpected = () => new ApiError('invalid_response', 'The server sent an unexpected answer.');
 const FREQUENCIES = new Set(['daily', 'weekly', 'monthly']);
 const ANSWERS = new Set(['going', 'waitlisted', 'maybe', 'declined']);

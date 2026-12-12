@@ -15,7 +15,7 @@ import { openModule } from '@/features/workspaces/actions';
 import { Button, Chip, IconButton, Row, Section, Segmented } from '@/components/ui/primitives';
 import { QueryState, StateMessage } from '@/components/ui/QueryState';
 import { LeftOutNotice } from '@/components/ui/LeftOutNotice';
-import { AGENDA_DAYS, dayOffsets, fromZonedInput, monthGrid, myTimeZone, occurrencesOn, rangeDays, rangeFor } from './dates';
+import { AGENDA_DAYS, COMMON_ZONES, dayOffsets, fromZonedInput, monthGrid, myTimeZone, occurrencesOn, rangeDays, rangeFor } from './dates';
 import { calendarColor, useChannelsOfType } from './calendars';
 import { EventEditorDialog } from './EventEditorDialog';
 
@@ -23,7 +23,7 @@ type View = NonNullable<ModuleParams['calendarView']>;
 const keyOf = (e: CalendarEvent) => e.channelId ?? 'personal';
 const occKey = (e: CalendarEvent) => `${e.id}@${e.occurrenceStart}`;
 export const fmtTime = (iso: string, tz: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', ...(tz === 'local' ? {} : { timeZone: tz }) });
-const zones = () => [...new Set(['local', 'UTC', myTimeZone(), 'America/New_York', 'America/Chicago', 'America/Los_Angeles', 'Europe/London', 'Europe/Berlin', 'Asia/Tokyo', 'Australia/Sydney'])];
+const zones = () => [...new Set(['local', myTimeZone(), ...COMMON_ZONES])];
 
 /** Shows an occurrence in the event details panel. */
 export function selectOccurrence(e: Pick<CalendarEvent, 'id' | 'occurrenceStart'>) {

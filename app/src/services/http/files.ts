@@ -2,12 +2,11 @@ import type { Attachment, Emote, MediaItem, StorageUse } from '@/types/models';
 import type { FilesService } from '../types';
 import type { ServerApi } from './serverAccess';
 import { ApiError } from './client';
+import { notAvailable } from './notAvailable';
 import { readAllPages } from './acrossServers';
 import { tag, tagOrNull, untag } from './scopedId';
+import { isRec, num, str } from './guards';
 
-const isRec = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
-const str = (v: unknown): v is string => typeof v === 'string';
-const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 const unexpected = () => new ApiError('invalid_response', 'The server sent an unexpected answer.');
 const KINDS = new Set(['image', 'video', 'file']);
 
@@ -88,6 +87,5 @@ export function createFiles(api: ServerApi, { binary = true }: { binary?: boolea
     },
   };
   if (binary) return live;
-  const refuse = () => Promise.reject(new ApiError('not_available', DESKTOP));
-  return Object.fromEntries(Object.keys(live).map((k) => [k, refuse])) as unknown as FilesService;
+  return notAvailable(live, DESKTOP);
 }

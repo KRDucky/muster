@@ -6,9 +6,8 @@ import { readAllPages } from './acrossServers';
 import { notAvailable } from './notAvailable';
 import { sameServer, toMessage } from './messages';
 import { tag, tagOrNull, untag } from './scopedId';
+import { isRec, str } from './guards';
 
-const isRec = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
-const str = (v: unknown): v is string => typeof v === 'string';
 const unexpected = () => new ApiError('invalid_response', 'The server sent an unexpected answer.');
 
 /** A forum thread as the server sends it (REST or realtime), ids tagged with that server. */

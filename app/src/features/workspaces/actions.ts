@@ -15,8 +15,6 @@ let current: DockviewApi | null = null;
 export const bindDockviewApi = (api: DockviewApi) => { current = api; };
 /** Only clears when `api` is still the bound one, so a late StrictMode cleanup never unbinds a newer dock. */
 export const unbindDockviewApi = (api: DockviewApi) => { if (current === api) current = null; };
-export const getDockviewApi = () => current;
-
 type GroupLike = { width: number; height: number; panels: readonly { api: { component: string } }[] };
 
 /** The card things open in: the channel card, else the largest card that is not the channel list. */

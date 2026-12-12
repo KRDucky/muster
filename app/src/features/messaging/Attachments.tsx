@@ -10,6 +10,7 @@ import { services } from '@/services/container';
 import { qk, useUsers } from '@/hooks/queries';
 import { useUi } from '@/stores/uiStore';
 import { IconButton } from '@/components/ui/primitives';
+import { formatDateTime } from '@/lib/dates';
 
 /** "2.1 MB", "340 KB", "12 B". */
 export const formatBytes = (n: number) => (n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(1)} GB` : n >= 1024 ** 2 ? `${(n / 1024 ** 2).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`);
@@ -122,7 +123,7 @@ export function MediaViewer({ items, index, onIndex, onClose }: { items: ViewerI
             {index < items.length - 1 && <span style={{ ...nav, right: 4 }}><IconButton icon={ChevronRight} label="Next" onClick={() => go(index + 1)} /></span>}
           </div>
           <div style={{ fontSize: 12, color: '#c8c8c8' }}>
-            {item.createdAt && <>Posted by {item.authorId ? author?.displayName ?? 'someone' : 'a deleted account'} · {new Date(item.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })} · </>}
+            {item.createdAt && <>Posted by {item.authorId ? author?.displayName ?? 'someone' : 'a deleted account'} · {formatDateTime(item.createdAt)} · </>}
             {formatBytes(item.sizeBytes)}
           </div>
         </Dialog.Content>

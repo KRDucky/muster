@@ -4,10 +4,9 @@ import type { ServerApi } from './serverAccess';
 import { ApiError } from './client';
 import { notAvailable } from './notAvailable';
 import { tag, untag } from './scopedId';
+import { num, str } from './guards';
 
-const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 
-const str = (v: unknown): v is string => typeof v === 'string';
 const strs = (v: unknown): string[] => (Array.isArray(v) ? v.filter(str) : []);
 
 /** A community application as the server sends it (API.md "Recruitment and applications"). */
