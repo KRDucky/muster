@@ -2,7 +2,10 @@ import { useEffect, useState, type KeyboardEvent } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { useQuery } from '@tanstack/react-query';
 import { ChevronLeft, ChevronRight, Download, FileText, Maximize2, Minimize2, X } from 'lucide-react';
-import type { Attachment, Id, MediaItem } from '@/types/models';
+import type { Attachment, Id } from '@/types/models';
+
+/** What the viewer shows: a file, and who posted it when, where known. */
+export type ViewerItem = Attachment & { authorId?: Id | null; createdAt?: string };
 import { services } from '@/services/container';
 import { qk, useUsers } from '@/hooks/queries';
 import { useUi } from '@/stores/uiStore';
@@ -69,11 +72,11 @@ export function MediaPreview({ attachment, height = 220, onOpen }: { attachment:
     ? <video controls autoPlay src={url} aria-label={attachment.name} style={box} />
     : onOpen
       ? <button type="button" aria-label={`View ${attachment.name}`} onClick={onOpen} style={{ all: 'unset', cursor: 'zoom-in', display: 'block' }}><img src={url} alt={attachment.name} style={box} /></button>
-      : <a href={url} target="_blank" rel="noreferrer"><img src={url} alt={attachment.name} style={box} /></a>;
+      : <img src={url} alt={attachment.name} style={box} />;
 }
 
 /** One gallery item at full size: images fit the view (click to see actual size), videos play. */
-function ViewerMedia({ item, zoomed, onZoom }: { item: MediaItem; zoomed: boolean; onZoom: () => void }) {
+function ViewerMedia({ item, zoomed, onZoom }: { item: ViewerItem; zoomed: boolean; onZoom: () => void }) {
   const kind = item.kind === 'video' ? 'video' : 'image';
   const file = useFile(item.id);
   const safe = file.data && INLINE[kind].has(file.data.type) ? file.data : undefined;
@@ -89,7 +92,7 @@ function ViewerMedia({ item, zoomed, onZoom }: { item: MediaItem; zoomed: boolea
  * A media channel's expanded view, in the app (as Guilded's media viewer): the item large, previous and next
  * with the arrows or the ← → keys, Escape to close, who posted it and when, and a download.
  */
-export function MediaViewer({ items, index, onIndex, onClose }: { items: MediaItem[]; index: number; onIndex: (i: number) => void; onClose: () => void }) {
+export function MediaViewer({ items, index, onIndex, onClose }: { items: ViewerItem[]; index: number; onIndex: (i: number) => void; onClose: () => void }) {
   const item = items[index];
   const [zoomed, setZoomed] = useState(false);
   const author = useUsers(item?.authorId ? [item.authorId] : []).data?.[0];
@@ -118,7 +121,10 @@ export function MediaViewer({ items, index, onIndex, onClose }: { items: MediaIt
             <ViewerMedia key={item.id} item={item} zoomed={zoomed} onZoom={() => setZoomed(!zoomed)} />
             {index < items.length - 1 && <span style={{ ...nav, right: 4 }}><IconButton icon={ChevronRight} label="Next" onClick={() => go(index + 1)} /></span>}
           </div>
-          <div style={{ fontSize: 12, color: '#c8c8c8' }}>Posted by {item.authorId ? author?.displayName ?? 'someone' : 'a deleted account'} · {new Date(item.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })} · {formatBytes(item.sizeBytes)}</div>
+          <div style={{ fontSize: 12, color: '#c8c8c8' }}>
+            {item.createdAt && <>Posted by {item.authorId ? author?.displayName ?? 'someone' : 'a deleted account'} · {new Date(item.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })} · </>}
+            {formatBytes(item.sizeBytes)}
+          </div>
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
@@ -158,11 +164,16 @@ function FileDownload({ attachment }: { attachment: Attachment }) {
 }
 
 /** A message's files: images and videos inline, anything else as a download. */
-export function AttachmentList({ attachments }: { attachments: Attachment[] }) {
+export function AttachmentList({ attachments, from }: { attachments: Attachment[]; from?: { authorId: Id | null; createdAt: string } }) {
+  const [viewing, setViewing] = useState<number | null>(null);
   if (!attachments.length) return null;
+  // Images open in the in-app viewer, stepping through this message's images; videos play in place.
+  const images: ViewerItem[] = attachments.filter((a) => a.kind === 'image').map((a) => ({ ...a, ...from }));
   return (
     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
-      {attachments.map((a) => (a.kind === 'file' ? <FileDownload key={a.id} attachment={a} /> : <MediaPreview key={a.id} attachment={a} />))}
+      {attachments.map((a) => (a.kind === 'file' ? <FileDownload key={a.id} attachment={a} />
+        : <MediaPreview key={a.id} attachment={a} onOpen={a.kind === 'image' ? () => setViewing(images.findIndex((i) => i.id === a.id)) : undefined} />))}
+      {viewing !== null && <MediaViewer items={images} index={viewing} onIndex={setViewing} onClose={() => setViewing(null)} />}
     </div>
   );
 }

@@ -51,6 +51,18 @@ describe('attachments in messages', () => {
     expect(screen.queryByRole('link')).toBeNull();
   });
 
+  it("opens a message's image in the in-app viewer, stepping through that message's images", async () => {
+    const open = vi.spyOn(window, 'open');
+    wrap(<AttachmentList attachments={[att('f1', 'image', 'a.png'), att('f2', 'file', 'notes.txt'), att('f3', 'image', 'b.png')]} from={{ authorId: null, createdAt: '2026-12-11T10:00:00Z' }} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'View a.png' }));
+    const viewer = await screen.findByRole('dialog', { name: 'a.png' });
+    expect(within(viewer).getByText('1 of 2')).toBeTruthy();
+    fireEvent.click(within(viewer).getByRole('button', { name: 'Next' }));
+    expect(await screen.findByRole('dialog', { name: 'b.png' })).toBeTruthy();
+    expect(document.querySelector('a[target="_blank"]')).toBeNull();
+    expect(open).not.toHaveBeenCalled();
+  });
+
   it('fetches a video only when asked to play it', async () => {
     files.download.mockResolvedValueOnce(new Blob(['v'], { type: 'video/mp4' }));
     wrap(<AttachmentList attachments={[att('f7', 'video', 'clip.mp4')]} />);

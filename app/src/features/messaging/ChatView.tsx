@@ -182,7 +182,7 @@ export function ChatView({ channel }: { channel: Channel }) {
                         <span dangerouslySetInnerHTML={{ __html: renderMessage(m.body, m.markup, { meHandle: me?.handle ?? '', emotes }) }} />
                         {m.editedAt && <span style={{ fontSize: 10.5, color: 'var(--mu-text-3)' }}> (edited)</span>}
                       </div>
-                      <AttachmentList attachments={m.attachments} />
+                      <AttachmentList attachments={m.attachments} from={m} />
                       {m.reactions.length > 0 && (
                         <div style={{ display: 'flex', gap: 4, marginTop: 4 }}>
                           {m.reactions.map((r) => <button key={r.emoji} type="button" className="mu-chip" aria-pressed={r.byMe} onClick={() => act(() => services().messaging.setReaction(m.id, r.emoji, !r.byMe))}>{r.emoji} {r.count}</button>)}
