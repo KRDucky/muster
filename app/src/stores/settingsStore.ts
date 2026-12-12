@@ -26,6 +26,8 @@ export interface SettingsState {
   colorblindSafe: boolean;
   compactConversations: boolean;
   gameMode: boolean;
+  /** Channels muted on this device: no unread count, only mentions. The server has no channel mute. */
+  mutedChannels: Record<string, true>;
   shortcuts: Record<ShortcutId, string>;
   audio: AudioSettings;
   /** Tactical voice: saved targets, each bound to a hold-to-talk hotkey. */
@@ -42,6 +44,7 @@ export const useSettings = create<SettingsState>()(persist((set) => ({
   colorblindSafe: false,
   compactConversations: false,
   gameMode: false,
+  mutedChannels: {},
   shortcuts: { palette: 'Ctrl+K', switcher: 'Ctrl+Shift+K', mute: 'Ctrl+Shift+M', deafen: 'Ctrl+Shift+D', pushToTalk: '`', nextPanel: 'Ctrl+]', previousPanel: 'Ctrl+[' },
   audio: {
     inputDeviceId: 'default', outputDeviceId: 'default', mode: 'push-to-talk', activationThresholdDb: -45, profile: 'high',

@@ -23,7 +23,9 @@ input[type='range'], input[type='checkbox'] { accent-color: var(--mu-accent); }
 @media (max-width: 719px) { .mu-hide-narrow { display: none !important; } }
 .mu-voicebar { height: 34px; flex: none; display: flex; align-items: center; gap: 4px; padding: 0 6px; border-top: 1px solid var(--mu-line); font-size: var(--mu-fs-sm); }
 .mu-workspace { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; }
-.mu-workspace > .dockview-theme-muster { flex: 1; min-height: 0; }
+/* The dock sits inside a margin of the card gap (the rail's side has its own). */
+.mu-dock { flex: 1; min-height: 0; padding: var(--mu-card-gap) var(--mu-card-gap) var(--mu-card-gap) 0; }
+@media (max-width: 719px) { .mu-dock { padding-left: var(--mu-card-gap); } }
 .mu-narrow-picker { flex: none; padding: 6px 8px; border-bottom: 1px solid var(--mu-line); }
 .mu-narrow-picker select { width: 100%; height: 34px; font-size: var(--mu-fs-md); }
 
@@ -76,6 +78,14 @@ input[type='range'], input[type='checkbox'] { accent-color: var(--mu-accent); }
 .mu-menu { min-width: 240px; padding: 4px 0; background: var(--mu-bg-1); border: 1px solid var(--mu-line-2); border-radius: 5px; box-shadow: var(--mu-shadow); z-index: 90; }
 .mu-menu [role='menuitem'] { display: flex; align-items: center; gap: 9px; padding: 6px 12px; font-size: 12.5px; outline: none; cursor: pointer; }
 .mu-menu [role='menuitem'][data-highlighted] { background: var(--mu-bg-2); }
+.mu-menu [role='menuitem'][data-tone='danger'] { color: var(--mu-err); }
+.mu-menu-sep { height: 1px; margin: 4px 6px; background: var(--mu-line); }
+/* Row actions show on hover or keyboard focus only (Guilded's channel rows); right-click has the full set. */
+.mu-row-actions { display: none; align-items: center; }
+.mu-row:hover .mu-row-actions, .mu-row:focus-within .mu-row-actions, .mu-category:hover .mu-row-actions, .mu-category:focus-within .mu-row-actions { display: inline-flex; }
+.mu-row-actions .mu-icon-btn { width: 24px; height: 24px; }
+.mu-row-actions .mu-icon-btn svg { width: 15px; height: 15px; }
+.mu-channel-row[data-muted] .mu-row-title { color: var(--mu-text-3); }
 .mu-toast { padding: 8px 12px; background: var(--mu-bg-3); border: 1px solid var(--mu-line-2); border-radius: 5px; box-shadow: var(--mu-shadow); font-size: 12.5px; }
 
 /* Dockview theme mapped onto tokens */
@@ -102,7 +112,9 @@ input[type='range'], input[type='checkbox'] { accent-color: var(--mu-accent); }
   --dv-active-sash-color: var(--mu-accent);
   --dv-floating-box-shadow: var(--mu-shadow);
 }
-.dockview-theme-muster .dv-groupview { border: 1px solid var(--mu-line); border-radius: var(--mu-radius); overflow: hidden; }
+/* Floating cards: the gap between groups comes from the dock's theme (WorkspaceHost). */
+.dockview-theme-muster .dv-groupview { border: 0; border-radius: var(--mu-card-radius); box-shadow: var(--mu-card-shadow); overflow: hidden; }
+[data-theme='contrast'] .dockview-theme-muster .dv-groupview { border: 1px solid var(--mu-line); }
 .dockview-theme-muster .dv-tab.dv-active-tab { box-shadow: inset 0 2px 0 var(--mu-accent); }
 .mu-editing .dockview-theme-muster .dv-sash { background: oklch(var(--mu-accent-l) var(--mu-accent-c) var(--mu-h) / 0.18); }
 .mu-editing .dockview-theme-muster .dv-groupview { outline: 1px dashed var(--mu-line-2); outline-offset: -1px; }

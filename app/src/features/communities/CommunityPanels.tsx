@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { ChevronDown, ChevronRight, LayoutList, LogIn, MoreHorizontal, Plus, UserPlus } from 'lucide-react';
+import { ChevronDown, ChevronRight, LayoutList, LogIn, Plus, Settings, UserPlus } from 'lucide-react';
+import { ChannelRow } from './ChannelRow';
 import { CreateCommunityDialog, InviteDialog, JoinCommunityDialog } from './CommunityDialogs';
 import { CommunityMenu } from './CommunityMenu';
 import { canManageStructure, CategorySettingsDialog, ChannelSettingsDialog, GroupSettingsDialog, StructureMenu } from './StructureDialogs';
@@ -13,8 +14,7 @@ import { ServerGate } from '@/components/ui/ServerGates';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, IconButton, Row, Section } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
-import { CHANNEL_TYPE_META } from '@/features/channels/channelTypes';
-import { openChannel, openForumBoard } from '@/features/workspaces/actions';
+import { openForumBoard } from '@/features/workspaces/actions';
 
 /** Communities grouped by the server that hosts them. Each server has its own account and state. */
 export function CommunitiesPanel() {
@@ -81,16 +81,13 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
             return (
               <div key={g.id}>
                 <Row onClick={() => setOpen({ ...open, [g.id]: !isOpen })} leading={isOpen ? <ChevronDown size={16} aria-hidden /> : <ChevronRight size={16} aria-hidden />} title={g.name} sub={g.game ? `Game group · ${g.game}` : 'Community-wide'}
-                  trailing={owner && !g.id.endsWith('#community') ? <IconButton icon={MoreHorizontal} label={`Group settings for ${g.name}`} onClick={() => setEditing({ group: g })} /> : null} />
+                  trailing={owner && !g.id.endsWith('#community') ? <span className="mu-row-actions"><IconButton icon={Settings} label={`Group settings for ${g.name}`} onClick={() => setEditing({ group: g })} /></span> : null} />
                 {isOpen && g.categories.map((cat) => (
                   <div key={cat.id}>
-                    <div className="mu-section-label" style={{ paddingLeft: 30 }}><span style={{ flex: 1 }}>{cat.name}</span>{owner && !cat.id.endsWith('#uncategorized') && <IconButton icon={MoreHorizontal} label={`Category settings for ${cat.name}`} onClick={() => setEditing({ category: cat })} />}</div>
-                    {cat.channelIds.map((id) => channels.find((c) => c.id === id)).filter((c) => c && c.name.includes(q)).map((c) => { const M = CHANNEL_TYPE_META[c!.type]; return (
-                      <Row key={c!.id} indent={20} onClick={() => openChannel(c!.id)} leading={<M.icon size={16} aria-label={M.label} />}
-                        title={c!.archived ? <span style={{ color: 'var(--mu-text-3)' }}>{c!.name} (archived)</span> : c!.name}
-                        trailing={<>{c!.mentionCount ? <span className="mu-badge" data-tone="accent">@</span> : c!.unreadCount ? <span className="mu-badge">{c!.unreadCount}</span> : null}
-                          {owner && <IconButton icon={MoreHorizontal} label={`Channel settings for ${c!.name}`} onClick={() => setEditing({ channel: c! })} />}</>} />
-                    ); })}
+                    <div className="mu-section-label mu-category" style={{ paddingLeft: 30 }}><span style={{ flex: 1 }}>{cat.name}</span>{owner && !cat.id.endsWith('#uncategorized') && <span className="mu-row-actions"><IconButton icon={Settings} label={`Category settings for ${cat.name}`} onClick={() => setEditing({ category: cat })} /></span>}</div>
+                    {cat.channelIds.map((id) => channels.find((c) => c.id === id)).filter((c): c is Channel => !!c && c.name.includes(q)).map((c) => (
+                      <ChannelRow key={c.id} communityId={active} channel={c} manage={owner} onSettings={() => setEditing({ channel: c })} />
+                    ))}
                   </div>
                 ))}
               </div>

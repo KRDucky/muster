@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { DockviewReact, type DockviewReadyEvent } from 'dockview-react';
-import type { DockviewApi, DockviewGroupPanel } from 'dockview';
+import type { DockviewApi, DockviewGroupPanel, DockviewTheme } from 'dockview';
 import 'dockview-react/dist/styles/dockview.css';
+
+/** Floating cards: the gap between groups (px) matches `--mu-card-gap`. */
+const CARDS: DockviewTheme = { name: 'muster', className: 'dockview-theme-muster', gap: 8 };
 import { useChannels } from '@/hooks/queries';
 import { useShell } from '@/stores/shellStore';
 import { useUi } from '@/stores/uiStore';
@@ -103,7 +106,7 @@ export function WorkspaceHost() {
   return (
     <div className="mu-workspace">
       {narrow && readyApi && <NarrowPanelPicker api={readyApi} />}
-      <DockviewReact className="dockview-theme-muster" components={dockviewComponents} onReady={onReady} disableDnd />
+      <div className="mu-dock"><DockviewReact theme={CARDS} components={dockviewComponents} onReady={onReady} disableDnd /></div>
     </div>
   );
 }
