@@ -7,7 +7,7 @@ import type { Channel, TaskItem } from '@/types/models';
 import { services } from '@/services/container';
 import { qk, useCommunities, useMedia, useMeFor, useMembers, useMessages, usePolls, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
 import { renderMessage } from '@/features/messaging/markup';
-import { AttachmentList, MediaPreview } from '@/features/messaging/Attachments';
+import { AttachmentList, MediaPreview, MediaViewer } from '@/features/messaging/Attachments';
 import { useEmoteImages } from '@/features/messaging/emotes';
 import { canManageStructure } from '@/features/communities/StructureDialogs';
 import { useUi } from '@/stores/uiStore';
@@ -50,6 +50,7 @@ export function MediaView({ channel }: { channel: Channel }) {
   const toast = useUi((s) => s.toast);
   const picker = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
+  const [viewing, setViewing] = useState<number | null>(null);
   /** A gallery post is a message whose files are images or videos (API.md "Media channels"). */
   const upload = async (chosen: File[]) => {
     if (!chosen.length) return;
@@ -69,9 +70,10 @@ export function MediaView({ channel }: { channel: Channel }) {
       </div>
       <div className="mu-panel-scroll" style={{ padding: 12 }}>
         <QueryState query={query} isEmpty={(items) => !items.length} empty={{ title: 'Nothing here yet', body: 'Upload screenshots and clips for everyone to see.' }}>
-          {(items) => <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(170px, 1fr))', gap: 10 }}>{items.map((a) => (
-            <figure key={a.id} style={{ margin: 0 }}><MediaPreview attachment={a} height={160} /><figcaption style={{ fontSize: 12, marginTop: 4, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{a.name}</figcaption></figure>
-          ))}</div>}
+          {(items) => <><div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(170px, 1fr))', gap: 10 }}>{items.map((a, i) => (
+            <figure key={a.id} style={{ margin: 0 }}><MediaPreview attachment={a} height={160} onOpen={() => setViewing(i)} /><figcaption style={{ fontSize: 12, marginTop: 4, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{a.name}</figcaption></figure>
+          ))}</div>
+          {viewing !== null && <MediaViewer items={items} index={Math.min(viewing, items.length - 1)} onIndex={setViewing} onClose={() => setViewing(null)} />}</>}
         </QueryState>
       </div>
     </div>
