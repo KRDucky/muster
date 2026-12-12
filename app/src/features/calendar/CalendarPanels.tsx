@@ -153,7 +153,7 @@ export function EventDetailsPanel() {
     const at = selected?.occurrence ? Date.parse(selected.occurrence) : Date.now();
     return { from: new Date(at - 864e5).toISOString(), to: new Date(at + (selected?.occurrence ? 1 : 90) * 864e5).toISOString() };
   }, [selected]);
-  const query = useQuery({ queryKey: [...qk.eventsIn(range.from, range.to), 'details'], queryFn: () => services().calendar.listEvents(range), enabled: !!selected });
+  const query = useQuery({ queryKey: [...qk.eventsIn(range.from, range.to), 'details'], queryFn: () => services().calendar.listEvents(range), enabled: !!selected, refetchInterval: 60_000 });
   if (!selected) return <StateMessage title="No event selected" body="Choose an event in the calendar." />;
   const answer = async (e: CalendarEvent, status: RsvpChoice) => {
     try { await services().calendar.setRsvp(e.id, e.occurrenceStart, status); setProblem(null); } catch (err) { setProblem(problemOf(err)); }
@@ -208,7 +208,7 @@ export function EventDetailsPanel() {
 /** Who answered this occurrence, in line order; the host marks attendance once it has started. */
 function Answers({ event: e }: { event: CalendarEvent }) {
   const qc = useQueryClient();
-  const rsvps = useQuery({ queryKey: ['rsvps', e.id, e.occurrenceStart], queryFn: () => services().calendar.listRsvps(e.id, e.occurrenceStart) });
+  const rsvps = useQuery({ queryKey: ['rsvps', e.id, e.occurrenceStart], queryFn: () => services().calendar.listRsvps(e.id, e.occurrenceStart), refetchInterval: 60_000 });
   const me = useMeFor(e.id).data;
   const owner = canManageStructure(useCommunities().data?.find((c) => c.id === e.communityId));
   const marks = !!me && (e.hostId === me.id || owner) && Date.parse(e.occurrenceStart) <= Date.now();

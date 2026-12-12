@@ -83,4 +83,17 @@ describe('event details', () => {
     await waitFor(() => expect(download).toHaveBeenCalledWith('op-anvil.ics', 'BEGIN:VCALENDAR', 'text/calendar'));
     expect(calendar.exportIcs).toHaveBeenCalledWith([`${A}|e1`]);
   });
+
+  it("refreshes each minute, so others' answers show without reopening", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      show();
+      await screen.findByText('Op Anvil');
+      const events = calendar.listEvents.mock.calls.length;
+      const answers = calendar.listRsvps.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(calendar.listEvents.mock.calls.length).toBeGreaterThan(events);
+      expect(calendar.listRsvps.mock.calls.length).toBeGreaterThan(answers);
+    } finally { vi.useRealTimers(); }
+  });
 });
