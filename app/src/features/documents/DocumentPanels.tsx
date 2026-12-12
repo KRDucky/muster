@@ -10,7 +10,7 @@ import { Bold, Code2, FileText, Plus, Folder, Heading1, Heading2, ImagePlus, Ita
 import type { Channel, DocumentNode } from '@/types/models';
 import type { ModuleParams } from '@/types/workspace';
 import { services } from '@/services/container';
-import { qk, useChannel, useDocComments, useDocContent, useDocTree, useMyPermissions, useRevisions, useUsers } from '@/hooks/queries';
+import { qk, useChannel, useDocComments, useDocContent, useDocTree, useMeFor, useMyPermissions, useRevision, useRevisions, useUsers } from '@/hooks/queries';
 import { can } from '@/lib/permissions';
 import { problemOf } from '@/lib/problem';
 import { useChannelsOfType } from '@/features/calendar/calendars';
@@ -299,8 +299,7 @@ export function DocumentChannelView({ channel }: { channel: Channel }) {
             </div>
             <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
               {!node ? <StateMessage title="No pages yet" body={canEdit ? 'Create the first page with New page.' : 'Nothing has been published here yet.'} />
-                : canEdit ? <><PageActions key={node.id} node={node} nodes={nodes} channelId={channel.id} /><DocumentEditor key={node.id} docId={node.id} node={node} /></>
-                : <DocumentReader key={node.id} docId={node.id} />}
+                : <DocumentPage key={node.id} node={node} nodes={nodes} channelId={channel.id} canEdit={canEdit} />}
             </div>
           </div>
         );
@@ -342,26 +341,144 @@ export function DocumentOutlinePanel() {
   return <div className="mu-panel mu-panel-scroll"><QueryState query={query}>{(c) => { const hs = [...c.markdown.matchAll(/^(#{1,3}) (.+)$/gm)]; return hs.length ? <nav aria-label="Table of contents">{hs.map((h, i) => <Row key={i} indent={(h[1]!.length - 1) * 14} title={h[2]} />)}</nav> : <StateMessage title="No headings" body="Add headings to build a table of contents." />; }}</QueryState></div>;
 }
 
-export function DocumentRevisionsPanel() {
-  const docId = useSelectedDoc();
-  const query = useRevisions(docId);
-  const qc = useQueryClient();
-  return <div className="mu-panel mu-panel-scroll"><QueryState query={query}>{(revs) => <Section label="Revision history">{revs.map((r, i) => <Row key={r.revision} title={`Revision ${r.revision}${i === 0 ? ' · current' : ''}`} sub={`${r.authorId} · ${new Date(r.createdAt).toLocaleDateString()} · ${r.note}`} trailing={i > 0 ? <Button onClick={async () => { if (window.confirm(`Restore revision ${r.revision}? The current text is kept as a new revision.`)) { await services().documents.restoreRevision(docId, r.revision); await qc.invalidateQueries({ queryKey: qk.doc(docId) }); } }}>Restore</Button> : null} />)}</Section>}</QueryState></div>;
+/** One page: the page itself (edited or read), its history and its comments. */
+function DocumentPage({ node, nodes, channelId, canEdit }: { node: DocumentNode; nodes: DocumentNode[]; channelId: string; canEdit: boolean }) {
+  const [tab, setTab] = useState<'page' | 'history' | 'comments'>('page');
+  const [anchor, setAnchor] = useState('');
+  const comments = useDocComments(node.id).data;
+  const quote = useRef('');
+  const tabs = [['page', 'Page'], ['history', 'History'], ['comments', `Comments${comments?.length ? ` (${comments.length})` : ''}`]] as const;
+  return (
+    <>
+      {canEdit && <PageActions node={node} nodes={nodes} channelId={channelId} />}
+      <div role="tablist" aria-label="Page views" style={{ display: 'flex', gap: 2, alignItems: 'center', padding: '4px 10px', borderBottom: '1px solid var(--mu-line)' }}>
+        {tabs.map(([k, label]) => <button key={k} type="button" role="tab" className="mu-chip" aria-selected={tab === k} aria-pressed={tab === k} onClick={() => setTab(k)}>{label}</button>)}
+        <span style={{ flex: 1 }} />
+        {tab === 'page' && (
+          <Button variant="ghost" onMouseDown={(e) => { e.preventDefault(); quote.current = window.getSelection()?.toString().trim() ?? ''; }}
+            onClick={() => { setAnchor([...quote.current].slice(0, 200).join('')); quote.current = ''; setTab('comments'); }}>Comment on selection</Button>
+        )}
+      </div>
+      {tab === 'page' && (canEdit ? <DocumentEditor docId={node.id} node={node} /> : <DocumentReader docId={node.id} />)}
+      {tab === 'history' && <DocumentHistory docId={node.id} canEdit={canEdit} />}
+      {tab === 'comments' && <DocumentComments docId={node.id} canEdit={canEdit} anchor={anchor} onAnchor={setAnchor} />}
+    </>
+  );
 }
 
-export function DocumentCommentsPanel() {
-  const docId = useSelectedDoc();
+/** Revisions, newest first: who saved, when and why; any one opens read-only, and editors restore one. */
+function DocumentHistory({ docId, canEdit }: { docId: string; canEdit: boolean }) {
+  const query = useRevisions(docId);
+  const authors = useUsers(query.data?.flatMap((r) => (r.authorId ? [r.authorId] : [])) ?? []).data ?? [];
+  const [viewing, setViewing] = useState<number | null>(null);
+  const shown = useRevision(docId, viewing);
+  const [problem, setProblem] = useState<string | null>(null);
+  const qc = useQueryClient();
+  const restore = async (revision: number) => {
+    if (!window.confirm(`Restore revision ${revision}? It is saved as a new revision; nothing is lost.`)) return;
+    try { await services().documents.restoreRevision(docId, revision); setProblem(null); setViewing(null); } catch (e) { setProblem(problemOf(e)); }
+    await qc.invalidateQueries({ queryKey: qk.doc(docId) });
+    await qc.invalidateQueries({ queryKey: qk.revisions(docId) });
+  };
+  if (viewing !== null) {
+    return (
+      <div className="mu-panel-scroll" style={{ padding: '10px 22px' }}>
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 8 }}><Button variant="ghost" onClick={() => setViewing(null)}>Back to history</Button><strong>Revision {viewing}</strong></div>
+        <QueryState query={shown}>{(r) => <article className="mu-prose" style={{ maxWidth: 760 }} dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(md.render(r.markdown)) }} />}</QueryState>
+      </div>
+    );
+  }
+  return (
+    <div className="mu-panel-scroll">
+      {problem && <p role="alert" style={{ margin: 8, color: 'var(--mu-err)' }}>{problem}</p>}
+      <QueryState query={query}>{(revs) => (
+        <ul aria-label="Revisions" style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+          {revs.map((r, i) => (
+            <li key={r.revision}><Row title={`Revision ${r.revision}${i === 0 ? ' · current' : ''}`}
+              sub={[r.authorId ? authors.find((a) => a.id === r.authorId)?.displayName ?? '…' : 'Deleted account', new Date(r.createdAt).toLocaleString(), r.note].filter(Boolean).join(' · ')}
+              trailing={<span style={{ display: 'flex', gap: 4 }}>
+                <Button variant="ghost" aria-label={`View revision ${r.revision}`} onClick={() => setViewing(r.revision)}>View</Button>
+                {canEdit && i > 0 && <Button aria-label={`Restore revision ${r.revision}`} onClick={() => void restore(r.revision)}>Restore</Button>}
+              </span>} /></li>
+          ))}
+        </ul>
+      )}</QueryState>
+    </div>
+  );
+}
+
+const bodyProblem = (body: string) => (!body.trim() ? 'Write something first' : [...body].length > 2000 ? 'At most 2000 characters' : null);
+
+/** Comments on a page, oldest first. Authors edit and delete theirs; editors delete any. */
+function DocumentComments({ docId, canEdit, anchor, onAnchor }: { docId: string; canEdit: boolean; anchor: string; onAnchor: (a: string) => void }) {
   const query = useDocComments(docId);
+  const me = useMeFor(docId).data;
   const authors = useUsers(query.data?.flatMap((c) => (c.authorId ? [c.authorId] : [])) ?? []).data ?? [];
   const qc = useQueryClient();
   const [text, setText] = useState('');
-  const add = async () => { if (!text.trim()) return; await services().documents.addComment(docId, 'Document', text.trim()); setText(''); await qc.invalidateQueries({ queryKey: qk.comments(docId) }); };
+  const [editing, setEditing] = useState<{ id: string; body: string } | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const run = async (work: () => Promise<unknown>) => {
+    try { await work(); setProblem(null); return true; } catch (e) { setProblem(problemOf(e)); return false; } finally { await qc.invalidateQueries({ queryKey: qk.comments(docId) }); }
+  };
+  const add = async () => {
+    const p = bodyProblem(text);
+    if (p) { setProblem(p); return; }
+    if (await run(() => services().documents.addComment(docId, anchor, text.trim()))) { setText(''); onAnchor(''); }
+  };
+  const saveEdit = async () => {
+    if (!editing) return;
+    const p = bodyProblem(editing.body);
+    if (p) { setProblem(p); return; }
+    if (await run(() => services().documents.editComment(editing.id, editing.body.trim()))) setEditing(null);
+  };
   return (
     <div className="mu-panel">
-      <div className="mu-panel-scroll"><QueryState query={query} isEmpty={(c) => !c.length} empty={{ title: 'No comments', body: 'Start a discussion on this document.' }}>{(cs) => <>{cs.map((c) => <Row key={c.id} leading={<Avatar name={authors.find((a) => a.id === c.authorId)?.displayName ?? 'Deleted account'} />} title={c.body} sub={`on “${c.anchor}”`} />)}</>}</QueryState></div>
-      <div style={{ display: 'flex', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)' }}><input className="mu-input" style={{ flex: 1 }} aria-label="Add a comment" placeholder="Add a comment" value={text} onChange={(e) => setText(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void add()} /><Button variant="primary" onClick={() => void add()}>Comment</Button></div>
+      <div className="mu-panel-scroll" style={{ padding: 8, display: 'grid', gap: 8, alignContent: 'start' }}>
+        <QueryState query={query} isEmpty={(c) => !c.length} empty={{ title: 'No comments', body: 'Start a discussion on this page.' }}>{(cs) => <>{cs.map((c) => {
+          const name = c.authorId ? authors.find((a) => a.id === c.authorId)?.displayName ?? '…' : 'Deleted account';
+          const mine = !!me && c.authorId === me.id;
+          return (
+            <article key={c.id} aria-label={`Comment by ${name}`} style={{ display: 'grid', gap: 4, padding: 8, border: '1px solid var(--mu-line)', borderRadius: 6 }}>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 }}><Avatar name={name} /><strong>{name}</strong><span style={{ color: 'var(--mu-text-3)' }}>{new Date(c.createdAt).toLocaleString()}</span></div>
+              {c.anchor && <blockquote style={{ margin: 0, paddingLeft: 8, borderLeft: '2px solid var(--mu-line)', color: 'var(--mu-text-2)', fontSize: 12 }}>{c.anchor}</blockquote>}
+              {editing?.id === c.id
+                ? <div style={{ display: 'flex', gap: 6 }}><textarea className="mu-input" style={{ flex: 1 }} aria-label="Edit comment" value={editing.body} onChange={(e) => setEditing({ id: c.id, body: e.target.value })} /><Button variant="primary" onClick={() => void saveEdit()}>Save</Button><Button variant="ghost" onClick={() => setEditing(null)}>Cancel</Button></div>
+                : <p style={{ margin: 0, whiteSpace: 'pre-wrap' }}>{c.body}</p>}
+              {(mine || canEdit) && editing?.id !== c.id && (
+                <div style={{ display: 'flex', gap: 4 }}>
+                  {mine && <Button variant="ghost" onClick={() => setEditing({ id: c.id, body: c.body })}>Edit</Button>}
+                  <Button variant="ghost" onClick={() => { if (window.confirm('Delete this comment?')) void run(() => services().documents.deleteComment(c.id)); }}>Delete</Button>
+                </div>
+              )}
+            </article>
+          );
+        })}</>}</QueryState>
+      </div>
+      <div style={{ display: 'grid', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)' }}>
+        {anchor && <div style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 }}><span style={{ flex: 1, color: 'var(--mu-text-2)' }}>On “{anchor}”</span><Button variant="ghost" onClick={() => onAnchor('')}>Remove quote</Button></div>}
+        {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)', fontSize: 12 }}>{problem}</p>}
+        <div style={{ display: 'flex', gap: 6 }}><textarea className="mu-input" style={{ flex: 1 }} rows={2} aria-label="Add a comment" placeholder="Add a comment" value={text} onChange={(e) => setText(e.target.value)} /><Button variant="primary" onClick={() => void add()}>Comment</Button></div>
+      </div>
     </div>
   );
+}
+
+/** Workspace panel: the selected document's history. */
+export function DocumentRevisionsPanel() {
+  const selected = useUi((s) => s.selectedDocument);
+  const channel = useChannel(selected?.channelId ?? undefined).data;
+  const canEdit = useCanEditDocuments(channel?.communityId);
+  return selected ? <div className="mu-panel"><DocumentHistory key={selected.id} docId={selected.id} canEdit={canEdit} /></div> : <StateMessage title="No document selected" body="Choose a page in a documents channel." />;
+}
+
+/** Workspace panel: the selected document's comments. */
+export function DocumentCommentsPanel() {
+  const selected = useUi((s) => s.selectedDocument);
+  const channel = useChannel(selected?.channelId ?? undefined).data;
+  const canEdit = useCanEditDocuments(channel?.communityId);
+  const [anchor, setAnchor] = useState('');
+  return selected ? <DocumentComments key={selected.id} docId={selected.id} canEdit={canEdit} anchor={anchor} onAnchor={setAnchor} /> : <StateMessage title="No document selected" body="Choose a page in a documents channel." />;
 }
 
 export function DocumentRelatedPanel() {
