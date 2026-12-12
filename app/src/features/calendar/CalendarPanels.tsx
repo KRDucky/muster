@@ -8,7 +8,8 @@ import { services } from '@/services/container';
 import { originOf } from '@/services/http/scopedId';
 import { downloadText } from '@/lib/download';
 import { problemOf } from '@/lib/problem';
-import { qk, useEvents } from '@/hooks/queries';
+import { qk, useCommunities, useEvents, useMeFor, useUsers } from '@/hooks/queries';
+import { canManageStructure } from '@/features/communities/StructureDialogs';
 import { useUi } from '@/stores/uiStore';
 import { openModule } from '@/features/workspaces/actions';
 import { Button, Chip, IconButton, Row, Section, Segmented } from '@/components/ui/primitives';
@@ -141,7 +142,7 @@ function Agenda({ events, from, tz }: { events: CalendarEvent[]; from: Date; tz:
   return <div className="mu-panel-scroll">{out.map(({ d, evs }) => <Section key={d.toISOString()} label={d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })}>{evs.map((e) => <Row key={occKey(e)} onClick={() => selectOccurrence(e)} leading={<span style={{ width: 3, alignSelf: 'stretch', borderRadius: 2, background: calendarColor(keyOf(e)) }} />} title={e.title} sub={[e.location, e.channelId ? null : 'Personal'].filter(Boolean).join(' · ')} meta={fmtTime(e.occurrenceStart, tz)} />)}</Section>)}</div>;
 }
 
-/** The selected occurrence: when, where, and my answer to it. */
+/** The selected occurrence: when, where, my answer, who is coming, and (host, after it starts) who came. */
 export function EventDetailsPanel() {
   const selected = useUi((s) => s.selectedOccurrence);
   const qc = useQueryClient();
@@ -150,13 +151,18 @@ export function EventDetailsPanel() {
   // The day around the occurrence, or (opened from a notification without one) the next 90 days.
   const range = useMemo(() => {
     const at = selected?.occurrence ? Date.parse(selected.occurrence) : Date.now();
-    return selected?.occurrence ? { from: new Date(at - 864e5).toISOString(), to: new Date(at + 864e5).toISOString() } : { from: new Date(at - 864e5).toISOString(), to: new Date(at + 90 * 864e5).toISOString() };
+    return { from: new Date(at - 864e5).toISOString(), to: new Date(at + (selected?.occurrence ? 1 : 90) * 864e5).toISOString() };
   }, [selected]);
   const query = useQuery({ queryKey: [...qk.eventsIn(range.from, range.to), 'details'], queryFn: () => services().calendar.listEvents(range), enabled: !!selected });
   if (!selected) return <StateMessage title="No event selected" body="Choose an event in the calendar." />;
   const answer = async (e: CalendarEvent, status: RsvpChoice) => {
     try { await services().calendar.setRsvp(e.id, e.occurrenceStart, status); setProblem(null); } catch (err) { setProblem(problemOf(err)); }
     await qc.invalidateQueries({ queryKey: qk.events });
+    await qc.invalidateQueries({ queryKey: ['rsvps', e.id] });
+  };
+  const exportOne = async (e: CalendarEvent) => {
+    try { downloadText(`${e.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'event'}.ics`, await services().calendar.exportIcs([e.id]), 'text/calendar'); setProblem(null); }
+    catch (err) { setProblem(problemOf(err)); }
   };
   return (
     <QueryState query={query}>
@@ -164,26 +170,79 @@ export function EventDetailsPanel() {
         const e = events.find((x) => x.id === selected.eventId && (!selected.occurrence || x.occurrenceStart === selected.occurrence));
         if (!e) return <StateMessage title="Event not found" body="It may have been deleted or moved." />;
         const zonesShown = [...new Set(['local', e.timeZone, 'UTC'])];
+        const full = e.participantLimit !== null && e.goingCount >= e.participantLimit && e.myRsvp !== 'going';
         return (
           <div className="mu-panel mu-panel-scroll" style={{ padding: 14, gap: 12 }}>
             <div>
-              <div style={{ fontSize: 11, fontWeight: 600, color: calendarColor(keyOf(e)), textTransform: 'uppercase' }}>{e.channelId ? 'Calendar' : 'Personal'}{e.recurrence && ` · repeats ${e.recurrence.frequency}`}</div>
-              <h2 style={{ margin: '3px 0', fontSize: 18, display: 'flex', alignItems: 'center', gap: 6 }}><span style={{ flex: 1 }}>{e.title}</span><IconButton icon={Pencil} label="Edit event" onClick={() => setEditing(true)} /></h2>
-              <div style={{ fontSize: 12.5, color: 'var(--mu-text-2)' }}>{new Date(e.occurrenceStart).toLocaleString([], { dateStyle: 'full', timeStyle: 'short' })} · {e.durationMinutes / 60} h</div>
+              <div style={{ fontSize: 11, fontWeight: 600, color: calendarColor(keyOf(e)), textTransform: 'uppercase' }}>{e.channelId ? 'Calendar' : 'Personal'}{e.recurrence && ` · repeats ${e.recurrence.interval > 1 ? `every ${e.recurrence.interval} ` : ''}${e.recurrence.frequency}`}</div>
+              <h2 style={{ margin: '3px 0', fontSize: 18, display: 'flex', alignItems: 'center', gap: 6 }}><span style={{ flex: 1 }}>{e.title}</span><IconButton icon={Download} label="Export to calendar app" onClick={() => void exportOne(e)} /><IconButton icon={Pencil} label="Edit event" onClick={() => setEditing(true)} /></h2>
+              <div style={{ fontSize: 12.5, color: 'var(--mu-text-2)' }}>{new Date(e.occurrenceStart).toLocaleString([], { dateStyle: 'full', timeStyle: 'short' })} · {e.durationMinutes >= 60 ? `${+(e.durationMinutes / 60).toFixed(2)} h` : `${e.durationMinutes} min`}</div>
             </div>
-            {e.channelId && <Segmented label="RSVP" value={e.myRsvp === 'waitlisted' ? 'going' : e.myRsvp ?? 'none'} onChange={(v) => void answer(e, v === 'none' ? null : (v as RsvpChoice))} options={[{ value: 'going', label: 'Going' }, { value: 'maybe', label: 'Maybe' }, { value: 'declined', label: 'Can’t go' }]} />}
-            {e.channelId && <div style={{ fontSize: 12 }}>{e.goingCount} going · {e.maybeCount} maybe{e.participantLimit !== null && ` · limit ${e.participantLimit}`}</div>}
+            {e.channelId && <>
+              <fieldset aria-label="RSVP" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, border: 0, padding: 0, margin: 0 }}>
+                <Button variant={e.myRsvp === 'going' || e.myRsvp === 'waitlisted' ? 'primary' : undefined} aria-pressed={e.myRsvp === 'going' || e.myRsvp === 'waitlisted'} onClick={() => void answer(e, 'going')}>{full && e.myRsvp !== 'waitlisted' ? 'Join waitlist' : 'Going'}</Button>
+                <Button variant={e.myRsvp === 'maybe' ? 'primary' : undefined} aria-pressed={e.myRsvp === 'maybe'} onClick={() => void answer(e, 'maybe')}>Maybe</Button>
+                <Button variant={e.myRsvp === 'declined' ? 'primary' : undefined} aria-pressed={e.myRsvp === 'declined'} onClick={() => void answer(e, 'declined')}>Can’t go</Button>
+                {e.myRsvp && <Button variant="ghost" onClick={() => void answer(e, null)}>Withdraw answer</Button>}
+              </fieldset>
+              <div style={{ fontSize: 12 }}>
+                {e.myRsvp === 'waitlisted' && <strong style={{ color: 'var(--mu-warn)' }}>Waitlisted — place {e.myWaitlistPosition ?? '?'} · </strong>}
+                {e.goingCount}{e.participantLimit !== null && ` of ${e.participantLimit}`} going · {e.maybeCount} maybe{e.waitlistCount > 0 && ` · ${e.waitlistCount} waiting`}
+              </div>
+            </>}
             {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
             {e.description && <p style={{ margin: 0, color: 'var(--mu-text-2)', whiteSpace: 'pre-wrap' }}>{e.description}</p>}
             <dl style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '4px 12px', fontSize: 12, margin: 0 }}>
               {e.location && <><dt style={{ color: 'var(--mu-text-3)' }}>Location</dt><dd style={{ margin: 0 }}>{e.location}</dd></>}
               {zonesShown.map((z) => <Fragment key={z}><dt style={{ color: 'var(--mu-text-3)' }}>{z === 'local' ? 'Your time' : z === e.timeZone ? `${z} (event)` : z}</dt><dd className="mu-mono" style={{ margin: 0 }}>{fmtTime(e.occurrenceStart, z)}</dd></Fragment>)}
             </dl>
+            {e.channelId && <Answers event={e} />}
             <EventEditorDialog open={editing} onOpenChange={setEditing} event={e} />
           </div>
         );
       }}
     </QueryState>
+  );
+}
+
+/** Who answered this occurrence, in line order; the host marks attendance once it has started. */
+function Answers({ event: e }: { event: CalendarEvent }) {
+  const qc = useQueryClient();
+  const rsvps = useQuery({ queryKey: ['rsvps', e.id, e.occurrenceStart], queryFn: () => services().calendar.listRsvps(e.id, e.occurrenceStart) });
+  const me = useMeFor(e.id).data;
+  const owner = canManageStructure(useCommunities().data?.find((c) => c.id === e.communityId));
+  const marks = !!me && (e.hostId === me.id || owner) && Date.parse(e.occurrenceStart) <= Date.now();
+  const attendance = useQuery({ queryKey: ['attendance', e.id, e.occurrenceStart], queryFn: () => services().calendar.listAttendance(e.id, e.occurrenceStart), enabled: marks });
+  const lists = rsvps.data;
+  const users = useUsers(lists ? [...lists.going, ...lists.waitlist, ...lists.maybe, ...lists.declined] : []).data ?? [];
+  const [problem, setProblem] = useState<string | null>(null);
+  if (!lists) return null;
+  const name = (id: string) => users.find((u) => u.id === id)?.displayName ?? 'A member';
+  const mark = async (userId: string, attended: boolean) => {
+    try { await services().calendar.setAttendance(e.id, e.occurrenceStart, userId, attended); setProblem(null); } catch (err) { setProblem(problemOf(err)); }
+    await qc.invalidateQueries({ queryKey: ['attendance', e.id, e.occurrenceStart] });
+  };
+  const groups = [['Going', lists.going], ['Waiting', lists.waitlist], ['Maybe', lists.maybe], ['Can’t go', lists.declined]] as const;
+  return (
+    <div style={{ display: 'grid', gap: 8, fontSize: 12.5 }}>
+      {groups.filter(([, ids]) => ids.length).map(([label, ids]) => (
+        <section key={label}>
+          <h3 style={{ margin: '0 0 4px', fontSize: 11, textTransform: 'uppercase', color: 'var(--mu-text-3)' }}>{label} ({ids.length})</h3>
+          <ul aria-label={label} style={{ margin: 0, padding: 0, listStyle: 'none', display: 'grid', gap: 3 }}>
+            {ids.map((id, i) => (
+              <li key={id} style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                {label === 'Waiting' && <span className="mu-mono" style={{ color: 'var(--mu-text-3)' }}>{i + 1}.</span>}
+                {label === 'Going' && marks
+                  ? <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}><input type="checkbox" aria-label={`${name(id)} attended`} checked={attendance.data?.includes(id) ?? false} disabled={!attendance.data} onChange={(ev) => void mark(id, ev.target.checked)} />{name(id)}</label>
+                  : <span>{name(id)}</span>}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
+      {marks && lists.going.length > 0 && <p style={{ margin: 0, fontSize: 11.5, color: 'var(--mu-text-3)' }}>Tick who attended this occurrence.</p>}
+      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+    </div>
   );
 }
 
