@@ -706,6 +706,12 @@ suspended community, is `404`. Using a code for a community you are already in
 returns it without using the invite. Creators revoke their own invites while
 they hold `members.invite`; `community.manage` revokes any.
 
+`GET /api/v1/invites/{code}` needs no session: it answers what an invite page
+shows, `{ "communityName", "communityTag", "serverName", "registration",
+"usable" }`, where `registration` is the server's policy and `usable` is false
+for a used-up, expired or revoked code or a suspended or deleting community.
+An unknown code is `404`. Limited to 10 requests per client per minute.
+
 **Audit log.** `GET …/audit` (needs `audit.view`), newest first: `{ id,
 actorId, actorKind, action, targetId, createdAt }`. `actorKind` is `user` or
 `bot` (Backend 10), or `automation` for what an automation did on its
@@ -2225,6 +2231,7 @@ was created with: editing the message does not change it.
 | `GET …/members`; `DELETE …/members/{userId}`; `PUT`, `DELETE …/members/{userId}/roles/{roleId}` | member (+ `members.kick` / `roles.manage`) | Backend 03 |
 | `PUT …/members/{userId}/nickname` | self, or `members.nick` | Backend 09 |
 | `GET`, `POST …/invites`; `DELETE …/invites/{inviteId}` | member (+ `members.invite`) | Backend 03 |
+| `GET /api/v1/invites/{code}` | public | Backend 03 |
 | `GET`, `POST …/bans`; `DELETE …/bans/{userId}` | member (+ `members.ban`) | Backend 03 |
 | `GET /api/v1/communities/discover`, `…/discover/{id}`; `POST …/{id}/apply`; `GET /api/v1/applications`; `DELETE /api/v1/applications/{id}` | session | Backend 03 |
 | `PUT …/recruitment` | member (+ `community.manage`) | Backend 03 |

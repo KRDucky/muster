@@ -23762,3 +23762,52 @@ async fn last_community_invite_use_goes_to_one_registration() {
     assert_eq!(members, 2, "owner and one newcomer");
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn invite_preview_names_the_community() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 9, 5]).await;
+    let (_, admin) = h.account("pv_admin", true).await;
+    let token = h.login(&admin).await;
+    h.set_policy(&token, "application").await;
+    let id = community(&h, &token, "Preview Wing").await;
+    let (code, invite) = community_invite(&h, &token, &id, 3).await;
+
+    let (status, _, body) = h
+        .call(Method::GET, &format!("/api/v1/invites/{code}"), None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["communityName"], "Preview Wing");
+    assert_eq!(body["communityTag"], "T1");
+    assert!(body["serverName"].is_string(), "{body}");
+    assert_eq!(body["registration"], "application");
+    assert_eq!(body["usable"], true);
+
+    sqlx::query("UPDATE community_invites SET revoked_at = now() WHERE id = $1")
+        .bind(invite)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, _, body) = h
+        .call(Method::GET, &format!("/api/v1/invites/{code}"), None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["usable"], false);
+
+    let unknown = Uuid::now_v7().simple().to_string();
+    let (status, _, body) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/invites/{unknown}"),
+            None,
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, _, _) = h
+        .call(Method::GET, "/api/v1/invites/not-a-code", None, None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    h.cleanup().await;
+}

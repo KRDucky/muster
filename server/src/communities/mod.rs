@@ -42,6 +42,7 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/communities", get(list_mine).post(create))
         .route("/api/v1/communities/join", post(invites::join))
+        .route("/api/v1/invites/{code}", get(invites::preview))
         .route("/api/v1/communities/discover", get(recruitment::discover))
         .route(
             "/api/v1/communities/discover/{id}",

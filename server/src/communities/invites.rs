@@ -11,8 +11,8 @@ use uuid::Uuid;
 use super::{CommunityDetail, bans, detail, record};
 use crate::{
     AppState,
-    api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query},
-    auth::Authenticated,
+    api::{ApiError, ApiResult, ClientIp, Json, Page, PageQuery, Path, Query},
+    auth::{Authenticated, allow_invite_preview},
     invite_code,
     permissions::{self, Need, Permission},
 };
@@ -299,4 +299,45 @@ pub(crate) async fn admit(
         record(conn, community, user, "member.join", invite).await?;
     }
     Ok(joined)
+}
+
+/// What an invite page shows before anyone signs in.
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Preview {
+    community_name: String,
+    community_tag: String,
+    #[sqlx(skip)]
+    server_name: String,
+    #[sqlx(skip)]
+    registration: Option<crate::registration::Policy>,
+    usable: bool,
+}
+
+/// `GET /api/v1/invites/{code}`, public: the community a code is for, the
+/// server's name and registration policy, and whether the code can be used
+/// now. Unknown codes are `404`. Limited per client like sign-in attempts.
+pub(super) async fn preview(
+    State(state): State<AppState>,
+    ClientIp(client): ClientIp,
+    Path(code): Path<String>,
+) -> ApiResult<Json<Preview>> {
+    if !allow_invite_preview(client) {
+        return Err(ApiError::rate_limited());
+    }
+    let hash = invite_code::hash(&code).ok_or_else(ApiError::not_found)?;
+    let mut preview: Preview = sqlx::query_as(
+        "SELECT c.name AS community_name, c.tag AS community_tag,
+                (i.revoked_at IS NULL AND i.expires_at > now() AND i.uses < i.max_uses
+                 AND c.status = 'active' AND c.deleting_at IS NULL) AS usable
+         FROM community_invites i JOIN communities c ON c.id = i.community_id
+         WHERE i.code_hash = $1",
+    )
+    .bind(&hash)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    preview.server_name = crate::instance::identity(&state.db).await?.name;
+    preview.registration = Some(crate::registration::policy(&state.db).await?);
+    Ok(Json(preview))
 }

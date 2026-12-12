@@ -94,3 +94,12 @@ pub fn try_hash_slot() -> Option<OwnedSemaphorePermit> {
         .try_acquire_owned()
         .ok()
 }
+
+/// Public invite previews per client: like sign-in attempts, in a bucket of
+/// their own so previews never use up a client's sign-in attempts.
+pub fn allow_invite_preview(client: IpAddr) -> bool {
+    static LIMITER: OnceLock<Mutex<FixedWindow<IpAddr>>> = OnceLock::new();
+    with(&LIMITER, CLIENT_LIMIT, CLIENT_WINDOW, |limiter| {
+        limiter.hit(client_bucket(client))
+    })
+}
