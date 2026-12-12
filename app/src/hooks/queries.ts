@@ -35,6 +35,7 @@ export const qk = {
   page: (channelId: Id) => ['page', channelId] as const,
   permissions: (communityId: Id) => ['permissions', communityId] as const,
   threads: (ch: Id) => ['threads', ch] as const,
+  forumSummaries: (c: Id) => ['forumSummaries', c] as const,
   tasks: (ch: Id | null) => ['tasks', ch ?? 'mine'] as const,
   polls: (ch: Id) => ['polls', ch] as const,
   form: (ch: Id) => ['form', ch] as const,
@@ -116,6 +117,7 @@ export const useDocContent = (id: Id) => useQuery({ queryKey: qk.doc(id), queryF
 export const useRevisions = (id: Id) => useQuery({ queryKey: qk.revisions(id), queryFn: () => services().documents.listRevisions(id), enabled: !!id });
 export const useDocComments = (id: Id) => useQuery({ queryKey: qk.comments(id), queryFn: () => services().documents.listComments(id), enabled: !!id, refetchInterval: 60_000 });
 export const useMedia = (ch: Id, kind?: 'image' | 'video') => useQuery({ queryKey: qk.media(ch, kind), queryFn: () => services().files.listMedia(ch, kind) });
+export const useForumSummaries = (communityId: Id | null | undefined) => useQuery({ queryKey: qk.forumSummaries(communityId ?? ''), queryFn: () => services().collaboration.getForumSummaries(communityId!), enabled: !!communityId, refetchInterval: 60_000 });
 export const useThreads = (ch: Id) => useQuery({ queryKey: qk.threads(ch), queryFn: () => services().collaboration.listThreads(ch) });
 export const useThread = (id: Id) => useQuery({ queryKey: qk.thread(id), queryFn: () => services().collaboration.getThread(id) });
 export const useTasks = (ch: Id | null) => useQuery({ queryKey: qk.tasks(ch), queryFn: () => services().collaboration.listTasks(ch), refetchInterval: 30_000 });

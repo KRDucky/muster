@@ -280,6 +280,12 @@ export function createMockServices(): Services {
     },
     collaboration: {
       listThreads: (cid) => call('collaboration', () => db.threads.filter((t) => t.channelId === cid)),
+      getForumSummaries: (communityId) => call('collaboration', () => db.channels.filter((c) => c.type === 'forum' && c.communityId === communityId).map((c) => {
+        const threads = db.threads.filter((t) => t.channelId === c.id).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+        const latest = threads[0];
+        return { channelId: c.id, archived: c.archived, threadCount: threads.length, postCount: threads.reduce((n, t) => n + 1 + t.replyCount, 0), lastActivityAt: latest?.lastActivityAt ?? null,
+          latestThread: latest ? { id: latest.id, title: latest.title, authorId: latest.authorId, lastActivityAt: latest.lastActivityAt } : null };
+      })),
       getThread: (tid) => call('collaboration', () => ({ thread: db.threads.find((t) => t.id === tid) ?? notFound('Thread'), posts: db.forumPosts.filter((p) => p.threadId === tid) })),
       reply: (tid, body, opts) => call('collaboration', () => {
         const t = db.threads.find((x) => x.id === tid) ?? notFound('Thread');

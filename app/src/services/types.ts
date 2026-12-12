@@ -1,6 +1,6 @@
 import type {
   AppNotification, Attachment, Availability, Emote, FormDefinition, FormField, FormResponse, CalendarEvent, EventInput, Category, Channel, ChannelType, Community, DocumentComment, DocumentContent,
-  ChannelPage, DocumentNode, DocumentRevision, DocumentRevisionContent, DocumentStatus, RulesAcceptance, ForumPost, ForumThread, GameGroup, Id, Instance, LiveStream, MemberApplication, Message, MessageMarkup,
+  ChannelPage, DocumentNode, DocumentRevision, DocumentRevisionContent, DocumentStatus, RulesAcceptance, ForumPost, ForumSummary, ForumThread, GameGroup, Id, Instance, LiveStream, MemberApplication, Message, MessageMarkup,
   MediaItem, ModerationLogEntry, MyRsvp, Poll, StorageUse, Role, RsvpChoice, RsvpLists, TaskItem, User, VoiceRoom,
 } from '@/types/models';
 import type { RegistrationPolicy, ServerCapabilities, ServerConnectionState } from '@/types/capabilities';
@@ -155,6 +155,8 @@ export interface TaskInput { title: string; assigneeId?: Id | null; due?: string
 
 export interface CollaborationService {
   listThreads(channelId: Id): Promise<ForumThread[]>;
+  /** The community's forum board: each forum channel the member can view, with counts and its latest thread. */
+  getForumSummaries(communityId: Id): Promise<ForumSummary[]>;
   getThread(threadId: Id): Promise<{ thread: ForumThread; posts: ForumPost[] }>;
   reply(threadId: Id, body: string, opts?: { replyToId?: Id; markup?: MessageMarkup }): Promise<ForumPost>;
   createThread(channelId: Id, input: { title: string; tags: string[]; body: string }): Promise<ForumThread>;

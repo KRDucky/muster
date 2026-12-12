@@ -1,4 +1,4 @@
-import type { ForumPost, ForumThread } from '@/types/models';
+import type { ForumPost, ForumSummary, ForumThread } from '@/types/models';
 import type { CollaborationService } from '../types';
 import type { ServerApi } from './serverAccess';
 import { ApiError } from './client';
@@ -43,11 +43,28 @@ const query = (cursor: string | null) => {
   return q;
 };
 
-type Forums = Pick<CollaborationService, 'listThreads' | 'getThread' | 'reply' | 'createThread' | 'updateThread' | 'deleteThread'>;
+type Forums = Pick<CollaborationService, 'listThreads' | 'getForumSummaries' | 'getThread' | 'reply' | 'createThread' | 'updateThread' | 'deleteThread'>;
+
+const toSummary = (origin: string, w: unknown): ForumSummary => {
+  if (!isRec(w) || !str(w.channelId) || typeof w.archived !== 'boolean' || typeof w.threadCount !== 'number' || typeof w.postCount !== 'number'
+    || !(w.lastActivityAt === null || str(w.lastActivityAt))) throw unexpected();
+  const t = w.latestThread;
+  if (t !== null && (!isRec(t) || !str(t.id) || !str(t.title) || !(t.authorId === null || str(t.authorId)) || !str(t.lastActivityAt))) throw unexpected();
+  return {
+    channelId: tag(origin, w.channelId), archived: w.archived, threadCount: w.threadCount, postCount: w.postCount, lastActivityAt: w.lastActivityAt,
+    latestThread: t === null ? null : { id: tag(origin, t.id as string), title: t.title as string, authorId: tagOrNull(origin, t.authorId as string | null), lastActivityAt: t.lastActivityAt as string },
+  };
+};
 
 /** Forum threads over HTTP. Every id names its server; calls go there only. */
 export function createForums(api: ServerApi): Forums {
   return {
+    async getForumSummaries(communityId) {
+      const { origin, id } = untag(communityId);
+      const w = await api.call(origin, `/communities/${id}/forums`);
+      if (!Array.isArray(w)) throw unexpected();
+      return w.map((x) => toSummary(origin, x));
+    },
     async listThreads(channelId) {
       const { origin, id } = untag(channelId);
       return readAllPages(async (cursor) => pageOf(await api.call(origin, `/channels/${id}/threads`, { query: query(cursor) }), (t) => toThread(origin, t)));
