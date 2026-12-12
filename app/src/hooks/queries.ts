@@ -106,8 +106,8 @@ export const useDocComments = (id: Id) => useQuery({ queryKey: qk.comments(id), 
 export const useMedia = (ch: Id, kind?: 'image' | 'video') => useQuery({ queryKey: qk.media(ch, kind), queryFn: () => services().files.listMedia(ch, kind) });
 export const useThreads = (ch: Id) => useQuery({ queryKey: qk.threads(ch), queryFn: () => services().collaboration.listThreads(ch) });
 export const useThread = (id: Id) => useQuery({ queryKey: qk.thread(id), queryFn: () => services().collaboration.getThread(id) });
-export const useTasks = (ch: Id | null) => useQuery({ queryKey: qk.tasks(ch), queryFn: () => services().collaboration.listTasks(ch) });
-export const usePolls = (ch: Id) => useQuery({ queryKey: qk.polls(ch), queryFn: () => services().collaboration.listPolls(ch) });
+export const useTasks = (ch: Id | null) => useQuery({ queryKey: qk.tasks(ch), queryFn: () => services().collaboration.listTasks(ch), refetchInterval: 30_000 });
+export const usePolls = (ch: Id) => useQuery({ queryKey: qk.polls(ch), queryFn: () => services().collaboration.listPolls(ch), refetchInterval: 30_000 });
 export const useForm = (ch: Id) => useQuery({ queryKey: qk.form(ch), queryFn: () => services().collaboration.getForm(ch) });
 export const useNotifications = () => useQuery({ queryKey: qk.notifications, queryFn: () => services().notifications.list() });
 export const useRoles = (c: Id) => useQuery({ queryKey: qk.roles(c), queryFn: () => services().administration.listRoles(c) });

@@ -5,6 +5,7 @@ import MarkdownIt from 'markdown-it';
 import DOMPurify from 'dompurify';
 import type { Channel, FormDefinition, TaskItem } from '@/types/models';
 import { services } from '@/services/container';
+import { ApiError } from '@/services/http/client';
 import { qk, useCommunities, useDocContent, useForm, useMedia, useMeFor, useMessages, usePolls, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
 import { renderMessage } from '@/features/messaging/markup';
 import { AttachmentList, MediaPreview } from '@/features/messaging/Attachments';
@@ -245,18 +246,72 @@ export function TaskListView({ channelId }: { channelId: string | null }) {
 export function PollView({ channel }: { channel: Channel }) {
   const query = usePolls(channel.id);
   const qc = useQueryClient();
+  const me = useMeFor(channel.id).data;
+  const moderator = canManageStructure(useCommunities().data?.find((c) => c.id === channel.communityId));
+  const [creating, setCreating] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  /** A poll change; a refusal (closed, archived, not allowed) shows in the server's words. */
+  const run = async (change: () => Promise<unknown>) => {
+    try { await change(); setProblem(null); } catch (e) { setProblem((e as Error).message); }
+    await qc.invalidateQueries({ queryKey: qk.polls(channel.id) });
+  };
   return (
     <div className="mu-panel mu-panel-scroll" style={{ padding: 12, gap: 10 }}>
-      <QueryState query={query}>{(polls) => <>{polls.map((p) => { const total = p.options.reduce((a, o, i) => a + o.votes + (p.myVote === i ? 1 : 0), 0) || 1; return (
-        <fieldset key={p.id} style={{ border: '1px solid var(--mu-line)', borderRadius: 5, padding: '10px 12px', maxWidth: 520 }}>
-          <legend style={{ fontWeight: 600, padding: '0 4px' }}>{p.question}</legend>
-          {p.options.map((o, i) => { const n = o.votes + (p.myVote === i ? 1 : 0); const pct = Math.round((n * 100) / total); return (
-            <button key={o.label} type="button" aria-pressed={p.myVote === i} disabled={p.closed} onClick={() => services().collaboration.vote(p.id, p.myVote === i ? null : i).then(() => qc.invalidateQueries({ queryKey: qk.polls(channel.id) }))} style={{ position: 'relative', display: 'flex', width: '100%', height: 30, marginTop: 5, alignItems: 'center', padding: '0 10px', border: `1px solid ${p.myVote === i ? 'var(--mu-accent)' : 'var(--mu-line-2)'}`, borderRadius: 4, background: 'var(--mu-bg-0)', overflow: 'hidden' }}>
-              <span aria-hidden style={{ position: 'absolute', inset: 0, width: `${pct}%`, background: p.myVote === i ? 'var(--mu-accent-soft)' : 'var(--mu-bg-3)' }} />
-              <span style={{ position: 'relative', flex: 1, textAlign: 'left' }}>{o.label}</span><span className="mu-mono" style={{ position: 'relative', fontSize: 11.5 }}>{pct}%</span>
-            </button>); })}
-        </fieldset>); })}</>}</QueryState>
+      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>{!creating && <Button icon={Plus} onClick={() => setCreating(true)}>New poll</Button>}</div>
+      {creating && <NewPoll channelId={channel.id} onDone={() => { setCreating(false); void qc.invalidateQueries({ queryKey: qk.polls(channel.id) }); }} />}
+      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+      <QueryState query={query} isEmpty={(polls) => !polls.length} empty={{ title: 'No polls yet', body: 'Ask the community something with New poll.' }}>{(polls) => <>{polls.map((p) => {
+        const mine = moderator || (!!me && p.authorId === me.id);
+        return (
+          <fieldset key={p.id} style={{ border: '1px solid var(--mu-line)', borderRadius: 5, padding: '10px 12px', maxWidth: 520 }}>
+            <legend style={{ fontWeight: 600, padding: '0 4px' }}>{p.question}</legend>
+            {p.options.map((o, i) => {
+              const pct = p.totalVotes ? Math.round((o.votes * 100) / p.totalVotes) : 0;
+              const chosen = p.myVote === i;
+              return (
+                <button key={o.label} type="button" aria-pressed={chosen} disabled={p.closed} aria-label={`${o.label}, ${o.votes} ${o.votes === 1 ? 'vote' : 'votes'}, ${pct}%${chosen ? ', your vote' : ''}`}
+                  onClick={() => void run(() => services().collaboration.vote(p.id, chosen ? null : i))}
+                  style={{ position: 'relative', display: 'flex', width: '100%', height: 30, marginTop: 5, alignItems: 'center', padding: '0 10px', border: `1px solid ${chosen ? 'var(--mu-accent)' : 'var(--mu-line-2)'}`, borderRadius: 4, background: 'var(--mu-bg-0)', overflow: 'hidden' }}>
+                  <span aria-hidden style={{ position: 'absolute', inset: 0, width: `${pct}%`, background: chosen ? 'var(--mu-accent-soft)' : 'var(--mu-bg-3)' }} />
+                  <span style={{ position: 'relative', flex: 1, textAlign: 'left' }}>{o.label}</span><span className="mu-mono" style={{ position: 'relative', fontSize: 11.5 }}>{pct}%</span>
+                </button>
+              );
+            })}
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 8, fontSize: 12, color: 'var(--mu-text-3)' }}>
+              <span style={{ flex: 1 }}>{p.totalVotes} {p.totalVotes === 1 ? 'vote' : 'votes'} · {p.closed ? 'Closed' : p.closesAt ? `Closes ${new Date(p.closesAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` : 'Open'}{!p.closed && p.myVote !== null && ' · click your choice again to withdraw'}</span>
+              {mine && !p.closed && <Button variant="ghost" onClick={() => void run(() => services().collaboration.closePoll(p.id))}>Close poll</Button>}
+              {mine && <Button variant="ghost" onClick={() => { if (window.confirm(`Delete the poll “${p.question}”?`)) void run(() => services().collaboration.deletePoll(p.id)); }}>Delete poll</Button>}
+            </div>
+          </fieldset>
+        );
+      })}</>}</QueryState>
     </div>
+  );
+}
+
+/** A new poll: question, 2–10 options (one per line), and an optional closing time. */
+function NewPoll({ channelId, onDone }: { channelId: string; onDone: () => void }) {
+  const [form, setForm] = useState({ question: '', options: '', closes: '' });
+  const [problem, setProblem] = useState<string | null>(null);
+  const submit = async () => {
+    const options = form.options.split('\n').map((o) => o.trim()).filter(Boolean);
+    if (options.length < 2) { setProblem('Give at least two options, one per line.'); return; }
+    try {
+      await services().collaboration.createPoll(channelId, { question: form.question.trim(), options, closesAt: form.closes ? new Date(form.closes).toISOString() : null });
+      onDone();
+    } catch (e) {
+      const fields = e instanceof ApiError && e.fields ? Object.values(e.fields) : [];
+      setProblem(fields.length ? fields.join(' ') : (e as Error).message);
+    }
+  };
+  return (
+    <form style={{ display: 'grid', gap: 8, maxWidth: 520, border: '1px solid var(--mu-line)', borderRadius: 5, padding: 12 }} onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+      <label style={{ display: 'grid', gap: 4, fontSize: 12, fontWeight: 600 }}>Question<input className="mu-input" required maxLength={300} value={form.question} onChange={(e) => setForm({ ...form, question: e.target.value })} /></label>
+      <label style={{ display: 'grid', gap: 4, fontSize: 12, fontWeight: 600 }}>Options, one per line<textarea className="mu-input" style={{ height: 'auto', padding: 8 }} rows={4} value={form.options} onChange={(e) => setForm({ ...form, options: e.target.value })} /></label>
+      <label style={{ display: 'grid', gap: 4, fontSize: 12, fontWeight: 600 }}>Closes (optional, your time)<input className="mu-input" type="datetime-local" value={form.closes} onChange={(e) => setForm({ ...form, closes: e.target.value })} /></label>
+      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+      <div style={{ display: 'flex', gap: 8 }}><Button variant="primary" type="submit">Create poll</Button><Button variant="ghost" onClick={onDone}>Cancel</Button></div>
+    </form>
   );
 }
 
