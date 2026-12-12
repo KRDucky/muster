@@ -3,6 +3,7 @@ import type { MessagingService, Page } from '../types';
 import type { ServerApi } from './serverAccess';
 import { ApiError } from './client';
 import { tag, tagOrNull, untag } from './scopedId';
+import { toAttachment } from './files';
 
 /** Messages per request: a list page, or the first page of search results. */
 const PAGE = '50';
@@ -24,7 +25,8 @@ export function toMessage(origin: string, wire: unknown): Message {
   if (!str(w.id) || !str(w.channelId) || !strOrNull(w.authorId) || !poster(w.webhook) || !poster(w.automation)
     || !str(w.body) || (w.markup !== 'markdown' && w.markup !== 'bbcode') || !str(w.createdAt) || !strOrNull(w.editedAt)
     || !strOrNull(w.replyToId ?? null) || !num(w.threadReplyCount) || typeof w.pinned !== 'boolean'
-    || !Array.isArray(w.reactions) || !w.reactions.every(isReaction)) throw unexpected();
+    || !Array.isArray(w.reactions) || !w.reactions.every(isReaction)
+    || !strOrNull(w.threadId ?? null) || !(w.attachments === undefined || Array.isArray(w.attachments))) throw unexpected();
   const by = (w.webhook as { name: string } | null | undefined) ?? (w.automation as { name: string } | null | undefined);
   return {
     id: tag(origin, w.id), channelId: tag(origin, w.channelId),
@@ -34,14 +36,23 @@ export function toMessage(origin: string, wire: unknown): Message {
     replyToId: tagOrNull(origin, (w.replyToId as string | null | undefined) ?? null),
     threadReplyCount: w.threadReplyCount, pinned: w.pinned,
     reactions: w.reactions.map((r) => ({ emoji: r.emoji, count: r.count, byMe: r.byMe })),
-    // Attachments are shown from PR 4 (files); link embeds are always empty on the server for now.
-    attachments: [], embeds: [],
+    threadId: tagOrNull(origin, (w.threadId as string | null | undefined) ?? null),
+    attachments: ((w.attachments as unknown[] | undefined) ?? []).map((a) => toAttachment(origin, a)),
+    // Link embeds are always empty on the server for now.
+    embeds: [],
   };
 }
 
 function toPage(origin: string, wire: unknown): Page<Message> {
   if (!isRec(wire) || !Array.isArray(wire.items) || !strOrNull(wire.nextCursor ?? null)) throw unexpected();
   return { items: wire.items.map((m) => toMessage(origin, m)), nextCursor: (wire.nextCursor as string | null | undefined) ?? null };
+}
+
+/** The wire id of `scoped`, which must be on `origin`'s server (a reply or a file sent along). */
+export function sameServer(origin: string, scoped: Id): string {
+  const other = untag(scoped);
+  if (other.origin !== origin) throw new ApiError('invalid_id', 'This item does not belong to a known server.');
+  return other.id;
 }
 
 /** Chat over HTTP (API.md "Messages"). Every id names its server; calls go to that server only. */
@@ -59,15 +70,11 @@ export function createMessaging(api: ServerApi): MessagingService {
     },
     async send(channelId, body, opts = {}) {
       const { origin, id } = untag(channelId);
-      let replyToId: string | undefined;
-      if (opts.replyToId) {
-        const reply = untag(opts.replyToId);
-        if (reply.origin !== origin) throw new ApiError('invalid_id', 'This item does not belong to a known server.');
-        replyToId = reply.id;
-      }
+      const replyToId = opts.replyToId ? sameServer(origin, opts.replyToId) : undefined;
+      const attachmentIds = opts.attachmentIds?.map((a) => sameServer(origin, a));
       const sent = await api.call(origin, `/channels/${id}/messages`, {
         method: 'POST', idempotencyKey: crypto.randomUUID(),
-        body: { body, markup: opts.markup ?? 'markdown', ...(replyToId ? { replyToId } : {}) },
+        body: { body, markup: opts.markup ?? 'markdown', ...(replyToId ? { replyToId } : {}), ...(attachmentIds?.length ? { attachmentIds } : {}) },
       });
       return toMessage(origin, sent);
     },

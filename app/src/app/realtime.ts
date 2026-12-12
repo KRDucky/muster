@@ -50,8 +50,22 @@ export function bindRealtime(qc: QueryClient): () => void {
         patchMessages(qc, m.channelId, (items, first) => (first && !items.some((x) => x.id === m.id) ? [m, ...items] : items));
         void qc.invalidateQueries({ queryKey: ['channels'] });
         if (touchesConversations(m.channelId)) void qc.invalidateQueries({ queryKey: qk.dms });
+        // A forum post: its thread gains it, and the list's reply count and order change.
+        if (m.threadId) {
+          void qc.invalidateQueries({ queryKey: qk.thread(m.threadId) });
+          void qc.invalidateQueries({ queryKey: qk.threads(m.channelId) });
+        }
         break;
       }
+      case 'forum.thread.created':
+      case 'forum.thread.updated':
+        void qc.invalidateQueries({ queryKey: qk.threads(e.thread.channelId) });
+        void qc.invalidateQueries({ queryKey: qk.thread(e.thread.id) });
+        break;
+      case 'forum.thread.deleted':
+        void qc.invalidateQueries({ queryKey: qk.threads(e.channelId) });
+        void qc.invalidateQueries({ queryKey: qk.thread(e.threadId) });
+        break;
       case 'message.updated':
         patchMessages(qc, e.message.channelId, (items) => items.map((x) => (x.id === e.message.id ? e.message : x)));
         break;

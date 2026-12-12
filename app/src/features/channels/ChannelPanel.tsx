@@ -29,12 +29,13 @@ function Breadcrumbs({ channel }: { channel: Channel }) {
   return <nav aria-label="Breadcrumb" className="mu-crumbs">{parts.map((p, i) => <span key={p} style={{ display: 'inline-flex', alignItems: 'center' }}>{i > 0 && <ChevronRight size={12} aria-hidden />}<span className={i === 0 ? 'mu-mono' : undefined}>{p}</span></span>)}</nav>;
 }
 
-function ChannelBody({ channel, panel }: { channel: Channel; panel: IDockviewPanelProps<ModuleParams> }) {
+/** One channel's view. Keyed by channel: switching channel in place starts fresh (no files, open thread or draft state carried over). */
+export function ChannelBody({ channel, panel }: { channel: Channel; panel: IDockviewPanelProps<ModuleParams> }) {
   if (channel.archived) return <StateMessage title={`#${channel.name} is archived`} body="Moderators can restore it from Administration › Channels." />;
   switch (channel.type) {
-    case 'text': case 'dm': case 'group-dm': return <ChatView channel={channel} />;
-    case 'announcement': return <AnnouncementView channel={channel} />;
-    case 'forum': return <ForumView channel={channel} />;
+    case 'text': case 'dm': case 'group-dm': return <ChatView key={channel.id} channel={channel} />;
+    case 'announcement': return <AnnouncementView key={channel.id} channel={channel} />;
+    case 'forum': return <ForumView key={channel.id} channel={channel} />;
     case 'voice': return <VoiceChannelView channel={channel} />;
     case 'stream': return <StreamPlayerPanel {...panel} />;
     case 'welcome': case 'rules': case 'blog': return <PageView channel={channel} />;
@@ -42,7 +43,7 @@ function ChannelBody({ channel, panel }: { channel: Channel; panel: IDockviewPan
     case 'scheduling': return <AvailabilityPanel />;
     case 'application': case 'form': return <FormView channel={channel} />;
     case 'poll': return <PollView channel={channel} />;
-    case 'media': return <MediaView channel={channel} />;
+    case 'media': return <MediaView key={channel.id} channel={channel} />;
     case 'list': return <TaskListView channelId={channel.id} />;
     case 'documents': return <DocumentChannelView spaceId={channel.id} />;
   }

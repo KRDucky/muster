@@ -84,6 +84,10 @@ export interface RequestOptions {
   query?: URLSearchParams;
   signal?: AbortSignal;
   idempotencyKey?: string;
+  /** A file sent as the whole request body, with its own `Content-Type` (uploads). */
+  raw?: Blob;
+  /** `blob`: the answer is a file, returned as a Blob (downloads). */
+  as?: 'json' | 'blob';
 }
 
 interface ClientOptions {
@@ -105,8 +109,9 @@ export function createHttpClient(address: string, options: ClientOptions = {}) {
   let discovery: Promise<Capabilities> | undefined;
 
   async function send(url: URL, settings: RequestOptions): Promise<unknown> {
-    const headers = new Headers({ Accept: 'application/json' });
-    if (settings.body !== undefined) headers.set('Content-Type', 'application/json');
+    const headers = new Headers(settings.as === 'blob' ? {} : { Accept: 'application/json' });
+    if (settings.raw) headers.set('Content-Type', settings.raw.type || 'application/octet-stream');
+    else if (settings.body !== undefined) headers.set('Content-Type', 'application/json');
     if (settings.idempotencyKey) headers.set('Idempotency-Key', settings.idempotencyKey);
     if (settings.auth) {
       const token = await options.getAccessToken?.();
@@ -116,7 +121,7 @@ export function createHttpClient(address: string, options: ClientOptions = {}) {
 
     const response = await fetcher(url, {
       method: settings.method ?? 'GET',
-      body: settings.body === undefined ? undefined : JSON.stringify(settings.body),
+      body: settings.raw ?? (settings.body === undefined ? undefined : JSON.stringify(settings.body)),
       signal: settings.signal,
       headers,
       credentials: 'omit',
@@ -124,6 +129,7 @@ export function createHttpClient(address: string, options: ClientOptions = {}) {
     });
 
     if (response.status === 204) return undefined;
+    if (settings.as === 'blob' && response.ok) return await response.blob();
     const data: unknown = await response.json().catch(() => undefined);
     if (!response.ok) {
       if (isRecord(data) && typeof data.code === 'string' && typeof data.message === 'string') {

@@ -1,7 +1,7 @@
 import type {
-  AppNotification, AvailabilitySlot, FormDefinition, CalendarEvent, CalendarEventInput, Category, Channel, ChannelType, Community, DocumentComment, DocumentContent,
+  AppNotification, Attachment, AvailabilitySlot, Emote, FormDefinition, CalendarEvent, CalendarEventInput, Category, Channel, ChannelType, Community, DocumentComment, DocumentContent,
   DocumentNode, DocumentRevision, ForumPost, ForumThread, GameGroup, Id, Instance, LiveStream, MemberApplication, Message, MessageMarkup,
-  ModerationLogEntry, Poll, Role, Rsvp, TaskItem, User, VoiceRoom,
+  MediaItem, ModerationLogEntry, Poll, StorageUse, Role, Rsvp, TaskItem, User, VoiceRoom,
 } from '@/types/models';
 import type { RegistrationPolicy, ServerCapabilities, ServerConnectionState } from '@/types/capabilities';
 import type { DevicePlatform } from '@/lib/addresses';
@@ -60,7 +60,8 @@ export interface ChannelPatch { name?: string; topic?: string; categoryId?: Id |
 export interface MessagingService {
   /** Newest first; `cursor` is the previous page's `nextCursor`, for older messages. */
   listMessages(channelId: Id, cursor?: string): Promise<Page<Message>>;
-  send(channelId: Id, body: string, opts?: { replyToId?: Id; markup?: Message['markup'] }): Promise<Message>;
+  /** `attachmentIds`: files uploaded to this channel with `files.upload` (at most 10); the body may then be empty. */
+  send(channelId: Id, body: string, opts?: { replyToId?: Id; markup?: Message['markup']; attachmentIds?: Id[] }): Promise<Message>;
   edit(messageId: Id, body: string): Promise<Message>;
   remove(messageId: Id): Promise<void>;
   /** Adds (`on`) or removes my reaction; never a blind toggle, so a retry cannot undo itself. */
@@ -69,6 +70,21 @@ export interface MessagingService {
   search(channelId: Id, query: string): Promise<Message[]>;
   /** Says I am writing in the channel (others see a typing indicator). */
   typing(channelId: Id): Promise<void>;
+}
+
+/** Files, media galleries and custom emotes (API.md "Files and attachments", "Emotes"). Files need the session, so they are fetched, not linked. */
+export interface FilesService {
+  /** Uploads a file to a channel, to be sent with a message within a day. */
+  upload(channelId: Id, file: File): Promise<Attachment>;
+  download(fileId: Id): Promise<Blob>;
+  storage(communityId: Id): Promise<StorageUse>;
+  /** A media channel's sent images and videos, newest first. */
+  listMedia(channelId: Id, kind?: 'image' | 'video'): Promise<MediaItem[]>;
+  listEmotes(communityId: Id): Promise<Emote[]>;
+  emoteImage(emoteId: Id): Promise<Blob>;
+  addEmote(communityId: Id, name: string, image: File): Promise<Emote>;
+  renameEmote(emoteId: Id, name: string): Promise<Emote>;
+  deleteEmote(emoteId: Id): Promise<void>;
 }
 
 export interface VoiceDirectoryService {
@@ -108,6 +124,10 @@ export interface CollaborationService {
   getThread(threadId: Id): Promise<{ thread: ForumThread; posts: ForumPost[] }>;
   reply(threadId: Id, body: string, opts?: { replyToId?: Id; markup?: MessageMarkup }): Promise<ForumPost>;
   createThread(channelId: Id, input: { title: string; tags: string[]; body: string }): Promise<ForumThread>;
+  /** The author or a moderator changes title and tags; moderators pin and lock (API.md "Forums"). */
+  updateThread(threadId: Id, patch: { title?: string; tags?: string[]; pinned?: boolean; locked?: boolean }): Promise<ForumThread>;
+  /** Deletes the thread with all its posts. */
+  deleteThread(threadId: Id): Promise<void>;
   listTasks(channelId: Id | null): Promise<TaskItem[]>;
   updateTask(id: Id, patch: Partial<TaskItem>): Promise<TaskItem>;
   listPolls(channelId: Id): Promise<Poll[]>;
@@ -271,6 +291,9 @@ export type RealtimeEvent =
   /** Someone joined, left, or (un)muted in a voice channel (API.md "Voice"). */
   | { type: 'voice.joined' | 'voice.updated' | 'voice.left'; communityId: Id; channelId: Id; userId: Id }
   | { type: 'notification.created'; notification: AppNotification }
+  /** A forum thread was started or changed (title, tags, pinned, locked); replies come as `message.created` with `threadId`. */
+  | { type: 'forum.thread.created' | 'forum.thread.updated'; thread: ForumThread }
+  | { type: 'forum.thread.deleted'; threadId: Id; channelId: Id }
   | { type: 'connection.state'; state: ConnectionState };
 
 export type ConnectionState = 'online' | 'reconnecting' | 'offline';
@@ -295,5 +318,6 @@ export interface Services {
   steam: SteamService;
   administration: AdministrationService;
   notifications: NotificationService;
+  files: FilesService;
   realtime: RealtimeService;
 }

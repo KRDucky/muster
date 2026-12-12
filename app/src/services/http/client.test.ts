@@ -51,6 +51,22 @@ describe('HTTP client', () => {
     expect(getAccessToken).toHaveBeenCalledTimes(2);
   });
 
+  it('sends a raw file body with its own type and reads a binary answer as a Blob', async () => {
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(capabilities))
+      .mockResolvedValueOnce(Response.json({ id: 'f1' }, { status: 201 }))
+      .mockResolvedValueOnce(new Response(new Uint8Array([137, 80, 78, 71]), { headers: { 'Content-Type': 'image/png' } }));
+    const client = createHttpClient('https://example.com', { fetcher, getAccessToken: () => 't' });
+    const file = new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' });
+    await client.request('/channels/c1/files', { method: 'POST', auth: true, raw: file });
+    const sent = fetcher.mock.calls[1]?.[1];
+    expect(sent?.body).toBe(file);
+    expect(new Headers(sent?.headers).get('Content-Type')).toBe('image/png');
+    const got = await client.request<Blob>('/files/f1', { auth: true, as: 'blob' });
+    expect(got).toBeInstanceOf(Blob);
+    expect([...new Uint8Array(await got.arrayBuffer())]).toEqual([137, 80, 78, 71]);
+  });
+
   it('preserves server code, message and validation fields', async () => {
     const failure = { code: 'validation_failed', message: 'Invalid form', fields: { username: 'Too short' } };
     const fetcher = vi.fn<typeof fetch>()

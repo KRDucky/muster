@@ -73,8 +73,10 @@ describe('community structure', () => {
     const byValue = Object.fromEntries(Array.from(type.options).map((o) => [o.value, o]));
     expect(byValue.text?.disabled).toBe(false);
     expect(byValue.announcement?.disabled).toBe(false);
-    expect(byValue.forum?.disabled).toBe(true);
-    expect(byValue.forum?.textContent).toBe('Forum — coming to the web client');
+    expect(byValue.forum?.disabled).toBe(false);
+    expect(byValue.media?.disabled).toBe(false);
+    expect(byValue.poll?.disabled).toBe(true);
+    expect(byValue.poll?.textContent).toBe('Polls — coming to the web client');
     expect(byValue.dm).toBeUndefined();
   });
 

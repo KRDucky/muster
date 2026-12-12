@@ -93,6 +93,12 @@ export interface Channel {
 
 export interface Reaction { emoji: string; count: number; byMe: boolean }
 export interface Attachment { id: Id; name: string; sizeBytes: number; kind: 'image' | 'video' | 'file'; url: string }
+/** A sent image or video in a media channel's gallery (API.md "Media channels"). */
+export interface MediaItem extends Attachment { messageId: Id; authorId: Id | null; createdAt: IsoDateTime }
+/** A community's custom emote, written `:name:` (API.md "Emotes"). The image is fetched with the session. */
+export interface Emote { id: Id; communityId: Id; name: string; animated: boolean }
+/** A community's file and emote storage (API.md "Files and attachments", Limits). */
+export interface StorageUse { usedBytes: number; quotaBytes: number; maxUploadBytes: number }
 export interface LinkEmbed { url: string; title: string; host: string; description: string; internalDocId?: Id }
 
 export type MessageMarkup = 'markdown' | 'bbcode';
@@ -109,6 +115,8 @@ export interface Message {
   createdAt: IsoDateTime;
   editedAt: IsoDateTime | null;
   replyToId: Id | null;
+  /** The forum thread a post belongs to (API.md "Forums"); absent or `null` for chat. */
+  threadId?: Id | null;
   threadReplyCount: number;
   pinned: boolean;
   reactions: Reaction[];
@@ -183,9 +191,10 @@ export interface DocumentContent { id: Id; markdown: string; revision: number }
 export interface DocumentRevision { revision: number; authorId: Id; createdAt: IsoDateTime; note: string }
 export interface DocumentComment { id: Id; authorId: Id; anchor: string; body: string; createdAt: IsoDateTime }
 
-export interface ForumThread { id: Id; channelId: Id; title: string; tags: string[]; authorId: Id; replyCount: number; lastActivityAt: IsoDateTime; pinned: boolean; locked: boolean }
+/** `authorId` is `null` once the author's account is deleted. */
+export interface ForumThread { id: Id; channelId: Id; title: string; tags: string[]; authorId: Id | null; replyCount: number; lastActivityAt: IsoDateTime; pinned: boolean; locked: boolean }
 /** First post of a thread is the opening post. */
-export interface ForumPost { id: Id; threadId: Id; authorId: Id; body: string; markup: MessageMarkup; createdAt: IsoDateTime; editedAt: IsoDateTime | null; replyToId: Id | null }
+export interface ForumPost { id: Id; threadId: Id; authorId: Id | null; body: string; markup: MessageMarkup; createdAt: IsoDateTime; editedAt: IsoDateTime | null; replyToId: Id | null; attachments?: Attachment[] }
 export interface TaskItem { id: Id; channelId: Id | null; title: string; assigneeId: Id | null; due: string | null; priority: 'high' | 'medium' | 'low'; done: boolean }
 export interface Poll { id: Id; channelId: Id; question: string; options: { label: string; votes: number }[]; myVote: number | null; closesAt: IsoDateTime | null; closed: boolean }
 

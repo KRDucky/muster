@@ -11,22 +11,26 @@ import { createCommunities, liveCommunities } from './communities';
 import { createMessaging } from './messages';
 import { createAdministration, liveAdministration } from './administration';
 import { createNotifications } from './notifications';
+import { createFiles } from './files';
+import { createForums, liveCollaboration } from './forums';
 
 export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'> {
   /** How realtime sockets are opened: the browser's WebSocket unless the desktop passes its Rust link. */
   openLink?: OpenLink;
   /** Servers left out of a list merged across servers (`list` names it, e.g. `communities`). */
   onLeftOut?: (list: string, origins: string[]) => void;
+  /** `false` when HTTP cannot carry bytes (the desktop's text-only bridge): files and emotes are refused. */
+  binary?: boolean;
 }
 
 /**
  * HTTP adapters replace mock methods as their server integrations land.
  * Real so far: server connections, capabilities, accounts and sessions, direct probes, indexers
  * (directory search), the realtime socket, communities (with their channels, categories and groups),
- * direct messages, notifications, messages, and the Discord import and channel archive of administration. Everything else rejects with `not_available`.
+ * direct messages, notifications, messages, files and emotes (web only), forums, and the Discord import and channel archive of administration. Everything else rejects with `not_available`.
  */
 export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceOptions = {}): Services {
-  const { openLink = browserLink(), onLeftOut = () => {}, ...accessOptions } = options;
+  const { openLink = browserLink(), onLeftOut = () => {}, binary = true, ...accessOptions } = options;
   // Every service starts as "not available"; live adapters below replace what has landed.
   const mocks = createMockServices();
   const pending = Object.fromEntries(Object.entries(mocks).map(([name, service]) => [name, notAvailable(service)])) as Services;
@@ -40,6 +44,8 @@ export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceO
     notifications: createNotifications(access.api, onLeftOut),
     administration: liveAdministration(mocks.administration, createAdministration(access.api, communities)),
     messaging: createMessaging(access.api),
+    files: createFiles(access.api, { binary }),
+    collaboration: liveCollaboration(mocks.collaboration, createForums(access.api)),
     servers: access.servers,
     accounts: access.accounts,
     realtime: createRealtime(access.servers, access.session, openLink),

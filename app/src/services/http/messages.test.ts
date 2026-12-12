@@ -17,6 +17,21 @@ describe('live messaging', () => {
     expect(m.reactions).toEqual([{ emoji: '🔥', count: 2, byMe: true }]);
   });
 
+  it('maps attachments and the forum thread, tagged with the server', async () => {
+    const att = { id: 'f1', name: 'shot.png', sizeBytes: 108, kind: 'image', url: '/api/v1/files/f1' };
+    const { api } = fakeApi({ [A]: { 'GET /channels/c1/messages': { items: [wire('m1', { attachments: [att], threadId: 't1' })], nextCursor: null } } });
+    const m = (await createMessaging(api).listMessages(tag(A, 'c1'))).items[0]!;
+    expect(m.attachments).toEqual([{ ...att, id: tag(A, 'f1') }]);
+    expect(m.threadId).toBe(tag(A, 't1'));
+  });
+
+  it('sends attachments by their server ids and refuses files from another server', async () => {
+    const { api, calls } = fakeApi({ [A]: { 'POST /channels/c1/messages': wire('m1') } });
+    await createMessaging(api).send(tag(A, 'c1'), '', { attachmentIds: [tag(A, 'f1'), tag(A, 'f2')] });
+    expect(calls[0]?.body).toMatchObject({ body: '', attachmentIds: ['f1', 'f2'] });
+    await expect(createMessaging(api).send(tag(A, 'c1'), '', { attachmentIds: [tag(B, 'f9')] })).rejects.toMatchObject({ code: 'invalid_id' });
+  });
+
   it('passes the cursor for older messages', async () => {
     const { api, calls } = fakeApi({ [A]: { 'GET /channels/c1/messages': { items: [], nextCursor: null } } });
     await createMessaging(api).listMessages(tag(A, 'c1'), 'cur2');

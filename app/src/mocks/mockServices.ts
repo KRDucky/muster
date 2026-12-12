@@ -1,5 +1,5 @@
 import type { AccountSession, Services, RealtimeEvent, ConnectionState, RegisterResult, ServerAccount, SignInResult, SteamState } from '@/services/types';
-import type { AvailabilitySlot, CalendarEvent, Channel, Community, Message } from '@/types/models';
+import type { Attachment, AvailabilitySlot, CalendarEvent, Channel, Community, Emote, Message } from '@/types/models';
 import { isCompatible, type ServerConnectionState } from '@/types/capabilities';
 import * as d from './data';
 import * as srv from './serverData';
@@ -24,10 +24,16 @@ let seq = 1000;
 /** Mock invite codes → community ids. */
 const invites = new Map<string, string>();
 const nextId = (p: string) => `${p}${++seq}`;
+/** Mock emote and file pictures: the name on a tile. */
+const placeholderSvg = (label: string) => `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" rx="8" fill="#2a6f6a"/><text x="32" y="38" font-size="14" text-anchor="middle" fill="#fff" font-family="sans-serif">${label.replace(/[^\w]/g, '')}</text></svg>`;
 
 export function createMockServices(): Services {
   const db = structuredClone({ ...d, ...srv });
   const serverState: Record<string, ServerConnectionState> = { ...srv.initialConnectionState };
+  const uploads = new Map<string, { attachment: Attachment; blob: Blob }>();
+  // The mock's emotes, in every community ('*'); pictures are drawn from the name.
+  let emotes: Emote[] = ['o7', 'gg', 'pog', 'hullc', 'salute'].map((name) => ({ id: `emote-${name}`, communityId: '*', name, animated: false }));
+  const emoteBlobs = new Map<string, Blob>();
   const serverSubs = new Set<(id: string, st: ServerConnectionState) => void>();
   const setServerState = (id: string, st: ServerConnectionState) => { serverState[id] = st; serverSubs.forEach((f) => f(id, st)); return st; };
   const mockAccount = (serverId: string, username: string, displayName: string, twoFactor: boolean): ServerAccount => ({ serverId, userId: `u-${serverId}`, displayName, username: username.toLowerCase(), email: null, twoFactor, isInstanceAdmin: serverId === 'home' });
@@ -153,7 +159,7 @@ export function createMockServices(): Services {
       listMessages: (cid) => call('messaging', () => ({ items: db.messages.filter((m) => m.channelId === cid).reverse(), nextCursor: null })),
       send: (cid, body, opts) => call('messaging', () => {
         if (conn !== 'online') throw new Error('Offline: message kept as draft');
-        const m: Message = { id: nextId('m'), channelId: cid, authorId: d.ME_ID, body, markup: opts?.markup ?? 'markdown', createdAt: new Date().toISOString(), editedAt: null, replyToId: opts?.replyToId ?? null, threadReplyCount: 0, pinned: false, reactions: [], attachments: [], embeds: [] };
+        const m: Message = { id: nextId('m'), channelId: cid, authorId: d.ME_ID, body, markup: opts?.markup ?? 'markdown', createdAt: new Date().toISOString(), editedAt: null, replyToId: opts?.replyToId ?? null, threadReplyCount: 0, pinned: false, reactions: [], attachments: (opts?.attachmentIds ?? []).map((id) => uploads.get(id)?.attachment ?? notFound('Upload')), embeds: [] };
         db.messages.push(m);
         emit({ type: 'message.created', message: structuredClone(m) });
         return m;
@@ -233,6 +239,8 @@ export function createMockServices(): Services {
         db.forumPosts.push({ id: nextId('fp'), threadId: t.id, authorId: d.ME_ID, body: input.body, markup: 'markdown', createdAt: now, editedAt: null, replyToId: null });
         return t;
       }),
+      updateThread: (tid, patch) => call('collaboration', () => Object.assign(db.threads.find((t) => t.id === tid) ?? notFound('Thread'), patch)),
+      deleteThread: (tid) => call('collaboration', () => { db.threads = db.threads.filter((t) => t.id !== tid); db.forumPosts = db.forumPosts.filter((p) => p.threadId !== tid); }),
       listTasks: (cid) => call('collaboration', () => db.tasks.filter((t) => cid === null ? t.assigneeId === d.ME_ID : t.channelId === cid)),
       updateTask: (id, patch) => call('collaboration', () => Object.assign(db.tasks.find((t) => t.id === id) ?? notFound('Task'), patch)),
       listPolls: (cid) => call('collaboration', () => db.polls.filter((p) => p.channelId === cid)),
@@ -346,6 +354,29 @@ export function createMockServices(): Services {
       unban: () => call('admin', () => undefined),
       archiveChannel: (_communityId, id, archived) => call('admin', () => { const c = db.channels.find((x) => x.id === id); if (c) c.archived = archived; }),
       importDiscordTemplate: (_communityId, url) => call('admin', () => { if (!/discord\.new\/\w+/.test(url)) throw new Error('Not a discord.new template link'); return { categories: 4, channels: 17, roles: 6 }; }),
+    },
+    files: {
+      upload: (_cid, file) => call('files', () => {
+        const kind: Attachment['kind'] = file.type.startsWith('image/') ? 'image' : file.type.startsWith('video/') ? 'video' : 'file';
+        const attachment: Attachment = { id: nextId('f'), name: file.name, sizeBytes: file.size, kind, url: '' };
+        uploads.set(attachment.id, { attachment, blob: file });
+        return attachment;
+      }),
+      download: (id) => call('files', () => uploads.get(id)?.blob ?? new Blob([placeholderSvg('file')], { type: 'image/svg+xml' })),
+      storage: () => call('files', () => ({ usedBytes: [...uploads.values()].reduce((n, u) => n + u.blob.size, 0), quotaBytes: 5 * 1024 ** 3, maxUploadBytes: 25 * 1024 ** 2 })),
+      listMedia: (cid, kind) => call('files', () => db.messages.filter((m) => m.channelId === cid).flatMap((m) => m.attachments
+        .filter((a) => a.kind !== 'file' && (!kind || a.kind === kind))
+        .map((a) => ({ ...a, messageId: m.id, authorId: m.authorId, createdAt: m.createdAt }))).reverse()),
+      listEmotes: (communityId) => call('files', () => emotes.filter((e) => e.communityId === communityId || e.communityId === '*').map((e) => ({ ...e, communityId }))),
+      emoteImage: (id) => call('files', () => emoteBlobs.get(id) ?? new Blob([placeholderSvg(emotes.find((e) => e.id === id)?.name ?? '?')], { type: 'image/svg+xml' })),
+      addEmote: (communityId, name, image) => call('files', () => {
+        if (emotes.some((e) => e.name.toLowerCase() === name.toLowerCase())) throw new Error('An emote with this name already exists.');
+        const e: Emote = { id: nextId('e'), communityId, name, animated: image.type === 'image/gif' };
+        emotes.push(e); emoteBlobs.set(e.id, image);
+        return e;
+      }),
+      renameEmote: (id, name) => call('files', () => Object.assign(emotes.find((e) => e.id === id) ?? notFound('Emote'), { name })),
+      deleteEmote: (id) => call('files', () => { emotes = emotes.filter((e) => e.id !== id); }),
     },
     notifications: {
       list: () => call('notifications', () => db.notifications),

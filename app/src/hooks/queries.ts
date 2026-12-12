@@ -34,6 +34,8 @@ export const qk = {
   polls: (ch: Id) => ['polls', ch] as const,
   form: (ch: Id) => ['form', ch] as const,
   thread: (id: Id) => ['thread', id] as const,
+  file: (id: Id) => ['file', id] as const,
+  media: (ch: Id, kind?: string) => ['media', ch, kind ?? 'all'] as const,
   servers: ['servers'] as const,
   capabilities: (serverId: Id) => ['capabilities', serverId] as const,
   account: (serverId: Id) => ['account', serverId] as const,
@@ -101,6 +103,7 @@ export const useDocTree = (space?: Id) => useQuery({ queryKey: qk.docTree(space)
 export const useDocContent = (id: Id) => useQuery({ queryKey: qk.doc(id), queryFn: () => services().documents.getContent(id) });
 export const useRevisions = (id: Id) => useQuery({ queryKey: qk.revisions(id), queryFn: () => services().documents.listRevisions(id) });
 export const useDocComments = (id: Id) => useQuery({ queryKey: qk.comments(id), queryFn: () => services().documents.listComments(id) });
+export const useMedia = (ch: Id, kind?: 'image' | 'video') => useQuery({ queryKey: qk.media(ch, kind), queryFn: () => services().files.listMedia(ch, kind) });
 export const useThreads = (ch: Id) => useQuery({ queryKey: qk.threads(ch), queryFn: () => services().collaboration.listThreads(ch) });
 export const useThread = (id: Id) => useQuery({ queryKey: qk.thread(id), queryFn: () => services().collaboration.getThread(id) });
 export const useTasks = (ch: Id | null) => useQuery({ queryKey: qk.tasks(ch), queryFn: () => services().collaboration.listTasks(ch) });

@@ -79,6 +79,8 @@ export const MODULE_FEATURE: Record<ServerModule, string> = {
 };
 
 export const hasFeature = (caps: ServerCapabilities | undefined, feature: string) => !!caps?.features?.includes(feature);
+/** Whether to offer a feature's controls: a real server must list it; mock fixtures (no feature list) offer everything. */
+export const offersFeature = (caps: ServerCapabilities | undefined, feature: string) => !caps?.features || caps.features.includes(feature);
 
 export const MIN_SERVER_VERSION = '0.8.0';
 
