@@ -1,6 +1,6 @@
 # Tidy shell: fixed presets, floating cards
 
-Date: 2026-12-12 · Status: draft for approval (all open questions answered)
+Date: 2026-12-12 · Status: approved by Ian 2026-12-12
 
 ## Why
 
@@ -11,6 +11,8 @@ not. Guilded is the model for everything (see memory: Guilded is our spiritual a
 Success: a member opens the app and sees one obvious layout (communities on the left, channels,
 the open channel, members), never arranges anything, and can reach every feature they could reach
 before.
+
+**Rule of thumb (Ian, on approval):** when in doubt about navigation, do what Guilded did.
 
 ## Decisions Ian made (from side-by-side mockups)
 
