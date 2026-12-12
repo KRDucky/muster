@@ -33,7 +33,7 @@ vi.mock('@/services/container', () => ({
   }),
   desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
 }));
-const { DocumentChannelView } = await import('./DocumentPanels');
+const { DocumentChannelView, DocumentOutlinePanel, DocumentRelatedPanel } = await import('./DocumentPanels');
 const channel = { id: D, name: 'wiki', type: 'documents', communityId: `${A}|k1` } as Channel;
 const show = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><Tooltip.Provider><DocumentChannelView channel={channel} /></Tooltip.Provider></QueryClientProvider>);
 const select = (id: string) => useUi.setState({ selectedDocument: { id: `${A}|${id}`, channelId: D } });
@@ -109,5 +109,29 @@ describe('documents channel', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
     await waitFor(() => expect(documents.deleteDocument).toHaveBeenCalled());
     await waitFor(() => expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([`${A}|Handbook`]));
+  });
+});
+
+describe('document side card', () => {
+  it('switches the side card between outline, comments, revisions and related', async () => {
+    useUi.setState({ selectedDocument: { id: `${A}|Handbook`, channelId: D } });
+    show();
+    const press = async (name: string) => { fireEvent.click(await screen.findByRole('button', { name })); return screen.getByRole('complementary', { name }); };
+    expect(within(await press('Outline')).getByRole('navigation', { name: 'Table of contents' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Outline' }).getAttribute('aria-pressed')).toBe('true');
+    expect(within(await press('Related')).getByRole('region', { name: 'Links from this page' })).toBeTruthy();
+    expect(await press('Revisions')).toBeTruthy();
+    expect(await press('Comments')).toBeTruthy();
+    expect(screen.queryByRole('complementary', { name: 'Outline' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Comments' }));
+    expect(screen.queryByRole('complementary')).toBeNull();
+  });
+
+  it('outline without a document says so', () => {
+    useUi.setState({ selectedDocument: null });
+    render(<QueryClientProvider client={new QueryClient()}><DocumentOutlinePanel /></QueryClientProvider>);
+    expect(screen.getByText('No document selected')).toBeTruthy();
+    render(<QueryClientProvider client={new QueryClient()}><DocumentRelatedPanel /></QueryClientProvider>);
+    expect(screen.getAllByText('No document selected')).toHaveLength(2);
   });
 });
