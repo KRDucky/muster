@@ -1,17 +1,16 @@
-import { useState } from 'react';
 import * as Popover from '@radix-ui/react-popover';
-import { Bell, BellOff, ChevronsUpDown, Menu, Minus, Search, Square, X } from 'lucide-react';
+import { Bell, BellOff, Menu, Minus, Search, Square, X } from 'lucide-react';
 import { desktop } from '@/services/container';
-import { useCommunities, useInstances, useNotifications } from '@/hooks/queries';
+import { useCommunities, useNotifications } from '@/hooks/queries';
 import { useSettings } from '@/stores/settingsStore';
 import { useUi } from '@/stores/uiStore';
-import { Avatar, Button, IconButton, Row, Section } from '@/components/ui/primitives';
+import { IconButton } from '@/components/ui/primitives';
 import { NotificationsPanel } from '@/features/overview/OverviewPanels';
 import { PresetTabs } from './PresetTabs';
+import { CommunityRail } from './CommunityRail';
+import { useNarrow } from '@/features/workspaces/narrow';
 import { AccountMenu } from './AccountMenu';
-import { openModule } from '@/features/workspaces/actions';
 import { unreadCount } from '@/lib/notifications';
-import { CreateCommunityDialog, JoinCommunityDialog } from '@/features/communities/CommunityDialogs';
 
 function Wordmark() {
   return (
@@ -22,46 +21,8 @@ function Wordmark() {
   );
 }
 
-export function CommunitySwitcher() {
-  const [dialog, setDialog] = useState<'create' | 'join' | null>(null);
-  const close = (open: boolean) => { if (!open) setDialog(null); };
-  const communities = useCommunities().data ?? [];
-  const instances = useInstances().data ?? [];
-  const activeId = useUi((s) => s.activeCommunityId);
-  const active = communities.find((c) => c.id === activeId);
-  const select = (id: string) => {
-    useUi.getState().set({ activeCommunityId: id });
-  };
-  return (
-    <>
-    <Popover.Root>
-      <Popover.Trigger className="mu-btn" aria-label="Switch community">
-        {active && <Avatar name={active.name} size={22} />}
-        <span className="mu-hide-narrow" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', lineHeight: 1.1 }}><strong style={{ fontSize: 12 }}>{active?.name ?? 'Communities'}</strong><span className="mu-mono" style={{ fontSize: 10, color: 'var(--mu-text-3)' }}>{instances.find((i) => i.id === active?.instanceId)?.host}</span></span>
-        <ChevronsUpDown size={14} aria-hidden />
-      </Popover.Trigger>
-      <Popover.Portal>
-        <Popover.Content className="mu-menu" sideOffset={4} align="start" style={{ width: 340 }}>
-          {instances.filter((i) => communities.some((c) => c.instanceId === i.id)).map((i) => (
-            <Section key={i.id} label={i.host} note={i.trustedByUser ? 'trusted by you' : undefined}>
-              {communities.filter((c) => c.instanceId === i.id).map((c) => <Popover.Close asChild key={c.id}><Row selected={c.id === activeId} onClick={() => select(c.id)} leading={<Avatar name={c.name} />} title={c.name} sub={c.onlineCount !== null ? `${c.onlineCount} online` : `${c.memberCount.toLocaleString()} members`} /></Popover.Close>)}
-            </Section>
-          ))}
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)' }}>
-            <Popover.Close asChild><Button style={{ flex: 1, justifyContent: 'center' }} onClick={() => setDialog('create')}>Create community</Button></Popover.Close>
-            <Popover.Close asChild><Button style={{ flex: 1, justifyContent: 'center' }} onClick={() => setDialog('join')}>Join with invite</Button></Popover.Close>
-            <Popover.Close asChild><Button style={{ flex: '1 0 100%', justifyContent: 'center' }} onClick={() => openModule('discover')}>Discover servers</Button></Popover.Close>
-          </div>
-        </Popover.Content>
-      </Popover.Portal>
-    </Popover.Root>
-    <CreateCommunityDialog open={dialog === 'create'} onOpenChange={close} />
-    <JoinCommunityDialog open={dialog === 'join'} onOpenChange={close} />
-    </>
-  );
-}
-
 export function TitleBar() {
+  const narrow = useNarrow();
   const unread = unreadCount(useNotifications().data ?? []);
   const gameMode = useSettings((s) => s.gameMode);
   const activeCommunity = useUi((s) => s.activeCommunityId);
@@ -70,7 +31,7 @@ export function TitleBar() {
     <header className="mu-titlebar">
       <IconButton icon={Menu} label="Application menu" onClick={() => useUi.getState().set({ preferencesOpen: true })} />
       <Wordmark />
-      <CommunitySwitcher />
+      {narrow && <CommunityRail />}
       {import.meta.env.VITE_API_MODE !== 'http' && <span className="mu-tag">Mock</span>}
       <PresetTabs />
       <span style={{ flex: 1 }} />

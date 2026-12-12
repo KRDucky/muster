@@ -6,6 +6,8 @@ import { TitleBar } from '@/components/shell/TitleBar';
 import { ConnectionBanner, PictureInPicture, Toasts, VoiceBar } from '@/components/shell/VoiceBar';
 import { CommandPalette } from '@/components/shell/CommandPalette';
 import { WorkspaceHost } from '@/features/workspaces/WorkspaceHost';
+import { useNarrow } from '@/features/workspaces/narrow';
+import { CommunityRail } from '@/components/shell/CommunityRail';
 import { PreferencesDialog } from '@/features/settings/PreferencesDialog';
 import { SignInDialog, usePrimarySignInPrompt } from '@/features/servers/SignInDialog';
 import { hasUnsavedDocuments } from '@/stores/documentDraftStore';
@@ -16,6 +18,7 @@ import { appearanceAttributes, applyAppearance } from './appearance';
 /** Shell layout: title bar, optional edit/scope/connection bars, dock area, voice bar. */
 export function App() {
   const s = useSettings();
+  const narrow = useNarrow();
   const [osTheme, setOsTheme] = useState(desktop().osTheme());
   const [width, setWidth] = useState(window.innerWidth);
   useEffect(() => desktop().onOsThemeChange(setOsTheme), []);
@@ -36,7 +39,10 @@ export function App() {
       <div className="mu-app" style={{ zoom: resolveScale(s.scale, width) }}>
         <TitleBar />
         <ConnectionBanner />
-        <WorkspaceHost />
+        <div className="mu-shell-row">
+          {!narrow && <CommunityRail />}
+          <WorkspaceHost />
+        </div>
         <VoiceBar />
         <CommandPalette />
         <PreferencesDialog />

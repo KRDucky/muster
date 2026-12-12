@@ -17,7 +17,7 @@ vi.mock('@/services/container', () => ({
   desktop: () => ({ isNative: false, storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
 }));
 
-const { CommunitySwitcher, TitleBar } = await import('./TitleBar');
+const { TitleBar } = await import('./TitleBar');
 const { PresetTabs } = await import('./PresetTabs');
 const { AccountMenu } = await import('./AccountMenu');
 const { useShell } = await import('@/stores/shellStore');
@@ -73,22 +73,11 @@ describe('account menu', () => {
 
 describe('title bar', () => {
   it('has no Customize button', async () => {
+    vi.stubGlobal('matchMedia', (q: string) => ({ matches: false, media: q, addEventListener: () => undefined, removeEventListener: () => undefined }));
     useShell.setState({ view: 'community' });
     wrap(<TitleBar />);
     expect(await screen.findByRole('tablist', { name: 'Layout' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: /customiz/i })).toBeNull();
-  });
-});
-
-describe('community switcher', () => {
-  it('offers creating a community and joining one with an invite', async () => {
-    wrap(<CommunitySwitcher />);
-    fireEvent.click(screen.getByRole('button', { name: 'Switch community' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Create community' }));
-    expect(await screen.findByRole('dialog', { name: 'Create a community' })).toBeInTheDocument();
-    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
-    fireEvent.click(screen.getByRole('button', { name: 'Switch community' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Join with invite' }));
-    expect(await screen.findByRole('dialog', { name: 'Join with an invite' })).toBeInTheDocument();
+    vi.unstubAllGlobals();
   });
 });
