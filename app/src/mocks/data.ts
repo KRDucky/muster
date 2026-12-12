@@ -108,9 +108,9 @@ export const events: CalendarEvent[] = [
 ];
 
 export const documents: DocumentNode[] = [
-  { id: 'ops-handbook', spaceId: 'ops-docs', parentId: null, title: 'Operations Handbook', status: 'published', updatedAt: iso(1, 9) },
-  { id: 'comms', spaceId: 'ops-docs', parentId: 'ops-handbook', title: 'Comms Discipline', status: 'published', updatedAt: iso(1, 9, 12) },
-  { id: 'sop-hlz', spaceId: 'ops-docs', parentId: 'ops-handbook', title: 'SOP: Hot Landing Zones', status: 'draft', updatedAt: iso(30, 12) },
+  { id: 'ops-handbook', spaceId: 'ops-docs', parentId: null, title: 'Operations Handbook', status: 'published', revision: 14, updatedAt: iso(1, 9), publishedAt: iso(1, 9) },
+  { id: 'comms', spaceId: 'ops-docs', parentId: 'ops-handbook', title: 'Comms Discipline', status: 'published', revision: 3, updatedAt: iso(1, 9, 12), publishedAt: iso(1, 9, 12) },
+  { id: 'sop-hlz', spaceId: 'ops-docs', parentId: 'ops-handbook', title: 'SOP: Hot Landing Zones', status: 'draft', revision: 1, updatedAt: iso(30, 12), publishedAt: null },
 ];
 export const documentBodies: Record<string, string> = {
   'ops-handbook': '# Operations Handbook\n\nRead [Comms Discipline](doc:comms) first.',

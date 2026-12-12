@@ -31,6 +31,9 @@ export const qk = {
   doc: (id: Id) => ['doc', id] as const,
   revisions: (id: Id) => ['revisions', id] as const,
   comments: (id: Id) => ['comments', id] as const,
+  posts: (channelId: Id) => ['posts', channelId] as const,
+  page: (channelId: Id) => ['page', channelId] as const,
+  permissions: (communityId: Id) => ['permissions', communityId] as const,
   threads: (ch: Id) => ['threads', ch] as const,
   tasks: (ch: Id | null) => ['tasks', ch ?? 'mine'] as const,
   polls: (ch: Id) => ['polls', ch] as const,
@@ -102,7 +105,13 @@ export const useLive = (c?: Id) => useQuery({ queryKey: qk.live(c), queryFn: () 
 /** Occurrences in a window (≤ 100 days), one channel's or all; calendars send no realtime events, so refresh each minute. */
 export const useEvents = (range: { from: string; to: string }, channelId?: Id) => useQuery({ queryKey: qk.eventsIn(range.from, range.to, channelId), queryFn: () => services().calendar.listEvents(range, channelId), refetchInterval: 60_000 });
 export const useAvailability = (channelId: Id, from: string, to: string) => useQuery({ queryKey: qk.availability(channelId, from), queryFn: () => services().calendar.getAvailability(channelId, from, to), enabled: !!channelId, refetchInterval: 60_000 });
-export const useDocTree = (space?: Id) => useQuery({ queryKey: qk.docTree(space), queryFn: () => services().documents.listTree(space) });
+/** A documents or blog channel's tree. Documents send no realtime events, so lists and pages refresh each minute. */
+export const useDocTree = (channelId?: Id) => useQuery({ queryKey: qk.docTree(channelId), queryFn: () => services().documents.listTree(channelId!), enabled: !!channelId, refetchInterval: 60_000 });
+export const usePosts = (channelId: Id) => useQuery({ queryKey: qk.posts(channelId), queryFn: () => services().documents.listPosts(channelId), refetchInterval: 60_000 });
+export const useRevision = (id: Id, revision: number | null) => useQuery({ queryKey: [...qk.revisions(id), revision], queryFn: () => services().documents.getRevision(id, revision!), enabled: revision !== null });
+export const useChannelPage = (channelId: Id) => useQuery({ queryKey: qk.page(channelId), queryFn: () => services().pages.getPage(channelId), refetchInterval: 60_000 });
+/** My effective permissions in a community (`['*']` as its owner). */
+export const useMyPermissions = (communityId: Id | null | undefined) => useQuery({ queryKey: qk.permissions(communityId ?? ''), queryFn: () => services().communities.getMyPermissions(communityId!), enabled: !!communityId, staleTime: 60_000 });
 export const useDocContent = (id: Id) => useQuery({ queryKey: qk.doc(id), queryFn: () => services().documents.getContent(id) });
 export const useRevisions = (id: Id) => useQuery({ queryKey: qk.revisions(id), queryFn: () => services().documents.listRevisions(id) });
 export const useDocComments = (id: Id) => useQuery({ queryKey: qk.comments(id), queryFn: () => services().documents.listComments(id) });

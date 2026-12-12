@@ -212,13 +212,13 @@ export function DocumentRevisionsPanel() {
 export function DocumentCommentsPanel() {
   const docId = useSelectedDoc();
   const query = useDocComments(docId);
-  const authors = useUsers(query.data?.map((c) => c.authorId) ?? []).data ?? [];
+  const authors = useUsers(query.data?.flatMap((c) => (c.authorId ? [c.authorId] : [])) ?? []).data ?? [];
   const qc = useQueryClient();
   const [text, setText] = useState('');
   const add = async () => { if (!text.trim()) return; await services().documents.addComment(docId, 'Document', text.trim()); setText(''); await qc.invalidateQueries({ queryKey: qk.comments(docId) }); };
   return (
     <div className="mu-panel">
-      <div className="mu-panel-scroll"><QueryState query={query} isEmpty={(c) => !c.length} empty={{ title: 'No comments', body: 'Start a discussion on this document.' }}>{(cs) => <>{cs.map((c) => <Row key={c.id} leading={<Avatar name={authors.find((a) => a.id === c.authorId)?.displayName ?? c.authorId} />} title={c.body} sub={`on “${c.anchor}”`} />)}</>}</QueryState></div>
+      <div className="mu-panel-scroll"><QueryState query={query} isEmpty={(c) => !c.length} empty={{ title: 'No comments', body: 'Start a discussion on this document.' }}>{(cs) => <>{cs.map((c) => <Row key={c.id} leading={<Avatar name={authors.find((a) => a.id === c.authorId)?.displayName ?? 'Deleted account'} />} title={c.body} sub={`on “${c.anchor}”`} />)}</>}</QueryState></div>
       <div style={{ display: 'flex', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)' }}><input className="mu-input" style={{ flex: 1 }} aria-label="Add a comment" placeholder="Add a comment" value={text} onChange={(e) => setText(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void add()} /><Button variant="primary" onClick={() => void add()}>Comment</Button></div>
     </div>
   );

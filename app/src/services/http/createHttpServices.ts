@@ -15,6 +15,7 @@ import { createFiles } from './files';
 import { createForums, liveCollaboration } from './forums';
 import { createCollaboration } from './collaboration';
 import { createCalendar } from './calendar';
+import { createDocuments, createPages } from './documents';
 
 export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'> {
   /** How realtime sockets are opened: the browser's WebSocket unless the desktop passes its Rust link. */
@@ -29,7 +30,7 @@ export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'>
  * HTTP adapters replace mock methods as their server integrations land.
  * Real so far: server connections, capabilities, accounts and sessions, direct probes, indexers
  * (directory search), the realtime socket, communities (with their channels, categories and groups),
- * direct messages, notifications, messages, files and emotes (web only), forums, polls, task lists, forms, calendars and availability, and the Discord import and channel archive of administration. Everything else rejects with `not_available`.
+ * direct messages, notifications, messages, files and emotes (web only), forums, polls, task lists, forms, calendars and availability, documents, blogs and channel pages, and the Discord import and channel archive of administration. Everything else rejects with `not_available`.
  */
 export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceOptions = {}): Services {
   const { openLink = browserLink(), onLeftOut = () => {}, binary = true, ...accessOptions } = options;
@@ -48,6 +49,8 @@ export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceO
     messaging: createMessaging(access.api),
     files: createFiles(access.api, { binary }),
     collaboration: liveCollaboration(mocks.collaboration, createForums(access.api), createCollaboration(access.api, onLeftOut)),
+    documents: createDocuments(access.api),
+    pages: createPages(access.api),
     calendar: binary ? createCalendar(access.api, onLeftOut) : {
       ...createCalendar(access.api, onLeftOut),
       // The desktop transport carries text only for now; the export arrives as a file.

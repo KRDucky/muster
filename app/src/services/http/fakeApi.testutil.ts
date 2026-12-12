@@ -2,7 +2,8 @@ import { vi } from 'vitest';
 import type { ServerApi } from './serverAccess';
 import type { RequestOptions } from './client';
 
-export type Routes = Record<string, unknown | (() => unknown)>;
+/** A route answers with a value, or a function of the request's query; an `Error` answer is thrown, like a refusal. */
+export type Routes = Record<string, unknown | ((query: URLSearchParams) => unknown)>;
 
 /** A signed-in API over fixed routes per server; `null` routes table = the server is down. */
 export function fakeApi(servers: Record<string, Routes | null>, unreachable: string[] = []) {
@@ -15,7 +16,9 @@ export function fakeApi(servers: Record<string, Routes | null>, unreachable: str
     const key = `${method} ${path}`;
     if (!(key in routes)) throw Object.assign(new Error(`no route ${origin} ${key}`), { code: 'not_found' });
     const value = routes[key];
-    return typeof value === 'function' ? value() : value;
+    const out = typeof value === 'function' ? value(settings.query ?? new URLSearchParams()) : value;
+    if (out instanceof Error) throw out;
+    return out;
   });
   const api: ServerApi = { call: call as ServerApi['call'], signedIn: () => Object.keys(servers), unreachable: () => unreachable };
   return { api, calls };

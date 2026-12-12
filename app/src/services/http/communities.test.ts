@@ -352,4 +352,13 @@ describe('direct messages and members', () => {
     expect(members).toEqual([expect.objectContaining({ id: tag(A, 'u2'), handle: 'bob', displayName: 'Bob' })]);
     expect((await identity.getUsers([tag(A, 'u2')]))[0]?.handle).toBe('bob');
   });
+
+  it('reads my permissions in a community; the owner holds every one', async () => {
+    const { communities } = setup({ [A]: {
+      'GET /communities/k1': { ...community('k1', 'Wing'), isOwner: false, permissions: ['channels.view', 'documents.edit'] },
+      'GET /communities/k2': { ...community('k2', 'Mine'), isOwner: true, permissions: [] },
+    } });
+    expect(await communities.getMyPermissions(tag(A, 'k1'))).toEqual(['channels.view', 'documents.edit']);
+    expect(await communities.getMyPermissions(tag(A, 'k2'))).toEqual(['*']);
+  });
 });
