@@ -49,7 +49,7 @@ export interface ModuleDefinition {
 export interface PresetPanel { module: ModuleId; params?: ModuleParams }
 export interface PresetGroup { size: number; panels: PresetPanel[] }
 export interface PresetColumn { size: number; groups: PresetGroup[] }
-export interface WorkspacePreset { id: string; name: string; icon: LucideIcon; description: string; columns: PresetColumn[] }
+export interface WorkspacePreset { id: string; name: string; icon: LucideIcon; columns: PresetColumn[] }
 
 /** The four fixed layouts, picked with the tabs in the top bar. */
 export type PresetId = 'community' | 'operations' | 'events' | 'streaming';

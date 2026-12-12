@@ -36,7 +36,7 @@ export function buildPreset(view: ShellView, ctx: PresetContext): WorkspacePrese
     streaming: [column(2, card(1, 'stream-player')), column(0.8, card(1, 'stream-chat'))],
   }[view];
   const tab = PRESET_TABS.find((t) => t.id === view);
-  return { id: view, name: tab?.name ?? 'Home', icon: tab?.icon ?? MessagesSquare, description: '', columns: columns.filter((c): c is PresetColumn => c !== null) };
+  return { id: view, name: tab?.name ?? 'Home', icon: tab?.icon ?? MessagesSquare, columns: columns.filter((c): c is PresetColumn => c !== null) };
 }
 
 /** The text and voice channel a community's presets open: the last text channel used, else the first of each. */
@@ -53,11 +53,13 @@ export function presetContext(channels: Channel[], lastTextChannelId?: Id | null
  * Identifies a built layout: the dock is rebuilt only when this changes. That is the view, the
  * community, a rebuild request, and (for views built around channels) whether the channels have
  * loaded, whether there is a text channel and which voice channel. Other channel-list changes,
- * or opening another channel, leave the cards alone.
+ * or opening another channel, leave the cards alone; a channel card left on a channel that went
+ * away is moved by `retargetStaleChannel` instead.
  */
 export function layoutKey(view: ShellView, community: Id, channels: Channel[] | undefined, ctx: PresetContext, nonce: number): string {
+  // Only Community and Operations have cards built from channels.
   const shape = view === 'home' ? 'home'
-    : view === 'streaming' ? `streaming:${community}`
+    : view === 'events' || view === 'streaming' ? `${view}:${community}`
     : `${view}:${community}:${channels ? 1 : 0}:${ctx.textChannelId ? 1 : 0}:${ctx.voiceChannelId ?? ''}`;
   return `${shape}#${nonce}`;
 }

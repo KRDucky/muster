@@ -68,5 +68,5 @@ export const useShell = create<ShellState>()(persist((set, get) => ({
   onRehydrateStorage: () => (state) => { if (state?.lastCommunity) useUi.getState().set({ activeCommunityId: state.lastCommunity }); },
 }));
 
-// Every community picked is remembered for the next start.
-useUi.subscribe((s, prev) => { if (s.activeCommunityId && s.activeCommunityId !== prev.activeCommunityId) useShell.setState({ lastCommunity: s.activeCommunityId }); });
+// Every community picked is remembered for the next start (none, once none is active).
+useUi.subscribe((s, prev) => { if (s.activeCommunityId !== prev.activeCommunityId) useShell.setState({ lastCommunity: s.activeCommunityId || null }); });

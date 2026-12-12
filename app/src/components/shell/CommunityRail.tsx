@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import * as Popover from '@radix-ui/react-popover';
-import { House, Plus, Users } from 'lucide-react';
+import { House, Plus, RotateCw, Users } from 'lucide-react';
 import type { Id } from '@/types/models';
 import { useCommunities } from '@/hooks/queries';
 import { useShell } from '@/stores/shellStore';
@@ -28,36 +28,33 @@ function AddActions({ onPick }: { onPick: (a: 'create' | 'join') => void }) {
  * server, then "+". On narrow screens it folds into one Communities button with the same list.
  */
 export function CommunityRail() {
-  const communities = useCommunities().data ?? [];
+  const query = useCommunities();
+  const communities = query.data ?? [];
   const active = useUi((s) => s.activeCommunityId);
   const home = useShell((s) => s.view === 'home');
   const narrow = useNarrow();
   const [dialog, setDialog] = useState<'create' | 'join' | null>(null);
   const close = (open: boolean) => { if (!open) setDialog(null); };
-  const dialogs = <><CreateCommunityDialog open={dialog === 'create'} onOpenChange={close} /><JoinCommunityDialog open={dialog === 'join'} onOpenChange={close} /></>;
+  const failed = query.isError && !query.data;
+  const retry = <button type="button" className="mu-rail-item" aria-label="Couldn't load communities. Retry" title="Couldn't load communities. Retry" onClick={() => void query.refetch()}><RotateCw size={18} aria-hidden /></button>;
 
-  if (narrow) {
-    return (
-      <>
-        <Popover.Root>
-          <Popover.Trigger className="mu-icon-btn mu-rail-narrow" aria-label="Communities"><Users size={18} aria-hidden /></Popover.Trigger>
-          <Popover.Portal>
-            <Popover.Content className="mu-menu" sideOffset={4} align="start" style={{ width: 260, padding: 4 }}>
-              <Popover.Close asChild><button type="button" className="mu-row" aria-pressed={home} onClick={() => useShell.getState().goHome()}><House size={16} aria-hidden />Home</button></Popover.Close>
-              {communities.map((c) => <Popover.Close asChild key={c.id}><button type="button" className="mu-row" aria-pressed={!home && c.id === active} onClick={() => selectCommunity(c.id)}><Avatar name={c.name} size={20} />{c.name}</button></Popover.Close>)}
-              <AddActions onPick={setDialog} />
-            </Popover.Content>
-          </Popover.Portal>
-        </Popover.Root>
-        {dialogs}
-      </>
-    );
-  }
-
-  return (
+  const rail = narrow ? (
+    <Popover.Root>
+      <Popover.Trigger className="mu-icon-btn mu-rail-narrow" aria-label="Communities"><Users size={18} aria-hidden /></Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Content className="mu-menu" sideOffset={4} align="start" style={{ width: 260, padding: 4 }}>
+          <Popover.Close asChild><button type="button" className="mu-row" aria-pressed={home} onClick={() => useShell.getState().goHome()}><House size={16} aria-hidden />Home</button></Popover.Close>
+          {failed && retry}
+          {communities.map((c) => <Popover.Close asChild key={c.id}><button type="button" className="mu-row" aria-pressed={!home && c.id === active} onClick={() => selectCommunity(c.id)}><Avatar name={c.name} size={20} />{c.name}</button></Popover.Close>)}
+          <AddActions onPick={setDialog} />
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
+  ) : (
     <nav className="mu-rail" aria-label="Communities">
       <button type="button" className="mu-rail-item" aria-label="Home" title="Home" aria-pressed={home} onClick={() => useShell.getState().goHome()}><House size={20} aria-hidden /></button>
       <span className="mu-rail-sep" aria-hidden />
+      {failed && retry}
       {communities.map((c) => (
         <button key={c.id} type="button" className="mu-rail-item" aria-label={c.name} title={c.name} aria-pressed={!home && c.id === active} onClick={() => selectCommunity(c.id)}>
           <Avatar name={c.name} size={40} />
@@ -67,7 +64,16 @@ export function CommunityRail() {
         <Popover.Trigger className="mu-rail-item mu-rail-add" aria-label="Add a community" title="Add a community"><Plus size={20} aria-hidden /></Popover.Trigger>
         <Popover.Portal><Popover.Content className="mu-menu" side="right" sideOffset={8} align="start" style={{ width: 220 }}><AddActions onPick={setDialog} /></Popover.Content></Popover.Portal>
       </Popover.Root>
-      {dialogs}
     </nav>
+  );
+
+  // The dialogs keep their place whichever form the rail takes, so crossing the narrow breakpoint
+  // while one is open keeps what was typed.
+  return (
+    <>
+      {rail}
+      <CreateCommunityDialog open={dialog === 'create'} onOpenChange={close} />
+      <JoinCommunityDialog open={dialog === 'join'} onOpenChange={close} />
+    </>
   );
 }

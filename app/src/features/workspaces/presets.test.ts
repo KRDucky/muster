@@ -68,6 +68,12 @@ describe('when the layout is rebuilt', () => {
     expect(key('operations', list, undefined, 'k1', 1)).not.toBe(base);
   });
 
+  it('Events and Streaming ignore the channel list', () => {
+    expect(key('events', undefined)).toBe(key('events', list));
+    expect(key('events', [ch('a', 'text')])).toBe(key('events', list));
+    expect(key('streaming', undefined)).toBe(key('streaming', list));
+  });
+
   it('Home ignores channels and community', () => {
     expect(key('home', list, undefined, 'k1')).toBe(key('home', undefined, undefined, 'k2'));
   });

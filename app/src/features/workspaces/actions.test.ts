@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { DockviewApi } from 'dockview';
 import { useShell } from '@/stores/shellStore';
-import { bindDockviewApi, contentGroup, openChannel, openConversation, openForumBoard, openModule, routeOpen, unbindDockviewApi } from './actions';
+import { bindDockviewApi, contentGroup, openChannel, openConversation, openForumBoard, openModule, retargetStaleChannel, routeOpen, unbindDockviewApi } from './actions';
 
-const getChannel = vi.fn(async (id: string) => ({ id, name: `name-${id}`, type: id.startsWith('v') ? 'voice' : 'text', communityId: 'k1' }));
+const getChannel = vi.fn(async (id: string) => ({ id, name: `name-${id}`, type: id.startsWith('v') ? 'voice' : id.startsWith('d') ? 'dm' : 'text', communityId: id.startsWith('d') ? null : 'k1' }));
 vi.mock('@/services/container', () => ({
   services: () => ({ communities: { getChannel: (id: string) => getChannel(id), markRead: async () => undefined } }),
   desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
@@ -124,5 +124,45 @@ describe('where things open', () => {
     openForumBoard('k1');
     expect(useShell.getState()).toMatchObject({ view: 'community', pending: { module: 'forum-board', params: { communityScope: 'k1' } } });
     unbindDockviewApi(api);
+  });
+});
+
+describe('review follow-ups', () => {
+  it('a dock replaced while the channel loads is the one that gets the channel', async () => {
+    const old = channelPanel('c1'); const fresh = channelPanel('c1');
+    const oldApi = { panels: [old], activePanel: old, addPanel: vi.fn() } as unknown as DockviewApi;
+    const newApi = { panels: [fresh], activePanel: fresh, addPanel: vi.fn() } as unknown as DockviewApi;
+    bindDockviewApi(oldApi);
+    const opening = openChannel('c2');
+    unbindDockviewApi(oldApi); bindDockviewApi(newApi);
+    await opening;
+    expect(old.api.updateParameters).not.toHaveBeenCalled();
+    expect(fresh.api.updateParameters).toHaveBeenCalledWith({ channelId: 'c2' });
+    unbindDockviewApi(newApi);
+  });
+
+  it('an unread direct message opens on Home, not in Community', async () => {
+    useShell.setState({ view: 'home', lastPreset: 'community', pending: null });
+    const { api } = fakeDock(fg(800, 800, fp('direct-messages')), fg(300, 800, fp('home-overview')));
+    bindDockviewApi(api);
+    await openChannel('d7');
+    const dms = api.panels.find((p) => p.api.component === 'direct-messages')!;
+    expect(dms.api.updateParameters).toHaveBeenCalledWith({ channelId: 'd7' });
+    expect(useShell.getState().view).toBe('home');
+    unbindDockviewApi(api);
+  });
+
+  it('a channel card left on an archived or deleted channel moves to the fallback', () => {
+    const card = fp('channel', { channelId: 'gone' });
+    const { api } = fakeDock(fg(200, 800, fp('navigator')), fg(800, 800, card));
+    bindDockviewApi(api);
+    retargetStaleChannel(new Set(['a', 'b']), 'a');
+    expect(card.api.updateParameters).toHaveBeenCalledWith({ channelId: 'a' });
+    const live = fp('channel', { channelId: 'b' });
+    const other = fakeDock(fg(800, 800, live)).api;
+    bindDockviewApi(other);
+    retargetStaleChannel(new Set(['a', 'b']), 'a');
+    expect(live.api.updateParameters).not.toHaveBeenCalled();
+    unbindDockviewApi(other);
   });
 });

@@ -41,6 +41,12 @@ describe('shell store', () => {
     expect(useShell.getState().nonce).toBe(3);
   });
 
+  it('forgets the remembered community when none is active', () => {
+    useUi.getState().set({ activeCommunityId: 'k5' });
+    useUi.getState().set({ activeCommunityId: '' });
+    expect(useShell.getState().lastCommunity).toBeNull();
+  });
+
   it('remembers the last text channel per community', () => {
     useShell.getState().rememberText('k1', 'c1');
     useShell.getState().rememberText('k2', 'c2');

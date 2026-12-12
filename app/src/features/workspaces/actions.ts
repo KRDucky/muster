@@ -73,19 +73,33 @@ export function openModule(module: ModuleId, params: ModuleParams = {}) {
  * channel card. A view without a channel card sends it to Community (see routeOpen).
  */
 export async function openChannel(channelId: Id) {
-  const api = current;
-  if (!api) {
+  if (!current) {
     console.error('[Muster] Dockview API is not initialized');
     return;
   }
   const channel = await services().communities.getChannel(channelId);
   void services().communities.markRead(channelId);
+  // Direct messages live on Home, as in Guilded.
+  if (channel.type === 'dm' || channel.type === 'group-dm') { openConversation(channelId); return; }
   if (channel.type === 'text' && channel.communityId) useShell.getState().rememberText(channel.communityId, channelId);
+  // The dock may have been replaced while the channel loaded: use the one bound now.
+  const api = current;
+  if (!api) return;
   const existing = api.panels.find((p) => p.api.component === 'channel' && (p.params as ModuleParams | undefined)?.channelId === channelId);
   if (existing) { existing.api.setActive(); return; }
   const target = api.panels.find((p) => p.api.component === 'channel' && p.api.isActive) ?? api.panels.find((p) => p.api.component === 'channel');
   if (target) { target.api.updateParameters({ channelId }); target.api.setTitle(channel.name); target.api.setActive(); return; }
   openModule('channel', { channelId });
+}
+
+/** A channel card showing a channel that was archived or deleted moves to `fallback` (no rebuild). */
+export function retargetStaleChannel(liveIds: ReadonlySet<Id>, fallback: Id | null) {
+  const api = current;
+  if (!api || !fallback) return;
+  for (const p of api.panels) {
+    const id = (p.params as ModuleParams | undefined)?.channelId;
+    if (p.api.component === 'channel' && id && !liveIds.has(id)) p.api.updateParameters({ channelId: fallback });
+  }
 }
 
 /** Shows a conversation in the Direct messages card, on Home (Guilded's place for DMs). */

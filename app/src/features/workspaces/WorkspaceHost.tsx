@@ -8,7 +8,7 @@ import { useUi } from '@/stores/uiStore';
 import { dockviewComponents } from './registry';
 import { applyPreset } from './layout';
 import { buildPreset, layoutKey, presetContext } from './presets';
-import { applyPending, bindDockviewApi, unbindDockviewApi } from './actions';
+import { applyPending, bindDockviewApi, retargetStaleChannel, unbindDockviewApi } from './actions';
 import { useNarrow } from './narrow';
 
 /** Narrow screens: which card fills the screen. A native select suits touch and screen readers. */
@@ -68,6 +68,13 @@ export function WorkspaceHost() {
     const api = apiRef.current;
     if (api && builtKeyRef.current !== key) build(api);
   }, [key, build]);
+
+  // A channel archived or deleted under the channel card: move the card, don't rebuild the layout.
+  const fallbackText = ctx.textChannelId;
+  useEffect(() => {
+    if (!channels || (view !== 'community' && view !== 'operations')) return;
+    retargetStaleChannel(new Set(channels.filter((c) => !c.archived).map((c) => c.id)), fallbackText);
+  }, [channels, view, fallbackText]);
 
   // StrictMode replays effects on a surviving Dockview instance: re-bind, and unbind on unmount.
   useEffect(() => {
