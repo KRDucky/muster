@@ -51,6 +51,15 @@ describe('stream player', () => {
     expect(screen.getByRole('button', { name: 'Viewers' })).toBeTruthy();
   });
 
+  it('Viewers stays highlighted while its card is open, after the player is rebuilt', async () => {
+    useSession.setState({ watchingStreamId: `${A}|s1` });
+    const listeners: (() => void)[] = [];
+    const containerApi = { panels: [{ api: { component: 'viewers' } }], onDidAddPanel: (f: () => void) => { listeners.push(f); return { dispose: () => undefined }; }, onDidRemovePanel: (f: () => void) => { listeners.push(f); return { dispose: () => undefined }; } };
+    render(<QueryClientProvider client={new QueryClient()}><Tooltip.Provider><StreamPlayerPanel {...({ ...props, containerApi } as unknown as IDockviewPanelProps<ModuleParams>)} /></Tooltip.Provider></QueryClientProvider>);
+    expect((await screen.findByRole('button', { name: 'Viewers' })).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByRole('button', { name: 'Go live' }).getAttribute('aria-pressed')).toBe('false');
+  });
+
   it('Go live and Viewers are not offered on a live server', async () => {
     vi.stubEnv('VITE_API_MODE', 'http');
     useSession.setState({ watchingStreamId: `${A}|s1` });

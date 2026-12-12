@@ -44,6 +44,9 @@ describe('sign-in from an invite', () => {
     expect(screen.getByLabelText(/Invite code/)).toHaveValue(CODE);
     expect(screen.getByLabelText('Username')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Create account' })).toBeInTheDocument();
+    // The invite is the approval: nothing to tell the administrators.
+    expect(await screen.findByText(/An invite makes the account active at once/)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Message to the administrators/)).toBeNull();
   });
 
   it('registering with a community code opens the community joined', async () => {

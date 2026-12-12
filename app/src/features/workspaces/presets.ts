@@ -8,6 +8,8 @@ export const liveMode = () => import.meta.env.VITE_API_MODE === 'http';
 /** Modules that only have sample data: no server backs them yet, so a live client never shows them as real. */
 export const MOCK_ONLY: ReadonlySet<ModuleId> = new Set<ModuleId>(['operation', 'objectives', 'friends', 'steam-friends', 'active-voice', 'live-now', 'viewers', 'broadcast']);
 export const isShown = (module: ModuleId, live: boolean) => !(live && MOCK_ONLY.has(module));
+/** Streaming's side card shows one of these: they take its place, never the player's. */
+export const STREAM_SIDE = ['stream-chat', 'viewers', 'broadcast'] as const satisfies readonly ModuleId[];
 
 /** The preset tabs in the top bar, in order. Home is not a tab: it is reached from the rail. */
 export const PRESET_TABS: { id: PresetId; name: string; icon: LucideIcon }[] = [

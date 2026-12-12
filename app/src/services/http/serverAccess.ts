@@ -232,7 +232,7 @@ export function createServerAccess(options: ServerAccessOptions = {}): ServerAcc
   async function authed<T>(origin: string, path: `/${string}`, settings: RequestOptions = {}): Promise<T> {
     try {
       // `auth: false` is for the few public routes a signed-out page reads (invite previews).
-      return await clientFor(origin).request<T>(path, { auth: true, ...settings });
+      return await clientFor(origin).request<T>(path, { ...settings, auth: settings.auth ?? true });
     } catch (error) {
       if (error instanceof ApiError && error.code === 'unauthorized') await sessionEnded(origin);
       throw error;

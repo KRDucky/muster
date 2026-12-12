@@ -62,6 +62,8 @@ export function CalendarPanel({ params, api, channel }: IDockviewPanelProps<Modu
       <div role="toolbar" aria-label="Calendar" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', padding: '8px 10px', borderBottom: '1px solid var(--mu-line)' }}>
         <IconButton icon={ChevronLeft} label="Previous" onClick={() => step(-1)} />
         <Button onClick={() => setCursor(new Date())}>Today</Button>
+        {/* The calendar card pointed at one calendar (Events): the way back to every calendar. */}
+        {!channel && params.channelId && <Button variant="ghost" onClick={() => api.updateParameters({ channelId: undefined })}>All calendars</Button>}
         <IconButton icon={ChevronRight} label="Next" onClick={() => step(1)} />
         <strong style={{ margin: '0 6px' }}>{view === 'day' ? cursor.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }) : view === 'week' ? `Week of ${rangeDays(cursor, 'week')[0]!.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}` : cursor.toLocaleDateString([], { month: 'long', year: 'numeric' })}</strong>
         <span style={{ flex: 1 }} />

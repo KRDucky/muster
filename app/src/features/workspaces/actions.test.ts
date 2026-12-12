@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { DockviewApi } from 'dockview';
 import { useShell } from '@/stores/shellStore';
-import { bindDockviewApi, contentGroup, moduleHome, replaceCard, openChannel, openConversation, openForumBoard, openModule, retargetStaleChannel, routeOpen, unbindDockviewApi } from './actions';
+import { applyPending, bindDockviewApi, contentGroup, moduleHome, replaceCard, openChannel, openConversation, openForumBoard, openModule, retargetStaleChannel, routeOpen, unbindDockviewApi } from './actions';
 
 const getChannel = vi.fn(async (id: string) => ({ id, name: `name-${id}`, type: id.startsWith('v') ? 'voice' : id.startsWith('d') ? 'dm' : id.startsWith('f') ? 'forum' : id.startsWith('cal') ? 'calendar' : 'text', communityId: id.startsWith('d') ? null : 'k1' }));
 vi.mock('@/services/container', () => ({
@@ -240,6 +240,16 @@ describe('replaceCard', () => {
     replaceCard('viewers', ['stream-chat', 'viewers', 'broadcast']);
     expect(added).toEqual([{ component: 'viewers', position: expect.objectContaining({ referenceGroup: api.groups[1], direction: 'within' }) }]);
     expect(chat.api.close).toHaveBeenCalled();
+    expect(player.api.close).not.toHaveBeenCalled();
+    unbindDockviewApi(api);
+  });
+
+  it('Go live or Viewers opened from another layout lands in the side card once Streaming is built', () => {
+    const player = fp('stream-player'); const chat = fp('stream-chat');
+    const { api, added } = fakeDock(fg(1200, 800, player), fg(400, 800, chat));
+    bindDockviewApi(api);
+    applyPending(api, { module: 'broadcast', params: {} });
+    expect(added).toEqual([{ component: 'broadcast', position: expect.objectContaining({ referenceGroup: api.groups[1] }) }]);
     expect(player.api.close).not.toHaveBeenCalled();
     unbindDockviewApi(api);
   });

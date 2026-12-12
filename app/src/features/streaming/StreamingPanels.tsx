@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { IDockviewPanelProps } from 'dockview-react';
 import { Globe, Lock, PictureInPicture2, Maximize2, Radio, Users } from 'lucide-react';
 import { replaceCard } from '@/features/workspaces/actions';
-import { isShown, liveMode } from '@/features/workspaces/presets';
+import { isShown, liveMode, STREAM_SIDE } from '@/features/workspaces/presets';
 import type { LiveStream, StreamProvider } from '@/types/models';
 import type { ModuleParams } from '@/types/workspace';
 import { services } from '@/services/container';
@@ -58,14 +58,30 @@ export function StreamPlayer({ stream }: { stream: LiveStream }) {
   );
 }
 
-const SIDE = ['stream-chat', 'viewers', 'broadcast'] as const;
+type Side = (typeof STREAM_SIDE)[number];
+
+type Dock = IDockviewPanelProps<ModuleParams>['containerApi'] | undefined;
+const sideShown = (dock: Dock): Side => dock?.panels.map((p) => p.api.component).find((c): c is Side => c === 'viewers' || c === 'broadcast') ?? 'stream-chat';
+
+/** Which side card the dock shows now (chat unless Viewers or Go live is open): survives the player being rebuilt. */
+function useSideCard(dock: Dock): Side {
+  const [side, setSide] = useState(() => sideShown(dock));
+  useEffect(() => {
+    if (!dock) return;
+    const update = () => setSide(sideShown(dock));
+    update();
+    const subs = [dock.onDidAddPanel(update), dock.onDidRemovePanel(update)];
+    return () => subs.forEach((s) => s.dispose());
+  }, [dock]);
+  return side;
+}
 
 /** The stream being watched; with none picked, the streams to pick from (Streaming's empty state). */
-export function StreamPlayerPanel({ params, api }: IDockviewPanelProps<ModuleParams>) {
+export function StreamPlayerPanel({ params, api, containerApi }: IDockviewPanelProps<ModuleParams>) {
   const live = useLive();
   const watching = useSession((s) => s.watchingStreamId);
-  const [side, setSide] = useState<(typeof SIDE)[number]>('stream-chat');
-  const show = (m: (typeof SIDE)[number]) => { const next = side === m ? 'stream-chat' : m; setSide(next); replaceCard(next, SIDE); };
+  const side = useSideCard(containerApi);
+  const show = (m: Side) => replaceCard(side === m ? 'stream-chat' : m, STREAM_SIDE);
   // A stream asked for, else the stream of the channel shown, else the one I'm watching.
   const list = live.data ?? [];
   const shown = (params.streamId ? list.find((x) => x.id === params.streamId) : undefined)

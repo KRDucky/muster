@@ -45,6 +45,8 @@ export interface CommunityService {
   previewInvite(serverId: Id, code: string): Promise<InvitePreview>;
   /** Joins with an invite link (its server) or a bare code (on `serverId`). */
   joinByInvite(input: string, serverId?: Id): Promise<Community>;
+  /** Leaves a community; the owner can't (`POST /communities/{id}/leave`). */
+  leaveCommunity(communityId: Id): Promise<void>;
   // Structure (owner). `groupId`/`categoryId` may be the navigator's pseudo ids ("Community", "Channels").
   createChannel(communityId: Id, input: NewChannelInput): Promise<Channel>;
   /** Changes only what `patch` names; the rest of the channel is kept. */
@@ -314,7 +316,8 @@ export interface AdministrationService {
   saveRole(role: Role): Promise<Role>;
   reorderRoles(communityId: Id, orderedIds: Id[]): Promise<void>;
   listApplications(communityId: Id): Promise<MemberApplication[]>;
-  decideApplication(id: Id, decision: 'approved' | 'denied'): Promise<MemberApplication>;
+  /** Approves or denies; the server answers with nothing, so the list is fetched again to see it. */
+  decideApplication(id: Id, decision: 'approved' | 'denied'): Promise<void>;
   moderationLog(communityId: Id): Promise<ModerationLogEntry[]>;
   kick(communityId: Id, userId: Id, reason: string): Promise<void>;
   ban(communityId: Id, userId: Id, reason: string): Promise<void>;

@@ -74,7 +74,7 @@ describe('document comments', () => {
   it('quotes the text I selected on the page', async () => {
     show();
     await screen.findByText('Use the radio nets.');
-    vi.spyOn(window, 'getSelection').mockReturnValue({ toString: () => 'radio nets' } as Selection);
+    vi.spyOn(window, 'getSelection').mockReturnValue({ toString: () => 'radio nets', anchorNode: screen.getByText('Use the radio nets.') } as unknown as Selection);
     fireEvent.mouseDown(screen.getByRole('button', { name: 'Comment on selection' }));
     fireEvent.click(screen.getByRole('button', { name: 'Comment on selection' }));
     fireEvent.change(await screen.findByLabelText('Add a comment'), { target: { value: 'Which ones?' } });
@@ -120,7 +120,7 @@ describe('document comments', () => {
   it('quotes a selection spanning lines on one line', async () => {
     show();
     await screen.findByText('Use the radio nets.');
-    vi.spyOn(window, 'getSelection').mockReturnValue({ toString: () => 'Comms\n\nUse the   radio\tnets' } as Selection);
+    vi.spyOn(window, 'getSelection').mockReturnValue({ toString: () => 'Comms\n\nUse the   radio\tnets', anchorNode: screen.getByText('Use the radio nets.') } as unknown as Selection);
     fireEvent.mouseDown(screen.getByRole('button', { name: 'Comment on selection' }));
     fireEvent.click(screen.getByRole('button', { name: 'Comment on selection' }));
     fireEvent.change(await screen.findByLabelText('Add a comment'), { target: { value: 'Hm' } });

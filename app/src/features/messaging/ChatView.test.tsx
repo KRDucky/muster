@@ -111,6 +111,18 @@ describe('chat', () => {
     expect(markRead).toHaveBeenLastCalledWith(CH);
   });
 
+  it("says once when the channel can't be marked read, not on every new message", async () => {
+    markRead.mockRejectedValue(new Error('Server unavailable'));
+    const client = show();
+    await waitFor(() => expect(useUi.getState().toasts.map((t) => t.text)).toEqual(["Couldn't mark #lobby as read: Server unavailable"]));
+    messaging.listMessages.mockResolvedValue(page([msg('m2'), msg('m1')]));
+    await act(() => client.invalidateQueries());
+    await screen.findByText('body m2');
+    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
+    expect(useUi.getState().toasts).toHaveLength(1);
+    markRead.mockResolvedValue(undefined);
+  });
+
   it("shows the field's reason when the server refuses a field", async () => {
     messaging.send.mockRejectedValue(new ApiError('validation_failed', 'One or more fields are invalid', 400, { body: 'At most 4000 characters, without control characters' }));
     show();

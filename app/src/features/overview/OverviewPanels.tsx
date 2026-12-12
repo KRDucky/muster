@@ -1,8 +1,8 @@
-import { useMemo } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { AtSign, Bell, CalendarDays, FileText, ListTodo, MessageSquare, Radio, UserPlus, Mail, BadgeCheck, Megaphone, Phone, Play } from 'lucide-react';
 import type { AppNotification, NotificationKind } from '@/types/models';
 import { services } from '@/services/container';
+import { useHourWindow } from '@/hooks/useTimeWindow';
 import { qk, useChannels, useCommunities, useDirectChannels, useEvents, useLive, useNotifications, useRooms, useUsers } from '@/hooks/queries';
 import { useSession } from '@/stores/sessionStore';
 import { useUi } from '@/stores/uiStore';
@@ -71,7 +71,7 @@ function UnreadForCommunity({ communityId, name }: { communityId: string; name: 
 const UPCOMING_DAYS = 14;
 /** The next two weeks of occurrences in the communities shown (and my personal events). */
 export function UpcomingEventsPanel() {
-  const range = useMemo(() => { const now = new Date(); now.setMinutes(0, 0, 0); return { from: now.toISOString(), to: new Date(now.getTime() + UPCOMING_DAYS * 864e5).toISOString() }; }, []);
+  const range = useHourWindow(UPCOMING_DAYS);
   const query = useEvents(range);
   return (
     <div className="mu-panel mu-panel-scroll">

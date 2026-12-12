@@ -1,16 +1,19 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const A = 'https://a.example';
 const fail = { notes: false, mark: false };
 const listed = { n: 0 };
-const data = { dms: [] as object[], events: [] as object[], notes: [] as object[], tasks: [] as object[], channels: [] as object[] };
-vi.mock('@/features/workspaces/actions', () => ({ openModule: vi.fn(), openChannel: vi.fn() }));
+const data = { dms: [] as object[], events: [] as object[], notes: [] as object[], tasks: [] as object[], channels: [] as object[], live: [] as object[] | Error };
+const calendarCalls: { from: string; to: string }[] = [];
+const openModule = vi.fn();
+vi.mock('@/features/workspaces/actions', () => ({ openModule: (...a: unknown[]) => openModule(...a), openChannel: vi.fn() }));
 vi.mock('@/services/container', () => ({
   services: () => ({
     communities: { listMyCommunities: async () => [{ id: `${A}|k1`, name: 'Wing', instanceId: A }], getChannels: async () => data.channels, listDirectChannels: async () => data.dms },
-    calendar: { listEvents: async () => data.events },
+    calendar: { listEvents: async (range: { from: string; to: string }) => { calendarCalls.push(range); return data.events; } },
+    streaming: { listLive: async () => { if (data.live instanceof Error) throw data.live; return data.live; } },
     notifications: { list: async () => { listed.n++; if (fail.notes) throw new Error('down'); return data.notes; }, markRead: async () => { if (fail.mark) throw new Error('down'); } },
     collaboration: { listTasks: async () => data.tasks },
   }),
@@ -20,7 +23,7 @@ const { HomeOverviewPanel } = await import('./HomeOverview');
 const show = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><HomeOverviewPanel /></QueryClientProvider>);
 const HEADINGS = ['Unread', 'Upcoming', 'Invitations', 'Announcements', 'Activity', 'My tasks'];
 
-beforeEach(() => { fail.notes = false; fail.mark = false; data.dms = []; data.events = []; data.notes = []; data.tasks = []; data.channels = []; });
+beforeEach(() => { fail.notes = false; fail.mark = false; data.dms = []; data.events = []; data.notes = []; data.tasks = []; data.channels = []; data.live = []; calendarCalls.length = 0; openModule.mockClear(); });
 
 describe('Home overview', () => {
   it('shows only sections that have something', async () => {
@@ -34,6 +37,32 @@ describe('Home overview', () => {
     expect(screen.getByText('Bob')).toBeTruthy();
     for (const h of ['Invitations', 'Announcements', 'Activity']) expect(screen.queryByRole('region', { name: h })).toBeNull();
     expect(screen.queryByText('All caught up')).toBeNull();
+  });
+
+  it("shows who's live, and opens a stream to watch it", async () => {
+    data.live = [{ id: `${A}|s1`, title: 'Night ops', game: 'Arma', provider: 'p2p', viewerCount: 4, communityId: `${A}|k1`, channelId: null }];
+    show();
+    const region = await screen.findByRole('region', { name: 'Live now' });
+    fireEvent.click(within(region).getByRole('button', { name: /Night ops/ }));
+    expect(openModule).toHaveBeenCalledWith('stream-player');
+  });
+
+  it("a server that can't list streams leaves the section out, not the overview", async () => {
+    data.live = new Error('not available');
+    show();
+    expect(await screen.findByText('All caught up')).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Live now' })).toBeNull();
+  });
+
+  it('the upcoming window moves on as time passes', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      show();
+      await waitFor(() => expect(calendarCalls.length).toBeGreaterThan(0));
+      const first = calendarCalls[0]!.from;
+      await act(async () => { vi.advanceTimersByTime(2 * 3600_000); });
+      await waitFor(() => expect(calendarCalls.some((c) => c.from > first)).toBe(true));
+    } finally { vi.useRealTimers(); }
   });
 
   it('says All caught up when everything is empty', async () => {

@@ -127,6 +127,34 @@ describe('document side card', () => {
     expect(screen.queryByRole('complementary')).toBeNull();
   });
 
+  it('following a Related link opens that page and keeps the Related card open', async () => {
+    documents.getContent.mockImplementation(async (id: string) => ({ id, markdown: id.endsWith('Handbook') ? '# Handbook text\n\nSee [Radio](doc:Radio).' : `# ${id.split('|')[1]} text`, revision: 2 }));
+    select('Handbook');
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Related' }));
+    // A link names a page by its id on its own server; the page is found in this channel.
+    fireEvent.click(await within(screen.getByRole('complementary', { name: 'Related' })).findByRole('button', { name: 'Radio' }));
+    await waitFor(() => expect(useUi.getState().selectedDocument?.id).toBe(`${A}|Radio`));
+    expect(await screen.findByRole('heading', { name: 'Radio text' })).toBeTruthy();
+    expect(screen.getByRole('complementary', { name: 'Related' })).toBeTruthy();
+  });
+
+  it('comment on selection quotes only text selected in the page, and keeps the quote when nothing is selected', async () => {
+    show();
+    const heading = await screen.findByRole('heading', { name: 'Comms text' });
+    const selectIn = (el: Node) => { const r = document.createRange(); r.selectNodeContents(el); const sel = window.getSelection()!; sel.removeAllRanges(); sel.addRange(r); };
+    const comment = () => { const b = screen.getByRole('button', { name: 'Comment on selection' }); fireEvent.mouseDown(b); fireEvent.click(b); };
+    selectIn(heading);
+    comment();
+    expect(await screen.findByText('On “Comms text”')).toBeTruthy();
+    window.getSelection()!.removeAllRanges();
+    comment();
+    expect(screen.getByText('On “Comms text”')).toBeTruthy();
+    selectIn(within(screen.getByRole('complementary', { name: 'Comments' })).getByText('On “Comms text”'));
+    comment();
+    expect(screen.getByText('On “Comms text”')).toBeTruthy();
+  });
+
   it('outline without a document says so', () => {
     useUi.setState({ selectedDocument: null });
     render(<QueryClientProvider client={new QueryClient()}><DocumentOutlinePanel /></QueryClientProvider>);

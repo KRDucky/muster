@@ -5,6 +5,7 @@ import { services } from '@/services/container';
 import { useShell, type PendingOpen } from '@/stores/shellStore';
 import { addModulePanel } from './layout';
 import { getModule } from './modules';
+import { STREAM_SIDE } from './presets';
 import { focusInto, visualOrder, stepFrom } from './panelFocus';
 
 /**
@@ -79,17 +80,28 @@ function showInView(api: DockviewApi, module: ModuleId, params: ModuleParams) {
 export function replaceCard(module: ModuleId, among: readonly ModuleId[]) {
   const api = current;
   if (!api) return;
-  const group = api.groups.find((g) => g.panels.some((p) => among.includes(p.api.component as ModuleId)));
-  if (!group) { openModule(module); return; }
+  if (!api.groups.some((g) => g.panels.some((p) => among.includes(p.api.component as ModuleId)))) { openModule(module); return; }
+  placeAmong(api, module, among);
+}
+
+function placeAmong(api: DockviewApi, module: ModuleId, among: readonly ModuleId[]) {
+  const group = api.groups.find((g) => g.panels.some((p) => among.includes(p.api.component as ModuleId)))!;
   const already = group.panels.find((p) => p.api.component === module);
-  if (already) { already.api.setActive(); return; }
+  if (already) { already.api.setActive(); return already; }
   const before = [...group.panels];
   const panel = addModulePanel(api, module, {}, { referenceGroup: group, direction: 'within' });
   before.filter((p) => p !== panel).forEach((p) => p.api.close());
+  return panel;
 }
 
+const sideCards = (module: ModuleId): readonly ModuleId[] | undefined => ((STREAM_SIDE as readonly ModuleId[]).includes(module) ? STREAM_SIDE : undefined);
+
 /** Opens what was queued for a view, once that view has been built (WorkspaceHost). */
-export const applyPending = (api: DockviewApi, open: PendingOpen) => showInView(api, open.module, open.params);
+export function applyPending(api: DockviewApi, open: PendingOpen) {
+  const among = sideCards(open.module);
+  if (among && api.groups.some((g) => g.panels.some((p) => among.includes(p.api.component as ModuleId)))) return placeAmong(api, open.module, among);
+  return showInView(api, open.module, open.params);
+}
 
 export function openModule(module: ModuleId, params: ModuleParams = {}) {
   const api = current;

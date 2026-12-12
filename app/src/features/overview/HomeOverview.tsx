@@ -1,9 +1,10 @@
-import { useMemo } from 'react';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
-import { CalendarDays, ListTodo } from 'lucide-react';
+import { CalendarDays, ListTodo, Radio } from 'lucide-react';
 import type { AppNotification, NotificationKind } from '@/types/models';
 import { services } from '@/services/container';
-import { qk, useCommunities, useDirectChannels, useEvents, useNotifications, useTasks } from '@/hooks/queries';
+import { useHourWindow } from '@/hooks/useTimeWindow';
+import { qk, useCommunities, useDirectChannels, useEvents, useLive, useNotifications, useTasks } from '@/hooks/queries';
+import { useSession } from '@/stores/sessionStore';
 import { Button, Row, Section } from '@/components/ui/primitives';
 import { LeftOutNotice } from '@/components/ui/LeftOutNotice';
 import { StateMessage } from '@/components/ui/QueryState';
@@ -26,7 +27,7 @@ const KINDS: [string, NotificationKind[]][] = [
  * something; a section whose source fails is left out rather than shown as an error.
  */
 export function HomeOverviewPanel() {
-  const range = useMemo(() => { const now = new Date(); now.setMinutes(0, 0, 0); return { from: now.toISOString(), to: new Date(now.getTime() + UPCOMING_DAYS * 864e5).toISOString() }; }, []);
+  const range = useHourWindow(UPCOMING_DAYS);
   const dms = useDirectChannels();
   const qc = useQueryClient();
   const communityList = useCommunities();
@@ -35,6 +36,8 @@ export function HomeOverviewPanel() {
   const events = useEvents(range);
   const notes = useNotifications();
   const tasks = useTasks(null);
+  // Best effort: a server that can't list streams leaves the section out (not a failure of the overview).
+  const live = useLive().data ?? [];
 
   const unreadDms = (dms.data ?? []).filter((c) => c.unreadCount > 0);
   const unreadChannels = channelLists.flatMap((q) => (q.data ?? []).filter((c) => c.unreadCount > 0 && !c.archived));
@@ -49,7 +52,7 @@ export function HomeOverviewPanel() {
   const retry = () => sources.filter((q) => q.isError).forEach((q) => void q.refetch());
   // Only kinds a section lists count: the rest (mentions, events, tasks) are in the bell and the sections above.
   const listed = byKind.reduce((n, [, list]) => n + list.length, 0);
-  const any = unreadDms.length + unreadChannels.length + upcoming.length + listed + open.length > 0;
+  const any = unreadDms.length + unreadChannels.length + upcoming.length + live.length + listed + open.length > 0;
 
   const note = (n: AppNotification) => { const Icon = KIND_ICON[n.kind]; return <Row key={n.id} onClick={() => { void services().notifications.markRead([n.id], true).catch(() => undefined).then(() => qc.invalidateQueries({ queryKey: qk.notifications })); openTarget(n); }} leading={<Icon size={18} aria-hidden />} title={n.title} sub={n.body} />; };
   return (
@@ -65,6 +68,11 @@ export function HomeOverviewPanel() {
         <Section label="Upcoming">{upcoming.slice(0, ROWS).map((e) => (
           <Row key={`${e.id}@${e.occurrenceStart}`} onClick={() => selectOccurrence(e)} leading={<CalendarDays size={18} aria-hidden />} title={e.title}
             sub={new Date(e.occurrenceStart).toLocaleString([], { weekday: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })} />
+        ))}</Section>
+      )}
+      {live.length > 0 && (
+        <Section label="Live now">{live.slice(0, ROWS).map((st) => (
+          <Row key={st.id} onClick={() => { useSession.getState().watch(st.id); openModule('stream-player'); }} leading={<Radio size={18} aria-hidden color="var(--mu-live)" />} title={st.title} sub={st.game} meta={`${st.viewerCount}`} />
         ))}</Section>
       )}
       {byKind.map(([label, list]) => list.length > 0 && <Section key={label} label={label}>{list.slice(0, ROWS).map(note)}</Section>)}

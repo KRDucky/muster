@@ -11,11 +11,17 @@ import { Avatar } from '@/components/ui/primitives';
  * The avatar menu. Instance administrators of the active community's server also get its admin
  * dashboard, which the server serves at its own origin (so it opens in its own tab).
  */
+/** The server's admin dashboard (`<server>/admin`) when I administer that server and it serves one; else null. */
+export function useAdminDashboard(serverId: Id | undefined): string | null {
+  const account = useAccount(serverId ?? '').data;
+  const caps = useCapabilities(serverId).data;
+  return serverId && account?.isInstanceAdmin && hasFeature(caps, 'admin.web') ? new URL('/admin', serverId).toString() : null;
+}
+
 export function AccountMenu({ serverId }: { serverId: Id | undefined }) {
   const me = useMe(serverId).data;
   const account = useAccount(serverId ?? '').data;
-  const caps = useCapabilities(serverId).data;
-  const admin = !!serverId && !!account?.isInstanceAdmin && hasFeature(caps, 'admin.web');
+  const dashboard = useAdminDashboard(serverId);
   return (
     <Menu.Root>
       <Menu.Trigger className="mu-icon-btn" aria-label="Account menu" style={{ width: 'auto', padding: 2 }}>
@@ -26,9 +32,9 @@ export function AccountMenu({ serverId }: { serverId: Id | undefined }) {
           {account && <Menu.Label className="mu-section-label" style={{ padding: '6px 8px' }}>{account.displayName} · @{account.username}</Menu.Label>}
           <Menu.Item className="mu-row" onSelect={() => useUi.getState().set({ preferencesOpen: true })}><Settings size={15} aria-hidden />Preferences</Menu.Item>
           <Menu.Item className="mu-row" onSelect={() => openModule('connections')}><Server size={15} aria-hidden />Servers</Menu.Item>
-          {admin && (
+          {dashboard && (
             <Menu.Item className="mu-row" asChild>
-              <a href={new URL('/admin', serverId).toString()} target="_blank" rel="noopener noreferrer"><ShieldCheck size={15} aria-hidden />Server admin dashboard</a>
+              <a href={dashboard} target="_blank" rel="noopener noreferrer"><ShieldCheck size={15} aria-hidden />Server admin dashboard</a>
             </Menu.Item>
           )}
         </Menu.Content>

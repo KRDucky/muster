@@ -2,6 +2,8 @@ import { create } from 'zustand';
 import type { Id } from '@/types/models';
 import type { ConnectionQuality, MediaPath, ShareOptions, ShareResult, TransmitMode, TransmitTarget, WhisperTarget } from '@/services/media';
 import { media } from '@/services/container';
+import { useShell } from './shellStore';
+import { useUi } from './uiStore';
 
 /**
  * Communication sessions live here, NOT in panels. Panels only read this store
@@ -25,7 +27,8 @@ export interface SessionState {
   activeTarget: TransmitTarget | null;
   receiving: { kind: 'whisper' | 'broadcast'; fromUserId: Id } | null;
   path: MediaPath | null;
-  call: { id: Id; title: string; participantIds: Id[]; video: boolean; since: number } | null;
+  /** `from`: the text channel open when the call started, its card's way back. */
+  call: { id: Id; title: string; participantIds: Id[]; video: boolean; since: number; from: Id | null } | null;
   pictureInPicture: 'call' | 'stream' | null;
   watchingStreamId: Id | null;
 
@@ -80,7 +83,7 @@ export const useSession = create<SessionState>()((set, get) => ({
   async toggleCamera() { if (get().camera) { media().stopCamera(); set({ camera: false }); } else { await media().startCamera(); set({ camera: true }); } },
   async startShare(o) { const result = await media().startShare(o); set({ share: { ...o, result } }); },
   stopShare() { media().stopShare(); set({ share: null }); },
-  async startCall(title, participantIds, video) { const { callId, path } = await media().startCall(participantIds, video); set({ call: { id: callId, title, participantIds, video, since: Date.now() }, camera: video, path }); },
+  async startCall(title, participantIds, video) { const { callId, path } = await media().startCall(participantIds, video); const from = useShell.getState().lastText[useUi.getState().activeCommunityId] ?? null; set({ call: { id: callId, title, participantIds, video, since: Date.now(), from }, camera: video, path }); },
   endCall() { media().endCall(); set({ call: null, camera: false, share: null, pictureInPicture: null }); },
   setPip(pictureInPicture) { set({ pictureInPicture }); },
   watch(watchingStreamId) { set({ watchingStreamId }); },
