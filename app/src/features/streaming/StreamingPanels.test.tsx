@@ -32,6 +32,8 @@ describe('stream player', () => {
     render(<QueryClientProvider client={new QueryClient()}><Tooltip.Provider><StreamPlayerPanel {...({ ...props, params: { channelId: `${A}|ch-s2` } } as IDockviewPanelProps<ModuleParams>)} /></Tooltip.Provider></QueryClientProvider>);
     expect(await screen.findByRole('button', { name: 'Theater mode' })).toBeTruthy();
     expect(screen.queryByText('Night ops')).toBeNull();
+    // The chat card follows the session's stream, so the player makes its stream the watched one.
+    expect(useSession.getState().watchingStreamId).toBe(`${A}|s2`);
   });
 
   it('offers Go live and Viewers with sample data', async () => {

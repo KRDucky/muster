@@ -126,3 +126,13 @@ describe('event details with nothing picked', () => {
     expect(await screen.findByText('No upcoming events')).toBeTruthy();
   });
 });
+
+describe('event details when the next event cannot be looked up', () => {
+  it('says the lookup failed instead of claiming nothing is coming up', async () => {
+    useUi.setState({ selectedOccurrence: null });
+    calendar.listEvents.mockRejectedValue(new Error('down'));
+    show();
+    expect(await screen.findByText("Couldn't load upcoming events")).toBeTruthy();
+    expect(screen.queryByText('No upcoming events')).toBeNull();
+  });
+});

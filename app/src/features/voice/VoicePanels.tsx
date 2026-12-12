@@ -97,8 +97,10 @@ export function VoiceRoomPanel({ params }: IDockviewPanelProps<ModuleParams>) {
           {(rooms) => {
             const r = rooms.find((x) => x.id === roomId);
             if (r) return <RoomCard room={r} detailed />;
-            if (!rooms.length) return <StateMessage title="No rooms" body="Create a temporary room to start talking." />;
-            return <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 8 }}>{rooms.map((x) => <RoomCard key={x.id} room={x} detailed={false} />)}</div>;
+            // A room asked for by link that has since closed says so, above the rooms still open.
+            const closed = params.roomId ? <StateMessage title="Room closed" body="Temporary rooms close when empty." /> : null;
+            if (!rooms.length) return closed ?? <StateMessage title="No rooms" body="Create a temporary room to start talking." />;
+            return <>{closed}<div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 8 }}>{rooms.map((x) => <RoomCard key={x.id} room={x} detailed={false} />)}</div></>;
           }}
         </QueryState>
       </div>

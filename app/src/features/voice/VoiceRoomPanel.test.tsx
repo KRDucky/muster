@@ -14,7 +14,15 @@ vi.mock('@/services/container', () => ({
 }));
 const { VoiceRoomPanel } = await import('./VoicePanels');
 
+const show = (params: object) => render(<QueryClientProvider client={new QueryClient()}><Tooltip.Provider><VoiceRoomPanel {...({ params } as unknown as IDockviewPanelProps<ModuleParams>)} /></Tooltip.Provider></QueryClientProvider>);
+
 describe('voice card', () => {
+  it('a room that closed says so, above the rooms still open', async () => {
+    show({ channelId: 'v1', roomId: 'gone' });
+    expect(await screen.findByText('Room closed')).toBeTruthy();
+    expect(screen.getByText('Alpha squad')).toBeTruthy();
+  });
+
   it('a voice channel with no room picked lists its rooms to join', async () => {
     render(<QueryClientProvider client={new QueryClient()}><Tooltip.Provider><VoiceRoomPanel {...({ params: { channelId: 'v1' } } as unknown as IDockviewPanelProps<ModuleParams>)} /></Tooltip.Provider></QueryClientProvider>);
     expect(await screen.findByText('Alpha squad')).toBeTruthy();

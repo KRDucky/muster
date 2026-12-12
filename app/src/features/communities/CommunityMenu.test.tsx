@@ -14,7 +14,7 @@ const { CommunityMenu } = await import('./CommunityMenu');
 const wing = (myRole: Community['myRole']) => ({ id: 'https://a.example|k1', name: 'Weekend Wing', instanceId: 'https://a.example', myRole } as Community);
 const open = async (role: Community['myRole']) => {
   render(<QueryClientProvider client={new QueryClient()}><CommunityMenu community={wing(role)} /></QueryClientProvider>);
-  fireEvent.pointerDown(screen.getByRole('button', { name: 'Community menu' }), { button: 0, ctrlKey: false });
+  fireEvent.pointerDown(screen.getByRole('button', { name: 'Weekend Wing, community menu' }), { button: 0, ctrlKey: false });
   return screen.findByRole('menuitem', { name: 'Invite people' });
 };
 

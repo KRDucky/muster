@@ -164,7 +164,10 @@ export function EventDetailsPanel() {
     return { from: new Date(at - 864e5).toISOString(), to: new Date(at + (selected?.occurrence ? 1 : 90) * 864e5).toISOString() };
   }, [selected]);
   const query = useQuery({ queryKey: [...qk.eventsIn(range.from, range.to), 'details'], queryFn: () => services().calendar.listEvents(range), enabled: !!selected, refetchInterval: 60_000 });
-  if (!selected) return upcoming.isPending ? null : <StateMessage title="No upcoming events" body="Choose an event in the calendar, or create one." />;
+  if (!selected) {
+    if (upcoming.isError) return <StateMessage title="Couldn't load upcoming events" body="Choose an event in the calendar." action={<Button onClick={() => void upcoming.refetch()}>Retry</Button>} />;
+    return upcoming.isPending ? null : <StateMessage title="No upcoming events" body="Choose an event in the calendar, or create one." />;
+  }
   const answer = async (e: CalendarEvent, status: RsvpChoice) => {
     try { await services().calendar.setRsvp(e.id, e.occurrenceStart, status); setProblem(null); } catch (err) { setProblem(problemOf(err)); }
     await qc.invalidateQueries({ queryKey: qk.events });

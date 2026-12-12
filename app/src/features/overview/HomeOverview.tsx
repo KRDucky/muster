@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { useQueries } from '@tanstack/react-query';
+import { useQueries, useQueryClient } from '@tanstack/react-query';
 import { CalendarDays, ListTodo } from 'lucide-react';
 import type { AppNotification, NotificationKind } from '@/types/models';
 import { services } from '@/services/container';
@@ -28,6 +28,7 @@ const KINDS: [string, NotificationKind[]][] = [
 export function HomeOverviewPanel() {
   const range = useMemo(() => { const now = new Date(); now.setMinutes(0, 0, 0); return { from: now.toISOString(), to: new Date(now.getTime() + UPCOMING_DAYS * 864e5).toISOString() }; }, []);
   const dms = useDirectChannels();
+  const qc = useQueryClient();
   const communityList = useCommunities();
   const communities = communityList.data ?? [];
   const channelLists = useQueries({ queries: communities.map((c) => ({ queryKey: qk.channels(c.id), queryFn: () => services().communities.getChannels(c.id) })) });
@@ -48,7 +49,7 @@ export function HomeOverviewPanel() {
   const retry = () => sources.filter((q) => q.isError).forEach((q) => void q.refetch());
   const any = unreadDms.length + unreadChannels.length + upcoming.length + fresh.length + open.length > 0;
 
-  const note = (n: AppNotification) => { const Icon = KIND_ICON[n.kind]; return <Row key={n.id} onClick={() => { void services().notifications.markRead([n.id], true); openTarget(n); }} leading={<Icon size={18} aria-hidden />} title={n.title} sub={n.body} />; };
+  const note = (n: AppNotification) => { const Icon = KIND_ICON[n.kind]; return <Row key={n.id} onClick={() => { void services().notifications.markRead([n.id], true).then(() => qc.invalidateQueries({ queryKey: qk.notifications })); openTarget(n); }} leading={<Icon size={18} aria-hidden />} title={n.title} sub={n.body} />; };
   return (
     <div className="mu-panel mu-panel-scroll">
       <LeftOutNotice list="events" queryKey={qk.events} />

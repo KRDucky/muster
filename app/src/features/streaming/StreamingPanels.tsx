@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { IDockviewPanelProps } from 'dockview-react';
 import { Globe, Lock, PictureInPicture2, Maximize2, Radio, Users } from 'lucide-react';
 import { replaceCard } from '@/features/workspaces/actions';
@@ -66,11 +66,15 @@ export function StreamPlayerPanel({ params, api }: IDockviewPanelProps<ModulePar
   const watching = useSession((s) => s.watchingStreamId);
   const [side, setSide] = useState<(typeof SIDE)[number]>('stream-chat');
   const show = (m: (typeof SIDE)[number]) => { const next = side === m ? 'stream-chat' : m; setSide(next); replaceCard(next, SIDE); };
+  // A stream asked for, else the stream of the channel shown, else the one I'm watching.
+  const list = live.data ?? [];
+  const shown = (params.streamId ? list.find((x) => x.id === params.streamId) : undefined)
+    ?? (params.channelId ? list.find((x) => x.channelId === params.channelId) : undefined)
+    ?? list.find((x) => x.id === watching);
+  // The chat card follows the session's stream: make the shown stream the watched one.
+  useEffect(() => { if (shown && shown.id !== watching) useSession.getState().watch(shown.id); }, [shown, watching]);
   return <QueryState query={live}>{(list) => {
-    // A stream asked for, else the stream of the channel shown, else the one I'm watching.
-    const st = (params.streamId ? list.find((x) => x.id === params.streamId) : undefined)
-      ?? (params.channelId ? list.find((x) => x.channelId === params.channelId) : undefined)
-      ?? list.find((x) => x.id === watching);
+    const st = shown;
     if (!st) return list.length ? <StreamBrowserPanel /> : <StateMessage title="Nobody is live" body="Live broadcasts from your communities appear here." />;
     return (
       <div style={{ height: '100%', position: 'relative' }}>

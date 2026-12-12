@@ -12,7 +12,7 @@ export function CommunityMenu({ community }: { community: Community }) {
   return (
     <>
       <Menu.Root>
-        <Menu.Trigger className="mu-row mu-community-menu" aria-label="Community menu">
+        <Menu.Trigger className="mu-row mu-community-menu" aria-label={`${community.name}, community menu`}>
           <strong style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', textAlign: 'left' }}>{community.name}</strong>
           <ChevronDown size={16} aria-hidden />
         </Menu.Trigger>
