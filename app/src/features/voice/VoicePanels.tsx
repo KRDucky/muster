@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { IDockviewPanelProps } from 'dockview-react';
-import { Lock, Megaphone, MicOff, Monitor, PhoneOff, Plus, PictureInPicture2, Star, Video, VideoOff, MessageSquareShare, Mic } from 'lucide-react';
+import { ArrowLeft, Lock, Megaphone, MicOff, Monitor, PhoneOff, Plus, PictureInPicture2, Star, Video, VideoOff, MessageSquareShare, Mic } from 'lucide-react';
 import type { Channel, VoiceRoom } from '@/types/models';
 import type { ModuleParams } from '@/types/workspace';
 import { services } from '@/services/container';
-import { qk, useRooms, useUsers } from '@/hooks/queries';
+import { qk, useChannel, useRooms, useUsers } from '@/hooks/queries';
+import { useShell } from '@/stores/shellStore';
+import { openChannel } from '@/features/workspaces/actions';
 import { useSession } from '@/stores/sessionStore';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, IconButton, Segmented } from '@/components/ui/primitives';
@@ -101,10 +103,15 @@ export function CallPanel(props: IDockviewPanelProps<ModuleParams>) {
   const s = useSession();
   const [sharing, setSharing] = useState(false);
   const people = useUsers(s.call?.participantIds ?? []).data ?? [];
+  // The way back to the conversation: the call keeps running (the voice bar shows it).
+  const community = useUi((x) => x.activeCommunityId);
+  const backId = useShell((x) => x.lastText[community]);
+  const back = useChannel(backId).data;
   if (!s.call) return <StateMessage title="No active call" body="Start a call from a direct message or a voice room. Calls keep running if you close this panel." action={<Button variant="primary" icon={Video} onClick={() => s.startCall('Alpha Squad', ['rook', 'ash'], true)}>Start a test call</Button>} />;
   return (
     <div className="mu-panel" style={{ background: 'var(--mu-bg-0)' }}>
       <header style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '6px 10px', borderBottom: '1px solid var(--mu-line)', fontSize: 12 }}>
+        {back && <Button variant="ghost" icon={ArrowLeft} onClick={() => openChannel(back.id)}>Back to #{back.name}</Button>}
         <strong>{s.call.title}</strong><span style={{ color: 'var(--mu-text-3)' }}>{people.length + 1} participants</span><span style={{ flex: 1 }} />
         {s.path && <span className="mu-tag" style={{ color: 'var(--mu-text-3)' }} title="Media path. Peer addresses are never shown.">{MEDIA_PATH_LABEL[s.path]}</span>}
       </header>

@@ -81,6 +81,14 @@ describe('account menu', () => {
   });
 });
 
+describe('preset tabs a11y', () => {
+  it('preset tabs point at no missing panel', () => {
+    useShell.setState({ view: 'community' });
+    wrap(<PresetTabs />);
+    for (const t of screen.getAllByRole('tab')) expect(t.hasAttribute('aria-controls')).toBe(false);
+  });
+});
+
 describe('account menu servers', () => {
   it('the account menu opens the servers list', async () => {
     wrap(<AccountMenu serverId={A} />);

@@ -13,9 +13,7 @@ import { openChannel, openModule } from '@/features/workspaces/actions';
 import { isSnoozed } from '@/lib/notifications';
 import { selectOccurrence } from '@/features/calendar/CalendarPanels';
 
-/** Overview widgets. Each respects the Overview scope (all communities or one). */
-const inScope = (communityId: string | null) => { const s = useUi.getState().overviewScope; return s === 'all' || communityId === null || communityId === s; };
-const useScope = () => useUi((s) => s.overviewScope);
+/** Overview widgets: across all my communities. */
 
 export const KIND_ICON: Record<NotificationKind, typeof Bell> = { mention: AtSign, dm: MessageSquare, event: CalendarDays, 'event-invite': CalendarDays, approval: BadgeCheck, announcement: Megaphone, live: Radio, document: FileText, task: ListTodo, 'friend-request': UserPlus, 'community-invite': Mail };
 
@@ -54,13 +52,12 @@ export const AnnouncementsWidget = () => <NotificationsPanel title="Important" k
 export const MyTasksPanel = () => <TaskListView channelId={null} />;
 
 export function UnreadPanel() {
-  useScope();
   const dms = useDirectChannels();
   const communities = useCommunities().data ?? [];
   return (
     <div className="mu-panel mu-panel-scroll">
       <QueryState query={dms}>{(list) => <Section label="Direct">{list.filter((c) => c.unreadCount).map((c) => <Row key={c.id} title={c.name} trailing={<span className="mu-badge">{c.unreadCount}</span>} onClick={() => openChannel(c.id)} />)}</Section>}</QueryState>
-      {communities.filter((c) => inScope(c.id)).map((c) => <UnreadForCommunity key={c.id} communityId={c.id} name={c.name} />)}
+      {communities.map((c) => <UnreadForCommunity key={c.id} communityId={c.id} name={c.name} />)}
     </div>
   );
 }
@@ -74,12 +71,11 @@ function UnreadForCommunity({ communityId, name }: { communityId: string; name: 
 const UPCOMING_DAYS = 14;
 /** The next two weeks of occurrences in the communities shown (and my personal events). */
 export function UpcomingEventsPanel() {
-  useScope();
   const range = useMemo(() => { const now = new Date(); now.setMinutes(0, 0, 0); return { from: now.toISOString(), to: new Date(now.getTime() + UPCOMING_DAYS * 864e5).toISOString() }; }, []);
   const query = useEvents(range);
   return (
     <div className="mu-panel mu-panel-scroll">
-      <QueryState query={query} isEmpty={(evs) => !evs.length} empty={{ title: 'Nothing coming up', body: 'Events in the next two weeks appear here.' }}>{(evs) => <Section label="Next 2 weeks">{evs.filter((e) => e.communityId === null || inScope(e.communityId)).map((e) => (
+      <QueryState query={query} isEmpty={(evs) => !evs.length} empty={{ title: 'Nothing coming up', body: 'Events in the next two weeks appear here.' }}>{(evs) => <Section label="Next 2 weeks">{evs.map((e) => (
         <Row key={`${e.id}@${e.occurrenceStart}`} onClick={() => selectOccurrence(e)} leading={<CalendarDays size={18} aria-hidden />} title={e.title} sub={`${new Date(e.occurrenceStart).toLocaleString([], { weekday: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}${e.communityId ? '' : ' · Personal'}`}
           meta={e.participantLimit !== null ? `${e.goingCount}/${e.participantLimit}` : `${e.goingCount} going`} trailing={e.myRsvp ? <span className="mu-tag" style={{ color: e.myRsvp === 'going' ? 'var(--mu-ok)' : 'var(--mu-warn)' }}>{e.myRsvp}</span> : null} />
       ))}</Section>}</QueryState>
@@ -106,10 +102,9 @@ function RoomAvatars({ ids }: { ids: string[] }) {
 }
 
 export function LiveNowPanel() {
-  useScope();
   const query = useLive();
   const watch = useSession((s) => s.watch);
-  return <div className="mu-panel mu-panel-scroll"><QueryState query={query}>{(list) => <Section label="Live now">{list.filter((s) => inScope(s.communityId)).map((s) => <Row key={s.id} title={s.title} sub={`${s.game} · ${s.provider}`} meta={`${s.viewerCount}`} trailing={<IconButton icon={Play} label={`Watch ${s.title}`} onClick={() => { watch(s.id); openModule('stream-player'); }} />} />)}</Section>}</QueryState></div>;
+  return <div className="mu-panel mu-panel-scroll"><QueryState query={query}>{(list) => <Section label="Live now">{list.map((s) => <Row key={s.id} title={s.title} sub={`${s.game} · ${s.provider}`} meta={`${s.viewerCount}`} trailing={<IconButton icon={Play} label={`Watch ${s.title}`} onClick={() => { watch(s.id); openModule('stream-player'); }} />} />)}</Section>}</QueryState></div>;
 }
 
 export function FriendsPanel() {
