@@ -110,3 +110,29 @@ describe('event details', () => {
     expect(useUi.getState().selectedOccurrence?.occurrence).toBe('2030-01-11T20:00:00Z');
   });
 });
+
+describe('event details with nothing picked', () => {
+  it('event details shows the next event when none is picked', async () => {
+    useUi.setState({ selectedOccurrence: null });
+    show();
+    expect(await screen.findByText('Next up')).toBeTruthy();
+    expect(await screen.findByRole('heading', { name: /Op Anvil/ })).toBeTruthy();
+  });
+
+  it('says there is nothing coming up when there is no next event', async () => {
+    useUi.setState({ selectedOccurrence: null });
+    calendar.listEvents.mockResolvedValue([]);
+    show();
+    expect(await screen.findByText('No upcoming events')).toBeTruthy();
+  });
+});
+
+describe('event details when the next event cannot be looked up', () => {
+  it('says the lookup failed instead of claiming nothing is coming up', async () => {
+    useUi.setState({ selectedOccurrence: null });
+    calendar.listEvents.mockRejectedValue(new Error('down'));
+    show();
+    expect(await screen.findByText("Couldn't load upcoming events")).toBeTruthy();
+    expect(screen.queryByText('No upcoming events')).toBeNull();
+  });
+});

@@ -34,6 +34,15 @@ beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new 
 afterEach(() => { vi.useRealTimers(); });
 
 describe('calendar views', () => {
+  it('the calendar module scopes to params.channelId', async () => {
+    render(<QueryClientProvider client={new QueryClient()}><Tooltip.Provider>
+      <CalendarPanel {...({ params: { channelId: `${A}|cal1` }, api: { updateParameters: vi.fn() } } as unknown as Parameters<typeof CalendarPanel>[0])} />
+    </Tooltip.Provider></QueryClientProvider>);
+    await waitFor(() => expect(calendar.listEvents).toHaveBeenCalled());
+    expect(calendar.listEvents.mock.calls.every(([, id]) => id === `${A}|cal1`)).toBe(true);
+    expect(screen.queryByRole('button', { name: /social · Wing/ })).toBeNull();
+  });
+
   it("asks every server for the month grid's range, at most 100 days", async () => {
     show();
     await waitFor(() => expect(calendar.listEvents).toHaveBeenCalled());

@@ -4,7 +4,7 @@ import type { Id } from './models';
 /** Every dockable panel type is registered once under a stable id. */
 export type ModuleId =
   | 'navigator' | 'channel' | 'direct-messages' | 'voice-room' | 'call' | 'members' | 'friends'
-  | 'communities' | 'activity' | 'unread' | 'upcoming-events' | 'active-voice' | 'live-now'
+  | 'communities' | 'activity' | 'unread' | 'upcoming-events' | 'home-overview' | 'active-voice' | 'live-now'
   | 'invitations' | 'announcements' | 'my-tasks' | 'notifications'
   | 'stream-player' | 'stream-chat' | 'stream-browser' | 'viewers' | 'broadcast'
   | 'calendar' | 'availability' | 'event-details' | 'operation' | 'objectives'
@@ -49,22 +49,12 @@ export interface ModuleDefinition {
 export interface PresetPanel { module: ModuleId; params?: ModuleParams }
 export interface PresetGroup { size: number; panels: PresetPanel[] }
 export interface PresetColumn { size: number; groups: PresetGroup[] }
-export interface WorkspacePreset { id: string; name: string; icon: LucideIcon; description: string; columns: PresetColumn[] }
+export interface WorkspacePreset { id: string; name: string; icon: LucideIcon; columns: PresetColumn[] }
 
-export const WORKSPACE_FORMAT = 'muster.workspace' as const;
-export const WORKSPACE_FORMAT_VERSION = 1 as const;
-
-/** Versioned, portable workspace document used for persistence, import/export and sharing. */
-export interface WorkspaceDocument {
-  format: typeof WORKSPACE_FORMAT;
-  version: typeof WORKSPACE_FORMAT_VERSION;
-  id: string;
-  name: string;
-  basePresetId: string | null;
-  /** Opens automatically for this community or game group. */
-  assignment: { communityId?: Id; groupId?: Id } | null;
-  locked: boolean;
-  /** Output of DockviewApi.toJSON(); null means "use the preset". */
-  layout: unknown | null;
-  updatedAt: string;
-}
+/** The four fixed layouts, picked with the tabs in the top bar. */
+export type PresetId = 'community' | 'operations' | 'events' | 'streaming';
+/** What the dock shows: a preset for the active community, or Home (DMs, friends, overview). */
+export type ShellView = PresetId | 'home';
+/** The active community's channels a preset is built around; null when it has none. */
+/** `live`: talking to a real server, where modules with no backend yet are left out (presets.MOCK_ONLY). */
+export interface PresetContext { textChannelId: Id | null; voiceChannelId: Id | null; live?: boolean }

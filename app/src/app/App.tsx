@@ -2,11 +2,12 @@ import { useEffect, useLayoutEffect, useState } from 'react';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { resolveScale, useSettings } from '@/stores/settingsStore';
 import { desktop } from '@/services/container';
-import { TitleBar, EditBar, OverviewScopeBar } from '@/components/shell/TitleBar';
+import { TitleBar } from '@/components/shell/TitleBar';
 import { ConnectionBanner, PictureInPicture, Toasts, VoiceBar } from '@/components/shell/VoiceBar';
 import { CommandPalette } from '@/components/shell/CommandPalette';
 import { WorkspaceHost } from '@/features/workspaces/WorkspaceHost';
-import { ModuleLibrary } from '@/features/workspaces/ModuleLibrary';
+import { useNarrow } from '@/features/workspaces/narrow';
+import { CommunityRail } from '@/components/shell/CommunityRail';
 import { PreferencesDialog } from '@/features/settings/PreferencesDialog';
 import { SignInDialog, usePrimarySignInPrompt } from '@/features/servers/SignInDialog';
 import { hasUnsavedDocuments } from '@/stores/documentDraftStore';
@@ -17,6 +18,7 @@ import { appearanceAttributes, applyAppearance } from './appearance';
 /** Shell layout: title bar, optional edit/scope/connection bars, dock area, voice bar. */
 export function App() {
   const s = useSettings();
+  const narrow = useNarrow();
   const [osTheme, setOsTheme] = useState(desktop().osTheme());
   const [width, setWidth] = useState(window.innerWidth);
   useEffect(() => desktop().onOsThemeChange(setOsTheme), []);
@@ -36,14 +38,13 @@ export function App() {
     <Tooltip.Provider>
       <div className="mu-app" style={{ zoom: resolveScale(s.scale, width) }}>
         <TitleBar />
-        <p className="mu-tag" style={{ margin: '4px 8px', alignSelf: 'flex-start' }}>{import.meta.env.VITE_API_MODE === 'http' ? 'Live: servers, accounts and communities · areas not wired yet say so' : 'Mock workspace · simulated server and media actions'}</p>
-        <EditBar />
         <ConnectionBanner />
-        <OverviewScopeBar />
-        <WorkspaceHost />
+        <div className="mu-shell-row">
+          {!narrow && <CommunityRail />}
+          <WorkspaceHost />
+        </div>
         <VoiceBar />
         <CommandPalette />
-        <ModuleLibrary />
         <PreferencesDialog />
         <SignInDialog />
         <PictureInPicture />

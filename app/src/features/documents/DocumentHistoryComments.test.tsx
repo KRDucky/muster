@@ -42,7 +42,8 @@ vi.mock('@/services/container', () => ({
 const { DocumentChannelView } = await import('./DocumentPanels');
 const channel = { id: D, name: 'wiki', type: 'documents', communityId: `${A}|k1` } as Channel;
 const show = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><Tooltip.Provider><DocumentChannelView channel={channel} /></Tooltip.Provider></QueryClientProvider>);
-const tab = async (name: string) => fireEvent.click(await screen.findByRole('tab', { name: new RegExp(`^${name}`) }));
+// In a documents channel, history and comments open in the side card beside the page.
+const tab = async (name: string) => fireEvent.click(await screen.findByRole('button', { name: new RegExp(`^${name === 'History' ? 'Revisions' : name}`) }));
 
 beforeEach(() => { vi.clearAllMocks(); perms = []; useUi.setState({ selectedDocument: { id: DOC, channelId: D } }); vi.spyOn(window, 'confirm').mockReturnValue(true); });
 

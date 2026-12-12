@@ -33,6 +33,8 @@ export function selectOccurrence(e: Pick<CalendarEvent, 'id' | 'occurrenceStart'
 
 /** Month / week / day / agenda over the occurrences in view: one calendar channel's, or every calendar I can see. */
 export function CalendarPanel({ params, api, channel }: IDockviewPanelProps<ModuleParams> & { channel?: Channel }) {
+  // A calendar channel's body passes the channel; the calendar card on Events is pointed at one by params.
+  const scope = channel?.id ?? params.channelId;
   const [view, setView] = useState<View>(params.calendarView ?? 'month');
   const [cursor, setCursor] = useState(() => new Date());
   const [tz, setTz] = useState<string>('local');
@@ -40,11 +42,11 @@ export function CalendarPanel({ params, api, channel }: IDockviewPanelProps<Modu
   const [creating, setCreating] = useState<{ start: Date; zone: string } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const range = useMemo(() => rangeFor(view, cursor), [view, cursor]);
-  const query = useEvents(range, channel?.id);
+  const query = useEvents(range, scope);
   const calendars = useChannelsOfType('calendar');
   const changeView = (v: View) => { setView(v); api.updateParameters({ calendarView: v }); };
   const step = (dir: number) => { const d = new Date(cursor); if (view === 'month') { d.setDate(1); d.setMonth(d.getMonth() + dir); } else d.setDate(d.getDate() + dir * (view === 'day' ? 1 : view === 'agenda' ? AGENDA_DAYS : 7)); setCursor(d); };
-  const chips = channel ? [] : [...calendars.map((c) => ({ key: c.channel.id, label: `${c.channel.name} · ${c.community.name}` })), { key: 'personal', label: 'Personal' }];
+  const chips = scope ? [] : [...calendars.map((c) => ({ key: c.channel.id, label: `${c.channel.name} · ${c.community.name}` })), { key: 'personal', label: 'Personal' }];
   const visible = (query.data ?? []).filter((e) => !hidden.has(keyOf(e)));
   /** One iCalendar file per server: an export names events on one server only. */
   const exportVisible = async () => {
@@ -73,7 +75,7 @@ export function CalendarPanel({ params, api, channel }: IDockviewPanelProps<Modu
           {chips.map((c) => <Chip key={c.key} pressed={!hidden.has(c.key)} onClick={() => { const n = new Set(hidden); if (n.has(c.key)) n.delete(c.key); else n.add(c.key); setHidden(n); }}><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: calendarColor(c.key), marginRight: 5 }} />{c.label}</Chip>)}
         </div>
       )}
-      {!channel && <LeftOutNotice list="events" queryKey={qk.events} />}
+      {!scope && <LeftOutNotice list="events" queryKey={qk.events} />}
       {problem && <p role="alert" style={{ margin: '6px 10px', color: 'var(--mu-err)' }}>{problem}</p>}
       <QueryState query={query}>
         {() => {
@@ -82,7 +84,7 @@ export function CalendarPanel({ params, api, channel }: IDockviewPanelProps<Modu
           return <TimeGrid events={visible} days={rangeDays(cursor, view)} tz={tz} onCreate={setCreating} />;
         }}
       </QueryState>
-      <EventEditorDialog open={creating !== null} onOpenChange={(o) => { if (!o) setCreating(null); }} defaultStart={creating?.start} defaultTimeZone={creating?.zone} defaultChannelId={channel?.id} />
+      <EventEditorDialog open={creating !== null} onOpenChange={(o) => { if (!o) setCreating(null); }} defaultStart={creating?.start} defaultTimeZone={creating?.zone} defaultChannelId={scope} />
     </div>
   );
 }
@@ -147,7 +149,12 @@ function Agenda({ events, from, tz }: { events: CalendarEvent[]; from: Date; tz:
 
 /** The selected occurrence: when, where, my answer, who is coming, and (host, after it starts) who came. */
 export function EventDetailsPanel() {
-  const selected = useUi((s) => s.selectedOccurrence);
+  const picked = useUi((s) => s.selectedOccurrence);
+  // With nothing picked, the next occurrence (Events' empty state, as Guilded's event card).
+  const soon = useMemo(() => { const now = new Date(); now.setMinutes(0, 0, 0); return { from: now.toISOString(), to: new Date(now.getTime() + 90 * 864e5).toISOString() }; }, []);
+  const upcoming = useQuery({ queryKey: [...qk.eventsIn(soon.from, soon.to), 'next'], queryFn: () => services().calendar.listEvents(soon), enabled: !picked });
+  const next = [...(upcoming.data ?? [])].filter((e) => Date.parse(e.occurrenceEnd) > Date.now()).sort((a, b) => Date.parse(a.occurrenceStart) - Date.parse(b.occurrenceStart))[0];
+  const selected = picked ?? (next ? { eventId: next.id, occurrence: next.occurrenceStart } : null);
   const qc = useQueryClient();
   const [editing, setEditing] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
@@ -157,7 +164,10 @@ export function EventDetailsPanel() {
     return { from: new Date(at - 864e5).toISOString(), to: new Date(at + (selected?.occurrence ? 1 : 90) * 864e5).toISOString() };
   }, [selected]);
   const query = useQuery({ queryKey: [...qk.eventsIn(range.from, range.to), 'details'], queryFn: () => services().calendar.listEvents(range), enabled: !!selected, refetchInterval: 60_000 });
-  if (!selected) return <StateMessage title="No event selected" body="Choose an event in the calendar." />;
+  if (!selected) {
+    if (upcoming.isError) return <StateMessage title="Couldn't load upcoming events" body="Choose an event in the calendar." action={<Button onClick={() => void upcoming.refetch()}>Retry</Button>} />;
+    return upcoming.isPending ? null : <StateMessage title="No upcoming events" body="Choose an event in the calendar, or create one." />;
+  }
   const answer = async (e: CalendarEvent, status: RsvpChoice) => {
     try { await services().calendar.setRsvp(e.id, e.occurrenceStart, status); setProblem(null); } catch (err) { setProblem(problemOf(err)); }
     await qc.invalidateQueries({ queryKey: qk.events });
@@ -179,6 +189,7 @@ export function EventDetailsPanel() {
         return (
           <div className="mu-panel mu-panel-scroll" style={{ padding: 14, gap: 12 }}>
             <div>
+              {!picked && <div className="mu-section-label" style={{ padding: 0 }}>Next up</div>}
               <div style={{ fontSize: 11, fontWeight: 600, color: calendarColor(keyOf(e)), textTransform: 'uppercase' }}>{e.channelId ? 'Calendar' : 'Personal'}{e.recurrence && ` · repeats ${e.recurrence.interval > 1 ? `every ${e.recurrence.interval} ` : ''}${e.recurrence.frequency}`}</div>
               <h2 style={{ margin: '3px 0', fontSize: 18, display: 'flex', alignItems: 'center', gap: 6 }}><span style={{ flex: 1 }}>{e.title}</span><IconButton icon={Download} label="Export to calendar app" onClick={() => void exportOne(e)} /><IconButton icon={Pencil} label="Edit event" onClick={() => setEditing(true)} /></h2>
               <div style={{ fontSize: 12.5, color: 'var(--mu-text-2)' }}>{new Date(e.occurrenceStart).toLocaleString([], { dateStyle: 'full', timeStyle: 'short' })} · {e.durationMinutes >= 60 ? `${+(e.durationMinutes / 60).toFixed(2)} h` : `${e.durationMinutes} min`}</div>

@@ -12,4 +12,10 @@ describe('saved settings', () => {
     expect(merged.shortcuts.previousPanel).toBe('Ctrl+[');
     expect(mergeSettings(undefined, defaults).shortcuts).toEqual(defaults.shortcuts);
   });
+
+  it('drop shortcuts that no longer exist', () => {
+    const merged = mergeSettings({ shortcuts: { customize: 'Ctrl+Shift+E', palette: 'Ctrl+P' } }, useSettings.getState());
+    expect(Object.keys(merged.shortcuts).sort()).toEqual(Object.keys(useSettings.getState().shortcuts).sort());
+    expect(merged.shortcuts.palette).toBe('Ctrl+P');
+  });
 });
