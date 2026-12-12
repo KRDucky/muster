@@ -120,7 +120,23 @@ input[type='range'], input[type='checkbox'] { accent-color: var(--mu-accent); }
 .mu-editing .dockview-theme-muster .dv-groupview { outline: 1px dashed var(--mu-line-2); outline-offset: -1px; }
 .mu-editing .dockview-theme-muster .dv-tab { cursor: grab; }
 
-/* Messages */
+/* Messages: cozy (24px avatar beside the name, the run packed beneath) or compact (16px avatar and
+   name on the first line, time on the right). Both name the author once per run. */
+.mu-msg { position: relative; display: flex; gap: 8px; padding: 1px 14px; }
+.mu-msg[data-head] { padding-top: 6px; }
+.mu-msg[data-layout='compact'][data-head] { padding-top: 4px; }
+.mu-msg-gutter { width: 24px; flex: none; padding-top: 1px; }
+.mu-msg-line { display: flex; gap: 6px; align-items: baseline; min-width: 0; }
+.mu-msg-line > .mu-avatar { align-self: center; border-radius: 50%; }
+.mu-msg[data-layout='cozy'] .mu-avatar { border-radius: 50%; }
+.mu-msg-body { font-size: 13.5px; overflow-wrap: anywhere; min-width: 0; }
+.mu-msg[data-layout='compact'] .mu-msg-body { flex: 1; font-size: 13px; }
+.mu-msg-indent { width: 16px; flex: none; }
+.mu-msg-time { font-size: 11px; color: var(--mu-text-3); white-space: nowrap; }
+.mu-msg[data-layout='compact'] .mu-msg-time { margin-left: auto; }
+/* Compact: only the run's first line shows its time; the rest show it on hover. */
+.mu-msg[data-layout='compact']:not([data-head]) .mu-msg-time { visibility: hidden; }
+.mu-msg[data-layout='compact']:hover .mu-msg-time { visibility: visible; }
 .mu-msg .mu-msg-tools { position: absolute; right: 12px; top: -12px; display: none; background: var(--mu-bg-1); border: 1px solid var(--mu-line-2); border-radius: var(--mu-radius); box-shadow: var(--mu-shadow); }
 .mu-msg:hover { background: var(--mu-bg-2); }
 .mu-msg:hover .mu-msg-tools, .mu-msg:focus-within .mu-msg-tools { display: flex; }
