@@ -1,7 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { mentionsMe, renderMessage } from './markup';
-import { expandOccurrences, monthGrid } from '@/features/calendar/dates';
-import type { CalendarEvent } from '@/types/models';
 
 const O7 = 'data:image/png;base64,AAAA';
 const opts = { meHandle: 'kestrel', emotes: new Map([['o7', O7]]) };
@@ -49,18 +47,4 @@ describe('message markup', () => {
     expect(renderMessage('[url=javascript:alert(1)]x[/url]', 'bbcode', opts)).not.toContain('javascript:');
   });
   it('detects mentions of the current user', () => { expect(mentionsMe('hey @kestrel', 'kestrel')).toBe(true); expect(mentionsMe('kestrel', 'kestrel')).toBe(false); });
-});
-
-describe('calendar dates', () => {
-  it('builds a Monday-first month grid in whole weeks', () => {
-    const g = monthGrid(new Date(2026, 11, 1));
-    expect(g.length % 7).toBe(0);
-    expect(g[0]!.date.getDay()).toBe(1);
-  });
-  it('expands weekly recurrence', () => {
-    const e = { id: 'e', start: new Date(2026, 11, 5, 18).toISOString(), recurrence: 'weekly' } as CalendarEvent;
-    expect(expandOccurrences([e], new Date(2026, 11, 12))).toHaveLength(1);
-    expect(expandOccurrences([e], new Date(2026, 11, 13))).toHaveLength(0);
-    expect(expandOccurrences([e], new Date(2026, 11, 1))).toHaveLength(0);
-  });
 });

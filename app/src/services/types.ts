@@ -1,7 +1,7 @@
 import type {
-  AppNotification, Attachment, AvailabilitySlot, Emote, FormDefinition, FormField, FormResponse, CalendarEvent, CalendarEventInput, Category, Channel, ChannelType, Community, DocumentComment, DocumentContent,
+  AppNotification, Attachment, Availability, Emote, FormDefinition, FormField, FormResponse, CalendarEvent, EventInput, Category, Channel, ChannelType, Community, DocumentComment, DocumentContent,
   DocumentNode, DocumentRevision, ForumPost, ForumThread, GameGroup, Id, Instance, LiveStream, MemberApplication, Message, MessageMarkup,
-  MediaItem, ModerationLogEntry, Poll, StorageUse, Role, Rsvp, TaskItem, User, VoiceRoom,
+  MediaItem, ModerationLogEntry, MyRsvp, Poll, StorageUse, Role, RsvpChoice, RsvpLists, TaskItem, User, VoiceRoom,
 } from '@/types/models';
 import type { RegistrationPolicy, ServerCapabilities, ServerConnectionState } from '@/types/capabilities';
 import type { DevicePlatform } from '@/lib/addresses';
@@ -98,14 +98,23 @@ export interface StreamingService {
 }
 
 export interface CalendarService {
-  listEvents(range: { from: string; to: string }, calendars?: string[]): Promise<CalendarEvent[]>;
-  setRsvp(eventId: Id, rsvp: Rsvp): Promise<CalendarEvent>;
-  createEvent(input: CalendarEventInput): Promise<CalendarEvent>;
-  updateEvent(id: Id, patch: Partial<CalendarEventInput>): Promise<CalendarEvent>;
+  /** Occurrences overlapping `[from, to)` (at most 100 days): one calendar channel's, or (no channel) all I can see on every signed-in server. */
+  listEvents(range: { from: string; to: string }, channelId?: Id): Promise<CalendarEvent[]>;
+  /** In a calendar channel (I host it), or a personal event on `serverId`. */
+  createEvent(target: { channelId: Id } | { serverId: string }, input: EventInput): Promise<void>;
+  /** Changes the whole series; `recurrence: null` stops repeats, `participantLimit: null` removes the limit. */
+  updateEvent(id: Id, patch: Partial<EventInput>): Promise<void>;
   deleteEvent(id: Id): Promise<void>;
-  getAvailability(groupId: Id, weekStart: string): Promise<AvailabilitySlot[]>;
-  toggleMyAvailability(groupId: Id, day: string, hour: number): Promise<AvailabilitySlot>;
-  exportIcs(eventIds: Id[]): Promise<string>;
+  /** My answer to one occurrence (its `occurrenceStart`). */
+  setRsvp(id: Id, occurrence: string, status: RsvpChoice): Promise<{ myRsvp: MyRsvp; myWaitlistPosition: number | null }>;
+  listRsvps(id: Id, occurrence: string): Promise<RsvpLists>;
+  listAttendance(id: Id, occurrence: string): Promise<Id[]>;
+  setAttendance(id: Id, occurrence: string, userId: Id, attended: boolean): Promise<void>;
+  /** An iCalendar file of events on one server. */
+  exportIcs(ids: Id[]): Promise<string>;
+  getAvailability(channelId: Id, from: string, to: string): Promise<Availability>;
+  /** Marks my hours (UTC hour starts, 1–168) free or not. */
+  setAvailability(channelId: Id, hours: string[], available: boolean): Promise<void>;
 }
 
 export interface DocumentService {

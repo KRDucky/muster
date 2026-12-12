@@ -154,29 +154,46 @@ export interface LiveStream {
   startedAt: IsoDateTime;
 }
 
-export type Rsvp = 'going' | 'maybe' | 'declined' | null;
-export type Recurrence = 'none' | 'weekly' | 'monthly';
+/** My answer to one occurrence; `waitlisted` = I chose going past the participant limit. */
+export type MyRsvp = 'going' | 'waitlisted' | 'maybe' | 'declined' | null;
+/** What I can choose; `null` withdraws my answer. */
+export type RsvpChoice = 'going' | 'maybe' | 'declined' | null;
+/** How a series repeats (API.md "Calendar"): at the same local time in the event's time zone. `null` = once. */
+export type Recurrence = { frequency: 'daily' | 'weekly' | 'monthly'; interval: number; until: IsoDateTime | null; count: number | null } | null;
 
-export interface CalendarEvent {
-  id: Id;
+/** An event series' editable fields. `start` is the first occurrence; `timeZone` an IANA name. */
+export interface EventInput {
   title: string;
   description: string;
-  communityId: Id | null; // null = personal
-  calendar: string; // e.g. "Star Citizen", "Community", "Personal"
-  start: IsoDateTime; // UTC
-  durationMinutes: number;
-  recurrence: Recurrence;
   location: string;
-  hostId: Id;
+  start: IsoDateTime;
+  durationMinutes: number;
+  timeZone: string;
+  recurrence: Recurrence;
   participantLimit: number | null;
-  goingCount: number;
-  maybeCount: number;
-  myRsvp: Rsvp;
 }
 
-export type CalendarEventInput = Omit<CalendarEvent, 'id' | 'goingCount' | 'maybeCount' | 'myRsvp'>;
+/** One occurrence of an event series, with its answers. `channelId`/`communityId` null = a personal event. */
+export interface CalendarEvent extends EventInput {
+  id: Id;
+  channelId: Id | null;
+  communityId: Id | null;
+  /** null once the host's account is gone. */
+  hostId: Id | null;
+  occurrenceStart: IsoDateTime;
+  occurrenceEnd: IsoDateTime;
+  goingCount: number;
+  maybeCount: number;
+  waitlistCount: number;
+  myRsvp: MyRsvp;
+  /** On the waitlist: 1 = next in line. */
+  myWaitlistPosition: number | null;
+}
 
-export interface AvailabilitySlot { day: string; hour: number; availableCount: number; memberCount: number; mine: boolean }
+export interface RsvpLists { going: Id[]; waitlist: Id[]; maybe: Id[]; declined: Id[] }
+
+/** A scheduling channel's free hours: only how many, never who. Each `hour` is a UTC hour start. */
+export interface Availability { memberCount: number; slots: { hour: IsoDateTime; availableCount: number; mine: boolean }[] }
 
 export type DocumentStatus = 'draft' | 'published';
 export interface DocumentNode {
