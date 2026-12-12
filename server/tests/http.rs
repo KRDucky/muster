@@ -24103,3 +24103,110 @@ async fn admin_page_has_approve_buttons() {
     );
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn single_use_invite_still_opens_its_community_after_sign_up() {
+    let _serial = serial().await;
+    let mut h = Harness::behind([127, 0, 9, 13], "127.0.0.0/8").await;
+    let (_, admin) = h.account("su_admin", true).await;
+    let token = h.login(&admin).await;
+    h.set_policy(&token, "application").await;
+    let id = community(&h, &token, "Single Use").await;
+    let (code, _) = community_invite(&h, &token, &id, 1).await;
+    let name = unique("su_new");
+    let (status, body) = h.register("127.0.9.80", signup(&name, Some(&code))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let newcomer = h.login(&name).await;
+    // The client joins with the same code after signing in: a member gets
+    // their community back even though the code is now used up.
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&newcomer),
+            Some(json!({ "code": code })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], id.as_str());
+    // Someone else still finds the used-up code unusable.
+    let (_, other) = h.account("su_other", false).await;
+    let other = h.login(&other).await;
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&other),
+            Some(json!({ "code": code })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn invites_stop_working_when_their_maker_loses_the_permission() {
+    let _serial = serial().await;
+    let mut h = Harness::behind([127, 0, 9, 14], "127.0.0.0/8").await;
+    let (_, admin) = h.account("lp_admin", true).await;
+    let (_, member) = h.account("lp_member", false).await;
+    let (_, joiner) = h.account("lp_joiner", false).await;
+    let token = h.login(&admin).await;
+    let member = h.login(&member).await;
+    let joiner = h.login(&joiner).await;
+    h.set_policy(&token, "application").await;
+    let id = community(&h, &token, "Trust Lost").await;
+    let set_default = |permissions: Value| {
+        let h = &h;
+        let token = token.clone();
+        let id = id.clone();
+        async move {
+            sqlx::query("UPDATE community_roles SET permissions = ARRAY(SELECT jsonb_array_elements_text($2)) WHERE community_id = $1 AND is_default")
+                .bind(id.parse::<Uuid>().unwrap())
+                .bind(permissions)
+                .execute(&h.pool)
+                .await
+                .unwrap();
+            let _ = token;
+        }
+    };
+    set_default(json!(["members.invite", "channels.view"])).await;
+    let (owner_code, _) = community_invite(&h, &token, &id, 5).await;
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": owner_code })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (code, _) = community_invite(&h, &member, &id, 5).await;
+    set_default(json!(["channels.view"])).await;
+
+    let (status, body) = h
+        .register("127.0.9.90", signup(&unique("lp_new"), Some(&code)))
+        .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&joiner),
+            Some(json!({ "code": code })),
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (_, _, body) = h
+        .call(Method::GET, &format!("/api/v1/invites/{code}"), None, None)
+        .await;
+    assert_eq!(body["usable"], false, "{body}");
+    // The owner's own invite keeps working.
+    let (status, body) = h
+        .register("127.0.9.91", signup(&unique("lp_new"), Some(&owner_code)))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    h.cleanup().await;
+}

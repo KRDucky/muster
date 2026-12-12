@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useServerConnections } from '@/stores/serverStore';
@@ -56,6 +56,19 @@ describe('invite page', () => {
     land();
     await waitFor(() => expect(useUi.getState().activeCommunityId).toBe(`${A}|k1`));
     expect(communities.joinByInvite).toHaveBeenCalledWith(CODE, A);
+  });
+
+  it('waits for a signed-in server to finish connecting, then joins instead of offering sign-up', async () => {
+    state = 'connecting';
+    communities.previewInvite.mockResolvedValue(preview(true));
+    communities.joinByInvite.mockResolvedValue({ id: `${A}|k1`, instanceId: A });
+    land();
+    await waitFor(() => expect(communities.previewInvite).toHaveBeenCalled());
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(useServerConnections.getState().signInFor).toBeNull();
+    act(() => { state = 'authenticated'; useServerConnections.setState({ states: { [A]: 'authenticated' } }); });
+    await waitFor(() => expect(useUi.getState().activeCommunityId).toBe(`${A}|k1`));
+    expect(useServerConnections.getState().signInFor).toBeNull();
   });
 
   it('says an unknown invite is unknown', async () => {

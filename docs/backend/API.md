@@ -375,7 +375,9 @@ The instance's policy is advertised as `registration` in `/api/capabilities`:
   community's `recruitment`. Its use, the `member.join` audit entry and the
   `member.joined` webhook (`via: invite`) happen in the account's
   transaction. A community invite is unusable while its community is
-  suspended or being deleted.
+  suspended or being deleted, and once its maker no longer holds
+  `members.invite` there: an invite lets people in without approval, so it
+  lasts only while its maker is trusted to invite.
 
 - Invite codes are 32 hex characters, shown to the administrator once; only a
   hash is stored. An invite has 1–1000 uses and expires after 1–720 hours
@@ -718,15 +720,18 @@ makes the applicant a member.
 **Invites.** `members.invite` creates invites (`{ "maxUses": 1–1000,
 "expiresInHours": 1–720 }`, defaults 1 and 168). The `code` is in the creation
 response only. `POST /api/v1/communities/join` with `{ "code" }` joins and
-returns the community; an unknown, used-up, expired or revoked code, or a
-suspended community, is `404`. Using a code for a community you are already in
-returns it without using the invite. Creators revoke their own invites while
+returns the community; an unknown, used-up, expired or revoked code, a
+suspended community, or a code whose maker no longer holds `members.invite`
+there (or has left), is `404`. Using a code for a community you are already in
+returns it without using the invite, even when the code is used up (signing up
+with a single-use invite uses it). Creators revoke their own invites while
 they hold `members.invite`; `community.manage` revokes any.
 
 `GET /api/v1/invites/{code}` needs no session: it answers what an invite page
 shows, `{ "communityName", "communityTag", "serverName", "registration",
 "usable" }`, where `registration` is the server's policy and `usable` is false
-for a used-up, expired or revoked code or a suspended or deleting community.
+for a used-up, expired or revoked code, a suspended or deleting community, or
+a maker who may no longer invite.
 An unknown code is `404`. Limited to 10 requests per client per minute.
 
 **Audit log.** `GET …/audit` (needs `audit.view`), newest first: `{ id,

@@ -8,13 +8,14 @@ const A = 'https://a.example';
 const CODE = '0123456789abcdef0123456789abcdef';
 const accounts = { register: vi.fn(), signIn: vi.fn() };
 const communities = { joinByInvite: vi.fn() };
+const policy = { registration: 'application' };
 vi.mock('@/services/container', () => ({
   services: () => ({
     accounts,
     communities,
     servers: {
       list: async () => [{ id: A, host: 'a.example', name: 'A' }],
-      capabilities: async () => ({ registration: 'application', instance: { name: 'Muster', description: '', accentColor: null } }),
+      capabilities: async () => ({ registration: policy.registration, instance: { name: 'Muster', description: '', accentColor: null } }),
       state: () => 'signed-out',
       subscribe: () => () => undefined,
     },
@@ -33,6 +34,7 @@ describe('sign-in from an invite', () => {
     vi.clearAllMocks();
     useServerConnections.setState({ states: { [A]: 'signed-out' }, signInFor: null, signInInvite: null });
     useUi.setState({ activeCommunityId: '' });
+    policy.registration = 'application';
   });
 
   it('a signed-out visitor sees the community and a filled sign-up form', async () => {
@@ -58,5 +60,14 @@ describe('sign-in from an invite', () => {
     expect(accounts.register).toHaveBeenCalledWith(A, expect.objectContaining({ inviteCode: CODE }));
     expect(communities.joinByInvite).toHaveBeenCalledWith(CODE, A);
     expect(useServerConnections.getState().signInFor).toBeNull();
+  });
+
+  it('on a server that takes no sign-ups, an invite opens sign-in for existing accounts', async () => {
+    policy.registration = 'closed';
+    useServerConnections.getState().openInvite(A, { code: CODE, communityName: 'Weekend Wing' });
+    show();
+    expect(await screen.findByRole('heading', { name: 'Sign in to join Weekend Wing' })).toBeInTheDocument();
+    expect(screen.getByText('Accounts on a.example are created by the administrator.')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Display name')).toBeNull();
   });
 });

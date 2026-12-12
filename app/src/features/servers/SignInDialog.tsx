@@ -58,7 +58,11 @@ function SignInFlow({ serverId, host, invite, onDone }: { serverId: Id; host: st
   const caps = useCapabilities(serverId).data;
   const registration = caps?.registration ?? 'closed';
   // An invite link starts on sign-up with its code filled in; people with an account go Back to sign in.
-  const [step, setStep] = useState<Step>(invite ? 'register' : 'sign-in');
+  // A server that takes no sign-ups starts on sign-in: an existing account can still join.
+  const closedKnown = caps?.registration === 'closed';
+  const [step, setStep] = useState<Step>(invite && !closedKnown ? 'register' : 'sign-in');
+  // Capabilities may arrive after the first render: move a closed server's invite back to sign-in.
+  useEffect(() => { if (invite && closedKnown && step === 'register') setStep('sign-in'); }, [invite, closedKnown, step]);
   const [form, setForm] = useState({ username: '', password: '', code: '', displayName: '', email: '', invite: invite?.code ?? '', message: '' });
   const [recovery, setRecovery] = useState(false);
   const [problem, setProblem] = useState<ApiProblem | null>(null);
@@ -142,7 +146,7 @@ function SignInFlow({ serverId, host, invite, onDone }: { serverId: Id; host: st
   const name = caps?.instance?.name || host;
   const accent = safeAccent(caps?.instance?.accentColor);
   const title = {
-    'sign-in': `Sign in to ${name}`,
+    'sign-in': invite ? `Sign in to join ${invite.communityName}` : `Sign in to ${name}`,
     'two-factor': 'Two-factor code',
     register: invite ? `You're invited to ${invite.communityName}` : registration === 'application' ? `Apply for an account on ${name}` : `Create an account on ${name}`,
     pending: 'Waiting for approval',

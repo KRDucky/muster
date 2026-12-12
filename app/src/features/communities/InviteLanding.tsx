@@ -4,7 +4,7 @@ import * as Dialog from '@radix-ui/react-dialog';
 import { services } from '@/services/container';
 import { qk, useServers } from '@/hooks/queries';
 import { inviteFromLocation } from '@/lib/inviteLink';
-import { useServerConnections } from '@/stores/serverStore';
+import { useServerConnections, useServerState } from '@/stores/serverStore';
 import { useUi } from '@/stores/uiStore';
 import { Button } from '@/components/ui/primitives';
 
@@ -18,6 +18,31 @@ export function InviteLanding() {
   const qc = useQueryClient();
   const handled = useRef(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [ready, setReady] = useState<{ origin: string; code: string; communityName: string } | null>(null);
+  const state = useServerState(ready?.origin ?? primary ?? '');
+
+  // Join or sign up only once the server's connection has settled: right after the page loads a
+  // signed-in server is still connecting, and would otherwise be offered sign-up.
+  useEffect(() => {
+    if (!ready || state === 'connecting' || state === 'disconnected') return;
+    const invite = ready;
+    setReady(null);
+    void (async () => {
+      try {
+        if (state === 'authenticated' || state === 'reconnecting') {
+          const community = await services().communities.joinByInvite(invite.code, invite.origin);
+          await qc.invalidateQueries({ queryKey: qk.communities });
+          useUi.getState().set({ activeCommunityId: community.id });
+        } else if (state === 'signed-out' || state === 'pending-approval') {
+          useServerConnections.getState().openInvite(invite.origin, { code: invite.code, communityName: invite.communityName });
+        } else {
+          setMessage(`Couldn't reach the server to join ${invite.communityName}. Open the invite again later.`);
+        }
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : "This invite can't be used.");
+      }
+    })();
+  }, [ready, state, qc]);
 
   useEffect(() => {
     if (!primary || handled.current) return;
@@ -33,13 +58,7 @@ export function InviteLanding() {
           setMessage(`This invite to ${preview.communityName} can't be used any more.`);
           return;
         }
-        if (services().servers.state(invite.origin) === 'authenticated') {
-          const community = await services().communities.joinByInvite(invite.code, invite.origin);
-          await qc.invalidateQueries({ queryKey: qk.communities });
-          useUi.getState().set({ activeCommunityId: community.id });
-          return;
-        }
-        useServerConnections.getState().openInvite(invite.origin, { code: invite.code, communityName: preview.communityName });
+        setReady({ ...invite, communityName: preview.communityName });
       } catch (error) {
         setMessage(error instanceof Error ? error.message : "This invite can't be used.");
       }

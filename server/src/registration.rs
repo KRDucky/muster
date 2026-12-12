@@ -85,10 +85,7 @@ enum Used {
 /// invite (and locks it), inside the caller's transaction, so a
 /// registration that fails afterwards uses neither. `None` if neither is
 /// usable.
-async fn use_invite(
-    tx: &mut Transaction<'_, Postgres>,
-    code: &str,
-) -> Result<Option<Used>, sqlx::Error> {
+async fn use_invite(tx: &mut Transaction<'_, Postgres>, code: &str) -> ApiResult<Option<Used>> {
     if let Some(id) = consume_invite(tx, code).await? {
         return Ok(Some(Used::Instance(id)));
     }
