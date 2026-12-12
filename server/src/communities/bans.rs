@@ -116,14 +116,7 @@ pub(super) async fn create(
         Need::Permission(Permission::MembersBan),
     )
     .await?;
-    let member: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM community_members WHERE community_id = $1 AND user_id = $2)",
-    )
-    .bind(id)
-    .bind(input.user_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if member {
+    if super::members::is_member(&mut *tx, id, input.user_id).await? {
         // Members need a lower rank; the owner never has one.
         require_actionable(&mut tx, &me, input.user_id).await?;
     } else {

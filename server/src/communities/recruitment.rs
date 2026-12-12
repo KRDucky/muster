@@ -310,33 +310,12 @@ pub(super) async fn apply(
     if bans::is_banned(&mut tx, id, user.user_id).await? {
         return Err(bans::banned());
     }
-    let member: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM community_members WHERE community_id = $1 AND user_id = $2)",
-    )
-    .bind(id)
-    .bind(user.user_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if member {
+    if super::members::is_member(&mut *tx, id, user.user_id).await? {
         return Err(ApiError::conflict("Already a member of this community"));
     }
 
     if recruitment == "open" {
-        sqlx::query("INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)")
-            .bind(id)
-            .bind(user.user_id)
-            .execute(&mut *tx)
-            .await?;
-        record(&mut tx, id, user.user_id, "member.join", None).await?;
-        crate::webhooks::outbox::member(
-            &mut tx,
-            state.instance_id,
-            id,
-            user.user_id,
-            "member.joined",
-            ("via", "open"),
-        )
-        .await?;
+        super::invites::admit(&mut tx, state.instance_id, id, None, user.user_id, "open").await?;
         let membership = permissions::check(&mut tx, id, user.user_id, Need::View).await?;
         let community = detail(&mut tx, &membership).await?;
         tx.commit().await?;
@@ -540,27 +519,15 @@ async fn decide(
         if bans::is_banned(&mut tx, id, applicant).await? {
             return Err(ApiError::conflict("The applicant is banned"));
         }
-        let joined = sqlx::query(
-            "INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)
-             ON CONFLICT DO NOTHING",
+        super::invites::admit(
+            &mut tx,
+            state.instance_id,
+            id,
+            None,
+            applicant,
+            "application",
         )
-        .bind(id)
-        .bind(applicant)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            > 0;
-        if joined {
-            crate::webhooks::outbox::member(
-                &mut tx,
-                state.instance_id,
-                id,
-                applicant,
-                "member.joined",
-                ("via", "application"),
-            )
-            .await?;
-        }
+        .await?;
     }
     sqlx::query(
         "UPDATE community_applications SET status = $2, decided_at = now(), decided_by = $3

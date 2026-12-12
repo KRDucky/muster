@@ -268,14 +268,7 @@ pub(super) async fn check(
     }
     let found = match target {
         Target::User { user_id } => {
-            sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM community_members
-                 WHERE community_id = $1 AND user_id = $2)",
-            )
-            .bind(community)
-            .bind(user_id)
-            .fetch_one(&state.db)
-            .await?
+            crate::communities::members::is_member(&state.db, community, *user_id).await?
         }
         Target::Channel { channel_id } => {
             voice_channel_in_sight(state, community, speaker, *channel_id).await?

@@ -17,8 +17,8 @@ use crate::{
     permissions::{self, Need, Permission, Scope},
 };
 
-const MAX_CATEGORIES: i64 = 200;
-const MAX_CHANNELS: i64 = 500;
+pub(super) const MAX_CATEGORIES: i64 = 200;
+pub(super) const MAX_CHANNELS: i64 = 500;
 
 /// Channel types a community can create. Direct messages are not community
 /// channels.
@@ -135,9 +135,9 @@ pub(super) async fn create_category(
             .fetch_one(&mut *tx)
             .await?;
     if count >= MAX_CATEGORIES {
-        return Err(ApiError::conflict(
-            "A community can have at most 200 categories",
-        ));
+        return Err(ApiError::conflict(format!(
+            "A community can have at most {MAX_CATEGORIES} categories"
+        )));
     }
     let category: Category = sqlx::query_as(
         "INSERT INTO channel_categories (id, community_id, group_id, name, position)
@@ -420,15 +420,7 @@ pub(super) async fn create(
     )
     .await?;
     validate_details(&mut tx, id, input.group_id, &mut input.details).await?;
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM channels WHERE community_id = $1")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-    if count >= MAX_CHANNELS {
-        return Err(ApiError::conflict(
-            "A community can have at most 500 channels",
-        ));
-    }
+    ensure_channel_room(&mut tx, id).await?;
     let details = &input.details;
     let channel: Channel = sqlx::query_as(concat!(
         "INSERT INTO channels (id, community_id, group_id, category_id, type, name, topic,
@@ -509,15 +501,7 @@ pub(super) async fn clone(
         archived: false,
     };
     validate_details(&mut tx, id, source.group_id, &mut details).await?;
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM channels WHERE community_id = $1")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-    if count >= MAX_CHANNELS {
-        return Err(ApiError::conflict(
-            "A community can have at most 500 channels",
-        ));
-    }
+    ensure_channel_room(&mut tx, id).await?;
     let channel: Channel = sqlx::query_as(concat!(
         "INSERT INTO channels (id, community_id, group_id, category_id, type, name, topic,
                                position, archived)
@@ -672,4 +656,18 @@ pub(super) async fn remove(
     .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Refuses another channel once a community holds `MAX_CHANNELS`.
+async fn ensure_channel_room(tx: &mut sqlx::PgConnection, community: Uuid) -> Result<(), ApiError> {
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM channels WHERE community_id = $1")
+        .bind(community)
+        .fetch_one(&mut *tx)
+        .await?;
+    if count >= MAX_CHANNELS {
+        return Err(ApiError::conflict(format!(
+            "A community can have at most {MAX_CHANNELS} channels"
+        )));
+    }
+    Ok(())
 }

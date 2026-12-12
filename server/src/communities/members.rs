@@ -122,6 +122,21 @@ pub(super) async fn list(
 /// Requires `target` to be a member that `me` may act on: themselves, or
 /// someone they outrank. `404` when not a member. Rank comes from
 /// community-wide roles only, for both sides: group roles never raise it.
+/// Whether `user` belongs to `community`.
+pub(crate) async fn is_member(
+    db: impl sqlx::PgExecutor<'_>,
+    community: Uuid,
+    user: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM community_members WHERE community_id = $1 AND user_id = $2)",
+    )
+    .bind(community)
+    .bind(user)
+    .fetch_one(db)
+    .await
+}
+
 pub(crate) async fn require_actionable(
     conn: &mut PgConnection,
     me: &Membership,

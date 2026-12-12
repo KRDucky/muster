@@ -182,13 +182,14 @@ async fn transfer(
             "Is banned from this community; lift the ban first",
         )]));
     }
-    sqlx::query(
-        "INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)
-         ON CONFLICT DO NOTHING",
+    super::invites::admit(
+        &mut tx,
+        state.instance_id,
+        id,
+        None,
+        input.user_id,
+        "transfer",
     )
-    .bind(id)
-    .bind(input.user_id)
-    .execute(&mut *tx)
     .await?;
     sqlx::query("UPDATE communities SET owner_id = $2, updated_at = now() WHERE id = $1")
         .bind(id)

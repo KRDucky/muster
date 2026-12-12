@@ -1147,7 +1147,8 @@ recorded in the community audit log (`outgoing_webhook.create`, `.update`,
 ```
 
 - `member.joined`: `data.via` is `invite`, `open` (open recruitment),
-  `application` or `bot` (its owner added it).
+  `application`, `transfer` (an instance administrator handed the community
+  to someone not yet a member) or `bot` (its owner added it).
 - `member.left`: `data.reason` is `left`, `kicked` or `banned`.
 - `webhook.test`: `resource` is the webhook; `data.requestedBy` the manager.
 
@@ -1524,7 +1525,7 @@ audit log.
 - `PATCH /api/v1/voice/communities/{id}/members/{userId} { muted?, deafened? }`
   sets a server mute or deafen (at least one field; `400` otherwise) and
   returns `{ userId, muted, deafened }`. A muted member is heard by nobody,
-  whispers and nets included (`POST /voice/transmit` answers `409`); a
+  whispers and nets included (`POST /api/v1/voice/transmit` answers `409`); a
   deafened member hears nobody. Routing enforces both, not the client. They
   belong to the membership: they outlast leaving and rejoining voice, and go
   when the member leaves the community. Members in voice get `voice.updated`.

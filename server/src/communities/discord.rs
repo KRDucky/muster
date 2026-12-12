@@ -15,7 +15,11 @@ use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
 
-use super::{groups::MAX_POSITION, record, roles};
+use super::{
+    channels::{MAX_CATEGORIES, MAX_CHANNELS},
+    groups::MAX_POSITION,
+    record, roles,
+};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Path},
@@ -28,8 +32,6 @@ use crate::{
 pub const DISCORD_TEMPLATES: &str = "https://discord.com/api/v10/guilds/templates/";
 /// Largest template accepted, fetched or pasted.
 pub(crate) const MAX_TEMPLATE_BYTES: usize = 1 << 20;
-const MAX_CATEGORIES: i64 = 200;
-const MAX_CHANNELS: i64 = 500;
 
 /// The template endpoint and the client that fetches from it; `endpoint` is
 /// `None` when the operator turned fetching off. Fetches go through the
@@ -448,9 +450,9 @@ pub(super) async fn import(
     if too_many(categories_now, categories.len(), MAX_CATEGORIES)
         || too_many(channels_now, channels.len(), MAX_CHANNELS)
     {
-        return Err(ApiError::conflict(
-            "The template would take the community past 200 categories or 500 channels",
-        ));
+        return Err(ApiError::conflict(format!(
+            "The template would take the community past {MAX_CATEGORIES} categories or {MAX_CHANNELS} channels"
+        )));
     }
 
     let default_role: Uuid =
