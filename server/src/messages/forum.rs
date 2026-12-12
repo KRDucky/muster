@@ -30,7 +30,7 @@ use crate::{
     api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query},
     auth::Authenticated,
     metadata, notifications,
-    permissions::Need,
+    permissions::{self, Need, Permission},
 };
 
 /// Longest thread title, in characters.
@@ -47,6 +47,106 @@ pub(super) fn router() -> Router<AppState> {
             get(show).patch(update).delete(remove),
         )
         .route("/api/v1/threads/{id}/posts", get(posts).post(reply))
+        .route("/api/v1/communities/{id}/forums", get(summaries))
+}
+
+/// The latest active thread of a forum, on the board.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LatestThread {
+    id: Uuid,
+    title: String,
+    author_id: Option<Uuid>,
+    #[serde(with = "time::serde::rfc3339")]
+    last_activity_at: OffsetDateTime,
+}
+
+/// One forum channel on the community's forum board.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ForumSummary {
+    channel_id: Uuid,
+    archived: bool,
+    thread_count: i64,
+    /// Posts in its threads, opening posts included.
+    post_count: i64,
+    #[serde(with = "time::serde::rfc3339::option")]
+    last_activity_at: Option<OffsetDateTime>,
+    latest_thread: Option<LatestThread>,
+}
+
+#[derive(sqlx::FromRow)]
+struct SummaryRow {
+    id: Uuid,
+    group_id: Option<Uuid>,
+    category_id: Option<Uuid>,
+    archived: bool,
+    thread_count: i64,
+    post_count: i64,
+    latest_id: Option<Uuid>,
+    latest_title: Option<String>,
+    latest_author: Option<Uuid>,
+    latest_activity: Option<OffsetDateTime>,
+}
+
+/// `GET /api/v1/communities/{id}/forums`: every forum channel the caller can
+/// view, in channel order, with its thread and post counts and its latest
+/// active thread. Channels they cannot view are left out entirely.
+async fn summaries(
+    State(state): State<AppState>,
+    user: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Vec<ForumSummary>>> {
+    let mut conn = state.db.acquire().await?;
+    let me = permissions::check(&mut conn, id, user.user_id, Need::View).await?;
+    let rows: Vec<SummaryRow> = sqlx::query_as(
+        "SELECT ch.id, ch.group_id, ch.category_id, ch.archived,
+                (SELECT count(*) FROM forum_threads t WHERE t.channel_id = ch.id) AS thread_count,
+                (SELECT count(*) FROM messages m JOIN forum_threads t ON t.id = m.thread_id
+                  WHERE t.channel_id = ch.id) AS post_count,
+                latest.id AS latest_id, latest.title AS latest_title,
+                latest.author_id AS latest_author, latest.last_activity_at AS latest_activity
+         FROM channels ch
+         LEFT JOIN LATERAL (
+             SELECT t.id, t.title, t.author_id, t.last_activity_at FROM forum_threads t
+             WHERE t.channel_id = ch.id
+             ORDER BY t.last_activity_at DESC, t.id DESC LIMIT 1
+         ) latest ON true
+         WHERE ch.community_id = $1 AND ch.type = 'forum'
+         ORDER BY ch.position, ch.id",
+    )
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let items = rows
+        .into_iter()
+        .filter(|row| {
+            me.is_owner
+                || me
+                    .in_channel(row.group_id, row.category_id, row.id)
+                    .contains(&Permission::ChannelsView)
+        })
+        .map(|row| {
+            let latest_thread = match (row.latest_id, row.latest_title, row.latest_activity) {
+                (Some(id), Some(title), Some(last_activity_at)) => Some(LatestThread {
+                    id,
+                    title,
+                    author_id: row.latest_author,
+                    last_activity_at,
+                }),
+                _ => None,
+            };
+            ForumSummary {
+                channel_id: row.id,
+                archived: row.archived,
+                thread_count: row.thread_count,
+                post_count: row.post_count,
+                last_activity_at: row.latest_activity,
+                latest_thread,
+            }
+        })
+        .collect();
+    Ok(Json(items))
 }
 
 /// A thread as clients see it (`ForumThread` in `app/src/types/models.ts`).
