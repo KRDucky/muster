@@ -187,4 +187,16 @@ describe('managing the board', () => {
     expect(await screen.findByRole('dialog')).toBeTruthy();
     expect((screen.getByLabelText('Topic') as HTMLInputElement).value).toBe('Planning ops');
   });
+
+  it('shows sections and areas without forums while managing, so a first sub-forum can be added', async () => {
+    await manage();
+    expect(screen.getByRole('heading', { name: 'Arma' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Talk' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'New sub-forum in Talk' }));
+    const dialog = await screen.findByRole('dialog', { name: 'New channel' });
+    expect((within(dialog).getByLabelText('Category') as HTMLSelectElement).value).toBe(`${A}|cat4`);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Manage forums' }));
+    expect(screen.queryByRole('heading', { name: 'Arma' })).toBeNull();
+  });
 });

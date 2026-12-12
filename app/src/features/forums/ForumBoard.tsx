@@ -24,9 +24,10 @@ const isLoose = (id: Id) => id.endsWith('#uncategorized');
 /**
  * The forum board, as Guilded built one: areas are the community's groups (and its community-wide part),
  * sections their categories ("Other forums" for forum channels outside one), sub-forums the forum channels.
- * Only forum channels in `channels` (those the member can view) are kept; empty sections and areas go.
+ * Only forum channels in `channels` (those the member can view) are kept; empty sections and areas go,
+ * unless `keepEmpty` (while arranging the board, so a first sub-forum can be added to a new section).
  */
-export function buildBoard(groups: GameGroup[], channels: Channel[], summaries: ForumSummary[]): BoardArea[] {
+export function buildBoard(groups: GameGroup[], channels: Channel[], summaries: ForumSummary[], keepEmpty = false): BoardArea[] {
   const byId = new Map(channels.map((c) => [c.id, c]));
   const summaryOf = (c: Channel): ForumSummary => summaries.find((s) => s.channelId === c.id)
     ?? { channelId: c.id, archived: c.archived, threadCount: 0, postCount: 0, lastActivityAt: null, latestThread: null };
@@ -35,9 +36,9 @@ export function buildBoard(groups: GameGroup[], channels: Channel[], summaries: 
       id: cat.id,
       name: isLoose(cat.id) ? 'Other forums' : cat.name,
       forums: cat.channelIds.map((id) => byId.get(id)).filter((c): c is Channel => c?.type === 'forum').map((channel) => ({ channel, summary: summaryOf(channel) })),
-    })).filter((s) => s.forums.length);
+    })).filter((s) => s.forums.length || (keepEmpty && !isLoose(s.id)));
     return { id: g.id, name: g.name, sections };
-  }).filter((a) => a.sections.length);
+  }).filter((a) => a.sections.length || keepEmpty);
 }
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
@@ -99,7 +100,7 @@ export function ForumBoard({ communityId }: { communityId: Id }) {
           {(gs) => <QueryState query={channels}>
             {(cs) => <QueryState query={summaries}>
               {(ss) => {
-                const board = buildBoard(gs, cs, ss);
+                const board = buildBoard(gs, cs, ss, editing);
                 const allGroups = gs;
                 const visible = new Set(cs.map((c) => c.id));
                 if (!board.length) return <StateMessage icon={<MessagesSquare size={20} aria-hidden />} title="No forums yet" body="Forum channels appear here, grouped by game group and category." />;
@@ -127,6 +128,7 @@ export function ForumBoard({ communityId }: { communityId: Id }) {
                             <IconButton icon={Plus} label={`New sub-forum in ${section.name}`} onClick={() => setDialog({ kind: 'forum', groupId: area.id, categoryId: loose ? undefined : section.id })} />
                           </>}
                         </div>
+                        {!section.forums.length && <div style={{ fontSize: 12, color: 'var(--mu-text-3)', padding: '2px 10px 6px' }}>No forums in this section yet</div>}
                         {section.forums.map(({ channel, summary }, fi) => (
                           <article key={channel.id} aria-label={channel.name} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: 8, padding: '8px 10px', border: '1px solid var(--mu-line)', borderRadius: 6, marginBottom: 6 }}>
                             <div style={{ minWidth: 0 }}>
