@@ -62,8 +62,8 @@ use uuid::Uuid;
 /// How this server names itself in requests it makes.
 const USER_AGENT: &str = concat!("muster/", env!("CARGO_PKG_VERSION"));
 
-/// Largest JSON request body accepted by the API. Upload routes will set their
-/// own limits when they exist.
+/// Largest JSON request body accepted by the API. Upload routes (attachments,
+/// emotes) stream a raw `Body` and check their own size.
 pub const MAX_JSON_BODY_BYTES: usize = 8192;
 
 /// Shared state for every route. Cloning is cheap: each field is a handle.

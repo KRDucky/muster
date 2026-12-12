@@ -2,11 +2,13 @@
 //! crate (`docs/backend/MEDIA.md` §9, Weft decision "Media engine: mediasoup
 //! with Rust control for voice, video and screen share").
 //!
-//! Muster owns the media path. Each community gets one mediasoup `Router`,
-//! created on first use on the least-recently chosen worker. Members reach it
+//! Muster owns the media path. A community's room is placed on first use on
+//! mediasoup `Router`s spread across workers (chosen round robin), and grows
+//! onto more of them as it fills (see `Room`, MEDIA.md §16). Members reach it
 //! through WebRTC transports they create over Muster's authenticated API: at
 //! most one sending and one receiving transport each. They may produce only
-//! the sources the server allows (a microphone, for now).
+//! the sources the server allows (`Source`: microphone, camera, screen and
+//! screen audio).
 //!
 //! Clients never create consumers. The server makes them (`consume`), paused,
 //! for the listeners routing decides on, and tells clients which exist.

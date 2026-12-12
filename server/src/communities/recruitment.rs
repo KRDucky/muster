@@ -310,14 +310,7 @@ pub(super) async fn apply(
     if bans::is_banned(&mut tx, id, user.user_id).await? {
         return Err(bans::banned());
     }
-    let member: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM community_members WHERE community_id = $1 AND user_id = $2)",
-    )
-    .bind(id)
-    .bind(user.user_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if member {
+    if super::members::is_member(&mut *tx, id, user.user_id).await? {
         return Err(ApiError::conflict("Already a member of this community"));
     }
 

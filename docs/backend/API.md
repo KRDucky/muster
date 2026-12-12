@@ -1524,7 +1524,7 @@ audit log.
 - `PATCH /api/v1/voice/communities/{id}/members/{userId} { muted?, deafened? }`
   sets a server mute or deafen (at least one field; `400` otherwise) and
   returns `{ userId, muted, deafened }`. A muted member is heard by nobody,
-  whispers and nets included (`POST /voice/transmit` answers `409`); a
+  whispers and nets included (`POST /api/v1/voice/transmit` answers `409`); a
   deafened member hears nobody. Routing enforces both, not the client. They
   belong to the membership: they outlast leaving and rejoining voice, and go
   when the member leaves the community. Members in voice get `voice.updated`.
