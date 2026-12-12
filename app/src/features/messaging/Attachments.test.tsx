@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,7 +9,7 @@ import { useUi } from '@/stores/uiStore';
 const A = 'https://a.example';
 const CH = `${A}|c1`;
 const files = {
-  upload: vi.fn(), download: vi.fn(async () => new Blob(['img'], { type: 'image/png' })),
+  upload: vi.fn(), download: vi.fn(async (_id: string) => new Blob(['img'], { type: 'image/png' })),
   listMedia: vi.fn(async () => []),
 };
 const messaging = { listMessages: vi.fn(), send: vi.fn(), edit: vi.fn(), remove: vi.fn(), setReaction: vi.fn(), setPinned: vi.fn(), search: vi.fn(async () => []), typing: vi.fn(async () => undefined) };
@@ -49,6 +49,18 @@ describe('attachments in messages', () => {
     expect(await screen.findByRole('button', { name: /Download trap\.png/ })).toBeTruthy();
     expect(screen.queryByRole('img')).toBeNull();
     expect(screen.queryByRole('link')).toBeNull();
+  });
+
+  it("opens a message's image in the in-app viewer, stepping through that message's images", async () => {
+    const open = vi.spyOn(window, 'open');
+    wrap(<AttachmentList attachments={[att('f1', 'image', 'a.png'), att('f2', 'file', 'notes.txt'), att('f3', 'image', 'b.png')]} from={{ authorId: null, createdAt: '2026-12-11T10:00:00Z' }} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'View a.png' }));
+    const viewer = await screen.findByRole('dialog', { name: 'a.png' });
+    expect(within(viewer).getByText('1 of 2')).toBeTruthy();
+    fireEvent.click(within(viewer).getByRole('button', { name: 'Next' }));
+    expect(await screen.findByRole('dialog', { name: 'b.png' })).toBeTruthy();
+    expect(document.querySelector('a[target="_blank"]')).toBeNull();
+    expect(open).not.toHaveBeenCalled();
   });
 
   it('fetches a video only when asked to play it', async () => {
@@ -157,5 +169,46 @@ describe('media gallery', () => {
     expect(await screen.findByRole('img', { name: 'dock.png' })).toBeTruthy();
     fireEvent.change(screen.getByLabelText('Choose images or videos to upload'), { target: { files: [new File(['x'], 'new.png', { type: 'image/png' })] } });
     await waitFor(() => expect(messaging.send).toHaveBeenCalledWith(CH, '', { attachmentIds: [`${A}|f9`] }));
+  });
+
+  const gallery = () => {
+    const item = (id: string, kind: 'image' | 'video', name: string) => ({ ...att(id, kind, name), messageId: `${A}|m${id}`, authorId: null, createdAt: '2026-12-11T10:00:00Z' });
+    files.listMedia.mockResolvedValue([item('f1', 'image', 'dock.png'), item('f2', 'video', 'landing.mp4'), item('f3', 'image', 'hangar.png')] as never);
+    files.download.mockImplementation(async (id: string) => new Blob(['x'], { type: id.endsWith('f2') ? 'video/mp4' : 'image/png' }));
+  };
+
+  it('opens an image in an expanded view in the app, never a new browser tab', async () => {
+    gallery();
+    const open = vi.spyOn(window, 'open');
+    wrap(<MediaView channel={channel} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'View dock.png' }));
+    const viewer = await screen.findByRole('dialog', { name: 'dock.png' });
+    expect(within(viewer).getByRole('img', { name: 'dock.png' })).toBeTruthy();
+    expect(within(viewer).getByText('1 of 3')).toBeTruthy();
+    expect(document.querySelector('a[target="_blank"]')).toBeNull();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it('steps through the gallery with the arrows and keys, and closes with Escape', async () => {
+    gallery();
+    wrap(<MediaView channel={channel} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'View dock.png' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Next' }));
+    expect(await screen.findByRole('dialog', { name: 'landing.mp4' })).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'ArrowRight' });
+    expect(await screen.findByRole('dialog', { name: 'hangar.png' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Next' })).toBeNull();
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'ArrowLeft' });
+    expect(await screen.findByRole('dialog', { name: 'landing.mp4' })).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('plays a video in the expanded view', async () => {
+    gallery();
+    wrap(<MediaView channel={channel} />);
+    fireEvent.click(await screen.findByRole('button', { name: /Play landing\.mp4/ }));
+    const viewer = await screen.findByRole('dialog', { name: 'landing.mp4' });
+    await waitFor(() => expect(viewer.querySelector('video[aria-label="landing.mp4"]')).toBeTruthy());
   });
 });
