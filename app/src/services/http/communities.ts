@@ -275,7 +275,7 @@ export function createCommunities(
         name: patch.name ?? current.name,
         topic: patch.topic ?? current.topic,
         categoryId: patch.categoryId === undefined ? current.categoryId : wireRef(communityId, patch.categoryId),
-        position: current.position,
+        position: patch.position ?? current.position,
         archived: patch.archived ?? current.archived,
       };
       const updated = await api.call<unknown>(origin, path, { method: 'PUT', body });
@@ -309,6 +309,15 @@ export function createCommunities(
       const current = (await all(origin, `/communities/${id}/categories`, isCategory)).find((c) => c.id === wire);
       if (!current) throw new ApiError('not_found', 'This category no longer exists.');
       await api.call(origin, `/communities/${id}/categories/${wire}`, { method: 'PUT', body: { name, position: current.position } });
+    },
+
+    async moveCategory(communityId: Id, categoryId: Id, position: number) {
+      const origin = sameServer(communityId, categoryId);
+      const { id } = untag(communityId);
+      const wire = untag(categoryId).id;
+      const current = (await all(origin, `/communities/${id}/categories`, isCategory)).find((c) => c.id === wire);
+      if (!current) throw new ApiError('not_found', 'This category no longer exists.');
+      await api.call(origin, `/communities/${id}/categories/${wire}`, { method: 'PUT', body: { name: current.name, position } });
     },
 
     async deleteCategory(communityId: Id, categoryId: Id) {

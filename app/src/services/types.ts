@@ -50,6 +50,8 @@ export interface CommunityService {
   deleteChannel(communityId: Id, channelId: Id): Promise<void>;
   createCategory(communityId: Id, input: { name: string; groupId: Id | null }): Promise<Category>;
   renameCategory(communityId: Id, categoryId: Id, name: string): Promise<void>;
+  /** Sets a category's place among its siblings, keeping its name. */
+  moveCategory(communityId: Id, categoryId: Id, position: number): Promise<void>;
   deleteCategory(communityId: Id, categoryId: Id): Promise<void>;
   createGroup(communityId: Id, input: { name: string; game: string | null }): Promise<GameGroup>;
   updateGroup(communityId: Id, groupId: Id, input: { name: string; game: string | null }): Promise<void>;
@@ -57,7 +59,7 @@ export interface CommunityService {
 }
 
 export interface NewChannelInput { name: string; type: ChannelType; groupId: Id | null; categoryId: Id | null; topic?: string }
-export interface ChannelPatch { name?: string; topic?: string; categoryId?: Id | null; archived?: boolean }
+export interface ChannelPatch { name?: string; topic?: string; categoryId?: Id | null; archived?: boolean; position?: number }
 
 export interface MessagingService {
   /** Newest first; `cursor` is the previous page's `nextCursor`, for older messages. */

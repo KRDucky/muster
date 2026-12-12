@@ -281,6 +281,24 @@ describe('structure', () => {
     expect(calls.find((c) => c.method === 'PUT')?.body).toEqual({ name: 'New', position: 3 });
   });
 
+  it('updateChannel sends a new position', async () => {
+    const { communities, calls } = setup({ [A]: {
+      'GET /communities/k1/channels/c1': channel('c1', { categoryId: 'cat1', position: 2 }),
+      'PUT /communities/k1/channels/c1': channel('c1', { categoryId: 'cat1', position: 0 }),
+    } });
+    await communities.updateChannel(k1, tag(A, 'c1'), { position: 0 });
+    expect(calls.find((c) => c.method === 'PUT')?.body).toEqual({ name: 'c1', topic: '', categoryId: 'cat1', position: 0, archived: false });
+  });
+
+  it('moveCategory keeps the name and sends the position', async () => {
+    const { communities, calls } = setup({ [A]: {
+      'GET /communities/k1/categories': page([{ id: 'cat1', groupId: null, name: 'Strategy', position: 3 }]),
+      'PUT /communities/k1/categories/cat1': { id: 'cat1', groupId: null, name: 'Strategy', position: 0 },
+    } });
+    await communities.moveCategory(k1, tag(A, 'cat1'), 0);
+    expect(calls.find((c) => c.method === 'PUT')?.body).toEqual({ name: 'Strategy', position: 0 });
+  });
+
   it('creates a game group last, and updates one keeping its position', async () => {
     const { communities, calls } = setup({ [A]: {
       'GET /communities/k1/groups': page([{ id: 'g1', name: 'SC', game: 'Star Citizen', position: 2 }]),
