@@ -1,5 +1,9 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { useUi } from './uiStore';
 import { useShell, sanitizeShell } from './shellStore';
+
+const stored = new Map<string, string>();
+vi.mock('@/services/container', () => ({ desktop: () => ({ storage: { get: async (k: string) => stored.get(k) ?? null, set: async (k: string, v: string) => { stored.set(k, v); }, remove: async () => undefined } }) }));
 
 describe('shell store', () => {
   beforeEach(() => useShell.setState({ view: 'community', lastPreset: 'community', lastText: {} }));
@@ -16,6 +20,25 @@ describe('shell store', () => {
     expect(sanitizeShell({ view: 'ops', lastPreset: 'docs' })).toMatchObject({ view: 'community', lastPreset: 'community' });
     expect(sanitizeShell({ view: 'home', lastPreset: 'streaming' })).toMatchObject({ view: 'home', lastPreset: 'streaming' });
     expect(sanitizeShell(null)).toMatchObject({ view: 'community', lastPreset: 'community', lastText: {} });
+  });
+
+  it('restores the active community after a reload', async () => {
+    useUi.setState({ activeCommunityId: 'k1' }); // saves the shell too, so the "previous run" is written after it
+    stored.set('muster.shell.v1', JSON.stringify({ state: { view: 'events', lastPreset: 'events', lastText: {}, lastCommunity: 'k2' }, version: 1 }));
+    await useShell.persist.rehydrate();
+    expect(useUi.getState().activeCommunityId).toBe('k2');
+    useUi.getState().set({ activeCommunityId: 'k3' });
+    expect(useShell.getState().lastCommunity).toBe('k3');
+  });
+
+  it('opening something elsewhere switches view, queues it and asks for a rebuild', () => {
+    useShell.setState({ view: 'events', lastPreset: 'events', pending: null, nonce: 0 });
+    useShell.getState().openIn('community', { module: 'forum-board', params: { communityScope: 'k1' } });
+    expect(useShell.getState()).toMatchObject({ view: 'community', lastPreset: 'community', pending: { module: 'forum-board' }, nonce: 1 });
+    useShell.getState().openIn('home', { module: 'direct-messages', params: { channelId: 'd1' } });
+    expect(useShell.getState()).toMatchObject({ view: 'home', lastPreset: 'community', nonce: 2 });
+    useShell.getState().rebuild();
+    expect(useShell.getState().nonce).toBe(3);
   });
 
   it('remembers the last text channel per community', () => {

@@ -48,3 +48,16 @@ export function presetContext(channels: Channel[], lastTextChannelId?: Id | null
     voiceChannelId: live.find((c) => c.type === 'voice')?.id ?? null,
   };
 }
+
+/**
+ * Identifies a built layout: the dock is rebuilt only when this changes. That is the view, the
+ * community, a rebuild request, and (for views built around channels) whether the channels have
+ * loaded, whether there is a text channel and which voice channel. Other channel-list changes,
+ * or opening another channel, leave the cards alone.
+ */
+export function layoutKey(view: ShellView, community: Id, channels: Channel[] | undefined, ctx: PresetContext, nonce: number): string {
+  const shape = view === 'home' ? 'home'
+    : view === 'streaming' ? `streaming:${community}`
+    : `${view}:${community}:${channels ? 1 : 0}:${ctx.textChannelId ? 1 : 0}:${ctx.voiceChannelId ?? ''}`;
+  return `${shape}#${nonce}`;
+}

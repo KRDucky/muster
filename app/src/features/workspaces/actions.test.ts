@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { DockviewApi } from 'dockview';
 import { useShell } from '@/stores/shellStore';
-import { bindDockviewApi, openChannel, openForumBoard, unbindDockviewApi } from './actions';
+import { bindDockviewApi, contentGroup, openChannel, openConversation, openForumBoard, openModule, routeOpen, unbindDockviewApi } from './actions';
 
 const getChannel = vi.fn(async (id: string) => ({ id, name: `name-${id}`, type: id.startsWith('v') ? 'voice' : 'text', communityId: 'k1' }));
 vi.mock('@/services/container', () => ({
@@ -45,6 +45,84 @@ describe('openForumBoard', () => {
     expect(board.api.updateParameters).toHaveBeenCalledWith({ communityScope: 'https://a.example|k2' });
     expect(board.api.setActive).toHaveBeenCalled();
     expect(api.addPanel).not.toHaveBeenCalled();
+    unbindDockviewApi(api);
+  });
+});
+
+type FakeGroup = { width: number; height: number; panels: FakePanel[] };
+type FakePanel = { id: string; group?: FakeGroup; params?: object; api: { component: string; close: ReturnType<typeof vi.fn>; setActive: ReturnType<typeof vi.fn>; updateParameters: ReturnType<typeof vi.fn>; isActive?: boolean; setTitle?: ReturnType<typeof vi.fn> } };
+const fp = (component: string, params: object = {}): FakePanel => ({ id: `${component}-1`, params, api: { component, close: vi.fn(), setActive: vi.fn(), updateParameters: vi.fn(), setTitle: vi.fn() } });
+const fg = (w: number, h: number, ...panels: FakePanel[]): FakeGroup => { const g = { width: w, height: h, panels }; panels.forEach((p) => { p.group = g; }); return g; };
+const fakeDock = (...groups: FakeGroup[]) => {
+  const added: { component: string; position: unknown }[] = [];
+  const api = {
+    groups,
+    get panels() { return groups.flatMap((g) => g.panels); },
+    activePanel: groups[0]!.panels[0],
+    addPanel: vi.fn((o: { id: string; component: string; params: object; position?: { referenceGroup?: FakeGroup } }) => { const p = fp(o.component, o.params); const g = o.position?.referenceGroup ?? groups[0]!; g.panels.push(p); p.group = g; added.push({ component: o.component, position: o.position }); return p; }),
+  };
+  return { api: api as unknown as DockviewApi, added };
+};
+
+describe('where things open', () => {
+  it('the content card is the channel card, else the largest card that is not the channel list', () => {
+    const nav = fg(200, 800, fp('navigator'));
+    const chat = fg(600, 400, fp('channel'));
+    const big = fg(900, 800, fp('calendar'));
+    expect(contentGroup([nav, big, chat] as never)).toBe(chat);
+    expect(contentGroup([fg(2000, 2000, fp('navigator')), big, fg(100, 100, fp('members'))] as never)).toBe(big);
+    expect(contentGroup([nav] as never)).toBeUndefined();
+  });
+
+  it('routes: an open single panel is shown, Community replaces its content card, anything else goes to Community (DMs to Home)', () => {
+    expect(routeOpen('events', 'event-details', { existing: true, content: true })).toBe('existing');
+    expect(routeOpen('community', 'forum-board', { existing: false, content: true })).toBe('content');
+    expect(routeOpen('events', 'forum-board', { existing: false, content: true })).toEqual({ view: 'community' });
+    expect(routeOpen('community', 'channel', { existing: false, content: false })).toEqual({ view: 'community' });
+    expect(routeOpen('community', 'direct-messages', { existing: false, content: true })).toEqual({ view: 'home' });
+    expect(routeOpen('home', 'direct-messages', { existing: false, content: true })).toBe('content');
+  });
+
+  it('opening a module on Community replaces the content card, never the channel list', () => {
+    useShell.setState({ view: 'community' });
+    const nav = fp('navigator'); const chat = fp('channel', { channelId: 'c1' });
+    const { api, added } = fakeDock(fg(200, 800, nav), fg(800, 800, chat), fg(250, 800, fp('members')));
+    (api as unknown as { activePanel: FakePanel }).activePanel = nav; // a click in the channel list made it active
+    bindDockviewApi(api);
+    openModule('forum-board', { communityScope: 'k1' });
+    expect(added[0]).toMatchObject({ component: 'forum-board', position: { referenceGroup: chat.group, direction: 'within' } });
+    expect(chat.api.close).toHaveBeenCalled();
+    expect(nav.api.close).not.toHaveBeenCalled();
+    unbindDockviewApi(api);
+  });
+
+  it('a channel clicked on Events opens in Community instead of burying the channel list', async () => {
+    useShell.setState({ view: 'events', lastPreset: 'events', pending: null, nonce: 0 });
+    const nav = fp('navigator');
+    const { api } = fakeDock(fg(200, 800, nav), fg(900, 800, fp('calendar')));
+    bindDockviewApi(api);
+    await openChannel('c5');
+    expect(api.addPanel).not.toHaveBeenCalled();
+    expect(useShell.getState()).toMatchObject({ view: 'community', pending: { module: 'channel', params: { channelId: 'c5' } } });
+    unbindDockviewApi(api);
+  });
+
+  it('messaging a member goes to Home with that conversation', () => {
+    useShell.setState({ view: 'community', lastPreset: 'community', pending: null });
+    const { api } = fakeDock(fg(200, 800, fp('navigator')), fg(800, 800, fp('channel')), fg(250, 800, fp('members')));
+    bindDockviewApi(api);
+    openConversation('d1');
+    expect(api.addPanel).not.toHaveBeenCalled();
+    expect(useShell.getState()).toMatchObject({ view: 'home', pending: { module: 'direct-messages', params: { channelId: 'd1' } } });
+    unbindDockviewApi(api);
+  });
+
+  it('the forums row on Events goes to Community', () => {
+    useShell.setState({ view: 'events', lastPreset: 'events', pending: null });
+    const { api } = fakeDock(fg(200, 800, fp('navigator')), fg(900, 800, fp('calendar')));
+    bindDockviewApi(api);
+    openForumBoard('k1');
+    expect(useShell.getState()).toMatchObject({ view: 'community', pending: { module: 'forum-board', params: { communityScope: 'k1' } } });
     unbindDockviewApi(api);
   });
 });

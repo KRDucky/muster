@@ -69,5 +69,7 @@ export function resolveScale(scale: SettingsState['scale'], width: number): numb
 /** Saved settings over the defaults, one level deeper for shortcuts. */
 export function mergeSettings(persisted: unknown, current: SettingsState): SettingsState {
   const saved = (persisted ?? {}) as Partial<SettingsState>;
-  return { ...current, ...saved, shortcuts: { ...current.shortcuts, ...saved.shortcuts } };
+  // Only shortcuts that still exist: a removed one would show as an unlabelled row and still block its keys.
+  const known = Object.fromEntries(Object.entries(saved.shortcuts ?? {}).filter(([id]) => id in current.shortcuts));
+  return { ...current, ...saved, shortcuts: { ...current.shortcuts, ...known } };
 }

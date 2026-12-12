@@ -47,6 +47,13 @@ describe('preset tabs', () => {
     expect(useShell.getState().view).toBe('operations');
   });
 
+  it('clicking the tab you are on rebuilds that layout', () => {
+    useShell.setState({ view: 'events', nonce: 4 });
+    wrap(<PresetTabs />);
+    fireEvent.click(screen.getByRole('tab', { name: 'Events' }));
+    expect(useShell.getState().nonce).toBe(5);
+  });
+
   it('hides the tabs on Home', () => {
     useShell.setState({ view: 'home' });
     wrap(<PresetTabs />);

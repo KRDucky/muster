@@ -7,8 +7,8 @@ import { useShell } from '@/stores/shellStore';
 import { useUi } from '@/stores/uiStore';
 import { dockviewComponents } from './registry';
 import { applyPreset } from './layout';
-import { buildPreset, presetContext } from './presets';
-import { bindDockviewApi, unbindDockviewApi } from './actions';
+import { buildPreset, layoutKey, presetContext } from './presets';
+import { applyPending, bindDockviewApi, unbindDockviewApi } from './actions';
 import { useNarrow } from './narrow';
 
 /** Narrow screens: which card fills the screen. A native select suits touch and screen readers. */
@@ -39,25 +39,27 @@ export function WorkspaceHost() {
   const apiRef = useRef<DockviewApi | null>(null);
   const builtKeyRef = useRef<string | null>(null);
   const view = useShell((s) => s.view);
+  const nonce = useShell((s) => s.nonce);
+  const lastText = useShell((s) => s.lastText);
   const community = useUi((s) => s.activeCommunityId);
   const channels = useChannels(community).data;
   const narrow = useNarrow();
   const [readyApi, setReadyApi] = useState<DockviewApi | null>(null);
-  // Rebuilt when the channel list itself changes, not when the last-used text channel does:
-  // opening a channel retargets the channel card instead.
-  const key = `${view}:${community}:${channels ? channels.map((c) => `${c.id}/${c.type}/${c.archived ? 1 : 0}`).join(',') : 'loading'}`;
+  const ctx = presetContext(channels ?? [], lastText[community]);
+  const key = layoutKey(view, community, channels, ctx, nonce);
 
   const build = useCallback((api: DockviewApi) => {
-    const ctx = presetContext(channels ?? [], useShell.getState().lastText[community]);
     applyPreset(api, buildPreset(view, ctx));
     api.groups.forEach(lockGroup);
     builtKeyRef.current = key;
-  }, [channels, community, view, key]);
+    const pending = useShell.getState().takePending();
+    if (pending) applyPending(api, pending);
+  }, [ctx, view, key]);
 
   const onReady = (e: DockviewReadyEvent) => {
     apiRef.current = e.api;
     bindDockviewApi(e.api);
-    e.api.onDidAddGroup(lockGroup);
+    e.api.onDidAddGroup(lockGroup); // lives as long as the api: Dockview disposes it with the instance
     build(e.api);
     setReadyApi(e.api);
   };

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Channel } from '@/types/models';
 import type { ShellView, WorkspacePreset } from '@/types/workspace';
-import { PRESET_TABS, buildPreset, presetContext } from './presets';
+import { PRESET_TABS, buildPreset, layoutKey, presetContext } from './presets';
 import { getModule } from './modules';
 
 const panels = (p: WorkspacePreset) => p.columns.flatMap((c) => c.groups.flatMap((g) => g.panels));
@@ -42,5 +42,33 @@ describe('shell presets', () => {
     expect(presetContext(list, 'b')).toEqual({ textChannelId: 'b', voiceChannelId: 'v1' });
     expect(presetContext(list, 'v2').textChannelId).toBe('a');
     expect(presetContext([])).toEqual({ textChannelId: null, voiceChannelId: null });
+  });
+});
+
+describe('when the layout is rebuilt', () => {
+  const list = [ch('v1', 'voice'), ch('a', 'text'), ch('b', 'text')];
+  const key = (view: ShellView, channels: Channel[] | undefined, last?: string, community = 'k1', nonce = 0) =>
+    layoutKey(view, community, channels, presetContext(channels ?? [], last), nonce);
+
+  it('not when someone adds, renames or archives another channel', () => {
+    expect(key('operations', [...list, ch('c', 'text'), ch('d', 'forum')])).toBe(key('operations', list));
+    expect(key('community', [ch('v1', 'voice'), ch('a', 'text'), ch('b', 'text', true)])).toBe(key('community', list));
+  });
+
+  it('not when you open another text channel', () => {
+    expect(key('community', list, 'b')).toBe(key('community', list, 'a'));
+  });
+
+  it('when the channels arrive, the community or view changes, a card appears or goes, or a rebuild is asked for', () => {
+    const base = key('operations', list);
+    expect(key('operations', undefined)).not.toBe(base);
+    expect(key('operations', list, undefined, 'k2')).not.toBe(base);
+    expect(key('events', list)).not.toBe(base);
+    expect(key('operations', [ch('a', 'text')])).not.toBe(base); // the voice card goes
+    expect(key('operations', list, undefined, 'k1', 1)).not.toBe(base);
+  });
+
+  it('Home ignores channels and community', () => {
+    expect(key('home', list, undefined, 'k1')).toBe(key('home', undefined, undefined, 'k2'));
   });
 });

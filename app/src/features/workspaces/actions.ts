@@ -1,9 +1,10 @@
 import type { DockviewApi } from 'dockview';
 import type { Id } from '@/types/models';
-import type { ModuleId, ModuleParams } from '@/types/workspace';
+import type { ModuleId, ModuleParams, ShellView } from '@/types/workspace';
 import { services } from '@/services/container';
-import { useShell } from '@/stores/shellStore';
+import { useShell, type PendingOpen } from '@/stores/shellStore';
 import { addModulePanel } from './layout';
+import { getModule } from './modules';
 import { focusInto, visualOrder, stepFrom } from './panelFocus';
 
 /**
@@ -16,16 +17,60 @@ export const bindDockviewApi = (api: DockviewApi) => { current = api; };
 export const unbindDockviewApi = (api: DockviewApi) => { if (current === api) current = null; };
 export const getDockviewApi = () => current;
 
+type GroupLike = { width: number; height: number; panels: readonly { api: { component: string } }[] };
+
+/** The card things open in: the channel card, else the largest card that is not the channel list. */
+export function contentGroup<G extends GroupLike>(groups: readonly G[]): G | undefined {
+  const has = (g: G, component: string) => g.panels.some((p) => p.api.component === component);
+  return groups.find((g) => has(g, 'channel'))
+    ?? groups.filter((g) => !has(g, 'navigator')).sort((a, b) => b.width * b.height - a.width * a.height)[0];
+}
+
+/**
+ * Where something opens. Cards have no tabs, so nothing may be stacked out of sight:
+ * - a single-instance panel already on screen is shown (and pointed at the new params);
+ * - on Community (Home for direct messages) it replaces the content card;
+ * - anywhere else the shell switches to Community (Home for direct messages) and opens it there,
+ *   as Guilded does: the layouts' own cards are never taken over.
+ */
+export function routeOpen(view: ShellView, module: ModuleId, on: { existing: boolean; content: boolean }): 'existing' | 'content' | { view: ShellView } {
+  if (on.existing) return 'existing';
+  const target: ShellView = module === 'direct-messages' ? 'home' : 'community';
+  return view === target && on.content ? 'content' : { view: target };
+}
+
+const existingPanel = (api: DockviewApi, module: ModuleId) => (getModule(module).multiInstance ? undefined : api.panels.find((p) => p.api.component === module));
+
+/** Puts a module in the view's content card, replacing what was there. */
+function showInView(api: DockviewApi, module: ModuleId, params: ModuleParams) {
+  const existing = existingPanel(api, module);
+  if (existing) {
+    if (Object.keys(params).length) existing.api.updateParameters(params);
+    existing.api.setActive();
+    return existing;
+  }
+  const group = contentGroup(api.groups);
+  if (!group) return addModulePanel(api, module, params);
+  const before = [...group.panels];
+  const panel = addModulePanel(api, module, params, { referenceGroup: group, direction: 'within' });
+  before.filter((p) => p !== panel).forEach((p) => p.api.close());
+  return panel;
+}
+
+/** Opens what was queued for a view, once that view has been built (WorkspaceHost). */
+export const applyPending = (api: DockviewApi, open: PendingOpen) => showInView(api, open.module, open.params);
+
 export function openModule(module: ModuleId, params: ModuleParams = {}) {
-  if (!current) return;
-  const active = current.activePanel;
-  return addModulePanel(current, module, params, active ? { referencePanel: active.id, direction: 'within' } : undefined);
+  const api = current;
+  if (!api) return;
+  const route = routeOpen(useShell.getState().view, module, { existing: !!existingPanel(api, module), content: !!contentGroup(api.groups) });
+  if (typeof route === 'object') { useShell.getState().openIn(route.view, { module, params }); return; }
+  return showInView(api, module, params);
 }
 
 /**
  * Shows a channel in the channel card: reuses the card already showing it, else retargets the
- * channel card. Panels have no tabs, so a second channel panel would be invisible; one opens only
- * when the view has no channel card.
+ * channel card. A view without a channel card sends it to Community (see routeOpen).
  */
 export async function openChannel(channelId: Id) {
   const api = current;
@@ -43,7 +88,7 @@ export async function openChannel(channelId: Id) {
   openModule('channel', { channelId });
 }
 
-/** Shows a conversation in the open Direct messages panel, or opens one. */
+/** Shows a conversation in the Direct messages card, on Home (Guilded's place for DMs). */
 export function openConversation(channelId: Id) {
   const api = current;
   if (!api) return;
