@@ -47,9 +47,11 @@ export function HomeOverviewPanel() {
   // A source that failed may hold what needs me: never call that "caught up".
   const failed = sources.some((q) => q.isError);
   const retry = () => sources.filter((q) => q.isError).forEach((q) => void q.refetch());
-  const any = unreadDms.length + unreadChannels.length + upcoming.length + fresh.length + open.length > 0;
+  // Only kinds a section lists count: the rest (mentions, events, tasks) are in the bell and the sections above.
+  const listed = byKind.reduce((n, [, list]) => n + list.length, 0);
+  const any = unreadDms.length + unreadChannels.length + upcoming.length + listed + open.length > 0;
 
-  const note = (n: AppNotification) => { const Icon = KIND_ICON[n.kind]; return <Row key={n.id} onClick={() => { void services().notifications.markRead([n.id], true).then(() => qc.invalidateQueries({ queryKey: qk.notifications })); openTarget(n); }} leading={<Icon size={18} aria-hidden />} title={n.title} sub={n.body} />; };
+  const note = (n: AppNotification) => { const Icon = KIND_ICON[n.kind]; return <Row key={n.id} onClick={() => { void services().notifications.markRead([n.id], true).catch(() => undefined).then(() => qc.invalidateQueries({ queryKey: qk.notifications })); openTarget(n); }} leading={<Icon size={18} aria-hidden />} title={n.title} sub={n.body} />; };
   return (
     <div className="mu-panel mu-panel-scroll">
       <LeftOutNotice list="events" queryKey={qk.events} />
