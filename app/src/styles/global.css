@@ -122,3 +122,10 @@ img.mu-emote { display: inline-block; width: auto; height: 1.6em; max-width: 4em
 .mu-prose pre { background: var(--mu-bg-0); border: 1px solid var(--mu-line); border-radius: 4px; padding: 10px 14px; font: 12.5px/1.6 var(--mu-font-mono); overflow: auto; }
 .mu-prose table { border-collapse: collapse; width: 100%; } .mu-prose td, .mu-prose th { border: 1px solid var(--mu-line-2); padding: 6px 10px; text-align: left; }
 .mu-prose blockquote { margin: 10px 0; padding: 8px 14px; background: var(--mu-bg-2); border-radius: 4px; color: var(--mu-text-2); }
+
+/* Preset tabs in the top bar: a segmented control. */
+.mu-preset-tabs { display: flex; gap: 2px; padding: 3px; border-radius: 8px; background: var(--mu-bg-2); }
+.mu-preset-tab { border: 0; background: transparent; color: var(--mu-text-2); font: inherit; font-size: 12.5px; padding: 4px 11px; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+.mu-preset-tab:hover { color: var(--mu-text); }
+.mu-preset-tab[data-state='active'] { background: var(--mu-bg-3); color: var(--mu-text); }
+.mu-preset-tab:focus-visible { outline: 2px solid var(--mu-accent); outline-offset: 1px; }

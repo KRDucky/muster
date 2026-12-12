@@ -35,7 +35,6 @@ export function App() {
     <Tooltip.Provider>
       <div className="mu-app" style={{ zoom: resolveScale(s.scale, width) }}>
         <TitleBar />
-        <p className="mu-tag" style={{ margin: '4px 8px', alignSelf: 'flex-start' }}>{import.meta.env.VITE_API_MODE === 'http' ? 'Live: servers, accounts and communities · areas not wired yet say so' : 'Mock workspace · simulated server and media actions'}</p>
         <ConnectionBanner />
         <WorkspaceHost />
         <VoiceBar />

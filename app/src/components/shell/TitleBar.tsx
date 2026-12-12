@@ -2,11 +2,13 @@ import { useState } from 'react';
 import * as Popover from '@radix-ui/react-popover';
 import { Bell, BellOff, ChevronsUpDown, Menu, Minus, Search, Square, X } from 'lucide-react';
 import { desktop } from '@/services/container';
-import { useCommunities, useInstances, useMe, useNotifications } from '@/hooks/queries';
+import { useCommunities, useInstances, useNotifications } from '@/hooks/queries';
 import { useSettings } from '@/stores/settingsStore';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, IconButton, Row, Section } from '@/components/ui/primitives';
 import { NotificationsPanel } from '@/features/overview/OverviewPanels';
+import { PresetTabs } from './PresetTabs';
+import { AccountMenu } from './AccountMenu';
 import { openModule } from '@/features/workspaces/actions';
 import { unreadCount } from '@/lib/notifications';
 import { CreateCommunityDialog, JoinCommunityDialog } from '@/features/communities/CommunityDialogs';
@@ -64,12 +66,13 @@ export function TitleBar() {
   const gameMode = useSettings((s) => s.gameMode);
   const activeCommunity = useUi((s) => s.activeCommunityId);
   const serverId = useCommunities().data?.find((c) => c.id === activeCommunity)?.instanceId;
-  const me = useMe(serverId).data;
   return (
     <header className="mu-titlebar">
       <IconButton icon={Menu} label="Application menu" onClick={() => useUi.getState().set({ preferencesOpen: true })} />
       <Wordmark />
       <CommunitySwitcher />
+      {import.meta.env.VITE_API_MODE !== 'http' && <span className="mu-tag">Mock</span>}
+      <PresetTabs />
       <span style={{ flex: 1 }} />
       <button type="button" className="mu-btn mu-tb-search" aria-label="Search channels, people, documents, commands (Ctrl K)" style={{ color: 'var(--mu-text-3)' }} onClick={() => useUi.getState().set({ paletteOpen: true })}>
         <Search size={16} aria-hidden /><span className="mu-hide-compact" style={{ flex: 1, textAlign: 'left' }}>Search channels, people, documents, commands</span><kbd className="mu-mono mu-hide-compact" style={{ fontSize: 10 }}>Ctrl K</kbd>
@@ -79,7 +82,7 @@ export function TitleBar() {
         <Popover.Trigger asChild><button type="button" className="mu-icon-btn" aria-label={`Notifications${unread ? `, ${unread} unread` : ''}`} style={{ position: 'relative' }}>{gameMode ? <BellOff size={19} /> : <Bell size={19} />}{!gameMode && unread > 0 && <span className="mu-badge" data-tone="accent" style={{ position: 'absolute', top: 0, right: -2, minWidth: 15, height: 15, fontSize: 9.5 }}>{unread}</span>}</button></Popover.Trigger>
         <Popover.Portal><Popover.Content className="mu-menu" sideOffset={4} align="end" style={{ width: 400, maxHeight: '70vh', display: 'flex' }}><NotificationsPanel /></Popover.Content></Popover.Portal>
       </Popover.Root>
-      {me && <Avatar name={me.displayName} presence={me.presence} />}
+      <AccountMenu serverId={serverId} />
       {/* The browser draws its own window frame. */}
       {desktop().isNative && <fieldset aria-label="Window controls" style={{ border: 0, padding: 0, margin: 0, display: 'flex', height: '100%', marginLeft: 4 }}>
         <IconButton icon={Minus} label="Minimize" onClick={() => void desktop().window.minimize()} />
