@@ -13,6 +13,7 @@ import { createAdministration, liveAdministration } from './administration';
 import { createNotifications } from './notifications';
 import { createFiles } from './files';
 import { createForums, liveCollaboration } from './forums';
+import { createCollaboration } from './collaboration';
 
 export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'> {
   /** How realtime sockets are opened: the browser's WebSocket unless the desktop passes its Rust link. */
@@ -27,7 +28,7 @@ export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'>
  * HTTP adapters replace mock methods as their server integrations land.
  * Real so far: server connections, capabilities, accounts and sessions, direct probes, indexers
  * (directory search), the realtime socket, communities (with their channels, categories and groups),
- * direct messages, notifications, messages, files and emotes (web only), forums, and the Discord import and channel archive of administration. Everything else rejects with `not_available`.
+ * direct messages, notifications, messages, files and emotes (web only), forums, polls, task lists, forms, and the Discord import and channel archive of administration. Everything else rejects with `not_available`.
  */
 export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceOptions = {}): Services {
   const { openLink = browserLink(), onLeftOut = () => {}, binary = true, ...accessOptions } = options;
@@ -45,7 +46,7 @@ export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceO
     administration: liveAdministration(mocks.administration, createAdministration(access.api, communities)),
     messaging: createMessaging(access.api),
     files: createFiles(access.api, { binary }),
-    collaboration: liveCollaboration(mocks.collaboration, createForums(access.api)),
+    collaboration: liveCollaboration(mocks.collaboration, createForums(access.api), createCollaboration(access.api, onLeftOut)),
     servers: access.servers,
     accounts: access.accounts,
     realtime: createRealtime(access.servers, access.session, openLink),

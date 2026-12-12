@@ -195,8 +195,10 @@ export interface DocumentComment { id: Id; authorId: Id; anchor: string; body: s
 export interface ForumThread { id: Id; channelId: Id; title: string; tags: string[]; authorId: Id | null; replyCount: number; lastActivityAt: IsoDateTime; pinned: boolean; locked: boolean }
 /** First post of a thread is the opening post. */
 export interface ForumPost { id: Id; threadId: Id; authorId: Id | null; body: string; markup: MessageMarkup; createdAt: IsoDateTime; editedAt: IsoDateTime | null; replyToId: Id | null; attachments?: Attachment[] }
-export interface TaskItem { id: Id; channelId: Id | null; title: string; assigneeId: Id | null; due: string | null; priority: 'high' | 'medium' | 'low'; done: boolean }
-export interface Poll { id: Id; channelId: Id; question: string; options: { label: string; votes: number }[]; myVote: number | null; closesAt: IsoDateTime | null; closed: boolean }
+/** `channelId` null = a personal task; `due` a calendar day `YYYY-MM-DD`; `creatorId` null once that account is gone. */
+export interface TaskItem { id: Id; channelId: Id | null; creatorId: Id | null; title: string; assigneeId: Id | null; due: string | null; priority: 'high' | 'medium' | 'low'; done: boolean }
+/** Votes are secret: counts (mine included) and my own choice, never who chose what. */
+export interface Poll { id: Id; channelId: Id; authorId: Id | null; question: string; options: { label: string; votes: number }[]; totalVotes: number; myVote: number | null; closesAt: IsoDateTime | null; closed: boolean }
 
 export type NotificationKind = 'mention' | 'dm' | 'event' | 'event-invite' | 'approval' | 'announcement' | 'live' | 'document' | 'task' | 'friend-request' | 'community-invite';
 export interface AppNotification {
@@ -218,4 +220,7 @@ export interface ModerationLogEntry { id: Id; at: IsoDateTime; moderatorId: Id; 
 export type FormFieldKind = 'text' | 'textarea' | 'choice';
 export interface FormField { id: string; label: string; kind: FormFieldKind; required: boolean; help?: string; options?: string[]; minLength?: number }
 /** Application questionnaires and general forms share one schema. */
-export interface FormDefinition { id: Id; channelId: Id; title: string; description: string; kind: 'application' | 'form'; fields: FormField[]; myResponse: Record<string, string> | null; responseCount: number }
+export type FormStatus = 'submitted' | 'pending' | 'approved' | 'denied';
+export interface FormDefinition { id: Id; channelId: Id; title: string; description: string; kind: 'application' | 'form'; fields: FormField[]; myResponse: Record<string, string> | null; myStatus: FormStatus | null; responseCount: number }
+/** One member's answers, with the fields as they were when answered (API.md "Forms"). */
+export interface FormResponse { id: Id; channelId: Id; userId: Id; fields: FormField[]; answers: Record<string, string>; status: FormStatus; reviewerId: Id | null; createdAt: IsoDateTime }

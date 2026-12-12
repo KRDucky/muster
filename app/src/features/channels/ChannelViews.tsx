@@ -3,9 +3,9 @@ import { useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Check, CheckSquare, Lock, LockOpen, Pencil, Pin, Plus, Reply, Square, Trash2, Upload } from 'lucide-react';
 import MarkdownIt from 'markdown-it';
 import DOMPurify from 'dompurify';
-import type { Channel, FormDefinition, TaskItem } from '@/types/models';
+import type { Channel, TaskItem } from '@/types/models';
 import { services } from '@/services/container';
-import { qk, useCommunities, useDocContent, useForm, useMedia, useMeFor, useMessages, usePolls, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
+import { qk, useCommunities, useDocContent, useMedia, useMeFor, useMembers, useMessages, usePolls, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
 import { renderMessage } from '@/features/messaging/markup';
 import { AttachmentList, MediaPreview } from '@/features/messaging/Attachments';
 import { useEmoteImages } from '@/features/messaging/emotes';
@@ -13,6 +13,9 @@ import { canManageStructure } from '@/features/communities/StructureDialogs';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, Chip, IconButton, Row, Section, Segmented } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
+import { LeftOutNotice } from '@/components/ui/LeftOutNotice';
+import { useSignedInServers } from '@/components/ui/ServerPicker';
+import { problemOf } from '@/lib/problem';
 
 /** Purpose-built, non-chat channel views. Each takes the channel and reads via query hooks. */
 
@@ -224,76 +227,168 @@ function NewThread({ channelId, onDone }: { channelId: string; onDone: (threadId
   );
 }
 
-export function TaskListView({ channelId }: { channelId: string | null }) {
+const PRIORITY_COLOR = { high: 'var(--mu-err)', medium: 'var(--mu-warn)', low: 'var(--mu-text-3)' } as const;
+const PRIORITIES = ['high', 'medium', 'low'] as const;
+
+/**
+ * A list channel's tasks (`channelId`), or My tasks (`null`): my personal tasks and those assigned to me on every
+ * signed-in server. Anyone who may post adds and changes tasks; the creator or the owner deletes them.
+ */
+export function TaskListView({ channelId, communityId }: { channelId: string | null; communityId?: string }) {
   const query = useTasks(channelId);
   const qc = useQueryClient();
+  const members = useMembers(communityId ?? '').data ?? [];
   const users = useUsers(query.data?.flatMap((t) => (t.assigneeId ? [t.assigneeId] : [])) ?? []).data ?? [];
-  const update = async (t: TaskItem, patch: Partial<TaskItem>) => { await services().collaboration.updateTask(t.id, patch); await qc.invalidateQueries({ queryKey: qk.tasks(channelId) }); };
-  const PRI = { high: 'var(--mu-err)', medium: 'var(--mu-warn)', low: 'var(--mu-text-3)' } as const;
+  const servers = useSignedInServers();
+  const moderator = canManageStructure(useCommunities().data?.find((c) => c.id === communityId));
+  const [problem, setProblem] = useState<string | null>(null);
+  const [draft, setDraft] = useState({ title: '', assigneeId: '', due: '', priority: 'medium' as TaskItem['priority'], server: '' });
+  // Lists and My tasks share tasks: refresh them all.
+  const refresh = () => qc.invalidateQueries({ queryKey: ['tasks'] });
+  const run = async (change: () => Promise<unknown>) => {
+    try { await change(); setProblem(null); } catch (e) { setProblem(problemOf(e)); }
+    await refresh();
+  };
+  const update = (t: TaskItem, patch: TaskPatch) => run(() => services().collaboration.updateTask(t.id, patch));
+  const add = () => {
+    const title = draft.title.trim();
+    if (!title) return;
+    const input = { title, ...(channelId ? { assigneeId: draft.assigneeId || null } : {}), due: draft.due || null, priority: draft.priority };
+    void run(async () => {
+      await services().collaboration.createTask(channelId, input, channelId ? undefined : (draft.server || servers[0]?.id));
+      setDraft((d) => ({ ...d, title: '', assigneeId: '', due: '' }));
+    });
+  };
+  const nameOf = (id: string) => members.find((u) => u.id === id)?.displayName ?? users.find((u) => u.id === id)?.displayName ?? 'Someone';
   return (
     <div className="mu-panel mu-panel-scroll">
-      <QueryState query={query} isEmpty={(t) => !t.length} empty={{ title: 'No tasks', body: 'Tasks assigned to you appear here.' }}>
+      {channelId === null && <LeftOutNotice list="tasks" queryKey={qk.tasks(null)} />}
+      <form style={{ display: 'flex', flexWrap: 'wrap', gap: 6, padding: '8px 12px', borderBottom: '1px solid var(--mu-line)' }} onSubmit={(e) => { e.preventDefault(); add(); }}>
+        <input className="mu-input" style={{ flex: '1 1 180px' }} aria-label="New task" placeholder="New task" maxLength={200} value={draft.title} onChange={(e) => setDraft({ ...draft, title: e.target.value })} />
+        {channelId
+          ? <select className="mu-input" aria-label="Assign new task to" value={draft.assigneeId} onChange={(e) => setDraft({ ...draft, assigneeId: e.target.value })}><option value="">Unassigned</option>{members.map((u) => <option key={u.id} value={u.id}>{u.displayName}</option>)}</select>
+          : servers.length > 1 && <select className="mu-input" aria-label="Keep on server" value={draft.server || servers[0]?.id} onChange={(e) => setDraft({ ...draft, server: e.target.value })}>{servers.map((s) => <option key={s.id} value={s.id}>{s.host}</option>)}</select>}
+        <input className="mu-input" type="date" aria-label="New task due" value={draft.due} onChange={(e) => setDraft({ ...draft, due: e.target.value })} />
+        <select className="mu-input" aria-label="New task priority" value={draft.priority} onChange={(e) => setDraft({ ...draft, priority: e.target.value as TaskItem['priority'] })}>{PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}</select>
+        <Button variant="primary" type="submit" icon={Plus}>Add task</Button>
+      </form>
+      {problem && <p role="alert" style={{ margin: '6px 12px', color: 'var(--mu-err)' }}>{problem}</p>}
+      <QueryState query={query} isEmpty={(t) => !t.length} empty={{ title: 'No tasks', body: channelId ? 'Add the first task above.' : 'Your personal tasks and tasks assigned to you appear here.' }}>
         {(tasks) => <>{(['Open', 'Done'] as const).map((label) => <Section key={label} label={label}>{tasks.filter((t) => t.done === (label === 'Done')).map((t) => (
-          <Row key={t.id} leading={<button type="button" className="mu-icon-btn" aria-label={t.done ? `Reopen ${t.title}` : `Complete ${t.title}`} onClick={() => void update(t, { done: !t.done })}>{t.done ? <CheckSquare size={18} color="var(--mu-accent)" /> : <Square size={18} />}</button>}
-            title={<span style={{ textDecoration: t.done ? 'line-through' : undefined }}>{t.title}</span>} sub={t.assigneeId ? `Assigned to ${users.find((u) => u.id === t.assigneeId)?.displayName ?? t.assigneeId}` : 'Unassigned'}
-            meta={t.due ?? ''} trailing={<span className="mu-tag" style={{ color: PRI[t.priority] }}>{t.priority}</span>} />))}</Section>)}</>}
+          <TaskRow key={t.id} task={t} inList={!!channelId && t.channelId !== null} members={members} moderator={moderator} nameOf={nameOf} update={update} remove={() => run(() => services().collaboration.deleteTask(t.id))} />
+        ))}</Section>)}</>}
       </QueryState>
     </div>
   );
 }
 
+type TaskPatch = Parameters<ReturnType<typeof services>['collaboration']['updateTask']>[1];
+
+/** One task. "Mine" is judged against my account on the task's own server; a personal task is always mine. */
+function TaskRow({ task: t, inList, members, moderator, nameOf, update, remove }: {
+  task: TaskItem; inList: boolean; members: { id: string; displayName: string }[]; moderator: boolean;
+  nameOf: (id: string) => string; update: (t: TaskItem, patch: TaskPatch) => Promise<void>; remove: () => Promise<void>;
+}) {
+  const me = useMeFor(t.id).data;
+  const mayDelete = moderator || t.channelId === null || (!!me && t.creatorId === me.id);
+  return (
+    <Row leading={<button type="button" className="mu-icon-btn" aria-label={t.done ? `Reopen ${t.title}` : `Complete ${t.title}`} onClick={() => void update(t, { done: !t.done })}>{t.done ? <CheckSquare size={18} color="var(--mu-accent)" /> : <Square size={18} />}</button>}
+      title={<span style={{ textDecoration: t.done ? 'line-through' : undefined }}>{t.title}</span>}
+      sub={inList ? undefined : t.channelId === null ? 'Personal' : t.assigneeId ? `Assigned to ${nameOf(t.assigneeId)}` : 'Unassigned'}
+      trailing={<span style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center', justifyContent: 'flex-end' }}>
+        {inList && <select className="mu-input" aria-label={`Assignee for ${t.title}`} value={t.assigneeId ?? ''} onChange={(e) => void update(t, { assigneeId: e.target.value || null })}><option value="">Unassigned</option>{members.map((u) => <option key={u.id} value={u.id}>{u.displayName}</option>)}{t.assigneeId && !members.some((u) => u.id === t.assigneeId) && <option value={t.assigneeId}>{nameOf(t.assigneeId)}</option>}</select>}
+        <DueDay label={`Due day for ${t.title}`} value={t.due} onSave={(due) => void update(t, { due })} />
+        <select className="mu-input" aria-label={`Priority for ${t.title}`} style={{ color: PRIORITY_COLOR[t.priority] }} value={t.priority} onChange={(e) => void update(t, { priority: e.target.value as TaskItem['priority'] })}>{PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}</select>
+        {mayDelete && <IconButton icon={Trash2} label={`Delete ${t.title}`} onClick={() => { if (window.confirm(`Delete the task “${t.title}”?`)) void remove(); }} />}
+      </span>} />
+  );
+}
+
+/** A due day saved when the field is left, so a year typed digit by digit is not saved along the way. */
+function DueDay({ label, value, onSave }: { label: string; value: string | null; onSave: (due: string | null) => void }) {
+  const [draft, setDraft] = useState(value ?? '');
+  const [prev, setPrev] = useState(value);
+  if (prev !== value) { setPrev(value); setDraft(value ?? ''); }
+  const commit = () => {
+    const next = draft || null;
+    if (next === value) return;
+    if (next && Number(next.slice(0, 4)) < 1900) { setDraft(value ?? ''); return; }
+    onSave(next);
+  };
+  return <input className="mu-input" type="date" aria-label={label} value={draft} onChange={(e) => setDraft(e.target.value)} onBlur={commit} onKeyDown={(e) => { if (e.key === 'Enter') commit(); }} />;
+}
+
 export function PollView({ channel }: { channel: Channel }) {
   const query = usePolls(channel.id);
   const qc = useQueryClient();
+  const me = useMeFor(channel.id).data;
+  const moderator = canManageStructure(useCommunities().data?.find((c) => c.id === channel.communityId));
+  const [creating, setCreating] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  /** A poll change; a refusal (closed, archived, not allowed) shows in the server's words. */
+  const run = async (change: () => Promise<unknown>) => {
+    try { await change(); setProblem(null); } catch (e) { setProblem(problemOf(e)); }
+    await qc.invalidateQueries({ queryKey: qk.polls(channel.id) });
+  };
   return (
     <div className="mu-panel mu-panel-scroll" style={{ padding: 12, gap: 10 }}>
-      <QueryState query={query}>{(polls) => <>{polls.map((p) => { const total = p.options.reduce((a, o, i) => a + o.votes + (p.myVote === i ? 1 : 0), 0) || 1; return (
-        <fieldset key={p.id} style={{ border: '1px solid var(--mu-line)', borderRadius: 5, padding: '10px 12px', maxWidth: 520 }}>
-          <legend style={{ fontWeight: 600, padding: '0 4px' }}>{p.question}</legend>
-          {p.options.map((o, i) => { const n = o.votes + (p.myVote === i ? 1 : 0); const pct = Math.round((n * 100) / total); return (
-            <button key={o.label} type="button" aria-pressed={p.myVote === i} disabled={p.closed} onClick={() => services().collaboration.vote(p.id, p.myVote === i ? null : i).then(() => qc.invalidateQueries({ queryKey: qk.polls(channel.id) }))} style={{ position: 'relative', display: 'flex', width: '100%', height: 30, marginTop: 5, alignItems: 'center', padding: '0 10px', border: `1px solid ${p.myVote === i ? 'var(--mu-accent)' : 'var(--mu-line-2)'}`, borderRadius: 4, background: 'var(--mu-bg-0)', overflow: 'hidden' }}>
-              <span aria-hidden style={{ position: 'absolute', inset: 0, width: `${pct}%`, background: p.myVote === i ? 'var(--mu-accent-soft)' : 'var(--mu-bg-3)' }} />
-              <span style={{ position: 'relative', flex: 1, textAlign: 'left' }}>{o.label}</span><span className="mu-mono" style={{ position: 'relative', fontSize: 11.5 }}>{pct}%</span>
-            </button>); })}
-        </fieldset>); })}</>}</QueryState>
+      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>{!creating && <Button icon={Plus} onClick={() => setCreating(true)}>New poll</Button>}</div>
+      {creating && <NewPoll channelId={channel.id} onDone={() => { setCreating(false); void qc.invalidateQueries({ queryKey: qk.polls(channel.id) }); }} />}
+      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+      <QueryState query={query} isEmpty={(polls) => !polls.length} empty={{ title: 'No polls yet', body: 'Ask the community something with New poll.' }}>{(polls) => <>{polls.map((p) => {
+        const mine = moderator || (!!me && p.authorId === me.id);
+        return (
+          <fieldset key={p.id} style={{ border: '1px solid var(--mu-line)', borderRadius: 5, padding: '10px 12px', maxWidth: 520 }}>
+            <legend style={{ fontWeight: 600, padding: '0 4px' }}>{p.question}</legend>
+            {p.options.map((o, i) => {
+              const pct = p.totalVotes ? Math.round((o.votes * 100) / p.totalVotes) : 0;
+              const chosen = p.myVote === i;
+              return (
+                <button key={o.label} type="button" aria-pressed={chosen} disabled={p.closed} aria-label={`${o.label}, ${o.votes} ${o.votes === 1 ? 'vote' : 'votes'}, ${pct}%${chosen ? ', your vote' : ''}`}
+                  onClick={() => void run(() => services().collaboration.vote(p.id, chosen ? null : i))}
+                  style={{ position: 'relative', display: 'flex', width: '100%', height: 30, marginTop: 5, alignItems: 'center', padding: '0 10px', border: `1px solid ${chosen ? 'var(--mu-accent)' : 'var(--mu-line-2)'}`, borderRadius: 4, background: 'var(--mu-bg-0)', overflow: 'hidden' }}>
+                  <span aria-hidden style={{ position: 'absolute', inset: 0, width: `${pct}%`, background: chosen ? 'var(--mu-accent-soft)' : 'var(--mu-bg-3)' }} />
+                  <span style={{ position: 'relative', flex: 1, textAlign: 'left' }}>{o.label}</span><span className="mu-mono" style={{ position: 'relative', fontSize: 11.5 }}>{pct}%</span>
+                </button>
+              );
+            })}
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 8, fontSize: 12, color: 'var(--mu-text-3)' }}>
+              <span style={{ flex: 1 }}>{p.totalVotes} {p.totalVotes === 1 ? 'vote' : 'votes'} · {p.closed ? 'Closed' : p.closesAt ? `Closes ${new Date(p.closesAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` : 'Open'}{!p.closed && p.myVote !== null && ' · click your choice again to withdraw'}</span>
+              {mine && !p.closed && <Button variant="ghost" onClick={() => void run(() => services().collaboration.closePoll(p.id))}>Close poll</Button>}
+              {mine && <Button variant="ghost" onClick={() => { if (window.confirm(`Delete the poll “${p.question}”?`)) void run(() => services().collaboration.deletePoll(p.id)); }}>Delete poll</Button>}
+            </div>
+          </fieldset>
+        );
+      })}</>}</QueryState>
     </div>
   );
 }
 
-/** Application questionnaires and forms: one schema-driven renderer with validation from the service. */
-export function FormView({ channel }: { channel: Channel }) {
-  const query = useForm(channel.id);
-  const qc = useQueryClient();
-  const [answers, setAnswers] = useState<Record<string, string>>({});
-  const [error, setError] = useState<string | null>(null);
-  const submit = async (f: FormDefinition) => {
-    try { await services().collaboration.submitForm(f.id, answers); setError(null); await qc.invalidateQueries({ queryKey: qk.form(channel.id) }); }
-    catch (e) { setError((e as Error).message); }
+/** A new poll: question, 2–10 options (one per line), and an optional closing time. */
+function NewPoll({ channelId, onDone }: { channelId: string; onDone: () => void }) {
+  const [form, setForm] = useState({ question: '', options: '', closes: '' });
+  const [problem, setProblem] = useState<string | null>(null);
+  const submit = async () => {
+    const options = form.options.split('\n').map((o) => o.trim()).filter(Boolean);
+    if (options.length < 2) { setProblem('Give at least two options, one per line.'); return; }
+    try {
+      await services().collaboration.createPoll(channelId, { question: form.question.trim(), options, closesAt: form.closes ? new Date(form.closes).toISOString() : null });
+      onDone();
+    } catch (e) {
+      setProblem(problemOf(e));
+    }
   };
   return (
-    <div className="mu-panel mu-panel-scroll" style={{ padding: '18px 22px' }}>
-      <QueryState query={query}>{(f) => (
-        <form style={{ maxWidth: 620, display: 'grid', gap: 14 }} onSubmit={(e) => { e.preventDefault(); void submit(f); }}>
-          <div><h2 style={{ margin: 0, fontSize: 19 }}>{f.title}</h2><p style={{ margin: '4px 0 0', color: 'var(--mu-text-2)' }}>{f.description}</p></div>
-          {f.myResponse && <output style={{ margin: 0, color: 'var(--mu-ok)' }}>{f.kind === 'application' ? 'Application submitted, pending review.' : 'Response recorded. You can update it until the form closes.'}</output>}
-          {f.fields.map((field) => (
-            <label key={field.id} style={{ display: 'grid', gap: 5, fontWeight: 600, fontSize: 12.5 }}>
-              <span>{field.label}{field.required && <span aria-hidden style={{ color: 'var(--mu-err)' }}> *</span>}</span>
-              {field.help && <span style={{ fontWeight: 400, color: 'var(--mu-text-3)' }}>{field.help}</span>}
-              {field.kind === 'choice'
-                ? <Segmented label={field.label} value={answers[field.id] ?? ''} onChange={(v) => setAnswers({ ...answers, [field.id]: v })} options={(field.options ?? []).map((o) => ({ value: o, label: o }))} />
-                : field.kind === 'textarea'
-                  ? <textarea className="mu-input" style={{ height: 'auto', padding: 8 }} rows={3} required={field.required} value={answers[field.id] ?? ''} onChange={(e) => setAnswers({ ...answers, [field.id]: e.target.value })} />
-                  : <input className="mu-input" required={field.required} value={answers[field.id] ?? ''} onChange={(e) => setAnswers({ ...answers, [field.id]: e.target.value })} />}
-            </label>
-          ))}
-          {error && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{error}</p>}
-          <div><Button variant="primary" type="submit">{f.kind === 'application' ? 'Submit application' : 'Submit response'}</Button></div>
-        </form>
-      )}</QueryState>
-    </div>
+    <form style={{ display: 'grid', gap: 8, maxWidth: 520, border: '1px solid var(--mu-line)', borderRadius: 5, padding: 12 }} onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+      <label style={{ display: 'grid', gap: 4, fontSize: 12, fontWeight: 600 }}>Question<input className="mu-input" required maxLength={300} value={form.question} onChange={(e) => setForm({ ...form, question: e.target.value })} /></label>
+      <label style={{ display: 'grid', gap: 4, fontSize: 12, fontWeight: 600 }}>Options, one per line<textarea className="mu-input" style={{ height: 'auto', padding: 8 }} rows={4} value={form.options} onChange={(e) => setForm({ ...form, options: e.target.value })} /></label>
+      <label style={{ display: 'grid', gap: 4, fontSize: 12, fontWeight: 600 }}>Closes (optional, your time)<input className="mu-input" type="datetime-local" value={form.closes} onChange={(e) => setForm({ ...form, closes: e.target.value })} /></label>
+      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+      <div style={{ display: 'flex', gap: 8 }}><Button variant="primary" type="submit">Create poll</Button><Button variant="ghost" onClick={onDone}>Cancel</Button></div>
+    </form>
   );
 }
+
 
 export function MemberAvatarList({ ids }: { ids: string[] }) {
   const users = useUsers(ids).data ?? [];

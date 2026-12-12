@@ -115,13 +115,13 @@ export const documentBodies: Record<string, string> = {
   dispatches: '# Op Iron Lantern: after-action report\n\nIron Lantern was our largest op so far: 31 pilots across four squads.',
 };
 export const forms: FormDefinition[] = [
-  { id: 'fm-apply', channelId: 'join-application', title: 'Join application', description: 'Answers go to Vanguard Collective moderators on opsnet.eu only.', kind: 'application', responseCount: 3, myResponse: null, fields: [
+  { id: 'fm-apply', channelId: 'join-application', title: 'Join application', description: 'Answers go to Vanguard Collective moderators on opsnet.eu only.', kind: 'application', responseCount: 3, myResponse: null, myStatus: null, fields: [
     { id: 'handle', label: 'In-game handle', kind: 'text', required: true },
     { id: 'game', label: 'Main game', kind: 'choice', required: true, options: ['Star Citizen', 'Arma Reforger', 'Helldivers 2'] },
     { id: 'tz', label: 'Time zone', kind: 'text', required: true, help: 'So we can schedule you' },
     { id: 'why', label: 'Why do you want to join?', kind: 'textarea', required: true, minLength: 10 },
   ] },
-  { id: 'fm-roster', channelId: 'ship-roster', title: 'Fleet Week ship roster', description: 'Tell logistics what you are bringing.', kind: 'form', responseCount: 38, myResponse: null, fields: [
+  { id: 'fm-roster', channelId: 'ship-roster', title: 'Fleet Week ship roster', description: 'Tell logistics what you are bringing.', kind: 'form', responseCount: 38, myResponse: null, myStatus: null, fields: [
     { id: 'ship', label: 'Ship', kind: 'text', required: true },
     { id: 'role', label: 'Your role', kind: 'choice', required: true, options: ['Pilot', 'Gunner', 'Medic', 'Engineer'] },
   ] },
@@ -139,12 +139,12 @@ export const forumPosts: ForumPost[] = [
   { id: 'fp5', threadId: 'f3', authorId: 'juno', body: 'Fixed in the latest patch. Locking.', markup: 'markdown', createdAt: iso(30, 9), editedAt: null, replyToId: null },
 ];
 export const tasks: TaskItem[] = [
-  { id: 'l1', channelId: 'logistics', title: 'Fuel Hull C #1', assigneeId: 'ash', due: 'Thu', priority: 'high', done: true },
-  { id: 'l2', channelId: 'logistics', title: 'Fuel Hull C #2', assigneeId: 'kestrel', due: 'Thu', priority: 'high', done: false },
-  { id: 'l5', channelId: 'logistics', title: 'Assign fighter escort pairs', assigneeId: 'rook', due: 'Thu', priority: 'high', done: false },
+  { id: 'l1', channelId: 'logistics', creatorId: 'rook', title: 'Fuel Hull C #1', assigneeId: 'ash', due: '2026-12-17', priority: 'high', done: true },
+  { id: 'l2', channelId: 'logistics', creatorId: 'rook', title: 'Fuel Hull C #2', assigneeId: 'kestrel', due: '2026-12-17', priority: 'high', done: false },
+  { id: 'l5', channelId: 'logistics', creatorId: 'rook', title: 'Assign fighter escort pairs', assigneeId: 'rook', due: '2026-12-17', priority: 'high', done: false },
 ];
 export const polls: Poll[] = [
-  { id: 'p1', channelId: 'polls', question: 'Which ship should headline Fleet Week?', options: [{ label: 'Idris-P', votes: 41 }, { label: 'Polaris', votes: 63 }, { label: 'Javelin', votes: 22 }], myVote: null, closesAt: iso(3, 0), closed: false },
+  { id: 'p1', channelId: 'polls', question: 'Which ship should headline Fleet Week?', authorId: 'rook', options: [{ label: 'Idris-P', votes: 41 }, { label: 'Polaris', votes: 63 }, { label: 'Javelin', votes: 22 }], totalVotes: 126, myVote: null, closesAt: iso(3, 0), closed: false },
 ];
 export const notifications: AppNotification[] = [
   { id: 'n1', kind: 'mention', title: 'Rook mentioned you in #sc-chat', body: '@Kestrel can you take Bravo lead?', createdAt: iso(1, 9, 48), read: false, snoozedUntil: null, target: { channelId: 'sc-chat' } },
