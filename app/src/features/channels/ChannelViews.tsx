@@ -6,7 +6,7 @@ import DOMPurify from 'dompurify';
 import type { Channel, FormDefinition, TaskItem } from '@/types/models';
 import { services } from '@/services/container';
 import { ApiError } from '@/services/http/client';
-import { qk, useCommunities, useDocContent, useForm, useMedia, useMeFor, useMessages, usePolls, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
+import { qk, useCommunities, useDocContent, useForm, useMedia, useMeFor, useMembers, useMessages, usePolls, useServers, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
 import { renderMessage } from '@/features/messaging/markup';
 import { AttachmentList, MediaPreview } from '@/features/messaging/Attachments';
 import { useEmoteImages } from '@/features/messaging/emotes';
@@ -14,6 +14,7 @@ import { canManageStructure } from '@/features/communities/StructureDialogs';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, Chip, IconButton, Row, Section, Segmented } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
+import { LeftOutNotice } from '@/components/ui/LeftOutNotice';
 
 /** Purpose-built, non-chat channel views. Each takes the channel and reads via query hooks. */
 
@@ -225,19 +226,68 @@ function NewThread({ channelId, onDone }: { channelId: string; onDone: (threadId
   );
 }
 
-export function TaskListView({ channelId }: { channelId: string | null }) {
+const PRIORITY_COLOR = { high: 'var(--mu-err)', medium: 'var(--mu-warn)', low: 'var(--mu-text-3)' } as const;
+const PRIORITIES = ['high', 'medium', 'low'] as const;
+
+/**
+ * A list channel's tasks (`channelId`), or My tasks (`null`): my personal tasks and those assigned to me on every
+ * signed-in server. Anyone who may post adds and changes tasks; the creator or the owner deletes them.
+ */
+export function TaskListView({ channelId, communityId }: { channelId: string | null; communityId?: string }) {
   const query = useTasks(channelId);
   const qc = useQueryClient();
+  const members = useMembers(communityId ?? '').data ?? [];
   const users = useUsers(query.data?.flatMap((t) => (t.assigneeId ? [t.assigneeId] : [])) ?? []).data ?? [];
-  const update = async (t: TaskItem, patch: Partial<TaskItem>) => { await services().collaboration.updateTask(t.id, patch); await qc.invalidateQueries({ queryKey: qk.tasks(channelId) }); };
-  const PRI = { high: 'var(--mu-err)', medium: 'var(--mu-warn)', low: 'var(--mu-text-3)' } as const;
+  const me = useMeFor(channelId ?? undefined).data;
+  const servers = useServers().data ?? [];
+  const moderator = canManageStructure(useCommunities().data?.find((c) => c.id === communityId));
+  const [problem, setProblem] = useState<string | null>(null);
+  const [draft, setDraft] = useState({ title: '', assigneeId: '', due: '', priority: 'medium' as TaskItem['priority'], server: '' });
+  const refresh = () => qc.invalidateQueries({ queryKey: qk.tasks(channelId) });
+  const run = async (change: () => Promise<unknown>) => {
+    try { await change(); setProblem(null); } catch (e) { setProblem((e as Error).message); }
+    await refresh();
+  };
+  const update = (t: TaskItem, patch: Parameters<ReturnType<typeof services>['collaboration']['updateTask']>[1]) => run(() => services().collaboration.updateTask(t.id, patch));
+  const add = () => {
+    const title = draft.title.trim();
+    if (!title) return;
+    const input = { title, ...(channelId ? { assigneeId: draft.assigneeId || null } : {}), due: draft.due || null, priority: draft.priority };
+    void run(async () => {
+      await services().collaboration.createTask(channelId, input, channelId ? undefined : (draft.server || servers[0]?.id));
+      setDraft((d) => ({ ...d, title: '', assigneeId: '', due: '' }));
+    });
+  };
+  const nameOf = (id: string) => members.find((u) => u.id === id)?.displayName ?? users.find((u) => u.id === id)?.displayName ?? 'Someone';
   return (
     <div className="mu-panel mu-panel-scroll">
-      <QueryState query={query} isEmpty={(t) => !t.length} empty={{ title: 'No tasks', body: 'Tasks assigned to you appear here.' }}>
-        {(tasks) => <>{(['Open', 'Done'] as const).map((label) => <Section key={label} label={label}>{tasks.filter((t) => t.done === (label === 'Done')).map((t) => (
-          <Row key={t.id} leading={<button type="button" className="mu-icon-btn" aria-label={t.done ? `Reopen ${t.title}` : `Complete ${t.title}`} onClick={() => void update(t, { done: !t.done })}>{t.done ? <CheckSquare size={18} color="var(--mu-accent)" /> : <Square size={18} />}</button>}
-            title={<span style={{ textDecoration: t.done ? 'line-through' : undefined }}>{t.title}</span>} sub={t.assigneeId ? `Assigned to ${users.find((u) => u.id === t.assigneeId)?.displayName ?? t.assigneeId}` : 'Unassigned'}
-            meta={t.due ?? ''} trailing={<span className="mu-tag" style={{ color: PRI[t.priority] }}>{t.priority}</span>} />))}</Section>)}</>}
+      {channelId === null && <LeftOutNotice list="tasks" queryKey={qk.tasks(null)} />}
+      <form style={{ display: 'flex', flexWrap: 'wrap', gap: 6, padding: '8px 12px', borderBottom: '1px solid var(--mu-line)' }} onSubmit={(e) => { e.preventDefault(); add(); }}>
+        <input className="mu-input" style={{ flex: '1 1 180px' }} aria-label="New task" placeholder="New task" maxLength={200} value={draft.title} onChange={(e) => setDraft({ ...draft, title: e.target.value })} />
+        {channelId
+          ? <select className="mu-input" aria-label="Assign new task to" value={draft.assigneeId} onChange={(e) => setDraft({ ...draft, assigneeId: e.target.value })}><option value="">Unassigned</option>{members.map((u) => <option key={u.id} value={u.id}>{u.displayName}</option>)}</select>
+          : servers.length > 1 && <select className="mu-input" aria-label="Keep on server" value={draft.server || servers[0]?.id} onChange={(e) => setDraft({ ...draft, server: e.target.value })}>{servers.map((s) => <option key={s.id} value={s.id}>{s.host}</option>)}</select>}
+        <input className="mu-input" type="date" aria-label="New task due" value={draft.due} onChange={(e) => setDraft({ ...draft, due: e.target.value })} />
+        <select className="mu-input" aria-label="New task priority" value={draft.priority} onChange={(e) => setDraft({ ...draft, priority: e.target.value as TaskItem['priority'] })}>{PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}</select>
+        <Button variant="primary" type="submit" icon={Plus}>Add task</Button>
+      </form>
+      {problem && <p role="alert" style={{ margin: '6px 12px', color: 'var(--mu-err)' }}>{problem}</p>}
+      <QueryState query={query} isEmpty={(t) => !t.length} empty={{ title: 'No tasks', body: channelId ? 'Add the first task above.' : 'Your personal tasks and tasks assigned to you appear here.' }}>
+        {(tasks) => <>{(['Open', 'Done'] as const).map((label) => <Section key={label} label={label}>{tasks.filter((t) => t.done === (label === 'Done')).map((t) => {
+          const mayDelete = moderator || (!!me && t.creatorId === me.id);
+          const inList = !!channelId && t.channelId !== null;
+          return (
+            <Row key={t.id} leading={<button type="button" className="mu-icon-btn" aria-label={t.done ? `Reopen ${t.title}` : `Complete ${t.title}`} onClick={() => void update(t, { done: !t.done })}>{t.done ? <CheckSquare size={18} color="var(--mu-accent)" /> : <Square size={18} />}</button>}
+              title={<span style={{ textDecoration: t.done ? 'line-through' : undefined }}>{t.title}</span>}
+              sub={inList ? undefined : t.channelId === null ? 'Personal' : t.assigneeId ? `Assigned to ${nameOf(t.assigneeId)}` : 'Unassigned'}
+              trailing={<span style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                {inList && <select className="mu-input" aria-label={`Assignee for ${t.title}`} value={t.assigneeId ?? ''} onChange={(e) => void update(t, { assigneeId: e.target.value || null })}><option value="">Unassigned</option>{members.map((u) => <option key={u.id} value={u.id}>{u.displayName}</option>)}{t.assigneeId && !members.some((u) => u.id === t.assigneeId) && <option value={t.assigneeId}>{nameOf(t.assigneeId)}</option>}</select>}
+                <input className="mu-input" type="date" aria-label={`Due day for ${t.title}`} value={t.due ?? ''} onChange={(e) => void update(t, { due: e.target.value || null })} />
+                <select className="mu-input" aria-label={`Priority for ${t.title}`} style={{ color: PRIORITY_COLOR[t.priority] }} value={t.priority} onChange={(e) => void update(t, { priority: e.target.value as TaskItem['priority'] })}>{PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}</select>
+                {mayDelete && <IconButton icon={Trash2} label={`Delete ${t.title}`} onClick={() => { if (window.confirm(`Delete the task “${t.title}”?`)) void run(() => services().collaboration.deleteTask(t.id)); }} />}
+              </span>} />
+          );
+        })}</Section>)}</>}
       </QueryState>
     </div>
   );
