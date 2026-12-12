@@ -23947,3 +23947,138 @@ async fn new_members_cannot_make_invites_by_default() {
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
     h.cleanup().await;
 }
+
+/// Registers a pending account under the `application` policy.
+async fn pending_account(h: &mut Harness, client: &str) -> (String, String) {
+    let name = unique("pend");
+    let (status, body) = h.register(client, signup(&name, None)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["status"], "pending");
+    (body["id"].as_str().unwrap().to_owned(), name)
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn approving_a_pending_account_admits_them() {
+    let _serial = serial().await;
+    let mut h = Harness::behind([127, 0, 9, 9], "127.0.0.0/8").await;
+    let (_, admin) = h.account("ap_admin", true).await;
+    let token = h.login(&admin).await;
+    h.set_policy(&token, "application").await;
+    let id = community(&h, &token, "Approval Wing").await;
+    let (user, name) = pending_account(&mut h, "127.0.9.50").await;
+
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/admin/users/{user}/approve"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "active");
+    assert_eq!(body["joinedCommunityId"], id.as_str());
+    assert!(is_member(&h, &id, &user).await);
+    h.login(&name).await;
+
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/admin/users/{user}/approve"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn approval_without_one_community_only_activates() {
+    let _serial = serial().await;
+    let mut h = Harness::behind([127, 0, 9, 10], "127.0.0.0/8").await;
+    let (_, admin) = h.account("ap_admin", true).await;
+    let token = h.login(&admin).await;
+    h.set_policy(&token, "application").await;
+
+    let (user, _) = pending_account(&mut h, "127.0.9.60").await;
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/admin/users/{user}/approve"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "active");
+    assert!(body.get("joinedCommunityId").is_none(), "{body}");
+
+    let a = community(&h, &token, "Wing A").await;
+    let b = community(&h, &token, "Wing B").await;
+    let (user, _) = pending_account(&mut h, "127.0.9.61").await;
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/admin/users/{user}/approve"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("joinedCommunityId").is_none(), "{body}");
+    assert!(!is_member(&h, &a, &user).await && !is_member(&h, &b, &user).await);
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn deny_disables_a_pending_account() {
+    let _serial = serial().await;
+    let mut h = Harness::behind([127, 0, 9, 11], "127.0.0.0/8").await;
+    let (_, admin) = h.account("ap_admin", true).await;
+    let (member, _) = h.account("ap_member", false).await;
+    let token = h.login(&admin).await;
+    h.set_policy(&token, "application").await;
+    let (user, name) = pending_account(&mut h, "127.0.9.70").await;
+
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/admin/users/{user}/deny"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "disabled");
+    let (status, body) = h.try_login(&name, PASSWORD, None).await;
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_credentials",
+    );
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/admin/users/{user}/deny"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    // Only pending accounts are approved or denied.
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/admin/users/{member}/approve"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    h.cleanup().await;
+}

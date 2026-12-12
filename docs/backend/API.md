@@ -386,9 +386,13 @@ The instance's policy is advertised as `registration` in `/api/capabilities`:
   `inviteCode`.
 - Registration is limited to 5 attempts per client per hour.
 - Administrators review applications with `GET /api/v1/admin/users?status=pending`
-  (each account carries `applicationMessage`) and approve or refuse with the
-  existing account update (`status` `active` or `disabled`). An account cannot
-  be moved back to `pending`.
+  (each account carries `applicationMessage`) and decide with
+  `POST /api/v1/admin/users/{id}/approve` or `/deny` (`409` unless the account
+  is pending). Approve returns `{ status: "active", joinedCommunityId? }`: when
+  the server has exactly one active community, the account also becomes a
+  member of it (`member.joined` webhook `via: approval`), unless banned from it.
+  Deny returns `{ status: "disabled" }`. The account update (`status`) still
+  works too. An account cannot be moved back to `pending`.
 
 ### Identity keys
 
@@ -2222,6 +2226,7 @@ was created with: editing the message does not change it.
 | `POST /api/v1/admin/users` | instance admin | foundation |
 | `PATCH /api/v1/admin/users/{id}` | instance admin | foundation |
 | `POST /api/v1/admin/users/{id}/sessions/revoke` | instance admin | foundation |
+| `POST /api/v1/admin/users/{id}/approve`, `…/deny` | instance admin | invite joins |
 | `POST /api/v1/admin/users/{id}/password` | instance admin | Backend 02 |
 | `POST /api/v1/admin/users/{id}/2fa/reset` | instance admin | Backend 02 |
 | `GET`, `PUT /api/v1/admin/registration` | instance admin | Backend 02 |
