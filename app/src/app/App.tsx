@@ -11,6 +11,7 @@ import { CommunityRail } from '@/components/shell/CommunityRail';
 import { PreferencesDialog } from '@/features/settings/PreferencesDialog';
 import { SignInDialog, usePrimarySignInPrompt } from '@/features/servers/SignInDialog';
 import { InviteLanding } from '@/features/communities/InviteLanding';
+import { ChannelLanding } from '@/features/communities/ChannelLanding';
 import { hasUnsavedDocuments } from '@/stores/documentDraftStore';
 import { useShortcuts } from './useShortcuts';
 import { useActiveCommunityFallback } from './useActiveCommunityFallback';
@@ -49,6 +50,7 @@ export function App() {
         <PreferencesDialog />
         <SignInDialog />
         <InviteLanding />
+        <ChannelLanding />
         <PictureInPicture />
         <Toasts />
       </div>

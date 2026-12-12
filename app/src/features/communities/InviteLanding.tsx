@@ -1,12 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import * as Dialog from '@radix-ui/react-dialog';
 import { services } from '@/services/container';
 import { qk, useServers } from '@/hooks/queries';
 import { inviteFromLocation } from '@/lib/inviteLink';
 import { useServerConnections, useServerState } from '@/stores/serverStore';
 import { useUi } from '@/stores/uiStore';
-import { Button } from '@/components/ui/primitives';
+import { LandingNotice } from './LandingNotice';
 
 /**
  * `<server>/invite/<code>` opened in the browser: the web build's own server serves the app at that
@@ -65,18 +64,5 @@ export function InviteLanding() {
     })();
   }, [primary, qc]);
 
-  return (
-    <Dialog.Root open={message !== null} onOpenChange={(o) => { if (!o) setMessage(null); }}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="mu-overlay" />
-        <Dialog.Content className="mu-dialog" style={{ width: 'min(420px, 94vw)', padding: 16, gap: 12 }} aria-describedby={undefined}>
-          <Dialog.Title style={{ margin: 0, fontSize: 15 }}>Invite</Dialog.Title>
-          <p style={{ margin: 0 }}>{message}</p>
-          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-            <Button variant="primary" onClick={() => setMessage(null)}>Close</Button>
-          </div>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
-  );
+  return <LandingNotice title="Invite" message={message} onClose={() => setMessage(null)} />;
 }
