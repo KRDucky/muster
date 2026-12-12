@@ -80,7 +80,7 @@ macro_rules! permissions {
 permissions! {
     CommunityManage => "community.manage", false, "Edit the community's name, tag and description";
     RolesManage => "roles.manage", false, "Create, edit, reorder, delete and assign roles below your own";
-    MembersInvite => "members.invite", false, "Create community invites and revoke your own";
+    MembersInvite => "members.invite", false, "Create invites (their links let people in without approval) and revoke your own";
     MembersKick => "members.kick", false, "Remove members whose highest role is below yours";
     MembersBan => "members.ban", false, "Ban and unban accounts whose highest role is below yours";
     MembersNick => "members.nick", false, "Change or clear the nicknames of members whose highest role is below yours";
