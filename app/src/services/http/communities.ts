@@ -228,6 +228,24 @@ export function createCommunities(
       return { code: invite.code, link: inviteLink(origin, invite.code) };
     },
 
+    async previewInvite(serverId: Id, code: string) {
+      let preview: unknown;
+      try {
+        preview = await api.call<unknown>(serverId, `/invites/${encodeURIComponent(code)}`, { auth: false });
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) throw new ApiError('invite_invalid', 'This invite is unknown, used up, expired or revoked.', 404);
+        throw error;
+      }
+      if (!isRec(preview) || !str(preview.communityName) || typeof preview.usable !== 'boolean') throw new ApiError('invalid_response', 'The server sent an unexpected answer.');
+      return {
+        communityName: preview.communityName,
+        communityTag: str(preview.communityTag) ? preview.communityTag : '',
+        serverName: str(preview.serverName) ? preview.serverName : '',
+        registration: str(preview.registration) ? preview.registration : 'closed',
+        usable: preview.usable,
+      };
+    },
+
     async joinByInvite(input: string, serverId?: Id): Promise<Community> {
       const invite = parseInvite(input);
       const origin = invite && 'origin' in invite ? invite.origin : serverId;

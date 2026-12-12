@@ -231,7 +231,8 @@ export function createServerAccess(options: ServerAccessOptions = {}): ServerAcc
   /** A signed-in call. `401 unauthorized` ends this server's session. */
   async function authed<T>(origin: string, path: `/${string}`, settings: RequestOptions = {}): Promise<T> {
     try {
-      return await clientFor(origin).request<T>(path, { ...settings, auth: true });
+      // `auth: false` is for the few public routes a signed-out page reads (invite previews).
+      return await clientFor(origin).request<T>(path, { auth: true, ...settings });
     } catch (error) {
       if (error instanceof ApiError && error.code === 'unauthorized') await sessionEnded(origin);
       throw error;

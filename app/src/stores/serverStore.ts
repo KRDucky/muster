@@ -11,19 +11,24 @@ export interface ServerConnectionsState {
   states: Record<Id, ServerConnectionState>;
   /** Server whose sign-in dialog is open. */
   signInFor: Id | null;
+  /** The invite that dialog was opened for: it starts on sign-up and joins after. */
+  signInInvite: { code: string; communityName: string } | null;
   connect(id: Id): Promise<ServerConnectionState>;
   disconnect(id: Id): Promise<void>;
   signOut(id: Id): Promise<void>;
   openSignIn(id: Id | null): void;
+  openInvite(id: Id, invite: { code: string; communityName: string }): void;
 }
 
 export const useServerConnections = create<ServerConnectionsState>()((set) => ({
   states: {},
   signInFor: null,
+  signInInvite: null,
   connect: (id) => services().servers.connect(id),
   disconnect: (id) => services().servers.disconnect(id),
   signOut: (id) => services().accounts.signOut(id),
-  openSignIn: (signInFor) => set({ signInFor }),
+  openSignIn: (signInFor) => set({ signInFor, signInInvite: null }),
+  openInvite: (signInFor, signInInvite) => set({ signInFor, signInInvite }),
 }));
 
 /** Wire service state changes into the store once at startup. */

@@ -41,6 +41,8 @@ export interface CommunityService {
   createCommunity(serverId: Id, input: { name: string; tag: string; description: string }): Promise<Community>;
   /** An invite to share: the code, and the link that names its server. */
   createInvite(communityId: Id, input: { maxUses: number; expiresInHours: number }): Promise<{ link: string; code: string }>;
+  /** What an invite is for, read before signing in (`GET /invites/{code}`); `invite_invalid` if unknown. */
+  previewInvite(serverId: Id, code: string): Promise<InvitePreview>;
   /** Joins with an invite link (its server) or a bare code (on `serverId`). */
   joinByInvite(input: string, serverId?: Id): Promise<Community>;
   // Structure (owner). `groupId`/`categoryId` may be the navigator's pseudo ids ("Community", "Channels").
@@ -373,3 +375,6 @@ export interface Services {
   files: FilesService;
   realtime: RealtimeService;
 }
+
+/** An invite as its page shows it before anyone signs in. */
+export interface InvitePreview { communityName: string; communityTag: string; serverName: string; registration: string; usable: boolean }

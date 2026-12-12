@@ -21,13 +21,14 @@ type Step = 'sign-in' | 'two-factor' | 'register' | 'pending';
 export function SignInDialog() {
   const serverId = useServerConnections((s) => s.signInFor);
   const close = () => useServerConnections.getState().openSignIn(null);
+  const invite = useServerConnections((s) => s.signInInvite);
   const host = useServers().data?.find((i) => i.id === serverId)?.host ?? serverId ?? '';
   return (
     <Dialog.Root open={serverId !== null} onOpenChange={(o) => { if (!o) close(); }}>
       <Dialog.Portal>
         <Dialog.Overlay className="mu-overlay" />
         <Dialog.Content className="mu-dialog" style={{ width: 'min(460px, 94vw)', padding: 16, gap: 12 }} aria-describedby={undefined}>
-          {serverId && <SignInFlow key={serverId} serverId={serverId} host={host} onDone={close} />}
+          {serverId && <SignInFlow key={`${serverId}|${invite?.code ?? ''}`} serverId={serverId} host={host} invite={invite} onDone={close} />}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
@@ -49,13 +50,16 @@ function useCooldown(until: number) {
   return Math.max(0, Math.ceil((until - now) / 1000));
 }
 
-function SignInFlow({ serverId, host, onDone }: { serverId: Id; host: string; onDone: () => void }) {
+type Invite = { code: string; communityName: string } | null;
+
+function SignInFlow({ serverId, host, invite, onDone }: { serverId: Id; host: string; invite: Invite; onDone: () => void }) {
   const qc = useQueryClient();
   const toast = useUi((s) => s.toast);
   const caps = useCapabilities(serverId).data;
   const registration = caps?.registration ?? 'closed';
-  const [step, setStep] = useState<Step>('sign-in');
-  const [form, setForm] = useState({ username: '', password: '', code: '', displayName: '', email: '', invite: '', message: '' });
+  // An invite link starts on sign-up with its code filled in; people with an account go Back to sign in.
+  const [step, setStep] = useState<Step>(invite ? 'register' : 'sign-in');
+  const [form, setForm] = useState({ username: '', password: '', code: '', displayName: '', email: '', invite: invite?.code ?? '', message: '' });
   const [recovery, setRecovery] = useState(false);
   const [problem, setProblem] = useState<ApiProblem | null>(null);
   const [busy, setBusy] = useState(false);
@@ -77,6 +81,16 @@ function SignInFlow({ serverId, host, onDone }: { serverId: Id; host: string; on
   const finish = async () => {
     await Promise.all([qk.account(serverId), qk.servers, qk.sessions(serverId)].map((queryKey) => qc.invalidateQueries({ queryKey })));
     toast(`Signed in to ${host}. This account works only on this server.`);
+    if (invite) {
+      // A new account is already a member (the invite made it); an existing one joins now.
+      try {
+        const community = await services().communities.joinByInvite(invite.code, serverId);
+        await qc.invalidateQueries({ queryKey: qk.communities });
+        useUi.getState().set({ activeCommunityId: community.id });
+      } catch (error) {
+        toast(error instanceof Error ? error.message : `Couldn't join ${invite.communityName}.`);
+      }
+    }
     onDone();
   };
   const handle = async (result: SignInResult) => {
@@ -130,7 +144,7 @@ function SignInFlow({ serverId, host, onDone }: { serverId: Id; host: string; on
   const title = {
     'sign-in': `Sign in to ${name}`,
     'two-factor': 'Two-factor code',
-    register: registration === 'application' ? `Apply for an account on ${name}` : `Create an account on ${name}`,
+    register: invite ? `You're invited to ${invite.communityName}` : registration === 'application' ? `Apply for an account on ${name}` : `Create an account on ${name}`,
     pending: 'Waiting for approval',
   }[step];
   const submitLabel = wait > 0 ? `Wait ${wait}s`
@@ -178,7 +192,7 @@ function SignInFlow({ serverId, host, onDone }: { serverId: Id; host: string; on
       </>}
 
       {step === 'register' && <>
-        <Note>This account exists only on {host}. When it is active, Muster signs you in.</Note>
+        <Note>{invite ? `Create an account on ${name} to join. Already have one? Go back and sign in.` : `This account exists only on ${host}. When it is active, Muster signs you in.`}</Note>
         <Field label="Username" autoComplete="username" autoCapitalize="none" spellCheck={false} required
           hint="3–32 characters: lowercase letters, digits and _" error={fieldError('username') ?? (form.username && !usernameOk ? 'Use 3–32 lowercase letters, digits or _' : null)} {...field('username')} />
         <Field label="Display name" required maxLength={DISPLAY_NAME_MAX} hint="1–80 characters" error={fieldError('displayName')} {...field('displayName')} />
@@ -187,10 +201,9 @@ function SignInFlow({ serverId, host, onDone }: { serverId: Id; host: string; on
           hint={`${passwordLength(form.password)} characters · at least ${PASSWORD_MIN}, no other rules`} error={fieldError('password') ?? (form.password && passwordIssue ? passwordIssue : null)} {...field('password')} />
         <meter min={0} max={PASSWORD_MIN} value={Math.min(passwordLength(form.password), PASSWORD_MIN)} aria-label="Password length" style={{ width: '100%' }} />
         {registration === 'application' && <Field label="Message to the administrators (optional)" hint="Who you are, or who invited you" error={fieldError('message')} {...field('message')} />}
-        <Field label={needsInvite ? 'Server invite code' : 'Server invite code (optional)'} className="mu-input mu-mono" autoCapitalize="none" spellCheck={false}
-          hint={needsInvite ? 'Required on this server. 32 hex characters.' : registration === 'application' ? 'A valid invite makes the account active at once.' : '32 hex characters'}
+        <Field label={needsInvite ? 'Invite code' : 'Invite code (optional)'} className="mu-input mu-mono" autoCapitalize="none" spellCheck={false}
+          hint={needsInvite ? 'Required on this server. 32 hex characters.' : registration === 'application' ? 'An invite makes the account active at once, and a community invite joins you to it.' : '32 hex characters'}
           error={fieldError('inviteCode') ?? (inviteOk ? null : 'Must be 32 hex characters')} {...field('invite')} />
-        <Note>This is a server invite. Community invites are separate codes; you enter them after signing in.</Note>
       </>}
 
       {step === 'pending' && (
@@ -224,6 +237,8 @@ export function usePrimarySignInPrompt(enabled: boolean) {
   const prompted = useRef(false);
   useEffect(() => {
     if (!enabled || !primary || prompted.current) return;
+    // An invite page already opened sign-in for its community.
+    if (useServerConnections.getState().signInFor !== null) { prompted.current = true; return; }
     if (state === 'signed-out') {
       prompted.current = true;
       useServerConnections.getState().openSignIn(primary);

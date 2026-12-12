@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { inviteLink, parseInvite } from './inviteLink';
+import { inviteFromLocation, inviteLink, parseInvite } from './inviteLink';
 
 describe('invite links', () => {
   it('reads the server and code from a link', () => {
@@ -20,5 +20,13 @@ describe('invite links', () => {
 
   it('builds a link on the community\'s own server', () => {
     expect(inviteLink('https://a.example', 'AbC123')).toBe('https://a.example/invite/AbC123');
+  });
+
+  it('reads an invite from the page\'s own path, on the server it was served from', () => {
+    expect(inviteFromLocation('/invite/0123456789abcdef0123456789abcdef', 'https://a.example')).toEqual({ origin: 'https://a.example', code: '0123456789abcdef0123456789abcdef' });
+    expect(inviteFromLocation('/invite/AbC123/', 'https://a.example')).toEqual({ origin: 'https://a.example', code: 'AbC123' });
+    for (const other of ['/', '/invite/', '/admin', '/invite/ab cd', '/x/invite/AbC123']) {
+      expect(inviteFromLocation(other, 'https://a.example'), other).toBeNull();
+    }
   });
 });
