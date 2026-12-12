@@ -1147,7 +1147,8 @@ recorded in the community audit log (`outgoing_webhook.create`, `.update`,
 ```
 
 - `member.joined`: `data.via` is `invite`, `open` (open recruitment),
-  `application` or `bot` (its owner added it).
+  `application`, `transfer` (an instance administrator handed the community
+  to someone not yet a member) or `bot` (its owner added it).
 - `member.left`: `data.reason` is `left`, `kicked` or `banned`.
 - `webhook.test`: `resource` is the webhook; `data.requestedBy` the manager.
 

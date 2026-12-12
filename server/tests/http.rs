@@ -3530,9 +3530,10 @@ async fn instance_admin_community_powers_are_minimal() {
         .map(|entry| entry["action"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(
-        actions[..4],
+        actions[..5],
         [
             "owner.transfer",
+            "member.join",
             "community.update",
             "community.restore",
             "community.suspend"
@@ -24208,5 +24209,109 @@ async fn invites_stop_working_when_their_maker_loses_the_permission() {
         .register("127.0.9.91", signup(&unique("lp_new"), Some(&owner_code)))
         .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+    h.cleanup().await;
+}
+
+/// Joining by approved application or by being handed the community records
+/// the join like every other way in: the `member.join` audit entry and the
+/// `member.joined` webhook.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn every_way_in_records_the_join() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 9, 80]).await;
+    let (_, owner_name) = h.account("jowner", false).await;
+    let (applicant, applicant_name) = h.account("japply", false).await;
+    let (heir, _) = h.account("jheir", false).await;
+    let (_, admin_name) = h.account("jadmin", true).await;
+    let owner = h.login(&owner_name).await;
+    let applicant_token = h.login(&applicant_name).await;
+    let admin = h.login(&admin_name).await;
+    let id = community(&h, &owner, "Joining Unit").await;
+    let base = format!("/api/v1/communities/{id}");
+    let community_id = Uuid::parse_str(&id).unwrap();
+    let (status, _, hook) = h
+        .call(
+            Method::POST,
+            &format!("{base}/outgoing-webhooks"),
+            Some(&owner),
+            Some(json!({ "url": "https://hooks.example.org/j", "events": ["member.joined"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{hook}");
+    let joined = |user: Uuid| {
+        let pool = h.pool.clone();
+        async move {
+            let audited: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM community_audit
+                 WHERE community_id = $1 AND actor_id = $2 AND action = 'member.join'",
+            )
+            .bind(community_id)
+            .bind(user)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let via: Option<String> = sqlx::query_scalar(
+                "SELECT envelope -> 'data' ->> 'via' FROM outbox_events
+                 WHERE type = 'member.joined' AND community_id = $1
+                   AND envelope -> 'resource' ->> 'id' = $2",
+            )
+            .bind(community_id)
+            .bind(user.to_string())
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+            (audited, via)
+        }
+    };
+
+    // An approved application.
+    let (status, _, _) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/recruitment"),
+            Some(&owner),
+            Some(json!({ "recruitment": "application", "applicationQuestions": ["Why?"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, applied) = h
+        .call(
+            Method::POST,
+            &format!("{base}/apply"),
+            Some(&applicant_token),
+            Some(json!({ "answers": ["Because"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{applied}");
+    let application = applied["application"]["id"].as_str().unwrap();
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("{base}/applications/{application}/approve"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(joined(applicant).await, (1, Some("application".to_owned())));
+
+    // Handed the community by an instance administrator, not yet a member.
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/admin/communities/{id}/owner"),
+            Some(&admin),
+            Some(json!({ "userId": heir })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(joined(heir).await, (1, Some("transfer".to_owned())));
+
+    sqlx::query("DELETE FROM outgoing_webhooks WHERE id = $1")
+        .bind(Uuid::parse_str(hook["id"].as_str().unwrap()).unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
     h.cleanup().await;
 }
