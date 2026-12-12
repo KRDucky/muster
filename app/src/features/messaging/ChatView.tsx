@@ -10,7 +10,7 @@ import { useTyping } from '@/stores/typingStore';
 import { ApiError } from '@/services/http/client';
 import { useSettings } from '@/stores/settingsStore';
 import { useUi } from '@/stores/uiStore';
-import { Avatar, Button, IconButton } from '@/components/ui/primitives';
+import { Avatar, avatarColor, Button, IconButton } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
 import { mentionsMe, renderMessage } from './markup';
 import { useDraft } from './useDraft';
@@ -168,20 +168,30 @@ export function ChatView({ channel }: { channel: Channel }) {
               {data.items.map((m, i, arr) => {
                 const prev = arr[i - 1];
                 // Webhooks, automations and deleted accounts all have no authorId: their names tell them apart.
-                const head = !compact && (!prev || prev.authorId !== m.authorId || prev.authorName !== m.authorName || !!m.replyToId);
+                const head = !prev || prev.authorId !== m.authorId || prev.authorName !== m.authorName || !!m.replyToId;
                 const reply = m.replyToId ? data.items.find((x) => x.id === m.replyToId) : undefined;
                 const mention = me ? mentionsMe(m.body, me.handle) : false;
+                const author = authorOf(m);
+                const body = <span dangerouslySetInnerHTML={{ __html: renderMessage(m.body, m.markup, { meHandle: me?.handle ?? '', emotes }) }} />;
+                const edited = m.editedAt && <span style={{ fontSize: 10.5, color: 'var(--mu-text-3)' }}> (edited)</span>;
+                const stamp = <time className="mu-mono mu-msg-time" dateTime={m.createdAt}>{time(m.createdAt)}</time>;
+                // Both layouts name the author once per run (design 2026-12-12 tidy shell, messages A and B).
                 return (
-                  <article key={m.id} className="mu-msg" data-mention={mention} style={{ padding: `${head ? 8 : 1}px 14px 2px`, display: 'flex', gap: 10, background: mention ? 'var(--mu-mention)' : undefined, position: 'relative' }}>
-                    {!compact && <div style={{ width: 32, flex: 'none' }}>{head && <Avatar name={authorOf(m)} size={32} />}</div>}
+                  <article key={m.id} className="mu-msg" data-layout={compact ? 'compact' : 'cozy'} data-head={head || undefined} data-mention={mention} style={{ background: mention ? 'var(--mu-mention)' : undefined }}>
+                    {!compact && <div className="mu-msg-gutter">{head && <Avatar name={author} size={24} />}</div>}
                     <div style={{ flex: 1, minWidth: 0 }}>
                       {reply && <div style={{ fontSize: 11.5, color: 'var(--mu-text-3)' }}><Forward size={12} aria-hidden /> <b>{authorOf(reply)}</b> {reply.body.slice(0, 80)}</div>}
-                      {head && <div style={{ display: 'flex', gap: 7, alignItems: 'baseline' }}><b style={{ fontWeight: 600 }}>{authorOf(m)}</b><time className="mu-mono" style={{ fontSize: 11, color: 'var(--mu-text-3)' }} dateTime={m.createdAt}>{time(m.createdAt)}</time>{m.pinned && <Pin size={12} aria-label="Pinned" />}</div>}
-                      <div style={{ fontSize: compact ? 13 : 13.5, overflowWrap: 'anywhere' }}>
-                        {compact && <><time className="mu-mono" style={{ fontSize: 11, color: 'var(--mu-text-3)', marginRight: 6 }}>{time(m.createdAt)}</time><b style={{ marginRight: 6 }}>{authorOf(m)}</b></>}
-                        <span dangerouslySetInnerHTML={{ __html: renderMessage(m.body, m.markup, { meHandle: me?.handle ?? '', emotes }) }} />
-                        {m.editedAt && <span style={{ fontSize: 10.5, color: 'var(--mu-text-3)' }}> (edited)</span>}
-                      </div>
+                      {compact ? (
+                        <div className="mu-msg-line">
+                          {head ? <><Avatar name={author} size={16} /><b style={{ color: avatarColor(author) }}>{author}</b></> : <span className="mu-msg-indent" />}
+                          <span className="mu-msg-body">{body}{edited}</span>
+                          {m.pinned && <Pin size={12} aria-label="Pinned" />}
+                          {stamp}
+                        </div>
+                      ) : (<>
+                        {head && <div className="mu-msg-line"><b style={{ fontWeight: 600 }}>{author}</b>{stamp}{m.pinned && <Pin size={12} aria-label="Pinned" />}</div>}
+                        <div className="mu-msg-body">{body}{edited}</div>
+                      </>)}
                       <AttachmentList attachments={m.attachments} from={m} />
                       {m.reactions.length > 0 && (
                         <div style={{ display: 'flex', gap: 4, marginTop: 4 }}>

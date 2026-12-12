@@ -6,6 +6,7 @@ import type { Channel, Message, User } from '@/types/models';
 import { ApiError } from '@/services/http/client';
 import { useUi } from '@/stores/uiStore';
 import { useTyping } from '@/stores/typingStore';
+import { useSettings } from '@/stores/settingsStore';
 
 const CH = 'https://a.example|c1';
 const messaging = {
@@ -137,5 +138,40 @@ describe('chat', () => {
     await waitFor(() => expect(messaging.search).toHaveBeenCalled());
     await new Promise((r) => setTimeout(r, 400));
     expect(messaging.search.mock.calls).toEqual([[CH, 'ops']]);
+  });
+});
+
+describe('message layout', () => {
+  // Newest first, as the server pages them; shown oldest first.
+  const run = [msg('m3', { body: 'third', authorId: 'https://a.example|u1' }), msg('m2', { body: 'second' }), msg('m1', { body: 'first' })];
+  const avatarOf = (article: HTMLElement) => article.querySelector<HTMLElement>('.mu-avatar');
+  beforeEach(() => { messaging.listMessages.mockResolvedValue(page(run)); });
+
+  it('cozy: a small avatar beside the name and time, the run packed beneath', async () => {
+    useSettings.setState({ compactConversations: false });
+    show();
+    await screen.findByText('Alice');
+    const articles = screen.getAllByRole('article');
+    expect(articles.map((a) => a.dataset.layout)).toEqual(['cozy', 'cozy', 'cozy']);
+    expect(avatarOf(articles[0]!)?.style.width).toBe('24px');
+    expect(avatarOf(articles[1]!)).toBeNull();
+    expect(screen.getAllByText('Bob')).toHaveLength(1);
+  });
+
+  it('compact: a tiny avatar and the name on the first line, time on the right, the run beneath', async () => {
+    useSettings.setState({ compactConversations: true });
+    show();
+    await screen.findByText('Alice');
+    const articles = screen.getAllByRole('article');
+    expect(articles.map((a) => a.dataset.layout)).toEqual(['compact', 'compact', 'compact']);
+    expect(avatarOf(articles[0]!)?.style.width).toBe('16px');
+    expect(avatarOf(articles[1]!)).toBeNull();
+    // The name once per run, as in cozy: Bob's two messages, then Alice.
+    expect(screen.getAllByText('Bob')).toHaveLength(1);
+    expect(screen.getAllByText('Alice')).toHaveLength(1);
+    const head = articles[0]!.querySelector('.mu-msg-line')!;
+    expect(head.firstElementChild?.classList.contains('mu-avatar')).toBe(true);
+    expect(head.textContent).toMatch(/Bob.*first/);
+    expect(head.lastElementChild?.tagName).toBe('TIME');
   });
 });
