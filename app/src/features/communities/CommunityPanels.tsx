@@ -14,7 +14,7 @@ import { useWorkspaces } from '@/stores/workspaceStore';
 import { Avatar, Button, Chip, IconButton, Row, Section } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
 import { CHANNEL_TYPE_META } from '@/features/channels/channelTypes';
-import { openChannel, openModule } from '@/features/workspaces/actions';
+import { openChannel, openForumBoard } from '@/features/workspaces/actions';
 
 /** Communities grouped by the server that hosts them. Each server has its own account and state. */
 export function CommunitiesPanel() {
@@ -76,7 +76,7 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
       </div>
       <div className="mu-panel-scroll">
         <ServerGate serverId={serverId}>
-        {channels.some((c) => c.type === 'forum') && !q && <Row onClick={() => openModule('forum-board', { communityScope: active })} leading={<LayoutList size={16} aria-hidden />} title="Forums" sub="Every forum, by group and category" />}
+        {channels.some((c) => c.type === 'forum') && !q && <Row onClick={() => openForumBoard(active)} leading={<LayoutList size={16} aria-hidden />} title="Forums" sub="Every forum, by group and category" />}
         <QueryState query={groups}>
           {(gs) => <>{gs.map((g) => {
             const isOpen = q !== '' || (open[g.id] ?? true);

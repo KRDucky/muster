@@ -26,7 +26,7 @@ vi.mock('@/services/container', () => ({
     servers: { capabilities: async () => ({ features: ['forums'] }) },
   }),
 }));
-const actions = { openChannel: vi.fn(), openModule: vi.fn() };
+const actions = { openChannel: vi.fn(), openModule: vi.fn(), openForumBoard: vi.fn() };
 vi.mock('@/features/workspaces/actions', () => actions);
 const { ForumView } = await import('./ChannelViews');
 
@@ -76,6 +76,6 @@ describe('forum', () => {
   it('goes back to the forums board', async () => {
     show();
     fireEvent.click(await screen.findByRole('button', { name: 'All forums' }));
-    expect(actions.openModule).toHaveBeenCalledWith('forum-board', { communityScope: `${A}|k1` });
+    expect(actions.openForumBoard).toHaveBeenCalledWith(`${A}|k1`);
   });
 });

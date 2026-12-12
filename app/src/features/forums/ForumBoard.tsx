@@ -71,12 +71,13 @@ export function ForumBoard({ communityId }: { communityId: Id }) {
     try { for (const step of steps) await step(); }
     catch (e) { setProblem(problemOf(e)); }
     finally {
-      setBusy(false);
+      // Buttons stay off until the new order is on screen: a move worked out from the old order would undo this one.
       await Promise.all([['groups'], ['channels'], ['forumSummaries']].map((queryKey) => qc.invalidateQueries({ queryKey })));
+      setBusy(false);
     }
   };
   /**
-   * Moves item `id` to where `target` is among `ids` (a section's channels, or an area's categories, hidden ones included,
+   * Moves item `id` to where `target` is among `ids` (a section's channels, or an area's categories, forum or not,
    * so their relative order holds). Every sibling the member can see gets its new index, so positions that tie still reorder.
    */
   const reorder = (ids: Id[], id: Id, target: Id, visible: (id: Id) => boolean, send: (id: Id, position: number) => Promise<unknown>) =>
@@ -133,7 +134,7 @@ export function ForumBoard({ communityId }: { communityId: Id }) {
                           <article key={channel.id} aria-label={channel.name} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: 8, padding: '8px 10px', border: '1px solid var(--mu-line)', borderRadius: 6, marginBottom: 6 }}>
                             <div style={{ minWidth: 0 }}>
                               <button type="button" aria-label={`Open ${channel.name}`} onClick={() => openChannel(channel.id)} style={{ all: 'unset', cursor: 'pointer', fontWeight: 600 }}>{channel.name}</button>
-                              {summary.archived && <span className="mu-badge" style={{ marginLeft: 6 }}>Archived</span>}
+                              {channel.archived && <span className="mu-badge" style={{ marginLeft: 6 }}>Archived</span>}
                               {editing && <span style={{ marginLeft: 6, display: 'inline-flex', gap: 2, verticalAlign: 'middle' }}>
                                 {moveButtons(channel.name, section.forums[fi - 1]?.channel.id, section.forums[fi + 1]?.channel.id,
                                   (target) => reorder(sectionIds, channel.id, target, (id) => visible.has(id), (id, position) => services().communities.updateChannel(communityId, id, { position })))}

@@ -199,4 +199,21 @@ describe('managing the board', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Manage forums' }));
     expect(screen.queryByRole('heading', { name: 'Arma' })).toBeNull();
   });
+
+  it('keeps the move buttons off until the board has the new order', async () => {
+    await manage();
+    let settle = () => {};
+    vi.spyOn(client, 'invalidateQueries').mockImplementation(() => new Promise<void>((r) => { settle = r; }));
+    fireEvent.click(screen.getByRole('button', { name: 'Move trade-routes up' }));
+    await waitFor(() => expect(communities.updateChannel).toHaveBeenCalledTimes(3));
+    await new Promise((r) => setTimeout(r, 20));
+    expect((screen.getByRole('button', { name: 'Move fleet-ops down' }) as HTMLButtonElement).disabled).toBe(true);
+    settle();
+  });
+
+  it('marks a forum archived as soon as the channel list says so', async () => {
+    channels = channels.map((c) => (c.id === fleet.id ? { ...c, archived: true } : c));
+    show();
+    expect((await screen.findByRole('article', { name: 'fleet-ops' })).textContent).toContain('Archived');
+  });
 });

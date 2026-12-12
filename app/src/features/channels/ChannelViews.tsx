@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Check, CheckSquare, LayoutList, Lock, LockOpen, Pencil, Pin, Plus, Reply, Square, Trash2, Upload } from 'lucide-react';
-import { openModule } from '@/features/workspaces/actions';
+import { openForumBoard } from '@/features/workspaces/actions';
 import MarkdownIt from 'markdown-it';
 import DOMPurify from 'dompurify';
 import type { Channel, TaskItem } from '@/types/models';
@@ -87,7 +87,7 @@ export function ForumView({ channel }: { channel: Channel }) {
   const authors = useUsers([...new Set((query.data ?? []).flatMap((t) => (t.authorId ? [t.authorId] : [])))]).data ?? [];
   const nameOf = (id: string | null) => (id ? authors.find((u) => u.id === id)?.displayName ?? 'Someone' : 'Deleted account');
   // As in Guilded, a forum channel is one sub-forum of the community's board.
-  const allForums = channel.communityId ? <Button icon={LayoutList} variant="ghost" onClick={() => openModule('forum-board', { communityScope: channel.communityId! })}>All forums</Button> : null;
+  const allForums = channel.communityId ? <Button icon={LayoutList} variant="ghost" onClick={() => openForumBoard(channel.communityId!)}>All forums</Button> : null;
   if (open) return <ThreadView threadId={open} channel={channel} onBack={() => setOpen(null)} />;
   if (composing) return <NewThread channelId={channel.id} onDone={(id) => { setComposing(false); if (id) setOpen(id); }} />;
   return (
