@@ -97,7 +97,29 @@ function showAccounts(page, append) {
     const row = document.createElement("tr");
     cells(row, [account.username, account.displayName, account.status,
       (account.isInstanceAdmin ? "Administrator" : "Member") + (account.twoFactorEnabled ? " · 2FA" : "")]);
+    if (account.status === "pending" && account.applicationMessage) {
+      const note = document.createElement("div");
+      note.className = "application";
+      note.textContent = account.applicationMessage;
+      row.cells[0].append(note);
+    }
     const actions = document.createElement("td");
+    if (account.status === "pending") {
+      const approve = document.createElement("button");
+      approve.textContent = "Approve";
+      approve.addEventListener("click", () => {
+        void mutate("/api/v1/admin/users/" + account.id + "/approve", "POST");
+      });
+      const deny = document.createElement("button");
+      deny.textContent = "Deny";
+      deny.className = "danger";
+      deny.addEventListener("click", () => {
+        if (confirm("Deny " + account.username + "? Their account is disabled.")) {
+          void mutate("/api/v1/admin/users/" + account.id + "/deny", "POST");
+        }
+      });
+      actions.append(approve, deny);
+    }
     const edit = document.createElement("button");
     edit.textContent = "Edit";
     edit.addEventListener("click", () => openEdit(account));
@@ -169,6 +191,11 @@ async function loadMore(list, path, show) {
 
 byId("more-accounts").addEventListener("click", () => loadMore("accounts", accountsPath(), showAccounts));
 byId("more-invites").addEventListener("click", () => loadMore("invites", "/api/v1/admin/invites", showInvites));
+
+byId("show-pending").addEventListener("click", () => {
+  byId("status-filter").value = "pending";
+  byId("status-filter").dispatchEvent(new Event("change"));
+});
 
 byId("status-filter").addEventListener("change", async () => {
   try {

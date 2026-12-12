@@ -24082,3 +24082,24 @@ async fn deny_disables_a_pending_account() {
     assert_error(status, &body, StatusCode::CONFLICT, "conflict");
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn admin_page_has_approve_buttons() {
+    let _serial = serial().await;
+    let h = Harness::new([127, 0, 9, 12]).await;
+    let (status, _, script) = h.call_raw("/admin/app.js").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(script.contains("/approve"), "approve wired");
+    assert!(script.contains("/deny"), "deny wired");
+    assert!(
+        script.contains("Their account is disabled."),
+        "deny confirm copy"
+    );
+    let (_, _, page) = h.call_raw("/admin").await;
+    assert!(
+        page.contains("id=\"show-pending\""),
+        "pending count opens the list"
+    );
+    h.cleanup().await;
+}
