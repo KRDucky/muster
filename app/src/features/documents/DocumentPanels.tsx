@@ -47,6 +47,8 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   const [mode, setMode] = useState<Mode>('rich');
   const [source, setSource] = useState('');
   const [saving, setSaving] = useState(false);
+  const [note, setNote] = useState('');
+  const [problem, setProblem] = useState<string | null>(null);
   const savePending = useRef(false);
   const baseRevision = useRef<number | null>(null);
   const appliedServerRevision = useRef<number | null>(null);
@@ -81,27 +83,34 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   }, [query.data, editor, resolved]);
 
   const save = async (publish = false) => {
-    if (!query.data || savePending.current || resolved?.kind === 'conflict') return;
+    if (!query.data || savePending.current || resolved?.kind === 'conflict' || tooLong) return;
+    if ([...note].length > 200) { setProblem('Note: at most 200 characters'); return; }
     savePending.current = true;
     setSaving(true);
     const submittedDraft = useDocumentDrafts.getState().drafts[docId];
     try {
-      const saved = await services().documents.save(docId, source, baseRevision.current ?? query.data.revision);
-      const currentDraft = useDocumentDrafts.getState().drafts[docId];
-      baseRevision.current = saved.revision;
-      appliedServerRevision.current = saved.revision;
-      if (currentDraft === submittedDraft) clearDraft(docId);
-      else if (currentDraft) setDraft(docId, currentDraft.markdown, saved.revision);
-      qc.setQueryData(qk.doc(docId), saved);
+      // Publishing unchanged text saves nothing: a save always makes a revision.
+      if (dirty || !publish) {
+        const saved = await services().documents.save(docId, source, baseRevision.current ?? query.data.revision, note.trim() || undefined);
+        setNote('');
+        const currentDraft = useDocumentDrafts.getState().drafts[docId];
+        baseRevision.current = saved.revision;
+        appliedServerRevision.current = saved.revision;
+        if (currentDraft === submittedDraft) clearDraft(docId);
+        else if (currentDraft) setDraft(docId, currentDraft.markdown, saved.revision);
+        qc.setQueryData(qk.doc(docId), saved);
+      }
+      setProblem(null);
       if (publish) {
         await services().documents.publish(docId);
-        await qc.invalidateQueries({ queryKey: qk.docTree() });
-        toast('Published in the mock workspace.');
+        await qc.invalidateQueries({ queryKey: ['docTree'] });
+        toast('Published.');
       }
       await qc.invalidateQueries({ queryKey: qk.revisions(docId) });
     } catch (error) {
+      // A refused save keeps the draft; a newer revision on the server raises the conflict banner.
       await qc.invalidateQueries({ queryKey: qk.doc(docId) });
-      toast(error instanceof Error ? error.message : 'The document operation failed.');
+      setProblem(problemOf(error));
     } finally {
       savePending.current = false;
       setSaving(false);
@@ -113,6 +122,7 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
     if (query.data && editor) { baseRevision.current = query.data.revision; editor.commands.setContent(query.data.markdown, { contentType: 'markdown', emitUpdate: false }); setSource(query.data.markdown); }
   };
   const importBbcode = () => { const text = window.prompt('Paste BBCode'); if (text && editor) editor.commands.insertContent(DOMPurify.sanitize(bbobHTML(text, presetHTML5()))); };
+  const tooLong = source.length > 100_000;
   const preview = useMemo(() => DOMPurify.sanitize(md.render(source)), [source]);
 
   if (!editor) return null;
@@ -127,7 +137,7 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
     [Table2, 'Insert table', () => editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()],
     [ImagePlus, 'Embed image', () => { const src = window.prompt('Image URL'); if (src && URL.canParse(src) && new URL(src).protocol === 'https:') editor.chain().focus().setImage({ src }).run(); }],
     [YoutubeIcon, 'Embed video', () => { const src = window.prompt('Video URL'); if (src) editor.commands.setYoutubeVideo({ src }); }],
-    [Link2, 'Link to document', () => { const id = window.prompt('Document id (e.g. comms) or URL'); if (id) editor.chain().focus().setLink({ href: /^https?:/.test(id) ? id : `doc:${id}` }).run(); }],
+    [Link2, 'Insert link', () => { const href = window.prompt('Link address (https://…)'); if (href && URL.canParse(href) && /^https?:$/.test(new URL(href).protocol)) editor.chain().focus().setLink({ href }).run(); }],
   ];
 
   return (
@@ -142,9 +152,11 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
             <span style={{ flex: 1 }} />
             <span className="mu-tag" style={{ color: node?.status === 'draft' || dirty ? 'var(--mu-warn)' : 'var(--mu-ok)' }}>{dirty ? 'Unsaved changes' : node?.status === 'draft' ? 'Draft' : 'Published'}</span>
             {dirty && <Button variant="ghost" onClick={() => { if (window.confirm('Discard your unsaved changes to this document?')) discardDraft(); }}>Discard</Button>}
-            <Button disabled={!dirty || saving || resolved?.kind === 'conflict'} onClick={() => void save()}>Save</Button>
-            <Button variant="primary" disabled={saving || resolved?.kind === 'conflict'} onClick={() => void save(true)}>Publish</Button>
+            <input className="mu-input" style={{ width: 170 }} aria-label="Note for this revision" placeholder="Note (optional)" value={note} onChange={(e) => setNote(e.target.value)} />
+            <Button disabled={!dirty || saving || tooLong || resolved?.kind === 'conflict'} onClick={() => void save()}>Save</Button>
+            {node?.status !== 'published' && <Button variant="primary" disabled={saving || tooLong || resolved?.kind === 'conflict'} onClick={() => void save(true)}>Publish</Button>}
           </div>
+          {(problem || tooLong) && <p role="alert" style={{ margin: 0, padding: '6px 10px', color: 'var(--mu-err)', fontSize: 12, borderBottom: '1px solid var(--mu-line)' }}>{tooLong ? 'Too long: at most 100 000 characters' : problem}</p>}
           {resolved?.kind === 'conflict' && (
             <div role="alert" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', padding: '6px 10px', borderBottom: '1px solid var(--mu-line)', background: 'oklch(0.8 0.12 80 / 0.12)', fontSize: 12 }}>
               <span style={{ flex: 1 }}>Someone saved revision {resolved.serverRevision} while you were editing revision {resolved.revision}. Your changes are kept as a draft.</span>
