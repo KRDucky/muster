@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { IDockviewPanelProps } from 'dockview-react';
-import { Lock, Megaphone, MicOff, Monitor, PhoneOff, Plus, PictureInPicture2, Star, Video, VideoOff, MessageSquareShare, Mic } from 'lucide-react';
+import { ArrowLeft, Lock, Megaphone, MicOff, Monitor, PhoneOff, Plus, PictureInPicture2, Star, Video, VideoOff, MessageSquareShare, Mic } from 'lucide-react';
 import type { Channel, VoiceRoom } from '@/types/models';
 import type { ModuleParams } from '@/types/workspace';
 import { services } from '@/services/container';
-import { qk, useRooms, useUsers } from '@/hooks/queries';
+import { qk, useChannel, useRooms, useUsers } from '@/hooks/queries';
+import { useShell } from '@/stores/shellStore';
+import { openChannel } from '@/features/workspaces/actions';
 import { useSession } from '@/stores/sessionStore';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, IconButton, Segmented } from '@/components/ui/primitives';
@@ -82,14 +84,24 @@ export function VoiceChannelView({ channel }: { channel: Channel }) {
   );
 }
 
+/** Operations' voice card: the room I'm in (or the one asked for), else the channel's rooms to join. */
 export function VoiceRoomPanel({ params }: IDockviewPanelProps<ModuleParams>) {
   const query = useRooms(params.channelId ?? '');
+  const voice = useSession((x) => x.voice);
+  const roomId = params.roomId ?? (voice?.channelId === params.channelId ? voice?.roomId : undefined);
   return (
     <div className="mu-panel">
       <VoiceControls channelId={params.channelId ?? ''} />
       <div className="mu-panel-scroll" style={{ padding: 10 }}>
         <QueryState query={query}>
-          {(rooms) => { const r = rooms.find((x) => x.id === params.roomId); return r ? <RoomCard room={r} detailed /> : <StateMessage title="Room closed" body="Temporary rooms close when empty." />; }}
+          {(rooms) => {
+            const r = rooms.find((x) => x.id === roomId);
+            if (r) return <RoomCard room={r} detailed />;
+            // A room asked for by link that has since closed says so, above the rooms still open.
+            const closed = params.roomId ? <StateMessage title="Room closed" body="Temporary rooms close when empty." /> : null;
+            if (!rooms.length) return closed ?? <StateMessage title="No rooms" body="Create a temporary room to start talking." />;
+            return <>{closed}<div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 8 }}>{rooms.map((x) => <RoomCard key={x.id} room={x} detailed={false} />)}</div></>;
+          }}
         </QueryState>
       </div>
     </div>
@@ -101,10 +113,15 @@ export function CallPanel(props: IDockviewPanelProps<ModuleParams>) {
   const s = useSession();
   const [sharing, setSharing] = useState(false);
   const people = useUsers(s.call?.participantIds ?? []).data ?? [];
+  // The way back to the conversation: the call keeps running (the voice bar shows it).
+  const community = useUi((x) => x.activeCommunityId);
+  const backId = useShell((x) => x.lastText[community]);
+  const back = useChannel(backId).data;
   if (!s.call) return <StateMessage title="No active call" body="Start a call from a direct message or a voice room. Calls keep running if you close this panel." action={<Button variant="primary" icon={Video} onClick={() => s.startCall('Alpha Squad', ['rook', 'ash'], true)}>Start a test call</Button>} />;
   return (
     <div className="mu-panel" style={{ background: 'var(--mu-bg-0)' }}>
       <header style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '6px 10px', borderBottom: '1px solid var(--mu-line)', fontSize: 12 }}>
+        {back && <Button variant="ghost" icon={ArrowLeft} onClick={() => openChannel(back.id)}>Back to #{back.name}</Button>}
         <strong>{s.call.title}</strong><span style={{ color: 'var(--mu-text-3)' }}>{people.length + 1} participants</span><span style={{ flex: 1 }} />
         {s.path && <span className="mu-tag" style={{ color: 'var(--mu-text-3)' }} title="Media path. Peer addresses are never shown.">{MEDIA_PATH_LABEL[s.path]}</span>}
       </header>

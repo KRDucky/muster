@@ -1,3 +1,4 @@
+import { openModule } from '@/features/workspaces/actions';
 import { useEffect, useState } from 'react';
 import { Gamepad2, Headphones, HeadphoneOff, Mic, MicOff, Monitor, MonitorOff, PhoneOff, SlidersHorizontal, Video, VideoOff, X } from 'lucide-react';
 import { services } from '@/services/container';
@@ -57,7 +58,7 @@ export function VoiceBar() {
       ) : (
         <span style={{ color: 'var(--mu-text-3)', display: 'flex', gap: 8, alignItems: 'center', minWidth: 0, whiteSpace: 'nowrap' }}><span className="mu-hide-narrow">Not connected to voice</span>{s.lastVoice && room && <Button variant="ghost" onClick={() => void s.joinRoom(s.lastVoice!.channelId, s.lastVoice!.roomId)}>Rejoin {room.name}</Button>}</span>
       )}
-      {s.call && <span className="mu-tag" style={{ color: 'var(--mu-ok)' }}>In call · {s.call.title}</span>}
+      {s.call && <button type="button" className="mu-tag" style={{ color: 'var(--mu-ok)', cursor: 'pointer' }} title="Show the call" onClick={() => openModule('call')}>In call · {s.call.title}</button>}
       <span style={{ flex: 1 }} />
       <IconButton icon={s.muted ? MicOff : Mic} label={s.muted ? 'Unmute' : 'Mute'} shortcut="Ctrl+Shift+M" pressed={s.muted} tone="danger" onClick={s.toggleMute} />
       <IconButton icon={s.deafened ? HeadphoneOff : Headphones} label={s.deafened ? 'Undeafen' : 'Deafen'} shortcut="Ctrl+Shift+D" pressed={s.deafened} tone="danger" onClick={s.toggleDeafen} />

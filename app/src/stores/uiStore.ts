@@ -4,7 +4,6 @@ import type { Id } from '@/types/models';
 /** Transient, non-persisted UI state shared across the shell. */
 export interface UiState {
   activeCommunityId: Id;
-  overviewScope: Id | 'all';
   /** The occurrence the event details panel shows. */
   selectedOccurrence: { eventId: Id; occurrence: string } | null;
   /** The document the documents panels show, with its channel (null when not known, e.g. from a notification). */
@@ -19,7 +18,6 @@ export interface UiState {
 let toastId = 0;
 export const useUi = create<UiState>()((set, get) => ({
   activeCommunityId: 'vgc',
-  overviewScope: 'all',
   selectedOccurrence: null,
   selectedDocument: null,
   paletteOpen: false,

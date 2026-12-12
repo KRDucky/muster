@@ -4,7 +4,7 @@ import type { Id } from './models';
 /** Every dockable panel type is registered once under a stable id. */
 export type ModuleId =
   | 'navigator' | 'channel' | 'direct-messages' | 'voice-room' | 'call' | 'members' | 'friends'
-  | 'communities' | 'activity' | 'unread' | 'upcoming-events' | 'active-voice' | 'live-now'
+  | 'communities' | 'activity' | 'unread' | 'upcoming-events' | 'home-overview' | 'active-voice' | 'live-now'
   | 'invitations' | 'announcements' | 'my-tasks' | 'notifications'
   | 'stream-player' | 'stream-chat' | 'stream-browser' | 'viewers' | 'broadcast'
   | 'calendar' | 'availability' | 'event-details' | 'operation' | 'objectives'
@@ -56,4 +56,5 @@ export type PresetId = 'community' | 'operations' | 'events' | 'streaming';
 /** What the dock shows: a preset for the active community, or Home (DMs, friends, overview). */
 export type ShellView = PresetId | 'home';
 /** The active community's channels a preset is built around; null when it has none. */
-export interface PresetContext { textChannelId: Id | null; voiceChannelId: Id | null }
+/** `live`: talking to a real server, where modules with no backend yet are left out (presets.MOCK_ONLY). */
+export interface PresetContext { textChannelId: Id | null; voiceChannelId: Id | null; live?: boolean }

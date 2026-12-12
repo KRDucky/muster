@@ -305,7 +305,7 @@ export function DocumentChannelView({ channel, treeOnly = false }: { channel: Ch
             </div>
             {!treeOnly && <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
               {!node ? <StateMessage title="No pages yet" body={canEdit ? 'Create the first page with New page.' : 'Nothing has been published here yet.'} />
-                : <DocumentPage key={node.id} node={node} nodes={nodes} channelId={channel.id} canEdit={canEdit} />}
+                : <DocumentPage key={node.id} node={node} nodes={nodes} channelId={channel.id} canEdit={canEdit} side />}
             </div>}
           </div>
         );
@@ -344,12 +344,58 @@ export function DocumentTreePanel() {
 }
 
 export function DocumentOutlinePanel() {
-  const query = useDocContent(useSelectedDoc());
+  const docId = useSelectedDoc();
+  return docId ? <DocumentOutline docId={docId} /> : <StateMessage title="No document selected" body="Choose a page in a documents channel." />;
+}
+function DocumentOutline({ docId }: { docId: string }) {
+  const query = useDocContent(docId);
   return <div className="mu-panel mu-panel-scroll"><QueryState query={query}>{(c) => { const hs = [...c.markdown.matchAll(/^(#{1,3}) (.+)$/gm)]; return hs.length ? <nav aria-label="Table of contents">{hs.map((h, i) => <Row key={i} indent={(h[1]!.length - 1) * 14} title={h[2]} />)}</nav> : <StateMessage title="No headings" body="Add headings to build a table of contents." />; }}</QueryState></div>;
 }
 
-/** One page: the page itself (edited or read), its history and its comments. */
-export function DocumentPage({ node, nodes, channelId, canEdit, nestable = true }: { node: DocumentNode; nodes: DocumentNode[]; channelId: string; canEdit: boolean; nestable?: boolean }) {
+type SideView = 'outline' | 'comments' | 'revisions' | 'related';
+
+/**
+ * One page: the page itself (edited or read), its history and its comments. With `side` (a documents
+ * channel) the page stays in view and four header buttons switch one side card beside it; without
+ * (a blog post) history and comments are tabs in place of the page.
+ */
+export function DocumentPage({ node, nodes, channelId, canEdit, nestable = true, side = false }: { node: DocumentNode; nodes: DocumentNode[]; channelId: string; canEdit: boolean; nestable?: boolean; side?: boolean }) {
+  if (side) return <DocumentPageWithSide node={node} nodes={nodes} channelId={channelId} canEdit={canEdit} nestable={nestable} />;
+  return <DocumentPageTabs node={node} nodes={nodes} channelId={channelId} canEdit={canEdit} nestable={nestable} />;
+}
+
+function DocumentPageWithSide({ node, nodes, channelId, canEdit, nestable }: { node: DocumentNode; nodes: DocumentNode[]; channelId: string; canEdit: boolean; nestable: boolean }) {
+  const [view, setView] = useState<SideView | null>(null);
+  const [anchor, setAnchor] = useState('');
+  const comments = useDocComments(node.id).data;
+  const quote = useRef('');
+  const views = [['outline', 'Outline'], ['comments', `Comments${comments?.length ? ` (${comments.length})` : ''}`], ['revisions', 'Revisions'], ['related', 'Related']] as const;
+  const label = { outline: 'Outline', comments: 'Comments', revisions: 'Revisions', related: 'Related' };
+  return (
+    <>
+      {canEdit && <PageActions node={node} nodes={nodes} channelId={channelId} nestable={nestable} />}
+      <div role="toolbar" aria-label="Page side card" style={{ display: 'flex', gap: 2, alignItems: 'center', padding: '4px 10px', borderBottom: '1px solid var(--mu-line)' }}>
+        <Button variant="ghost" onMouseDown={(e) => { e.preventDefault(); quote.current = window.getSelection()?.toString().trim() ?? ''; }}
+          onClick={() => { setAnchor([...quote.current.replace(/\s+/g, ' ').trim()].slice(0, 200).join('')); quote.current = ''; setView('comments'); }}>Comment on selection</Button>
+        <span style={{ flex: 1 }} />
+        {views.map(([k, text]) => <button key={k} type="button" className="mu-chip" aria-pressed={view === k} onClick={() => setView(view === k ? null : k)}>{text}</button>)}
+      </div>
+      <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
+        <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>{canEdit ? <DocumentEditor docId={node.id} node={node} /> : <DocumentReader docId={node.id} />}</div>
+        {view && (
+          <aside aria-label={label[view]} style={{ width: 'clamp(220px, 32%, 340px)', borderLeft: '1px solid var(--mu-line)', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+            {view === 'outline' && <DocumentOutline docId={node.id} />}
+            {view === 'comments' && <DocumentComments docId={node.id} canEdit={canEdit} anchor={anchor} onAnchor={setAnchor} />}
+            {view === 'revisions' && <DocumentHistory docId={node.id} canEdit={canEdit} />}
+            {view === 'related' && <DocumentRelated docId={node.id} channelId={channelId} />}
+          </aside>
+        )}
+      </div>
+    </>
+  );
+}
+
+function DocumentPageTabs({ node, nodes, channelId, canEdit, nestable }: { node: DocumentNode; nodes: DocumentNode[]; channelId: string; canEdit: boolean; nestable: boolean }) {
   const [tab, setTab] = useState<'page' | 'history' | 'comments'>('page');
   const [anchor, setAnchor] = useState('');
   const comments = useDocComments(node.id).data;
@@ -490,7 +536,11 @@ export function DocumentCommentsPanel() {
 
 export function DocumentRelatedPanel() {
   const docId = useSelectedDoc();
+  const channelId = useUi((s) => s.selectedDocument?.channelId ?? undefined);
+  return docId ? <DocumentRelated docId={docId} channelId={channelId} /> : <StateMessage title="No document selected" body="Choose a page in a documents channel." />;
+}
+function DocumentRelated({ docId, channelId }: { docId: string; channelId: string | undefined }) {
   const content = useDocContent(docId);
-  const tree = useDocTree(useUi((s) => s.selectedDocument?.channelId ?? undefined)).data ?? [];
+  const tree = useDocTree(channelId).data ?? [];
   return <div className="mu-panel mu-panel-scroll"><QueryState query={content}>{(c) => { const links = [...c.markdown.matchAll(/\]\(doc:([\w-]+)\)/g)].map((m) => m[1]!); return <Section label="Links from this page">{links.length ? links.map((id) => <Row key={id} title={tree.find((n) => n.id === id)?.title ?? `Missing page: ${id}`} onClick={() => selectDoc(id)} />) : <Row title="No internal links" />}</Section>; }}</QueryState></div>;
 }

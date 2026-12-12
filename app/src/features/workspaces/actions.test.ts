@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { DockviewApi } from 'dockview';
 import { useShell } from '@/stores/shellStore';
-import { bindDockviewApi, contentGroup, openChannel, openConversation, openForumBoard, openModule, retargetStaleChannel, routeOpen, unbindDockviewApi } from './actions';
+import { bindDockviewApi, contentGroup, moduleHome, replaceCard, openChannel, openConversation, openForumBoard, openModule, retargetStaleChannel, routeOpen, unbindDockviewApi } from './actions';
 
-const getChannel = vi.fn(async (id: string) => ({ id, name: `name-${id}`, type: id.startsWith('v') ? 'voice' : id.startsWith('d') ? 'dm' : 'text', communityId: id.startsWith('d') ? null : 'k1' }));
+const getChannel = vi.fn(async (id: string) => ({ id, name: `name-${id}`, type: id.startsWith('v') ? 'voice' : id.startsWith('d') ? 'dm' : id.startsWith('f') ? 'forum' : id.startsWith('cal') ? 'calendar' : 'text', communityId: id.startsWith('d') ? null : 'k1' }));
 vi.mock('@/services/container', () => ({
   services: () => ({ communities: { getChannel: (id: string) => getChannel(id), markRead: async () => undefined } }),
   desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
@@ -164,5 +164,83 @@ describe('review follow-ups', () => {
     retargetStaleChannel(new Set(['a', 'b']), 'a');
     expect(live.api.updateParameters).not.toHaveBeenCalled();
     unbindDockviewApi(other);
+  });
+});
+
+describe('each layout opens what belongs to it', () => {
+  it('a call opens in whatever layout you are on', () => {
+    expect(routeOpen('events', 'call', { existing: false, content: true })).toBe('content');
+    expect(routeOpen('home', 'call', { existing: false, content: true })).toBe('content');
+  });
+
+  it('moduleHome maps every module', () => {
+    const table: Record<string, string> = {
+      'direct-messages': 'home', friends: 'home', 'steam-friends': 'home',
+      'voice-room': 'operations', 'transmit-targets': 'operations', operation: 'operations', objectives: 'operations',
+      calendar: 'events', 'event-details': 'events', availability: 'events',
+      'stream-player': 'streaming', 'stream-chat': 'streaming', 'stream-browser': 'streaming', viewers: 'streaming', broadcast: 'streaming',
+      channel: 'community', 'forum-board': 'community', administration: 'community', capabilities: 'community', connections: 'community',
+    };
+    for (const [m, v] of Object.entries(table)) expect([m, moduleHome(m as never)]).toEqual([m, v]);
+  });
+
+  it('a voice channel on Operations goes to the voice card', async () => {
+    useShell.setState({ view: 'operations', pending: null });
+    const chat = fp('channel', { channelId: 'c1' }); const voice = fp('voice-room', { channelId: 'v0' });
+    const { api } = fakeDock(fg(200, 800, fp('navigator')), fg(800, 400, voice), fg(800, 400, chat));
+    bindDockviewApi(api);
+    await openChannel('v1');
+    expect(voice.api.updateParameters).toHaveBeenCalledWith({ channelId: 'v1' });
+    expect(chat.api.updateParameters).not.toHaveBeenCalled();
+    await openChannel('c5');
+    expect(chat.api.updateParameters).toHaveBeenCalledWith({ channelId: 'c5' });
+    expect(useShell.getState().view).toBe('operations');
+    unbindDockviewApi(api);
+  });
+
+  it('a forum on Operations goes to Community', async () => {
+    useShell.setState({ view: 'operations', pending: null });
+    const chat = fp('channel', { channelId: 'c1' });
+    const { api } = fakeDock(fg(200, 800, fp('navigator')), fg(800, 400, chat));
+    bindDockviewApi(api);
+    await openChannel('f1');
+    expect(chat.api.updateParameters).not.toHaveBeenCalled();
+    expect(useShell.getState().view).toBe('community');
+    expect(useShell.getState().pending).toEqual({ module: 'channel', params: { channelId: 'f1' } });
+    unbindDockviewApi(api);
+  });
+
+  it('a calendar channel on Events scopes the calendar card', async () => {
+    useShell.setState({ view: 'events', pending: null });
+    const cal = fp('calendar');
+    const { api } = fakeDock(fg(200, 800, fp('navigator')), fg(900, 800, cal), fg(300, 800, fp('event-details')));
+    bindDockviewApi(api);
+    await openChannel('cal1');
+    expect(cal.api.updateParameters).toHaveBeenCalledWith({ channelId: 'cal1' });
+    expect(useShell.getState().view).toBe('events');
+    unbindDockviewApi(api);
+  });
+
+  it('event details opened from Home switches to Events and shows it there', () => {
+    useShell.setState({ view: 'home', pending: null });
+    const { api } = fakeDock(fg(800, 800, fp('direct-messages')), fg(300, 800, fp('unread')));
+    bindDockviewApi(api);
+    openModule('event-details');
+    expect(useShell.getState().view).toBe('events');
+    expect(useShell.getState().pending).toEqual({ module: 'event-details', params: {} });
+    unbindDockviewApi(api);
+  });
+});
+
+describe('replaceCard', () => {
+  it("Viewers takes the chat card's place, not the player's", () => {
+    const player = fp('stream-player'); const chat = fp('stream-chat');
+    const { api, added } = fakeDock(fg(1200, 800, player), fg(400, 800, chat));
+    bindDockviewApi(api);
+    replaceCard('viewers', ['stream-chat', 'viewers', 'broadcast']);
+    expect(added).toEqual([{ component: 'viewers', position: expect.objectContaining({ referenceGroup: api.groups[1], direction: 'within' }) }]);
+    expect(chat.api.close).toHaveBeenCalled();
+    expect(player.api.close).not.toHaveBeenCalled();
+    unbindDockviewApi(api);
   });
 });
