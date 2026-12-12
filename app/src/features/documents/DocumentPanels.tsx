@@ -104,6 +104,7 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
       if (publish) {
         await services().documents.publish(docId);
         await qc.invalidateQueries({ queryKey: ['docTree'] });
+        await qc.invalidateQueries({ queryKey: ['posts'] });
         toast('Published.');
       }
       await qc.invalidateQueries({ queryKey: qk.revisions(docId) });
@@ -178,7 +179,7 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
 const getMd = (ed: Editor): string => ed.getMarkdown();
 
 /** Whether I may edit documents in a channel: `documents.edit` in its community (the server has the last word). */
-function useCanEditDocuments(communityId: string | null | undefined) {
+export function useCanEditDocuments(communityId: string | null | undefined) {
   return can(useMyPermissions(communityId).data, 'documents.edit');
 }
 
@@ -196,14 +197,14 @@ const below = (nodes: DocumentNode[], id: string): Set<string> => {
 };
 
 /** Rename, move, unpublish and delete one page (editors). Publishing is in the editor, after saving. */
-function PageActions({ node, nodes, channelId }: { node: DocumentNode; nodes: DocumentNode[]; channelId: string }) {
+function PageActions({ node, nodes, channelId, nestable = true }: { node: DocumentNode; nodes: DocumentNode[]; channelId: string; nestable?: boolean }) {
   const qc = useQueryClient();
   const [open, setOpen] = useState<'rename' | 'move' | null>(null);
   const [title, setTitle] = useState(node.title);
   const [parent, setParent] = useState(node.parentId ?? '');
   const [problem, setProblem] = useState<string | null>(null);
   const excluded = below(nodes, node.id).add(node.id);
-  const refresh = async () => { await qc.invalidateQueries({ queryKey: qk.docTree(channelId) }); await qc.invalidateQueries({ queryKey: qk.doc(node.id) }); };
+  const refresh = async () => { await qc.invalidateQueries({ queryKey: qk.docTree(channelId) }); await qc.invalidateQueries({ queryKey: qk.posts(channelId) }); await qc.invalidateQueries({ queryKey: qk.doc(node.id) }); };
   const run = async (work: () => Promise<unknown>) => { try { await work(); setProblem(null); setOpen(null); } catch (e) { setProblem(problemOf(e)); } await refresh(); };
   const rename = () => { const p = titleProblem(title); if (p) { setProblem(p); return; } void run(() => services().documents.updateDocument(node.id, { title: title.trim() })); };
   const remove = () => {
@@ -215,7 +216,7 @@ function PageActions({ node, nodes, channelId }: { node: DocumentNode; nodes: Do
       <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
         <strong style={{ flex: 1, minWidth: 0 }}>{node.title}</strong>
         <Button variant="ghost" onClick={() => { setTitle(node.title); setOpen(open === 'rename' ? null : 'rename'); }}>Rename</Button>
-        <Button variant="ghost" onClick={() => { setParent(node.parentId ?? ''); setOpen(open === 'move' ? null : 'move'); }}>Move</Button>
+        {nestable && <Button variant="ghost" onClick={() => { setParent(node.parentId ?? ''); setOpen(open === 'move' ? null : 'move'); }}>Move</Button>}
         {node.status === 'published' && <Button variant="ghost" onClick={() => void run(() => services().documents.updateDocument(node.id, { status: 'draft' }))}>Unpublish</Button>}
         <Button variant="danger" onClick={remove}>Delete</Button>
       </div>
@@ -342,7 +343,7 @@ export function DocumentOutlinePanel() {
 }
 
 /** One page: the page itself (edited or read), its history and its comments. */
-function DocumentPage({ node, nodes, channelId, canEdit }: { node: DocumentNode; nodes: DocumentNode[]; channelId: string; canEdit: boolean }) {
+export function DocumentPage({ node, nodes, channelId, canEdit, nestable = true }: { node: DocumentNode; nodes: DocumentNode[]; channelId: string; canEdit: boolean; nestable?: boolean }) {
   const [tab, setTab] = useState<'page' | 'history' | 'comments'>('page');
   const [anchor, setAnchor] = useState('');
   const comments = useDocComments(node.id).data;
@@ -350,7 +351,7 @@ function DocumentPage({ node, nodes, channelId, canEdit }: { node: DocumentNode;
   const tabs = [['page', 'Page'], ['history', 'History'], ['comments', `Comments${comments?.length ? ` (${comments.length})` : ''}`]] as const;
   return (
     <>
-      {canEdit && <PageActions node={node} nodes={nodes} channelId={channelId} />}
+      {canEdit && <PageActions node={node} nodes={nodes} channelId={channelId} nestable={nestable} />}
       <div role="tablist" aria-label="Page views" style={{ display: 'flex', gap: 2, alignItems: 'center', padding: '4px 10px', borderBottom: '1px solid var(--mu-line)' }}>
         {tabs.map(([k, label]) => <button key={k} type="button" role="tab" className="mu-chip" aria-selected={tab === k} aria-pressed={tab === k} onClick={() => setTab(k)}>{label}</button>)}
         <span style={{ flex: 1 }} />

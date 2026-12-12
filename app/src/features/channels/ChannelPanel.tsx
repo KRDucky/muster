@@ -11,6 +11,7 @@ import { VoiceChannelView } from '@/features/voice/VoicePanels';
 import { StreamPlayerPanel } from '@/features/streaming/StreamingPanels';
 import { CalendarPanel, AvailabilityPanel } from '@/features/calendar/CalendarPanels';
 import { DocumentChannelView } from '@/features/documents/DocumentPanels';
+import { BlogView } from '@/features/documents/BlogView';
 import { AnnouncementView, ForumView, MediaView, PageView, PollView, TaskListView } from './ChannelViews';
 import { FormView } from './FormViews';
 import { CHANNEL_TYPE_META } from './channelTypes';
@@ -39,7 +40,8 @@ export function ChannelBody({ channel, panel }: { channel: Channel; panel: IDock
     case 'forum': return <ForumView key={channel.id} channel={channel} />;
     case 'voice': return <VoiceChannelView channel={channel} />;
     case 'stream': return <StreamPlayerPanel {...panel} />;
-    case 'welcome': case 'rules': case 'blog': return <PageView channel={channel} />;
+    case 'welcome': case 'rules': return <PageView channel={channel} />;
+    case 'blog': return <BlogView channel={channel} />;
     case 'calendar': return <CalendarPanel key={channel.id} {...panel} channel={channel} />;
     case 'scheduling': return <AvailabilityPanel key={channel.id} channel={channel} />;
     case 'application': case 'form': return <FormView key={channel.id} channel={channel} />;
