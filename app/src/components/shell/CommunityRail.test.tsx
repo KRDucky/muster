@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const A = 'https://a.example';
 const openModule = vi.fn();
 const failing = { on: false };
+const caps = { singleCommunity: false, hasCommunity: false };
 vi.mock('@/features/workspaces/actions', () => ({ openModule: (...a: unknown[]) => openModule(...a) }));
 vi.mock('@/services/container', () => ({
   services: () => ({
@@ -17,7 +18,7 @@ vi.mock('@/services/container', () => ({
       ]; },
       listInstances: async () => [],
     },
-    servers: { list: async () => [{ id: A, host: 'a.example', name: 'A' }], state: () => 'authenticated', subscribe: () => () => undefined },
+    servers: { list: async () => [{ id: A, host: 'a.example', name: 'A' }], state: () => 'authenticated', subscribe: () => () => undefined, capabilities: async () => ({ registration: 'closed', ...caps }) },
   }),
   desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
 }));
@@ -35,7 +36,7 @@ const narrow = (on: boolean) => { media.on = on; vi.stubGlobal('matchMedia', (q:
 const flip = (on: boolean) => act(() => { media.on = on; media.listeners.forEach((l) => l()); });
 
 describe('community rail', () => {
-  beforeEach(() => { narrow(false); useShell.setState({ view: 'home', lastPreset: 'events' }); useUi.setState({ activeCommunityId: `${A}|k1` }); });
+  beforeEach(() => { caps.singleCommunity = false; caps.hasCommunity = false; narrow(false); useShell.setState({ view: 'home', lastPreset: 'events' }); useUi.setState({ activeCommunityId: `${A}|k1` }); });
   afterEach(() => vi.unstubAllGlobals());
 
   it('lists every community and switches to it, leaving Home', async () => {
@@ -98,5 +99,16 @@ describe('community rail', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Communities' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Test Wing' }));
     expect(useUi.getState().activeCommunityId).toBe(`${A}|k2`);
+  });
+
+  it('hides Create community on a server that has its community', async () => {
+    caps.singleCommunity = true;
+    caps.hasCommunity = true;
+    wrap(<CommunityRail />);
+    await screen.findByRole('button', { name: 'Test Wing' });
+    fireEvent.click(screen.getByRole('button', { name: 'Add a community' }));
+    expect(await screen.findByRole('button', { name: 'Join with invite' })).toBeInTheDocument();
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(screen.queryByRole('button', { name: 'Create community' })).toBeNull();
   });
 });

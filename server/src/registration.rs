@@ -69,6 +69,34 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/admin/invites/{id}", delete(revoke_invite))
 }
 
+/// The invite a registration used.
+#[derive(Clone, Copy)]
+enum Used {
+    None,
+    Instance(Uuid),
+    /// Locked, not yet used: `admit` uses it once the account exists.
+    Community {
+        community: Uuid,
+        invite: Uuid,
+    },
+}
+
+/// Looks `code` up as a server invite (and uses it), then as a community
+/// invite (and locks it), inside the caller's transaction, so a
+/// registration that fails afterwards uses neither. `None` if neither is
+/// usable.
+async fn use_invite(tx: &mut Transaction<'_, Postgres>, code: &str) -> ApiResult<Option<Used>> {
+    if let Some(id) = consume_invite(tx, code).await? {
+        return Ok(Some(Used::Instance(id)));
+    }
+    let Some(hash) = invite_code::hash(code) else {
+        return Ok(None);
+    };
+    Ok(crate::communities::invites::lock_usable_invite(tx, &hash)
+        .await?
+        .map(|(community, invite)| Used::Community { community, invite }))
+}
+
 /// Uses one invite if it is valid, inside the caller's transaction, so a
 /// registration that fails afterwards does not use it up.
 async fn consume_invite(
@@ -101,10 +129,14 @@ struct Register {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Registered {
     pub(crate) id: Uuid,
     /// `active`: sign in now. `pending`: an administrator must approve first.
     pub(crate) status: &'static str,
+    /// The community a community invite made the account a member of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) joined_community_id: Option<Uuid>,
 }
 
 pub(crate) fn registration_closed() -> ApiError {
@@ -145,7 +177,15 @@ async fn register(
         .map_err(|_| ApiError::unavailable("Server is busy; try again shortly"))?;
 
     let mut tx = state.db.begin().await?;
-    let registered = create_account(&mut tx, &state.db, client, &account, Some(&hash)).await?;
+    let registered = create_account(
+        &mut tx,
+        &state.db,
+        state.instance_id,
+        client,
+        &account,
+        Some(&hash),
+    )
+    .await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(registered)))
 }
@@ -195,6 +235,7 @@ impl<'a> NewAccount<'a> {
 pub(crate) async fn create_account(
     tx: &mut Transaction<'_, Postgres>,
     db: &PgPool,
+    instance_id: Uuid,
     client: std::net::IpAddr,
     account: &NewAccount<'_>,
     password_hash: Option<&str>,
@@ -205,7 +246,7 @@ pub(crate) async fn create_account(
         sqlx::query_scalar("SELECT registration_policy FROM instance_settings FOR SHARE")
             .fetch_one(&mut **tx)
             .await?;
-    let invite_id = match (policy, account.invite_code) {
+    let invite = match (policy, account.invite_code) {
         (Policy::Closed, _) => return Err(registration_closed()),
         (Policy::Invite, None) => {
             return Err(ApiError::validation([(
@@ -213,20 +254,26 @@ pub(crate) async fn create_account(
                 "An invite code is required",
             )]));
         }
-        (_, None) => None,
-        (_, Some(code)) => Some(consume_invite(tx, code).await?.ok_or_else(|| {
+        (_, None) => Used::None,
+        (_, Some(code)) => use_invite(tx, code).await?.ok_or_else(|| {
             ApiError::validation([("inviteCode", "Invalid, expired or already used up")])
-        })?),
+        })?,
     };
-    let status = if invite_id.is_some() || policy == Policy::Open {
+    let (invite_id, community_invite) = match invite {
+        Used::None => (None, None),
+        Used::Instance(id) => (Some(id), None),
+        Used::Community { community, invite } => (None, Some((community, invite))),
+    };
+    let status = if !matches!(invite, Used::None) || policy == Policy::Open {
         "active"
     } else {
         "pending"
     };
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO users (id, username, display_name, email, status, invite_id)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO users (id, username, display_name, email, status, invite_id,
+                            community_invite_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(id)
     .bind(&account.username)
@@ -234,6 +281,7 @@ pub(crate) async fn create_account(
     .bind(account.email)
     .bind(status)
     .bind(invite_id)
+    .bind(community_invite.map(|(_, invite)| invite))
     .execute(&mut **tx)
     .await
     .map_err(|error| match &error {
@@ -256,7 +304,15 @@ pub(crate) async fn create_account(
             .execute(&mut **tx)
             .await?;
     }
-    Ok(Registered { id, status })
+    if let Some((community, invite)) = community_invite {
+        crate::communities::invites::admit(tx, instance_id, community, Some(invite), id, "invite")
+            .await?;
+    }
+    Ok(Registered {
+        id,
+        status,
+        joined_community_id: community_invite.map(|(community, _)| community),
+    })
 }
 
 #[derive(Serialize, Deserialize)]

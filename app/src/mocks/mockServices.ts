@@ -96,6 +96,10 @@ export function createMockServices(): Services {
         const host = db.instances.find((i) => i.id === c.instanceId)?.host ?? 'mock.example';
         return { code, link: `https://${host}/invite/${code}` };
       }),
+      previewInvite: (_serverId, code) => call('communities', () => {
+        const c = db.communities.find((x) => x.id === invites.get(code)) ?? notFound('Invite');
+        return { communityName: c.name, communityTag: c.tag ?? '', serverName: 'Muster', registration: 'open', usable: true };
+      }),
       joinByInvite: (input) => call('communities', () => {
         const invite = parseInvite(input);
         const id = invite ? invites.get(invite.code) : undefined;

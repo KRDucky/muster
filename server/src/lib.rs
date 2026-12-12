@@ -103,6 +103,9 @@ pub struct AppState {
     /// Woken when an administrator turns public listing on or off, so the
     /// indexers in `MUSTER_DISCOVERY_INDEXERS` hear about it (`announce`).
     listing_changed: Arc<tokio::sync::Notify>,
+    /// One community per server (self-hosted): only an instance
+    /// administrator creates it, and never a second. On by default.
+    pub(crate) single_community: bool,
 }
 
 impl AppState {
@@ -138,6 +141,7 @@ impl AppState {
             hls: None,
             web: None,
             listing_changed: Arc::default(),
+            single_community: true,
         })
     }
 
@@ -206,6 +210,14 @@ impl AppState {
     /// The media engine, when voice is on.
     pub(crate) fn media(&self) -> Option<&media::Media> {
         self.voice.as_deref().map(|server| &*server.media)
+    }
+
+    /// Turns the one-community rule off, for tests that need several
+    /// communities. Production always keeps it on.
+    #[doc(hidden)]
+    pub fn with_single_community(mut self, on: bool) -> Self {
+        self.single_community = on;
+        self
     }
 
     /// Points Steam sign-in at a stand-in OpenID provider. For tests only:

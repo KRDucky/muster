@@ -332,3 +332,96 @@ pub(super) async fn audit_log(
         entry.id.to_string()
     })))
 }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Decided {
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    joined_community_id: Option<Uuid>,
+}
+
+/// Locks a pending account for a decision: `404` if unknown, `409` if it is
+/// not awaiting approval.
+async fn lock_pending(conn: &mut sqlx::PgConnection, id: Uuid) -> ApiResult<()> {
+    let status: String = sqlx::query_scalar("SELECT status FROM users WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    if status != "pending" {
+        return Err(ApiError::conflict("This account is not awaiting approval"));
+    }
+    Ok(())
+}
+
+/// `POST /api/v1/admin/users/{id}/approve`: activates a pending account and,
+/// when the server has exactly one active community, makes them a member of
+/// it (one approval: vetting happens at joining the community).
+pub(super) async fn approve(
+    State(state): State<AppState>,
+    InstanceAdmin(actor): InstanceAdmin,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Decided>> {
+    let mut tx = state.db.begin().await?;
+    lock_pending(&mut tx, id).await?;
+    sqlx::query("UPDATE users SET status = 'active', updated_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    crate::audit::record(&mut tx, actor, id, "account.status.active").await?;
+    let communities: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM communities WHERE status = 'active' AND deleting_at IS NULL LIMIT 2",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut joined_community_id = None;
+    if let [community] = communities[..] {
+        // Same lock as every join: the community row first.
+        let still: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM communities WHERE id = $1 AND status = 'active'
+             AND deleting_at IS NULL FOR UPDATE",
+        )
+        .bind(community)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if still.is_some() && !crate::communities::bans::is_banned(&mut tx, community, id).await? {
+            crate::communities::invites::admit(
+                &mut tx,
+                state.instance_id,
+                community,
+                None,
+                id,
+                "approval",
+            )
+            .await?;
+            joined_community_id = Some(community);
+        }
+    }
+    tx.commit().await?;
+    Ok(Json(Decided {
+        status: "active",
+        joined_community_id,
+    }))
+}
+
+/// `POST /api/v1/admin/users/{id}/deny`: refuses a pending account by
+/// disabling it.
+pub(super) async fn deny(
+    State(state): State<AppState>,
+    InstanceAdmin(actor): InstanceAdmin,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Decided>> {
+    let mut tx = state.db.begin().await?;
+    lock_pending(&mut tx, id).await?;
+    sqlx::query("UPDATE users SET status = 'disabled', updated_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    crate::audit::record(&mut tx, actor, id, "account.status.disabled").await?;
+    tx.commit().await?;
+    Ok(Json(Decided {
+        status: "disabled",
+        joined_community_id: None,
+    }))
+}

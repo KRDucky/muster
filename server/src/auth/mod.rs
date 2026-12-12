@@ -24,5 +24,5 @@ pub(crate) use api::{
 /// must show a request does not hash.
 #[doc(hidden)]
 pub use limits::try_hash_slot;
-pub(crate) use limits::{allow_credential_attempt, allow_registration};
+pub(crate) use limits::{allow_credential_attempt, allow_invite_preview, allow_registration};
 pub(crate) use two_factor::remove_all as remove_two_factor;

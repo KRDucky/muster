@@ -21,3 +21,10 @@ export function parseInvite(input: string): { origin: string; code: string } | {
 }
 
 export const inviteLink = (origin: string, code: string) => `${origin}/invite/${code}`;
+
+/** An invite opened as a page of the server that served this app: `/invite/<code>`. */
+export function inviteFromLocation(pathname: string, origin: string): { origin: string; code: string } | null {
+  const match = /^\/invite\/([^/]+)\/?$/.exec(pathname);
+  const code = match?.[1] ?? '';
+  return CODE.test(code) ? { origin, code } : null;
+}

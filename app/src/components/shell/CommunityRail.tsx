@@ -2,7 +2,8 @@ import { useState } from 'react';
 import * as Popover from '@radix-ui/react-popover';
 import { House, Plus, RotateCw, Users } from 'lucide-react';
 import type { Id } from '@/types/models';
-import { useCommunities } from '@/hooks/queries';
+import { useCapabilities, useCommunities } from '@/hooks/queries';
+import { useDefaultServer } from '@/components/ui/ServerPicker';
 import { useShell } from '@/stores/shellStore';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button } from '@/components/ui/primitives';
@@ -14,9 +15,12 @@ const selectCommunity = (id: Id) => { useUi.getState().set({ activeCommunityId: 
 
 /** Create, join or discover: the rail's "+" (and the bottom of the narrow menu). */
 function AddActions({ onPick }: { onPick: (a: 'create' | 'join') => void }) {
+  // A server holds one community: once it has it, there is nothing to create there.
+  const caps = useCapabilities(useDefaultServer()).data;
+  const full = !!caps?.singleCommunity && !!caps.hasCommunity;
   return (
     <div style={{ display: 'grid', gap: 6, padding: 8 }}>
-      <Popover.Close asChild><Button onClick={() => onPick('create')}>Create community</Button></Popover.Close>
+      {!full && <Popover.Close asChild><Button onClick={() => onPick('create')}>Create community</Button></Popover.Close>}
       <Popover.Close asChild><Button onClick={() => onPick('join')}>Join with invite</Button></Popover.Close>
       <Popover.Close asChild><Button onClick={() => openModule('discover')}>Discover servers</Button></Popover.Close>
     </div>

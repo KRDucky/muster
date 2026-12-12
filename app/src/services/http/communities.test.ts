@@ -169,6 +169,18 @@ describe('communities from the real server', () => {
     expect(await communities.joinByInvite('ZzZ999', A)).toMatchObject({ id: tag(A, 'k1') });
   });
 
+  it('previews an invite without signing in', async () => {
+    const preview = { communityName: 'Weekend Wing', communityTag: 'WW', serverName: 'Muster', registration: 'application', usable: true };
+    const { communities, calls } = setup({ [A]: { 'GET /invites/AbC123': preview } });
+    expect(await communities.previewInvite(A, 'AbC123')).toEqual(preview);
+    expect(calls[0]?.settings).toMatchObject({ auth: false });
+  });
+
+  it('says an unknown invite is unknown', async () => {
+    const { communities } = setup({ [A]: { 'GET /invites/AbC123': new ApiError('not_found', 'Not found', 404) } });
+    await expect(communities.previewInvite(A, 'AbC123')).rejects.toMatchObject({ code: 'invite_invalid' });
+  });
+
   it('will not send an invite anywhere else when its server is not signed in', async () => {
     const { communities, calls } = setup({ [A]: {} });
     await expect(communities.joinByInvite('https://c.example/invite/AbC123')).rejects.toMatchObject({ code: 'not_signed_in', message: 'Sign in to c.example first, then open the invite again.' });

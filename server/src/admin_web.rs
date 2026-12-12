@@ -41,6 +41,8 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/admin/overview", get(overview))
         .route("/api/v1/admin/users", get(users::list).post(users::create))
         .route("/api/v1/admin/users/{id}", patch(users::update))
+        .route("/api/v1/admin/users/{id}/approve", post(users::approve))
+        .route("/api/v1/admin/users/{id}/deny", post(users::deny))
         .route(
             "/api/v1/admin/users/{id}/sessions/revoke",
             post(users::revoke),

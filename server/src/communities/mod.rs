@@ -7,7 +7,7 @@ pub(crate) mod bans;
 mod channels;
 pub mod discord;
 mod groups;
-mod invites;
+pub(crate) mod invites;
 pub(crate) mod levels;
 pub(crate) mod members;
 mod overrides;
@@ -42,6 +42,7 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/communities", get(list_mine).post(create))
         .route("/api/v1/communities/join", post(invites::join))
+        .route("/api/v1/invites/{code}", get(invites::preview))
         .route("/api/v1/communities/discover", get(recruitment::discover))
         .route(
             "/api/v1/communities/discover/{id}",
@@ -321,8 +322,10 @@ fn validate(input: CommunityInput) -> ApiResult<(String, String, String)> {
     }
 }
 
-/// `POST /api/v1/communities`: any active account may create a community and
-/// becomes its owner.
+/// `POST /api/v1/communities`: the creator becomes its owner. With one
+/// community per server (`AppState::single_community`), only an instance
+/// administrator creates it, and only while the server has none: suspended
+/// communities and those in their deletion grace period still count.
 async fn create(
     State(state): State<AppState>,
     user: Authenticated,
@@ -330,7 +333,30 @@ async fn create(
 ) -> ApiResult<(StatusCode, Json<CommunityDetail>)> {
     let user = user.person()?;
     let (name, tag, description) = validate(input)?;
+    if state.single_community && !user.is_instance_admin {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only a server administrator can create the community",
+        ));
+    }
     let mut tx = state.db.begin().await?;
+    if state.single_community {
+        // Serializes creations server-wide so two cannot both see none.
+        sqlx::query("SELECT 1 FROM instance_settings FOR UPDATE")
+            .execute(&mut *tx)
+            .await?;
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM communities)")
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "community_exists",
+                "This server already has its community",
+            ));
+        }
+    }
     // Serializes this account's creations so the cap cannot be raced.
     sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
         .bind(user.user_id)

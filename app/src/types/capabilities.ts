@@ -70,6 +70,9 @@ export interface ServerCapabilities {
   features?: readonly string[];
   instance?: { name: string; description: string; accentColor: string | null };
   signIn?: { keys: boolean; steam: boolean };
+  /** One community per server, created by an administrator; `hasCommunity` once it exists. */
+  singleCommunity?: boolean;
+  hasCommunity?: boolean;
 }
 
 /** Which capability feature turns each module on (brief, Appendix C). Voice and video need the media engine. */

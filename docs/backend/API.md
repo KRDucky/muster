@@ -20,9 +20,15 @@ implements them, through a recorded Weft decision.
   "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.address-bans", "admin.addresses", "admin.web", "availability", "blogs", "calendar", "communities", "documents", "emotes", "files", "forms", "import.discord", "levels", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks", "webhooks.incoming", "webhooks.outgoing", "bots", "automations"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
   "registration": "closed",
-  "signIn": { "steam": false, "keys": true }
+  "signIn": { "steam": false, "keys": true },
+  "singleCommunity": true,
+  "hasCommunity": false
 }
 ```
+
+- `singleCommunity`: the server holds one community, created by an instance
+  administrator (see Communities); `hasCommunity` says whether one exists yet,
+  so a client can offer "Create community" only when it can succeed.
 
 - A client connects to a server URL, reads this document, and picks the newest
   API version it understands. All other routes live under `/api/<version>/`.
@@ -349,19 +355,29 @@ There is no intermediate token to steal or expire.
 ### Registration
 
 `POST /api/v1/auth/register` with `{ username, displayName, email?, password,
-inviteCode?, message? }` returns `201 { id, status }`. A `status` of `active`
+inviteCode?, message? }` returns `201 { id, status, joinedCommunityId? }`. A `status` of `active`
 means the user can sign in now; `pending` means an administrator must approve
 the account first. Registering never signs the user in; the client calls
 login next.
 
 The instance's policy is advertised as `registration` in `/api/capabilities`:
 
-| Policy | Without an invite | With a valid invite |
-| --- | --- | --- |
-| `closed` (default) | `403 registration_closed`; administrators create accounts | same |
-| `invite` | `validation_failed` on `inviteCode` | active |
-| `application` | pending, with `message` shown to administrators | active |
-| `open` | active | active |
+| Policy | Without an invite | With a server invite | With a community invite |
+| --- | --- | --- | --- |
+| `closed` (default) | `403 registration_closed`; administrators create accounts | same | same |
+| `invite` | `validation_failed` on `inviteCode` | active | active and a member |
+| `application` | pending, with `message` shown to administrators | active | active and a member |
+| `open` | active | active | active and a member |
+
+- `inviteCode` is looked up as a server invite first, then as a community
+  invite. A community invite is the approval: the account is active and
+  already a member of that community (`joinedCommunityId`), whatever the
+  community's `recruitment`. Its use, the `member.join` audit entry and the
+  `member.joined` webhook (`via: invite`) happen in the account's
+  transaction. A community invite is unusable while its community is
+  suspended or being deleted, and once its maker no longer holds
+  `members.invite` there: an invite lets people in without approval, so it
+  lasts only while its maker is trusted to invite.
 
 - Invite codes are 32 hex characters, shown to the administrator once; only a
   hash is stored. An invite has 1–1000 uses and expires after 1–720 hours
@@ -372,9 +388,13 @@ The instance's policy is advertised as `registration` in `/api/capabilities`:
   `inviteCode`.
 - Registration is limited to 5 attempts per client per hour.
 - Administrators review applications with `GET /api/v1/admin/users?status=pending`
-  (each account carries `applicationMessage`) and approve or refuse with the
-  existing account update (`status` `active` or `disabled`). An account cannot
-  be moved back to `pending`.
+  (each account carries `applicationMessage`) and decide with
+  `POST /api/v1/admin/users/{id}/approve` or `/deny` (`409` unless the account
+  is pending). Approve returns `{ status: "active", joinedCommunityId? }`: when
+  the server has exactly one active community, the account also becomes a
+  member of it (`member.joined` webhook `via: approval`), unless banned from it.
+  Deny returns `{ status: "disabled" }`. The account update (`status`) still
+  works too. An account cannot be moved back to `pending`.
 
 ### Identity keys
 
@@ -562,9 +582,13 @@ GET /api/v1/admin/audit?limit=50&cursor=<opaque>
 
 ## Communities — Implemented (Backend 03)
 
-Any active account may create a community (`POST /api/v1/communities` with
-`{ "name", "tag", "description" }`) and becomes its owner; an account owns at
-most 10. `tag` is 1–4 letters or digits, stored uppercase. A community is
+A server holds one community. An instance administrator creates it
+(`POST /api/v1/communities` with `{ "name", "tag", "description" }`) and
+becomes its owner; anyone else gets `403 forbidden`. Once the server has a
+community, including a suspended one or one in its deletion grace period,
+creating another is `409 community_exists`; after the old one is deleted, an
+administrator can create a new one. Servers that already held several keep
+them. (An account owns at most 10.) `tag` is 1–4 letters or digits, stored uppercase. A community is
 returned as:
 
 ```json
@@ -585,9 +609,12 @@ description and `channelScoped`: `community.manage`, `roles.manage`,
 `voice.connect` (community-wide), and `voice.speak`, `voice.whisper`,
 `voice.broadcast`, `voice.video`, `voice.share`, `voice.moderate`, `stream.live`,
 `net.monitor` and `net.transmit` (channel-scoped). Later increments add more. New communities give the default
-role `members.invite`, `channels.view`, `messages.send`, `messages.react`, `voice.connect`,
+role `channels.view`, `messages.send`, `messages.react`, `voice.connect`,
 `voice.speak`, `voice.video`, `voice.share`, `net.monitor` and `net.transmit` (migrations
 0017, 0018, 0044, 0046, 0047 and 0049 added the last eight to existing default roles). The
+default role does not make invites: an invite link lets people in without
+approval, so owners grant `members.invite` to the roles they trust (migration
+0057 removed it from existing default roles). The
 owner holds everything everywhere; for everyone else, see "Permission model"
 in ARCHITECTURE.md: community-wide roles, plus group roles inside their group,
 adjusted by group and channel overrides.
@@ -693,10 +720,19 @@ makes the applicant a member.
 **Invites.** `members.invite` creates invites (`{ "maxUses": 1–1000,
 "expiresInHours": 1–720 }`, defaults 1 and 168). The `code` is in the creation
 response only. `POST /api/v1/communities/join` with `{ "code" }` joins and
-returns the community; an unknown, used-up, expired or revoked code, or a
-suspended community, is `404`. Using a code for a community you are already in
-returns it without using the invite. Creators revoke their own invites while
+returns the community; an unknown, used-up, expired or revoked code, a
+suspended community, or a code whose maker no longer holds `members.invite`
+there (or has left), is `404`. Using a code for a community you are already in
+returns it without using the invite, even when the code is used up (signing up
+with a single-use invite uses it). Creators revoke their own invites while
 they hold `members.invite`; `community.manage` revokes any.
+
+`GET /api/v1/invites/{code}` needs no session: it answers what an invite page
+shows, `{ "communityName", "communityTag", "serverName", "registration",
+"usable" }`, where `registration` is the server's policy and `usable` is false
+for a used-up, expired or revoked code, a suspended or deleting community, or
+a maker who may no longer invite.
+An unknown code is `404`. Limited to 10 requests per client per minute.
 
 **Audit log.** `GET …/audit` (needs `audit.view`), newest first: `{ id,
 actorId, actorKind, action, targetId, createdAt }`. `actorKind` is `user` or
@@ -2195,6 +2231,7 @@ was created with: editing the message does not change it.
 | `POST /api/v1/admin/users` | instance admin | foundation |
 | `PATCH /api/v1/admin/users/{id}` | instance admin | foundation |
 | `POST /api/v1/admin/users/{id}/sessions/revoke` | instance admin | foundation |
+| `POST /api/v1/admin/users/{id}/approve`, `…/deny` | instance admin | invite joins |
 | `POST /api/v1/admin/users/{id}/password` | instance admin | Backend 02 |
 | `POST /api/v1/admin/users/{id}/2fa/reset` | instance admin | Backend 02 |
 | `GET`, `PUT /api/v1/admin/registration` | instance admin | Backend 02 |
@@ -2217,6 +2254,7 @@ was created with: editing the message does not change it.
 | `GET …/members`; `DELETE …/members/{userId}`; `PUT`, `DELETE …/members/{userId}/roles/{roleId}` | member (+ `members.kick` / `roles.manage`) | Backend 03 |
 | `PUT …/members/{userId}/nickname` | self, or `members.nick` | Backend 09 |
 | `GET`, `POST …/invites`; `DELETE …/invites/{inviteId}` | member (+ `members.invite`) | Backend 03 |
+| `GET /api/v1/invites/{code}` | public | Backend 03 |
 | `GET`, `POST …/bans`; `DELETE …/bans/{userId}` | member (+ `members.ban`) | Backend 03 |
 | `GET /api/v1/communities/discover`, `…/discover/{id}`; `POST …/{id}/apply`; `GET /api/v1/applications`; `DELETE /api/v1/applications/{id}` | session | Backend 03 |
 | `PUT …/recruitment` | member (+ `community.manage`) | Backend 03 |

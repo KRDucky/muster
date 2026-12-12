@@ -408,8 +408,15 @@ async fn register(
     }
     let mut tx = state.db.begin().await?;
     let steam_id = redeem(&mut tx, &input.ticket).await?;
-    let registered =
-        registration::create_account(&mut tx, &state.db, client, &account, None).await?;
+    let registered = registration::create_account(
+        &mut tx,
+        &state.db,
+        state.instance_id,
+        client,
+        &account,
+        None,
+    )
+    .await?;
     sqlx::query("INSERT INTO user_steam_identities (user_id, steam_id) VALUES ($1, $2)")
         .bind(registered.id)
         .bind(steam_id)
