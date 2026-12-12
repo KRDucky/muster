@@ -1,13 +1,11 @@
 import { useState } from 'react';
 import * as Popover from '@radix-ui/react-popover';
-import { Bell, BellOff, Check, ChevronsUpDown, LayoutDashboard, Menu, Minus, Search, Square, X } from 'lucide-react';
+import { Bell, BellOff, ChevronsUpDown, Menu, Minus, Search, Square, X } from 'lucide-react';
 import { desktop } from '@/services/container';
 import { useCommunities, useInstances, useMe, useNotifications } from '@/hooks/queries';
 import { useSettings } from '@/stores/settingsStore';
 import { useUi } from '@/stores/uiStore';
-import { useWorkspaces } from '@/stores/workspaceStore';
 import { Avatar, Button, IconButton, Row, Section } from '@/components/ui/primitives';
-import { WorkspaceMenu } from '@/features/workspaces/WorkspaceMenu';
 import { NotificationsPanel } from '@/features/overview/OverviewPanels';
 import { openModule } from '@/features/workspaces/actions';
 import { unreadCount } from '@/lib/notifications';
@@ -31,8 +29,6 @@ export function CommunitySwitcher() {
   const active = communities.find((c) => c.id === activeId);
   const select = (id: string) => {
     useUi.getState().set({ activeCommunityId: id });
-    const assigned = useWorkspaces.getState().workspaceForCommunity(id);
-    if (assigned) useWorkspaces.getState().activate(assigned.id);
   };
   return (
     <>
@@ -64,8 +60,6 @@ export function CommunitySwitcher() {
 }
 
 export function TitleBar() {
-  const editing = useWorkspaces((s) => s.editing);
-  const locked = useWorkspaces((s) => s.workspaces.find((w) => w.id === s.activeId)?.locked ?? false);
   const unread = unreadCount(useNotifications().data ?? []);
   const gameMode = useSettings((s) => s.gameMode);
   const activeCommunity = useUi((s) => s.activeCommunityId);
@@ -76,14 +70,11 @@ export function TitleBar() {
       <IconButton icon={Menu} label="Application menu" onClick={() => useUi.getState().set({ preferencesOpen: true })} />
       <Wordmark />
       <CommunitySwitcher />
-      <WorkspaceMenu />
       <span style={{ flex: 1 }} />
       <button type="button" className="mu-btn mu-tb-search" aria-label="Search channels, people, documents, commands (Ctrl K)" style={{ color: 'var(--mu-text-3)' }} onClick={() => useUi.getState().set({ paletteOpen: true })}>
         <Search size={16} aria-hidden /><span className="mu-hide-compact" style={{ flex: 1, textAlign: 'left' }}>Search channels, people, documents, commands</span><kbd className="mu-mono mu-hide-compact" style={{ fontSize: 10 }}>Ctrl K</kbd>
       </button>
       <span style={{ flex: 1 }} />
-      {/* Layout editing needs room: not offered on narrow screens, which show one panel at a time. */}
-      <Button className="mu-hide-narrow" icon={editing ? Check : LayoutDashboard} variant={editing ? 'primary' : undefined} disabled={locked} aria-pressed={editing} aria-label={locked ? 'Layout locked' : editing ? 'Done customizing' : 'Customize layout'} onClick={() => useWorkspaces.getState().setEditing(!editing)}><span className="mu-hide-compact">{locked ? 'Locked' : editing ? 'Done' : 'Customize'}</span></Button>
       <Popover.Root>
         <Popover.Trigger asChild><button type="button" className="mu-icon-btn" aria-label={`Notifications${unread ? `, ${unread} unread` : ''}`} style={{ position: 'relative' }}>{gameMode ? <BellOff size={19} /> : <Bell size={19} />}{!gameMode && unread > 0 && <span className="mu-badge" data-tone="accent" style={{ position: 'absolute', top: 0, right: -2, minWidth: 15, height: 15, fontSize: 9.5 }}>{unread}</span>}</button></Popover.Trigger>
         <Popover.Portal><Popover.Content className="mu-menu" sideOffset={4} align="end" style={{ width: 400, maxHeight: '70vh', display: 'flex' }}><NotificationsPanel /></Popover.Content></Popover.Portal>
@@ -96,33 +87,5 @@ export function TitleBar() {
         <IconButton icon={X} label="Close" onClick={() => void desktop().window.close()} />
       </fieldset>}
     </header>
-  );
-}
-
-export function EditBar() {
-  const editing = useWorkspaces((s) => s.editing);
-  if (!editing) return null;
-  return (
-    <section className="mu-editbar" aria-label="Layout editing">
-      <strong>Customizing layout</strong>
-      <span style={{ color: 'var(--mu-text-2)', fontSize: 12, flex: 1 }}>Drag tabs onto dock targets. Drag dividers to resize. Keyboard: Alt+Shift+Arrows moves the active panel.</span>
-      <Button onClick={() => useUi.getState().set({ libraryOpen: true })}>Module library</Button>
-      <Button onClick={() => { const s = useWorkspaces.getState(); s.setLocked(s.activeId, true); }}>Lock layout</Button>
-      <Button variant="primary" onClick={() => useWorkspaces.getState().setEditing(false)}>Done</Button>
-    </section>
-  );
-}
-
-/** Overview scope filter: aggregate across communities or focus one. Only shown on the Overview preset. */
-export function OverviewScopeBar() {
-  const preset = useWorkspaces((s) => s.workspaces.find((w) => w.id === s.activeId)?.basePresetId);
-  const scope = useUi((s) => s.overviewScope);
-  const communities = useCommunities().data ?? [];
-  if (preset !== 'overview') return null;
-  return (
-    <div role="toolbar" aria-label="Overview scope" style={{ height: 34, flex: 'none', display: 'flex', alignItems: 'center', gap: 6, padding: '0 10px', borderBottom: '1px solid var(--mu-line)', overflowX: 'auto', whiteSpace: 'nowrap' }}>
-      <span className="mu-section-label" style={{ padding: 0 }}>Showing</span>
-      {[{ id: 'all', name: 'All communities' }, ...communities].map((c) => <button key={c.id} type="button" className="mu-chip" aria-pressed={scope === c.id} onClick={() => useUi.getState().set({ overviewScope: c.id })}>{c.name}</button>)}
-    </div>
   );
 }

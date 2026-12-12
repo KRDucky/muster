@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MODULES, getModule } from './modules';
+import { MODULES } from './modules';
 import { dockviewComponents } from './registry';
 
 describe('module registry', () => {

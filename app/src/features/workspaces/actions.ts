@@ -2,6 +2,7 @@ import type { DockviewApi } from 'dockview';
 import type { Id } from '@/types/models';
 import type { ModuleId, ModuleParams } from '@/types/workspace';
 import { services } from '@/services/container';
+import { useShell } from '@/stores/shellStore';
 import { addModulePanel } from './layout';
 import { focusInto, visualOrder, stepFrom } from './panelFocus';
 
@@ -21,8 +22,12 @@ export function openModule(module: ModuleId, params: ModuleParams = {}) {
   return addModulePanel(current, module, params, active ? { referencePanel: active.id, direction: 'within' } : undefined);
 }
 
-/** Reuses an open tab for that channel, else retargets the active channel tab, else opens a new tab. */
-export async function openChannel(channelId: Id, opts: { newTab?: boolean } = {}) {
+/**
+ * Shows a channel in the channel card: reuses the card already showing it, else retargets the
+ * channel card. Panels have no tabs, so a second channel panel would be invisible; one opens only
+ * when the view has no channel card.
+ */
+export async function openChannel(channelId: Id) {
   const api = current;
   if (!api) {
     console.error('[Muster] Dockview API is not initialized');
@@ -30,9 +35,10 @@ export async function openChannel(channelId: Id, opts: { newTab?: boolean } = {}
   }
   const channel = await services().communities.getChannel(channelId);
   void services().communities.markRead(channelId);
+  if (channel.type === 'text' && channel.communityId) useShell.getState().rememberText(channel.communityId, channelId);
   const existing = api.panels.find((p) => p.api.component === 'channel' && (p.params as ModuleParams | undefined)?.channelId === channelId);
   if (existing) { existing.api.setActive(); return; }
-  const target = !opts.newTab ? api.panels.find((p) => p.api.component === 'channel' && p.api.isActive) ?? api.panels.find((p) => p.api.component === 'channel') : undefined;
+  const target = api.panels.find((p) => p.api.component === 'channel' && p.api.isActive) ?? api.panels.find((p) => p.api.component === 'channel');
   if (target) { target.api.updateParameters({ channelId }); target.api.setTitle(channel.name); target.api.setActive(); return; }
   openModule('channel', { channelId });
 }
@@ -53,19 +59,6 @@ export function openForumBoard(communityId: Id) {
   const panel = api.panels.find((p) => p.api.component === 'forum-board');
   if (panel) { panel.api.updateParameters({ communityScope: communityId }); panel.api.setActive(); return; }
   openModule('forum-board', { communityScope: communityId });
-}
-
-/** Keyboard alternative to drag-and-drop: move the active panel to a neighbouring group. */
-export function moveActivePanel(direction: 'left' | 'right' | 'above' | 'below') {
-  const api = current;
-  const panel = api?.activePanel;
-  if (!api || !panel) return;
-  const r = panel.group.element.getBoundingClientRect();
-  const candidates = api.groups.filter((g) => g !== panel.group).map((g) => ({ g, r: g.element.getBoundingClientRect() }));
-  const pick = candidates.filter(({ r: o }) => (direction === 'left' ? o.right <= r.left + 1 : direction === 'right' ? o.left >= r.right - 1 : direction === 'above' ? o.bottom <= r.top + 1 : o.top >= r.bottom - 1))
-    .sort((a, b) => Math.hypot(a.r.x - r.x, a.r.y - r.y) - Math.hypot(b.r.x - r.x, b.r.y - r.y))[0];
-  if (pick) panel.api.moveTo({ group: pick.g });
-  else panel.api.moveTo({ group: panel.group, position: direction === 'above' ? 'top' : direction === 'below' ? 'bottom' : direction }); // split off at the edge
 }
 
 /** Keyboard focus to the next (or previous) panel group in reading order, into its active panel. */

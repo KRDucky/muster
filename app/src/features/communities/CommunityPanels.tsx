@@ -10,8 +10,7 @@ import { LeftOutNotice } from '@/components/ui/LeftOutNotice';
 import { isChannelAvailable } from '@/types/capabilities';
 import { ServerGate } from '@/components/ui/ServerGates';
 import { useUi } from '@/stores/uiStore';
-import { useWorkspaces } from '@/stores/workspaceStore';
-import { Avatar, Button, Chip, IconButton, Row, Section } from '@/components/ui/primitives';
+import { Avatar, Button, IconButton, Row, Section } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
 import { CHANNEL_TYPE_META } from '@/features/channels/channelTypes';
 import { openChannel, openForumBoard } from '@/features/workspaces/actions';
@@ -23,8 +22,6 @@ export function CommunitiesPanel() {
   const active = useUi((s) => s.activeCommunityId);
   const select = (id: string) => {
     useUi.getState().set({ activeCommunityId: id });
-    const assigned = useWorkspaces.getState().workspaceForCommunity(id);
-    if (assigned) useWorkspaces.getState().activate(assigned.id);
   };
   const [dialog, setDialog] = useState<'create' | 'join' | 'invite' | null>(null);
   const close = (open: boolean) => { if (!open) setDialog(null); };
@@ -72,7 +69,6 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
           <input className="mu-input" style={{ flex: 1 }} aria-label="Filter channels" placeholder="Filter channels" value={q} onChange={(e) => setQ(e.target.value)} />
           {owner && <StructureMenu community={community} groups={groups.data ?? []} caps={caps} />}
         </div>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>{communities.map((c) => <Chip key={c.id} pressed={c.id === active} onClick={() => useUi.getState().set({ activeCommunityId: c.id })}>{c.name}</Chip>)}</div>
       </div>
       <div className="mu-panel-scroll">
         <ServerGate serverId={serverId}>
