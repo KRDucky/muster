@@ -191,6 +191,13 @@ export function createCommunities(
       return members.map((m) => directory.put(origin, { id: m.userId, username: m.username, displayName: m.displayName }));
     },
 
+    async getMyPermissions(communityId: Id): Promise<string[]> {
+      const { origin, id } = untag(communityId);
+      const w = await api.call<unknown>(origin, `/communities/${id}`);
+      if (!isRec(w) || !Array.isArray(w.permissions) || !w.permissions.every(str)) throw new ApiError('invalid_response', 'The server sent an unexpected answer.');
+      return w.isOwner === true ? ['*'] : (w.permissions as string[]);
+    },
+
     async getChannel(channelId: Id): Promise<Channel> {
       const cached = channelCache.get(channelId);
       if (cached) return cached;

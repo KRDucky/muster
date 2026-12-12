@@ -198,15 +198,25 @@ export interface Availability { memberCount: number; slots: { hour: IsoDateTime;
 export type DocumentStatus = 'draft' | 'published';
 export interface DocumentNode {
   id: Id;
-  spaceId: Id; // the document channel
+  spaceId: Id; // the documents (or blog) channel
+  /** `null` at the top level, and for a reader when the parent is a draft they cannot see. */
   parentId: Id | null;
   title: string;
   status: DocumentStatus;
+  revision: number;
   updatedAt: IsoDateTime;
+  /** When first published; kept if it is made a draft and published again. */
+  publishedAt: IsoDateTime | null;
 }
 export interface DocumentContent { id: Id; markdown: string; revision: number }
-export interface DocumentRevision { revision: number; authorId: Id; createdAt: IsoDateTime; note: string }
-export interface DocumentComment { id: Id; authorId: Id; anchor: string; body: string; createdAt: IsoDateTime }
+/** `authorId` is `null` once the author's account is deleted. */
+export interface DocumentRevision { revision: number; authorId: Id | null; createdAt: IsoDateTime; note: string }
+export interface DocumentRevisionContent extends DocumentRevision { markdown: string }
+/** `anchor` quotes the text it refers to ('' for the whole document). */
+export interface DocumentComment { id: Id; authorId: Id | null; anchor: string; body: string; createdAt: IsoDateTime }
+/** A welcome or rules channel's page; `revision` 0 = never written. `acceptedRevision` only in rules channels. */
+export interface ChannelPage { channelId: Id; markdown: string; revision: number; updatedAt: IsoDateTime | null; acceptedRevision?: number | null }
+export interface RulesAcceptance { userId: Id; revision: number; acceptedAt: IsoDateTime }
 
 /** `authorId` is `null` once the author's account is deleted. */
 export interface ForumThread { id: Id; channelId: Id; title: string; tags: string[]; authorId: Id | null; replyCount: number; lastActivityAt: IsoDateTime; pinned: boolean; locked: boolean }

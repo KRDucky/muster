@@ -1,6 +1,6 @@
 import type {
   AppNotification, Attachment, Availability, Emote, FormDefinition, FormField, FormResponse, CalendarEvent, EventInput, Category, Channel, ChannelType, Community, DocumentComment, DocumentContent,
-  DocumentNode, DocumentRevision, ForumPost, ForumThread, GameGroup, Id, Instance, LiveStream, MemberApplication, Message, MessageMarkup,
+  ChannelPage, DocumentNode, DocumentRevision, DocumentRevisionContent, DocumentStatus, RulesAcceptance, ForumPost, ForumThread, GameGroup, Id, Instance, LiveStream, MemberApplication, Message, MessageMarkup,
   MediaItem, ModerationLogEntry, MyRsvp, Poll, StorageUse, Role, RsvpChoice, RsvpLists, TaskItem, User, VoiceRoom,
 } from '@/types/models';
 import type { RegistrationPolicy, ServerCapabilities, ServerConnectionState } from '@/types/capabilities';
@@ -34,6 +34,8 @@ export interface CommunityService {
   /** The conversation with `userId` on `serverId`: the existing one, or a new one. */
   openDirect(serverId: Id, userId: Id): Promise<Channel>;
   listMembers(communityId: Id): Promise<User[]>;
+  /** My effective permissions in a community; `['*']` when I own it. */
+  getMyPermissions(communityId: Id): Promise<string[]>;
   markRead(channelId: Id): Promise<void>;
   /** A new community on `serverId`, owned by me there. */
   createCommunity(serverId: Id, input: { name: string; tag: string; description: string }): Promise<Community>;
@@ -118,14 +120,34 @@ export interface CalendarService {
 }
 
 export interface DocumentService {
-  listTree(spaceId?: Id): Promise<DocumentNode[]>;
-  getContent(docId: Id): Promise<DocumentContent>;
-  save(docId: Id, markdown: string, baseRevision: number): Promise<DocumentContent>;
+  /** Every document of a documents or blog channel I may see (readers: published only). */
+  listTree(channelId: Id): Promise<DocumentNode[]>;
+  /** A blog's published posts, newest first. */
+  listPosts(channelId: Id): Promise<DocumentNode[]>;
+  createDocument(channelId: Id, input: { title: string; parentId?: Id | null; markdown?: string }): Promise<DocumentNode>;
+  /** `parentId: null` moves it to the top level. */
+  updateDocument(docId: Id, patch: { title?: string; parentId?: Id | null; status?: DocumentStatus }): Promise<DocumentNode>;
   publish(docId: Id): Promise<DocumentNode>;
+  /** Deletes the documents below it too. */
+  deleteDocument(docId: Id): Promise<void>;
+  getContent(docId: Id): Promise<DocumentContent>;
+  /** Refused with `revision_conflict` when `baseRevision` is no longer current. */
+  save(docId: Id, markdown: string, baseRevision: number, note?: string): Promise<DocumentContent>;
   listRevisions(docId: Id): Promise<DocumentRevision[]>;
+  getRevision(docId: Id, revision: number): Promise<DocumentRevisionContent>;
   restoreRevision(docId: Id, revision: number): Promise<DocumentContent>;
   listComments(docId: Id): Promise<DocumentComment[]>;
   addComment(docId: Id, anchor: string, body: string): Promise<DocumentComment>;
+  editComment(commentId: Id, body: string): Promise<DocumentComment>;
+  deleteComment(commentId: Id): Promise<void>;
+}
+
+/** Welcome and rules channels' pages (API.md "Channel pages"). */
+export interface PagesService {
+  getPage(channelId: Id): Promise<ChannelPage>;
+  savePage(channelId: Id, markdown: string, baseRevision: number): Promise<ChannelPage>;
+  acceptRules(channelId: Id, revision: number): Promise<void>;
+  listAcceptances(channelId: Id): Promise<RulesAcceptance[]>;
 }
 
 /** A task's editable fields. */
@@ -336,6 +358,7 @@ export interface Services {
   streaming: StreamingService;
   calendar: CalendarService;
   documents: DocumentService;
+  pages: PagesService;
   collaboration: CollaborationService;
   discovery: DiscoveryService;
   servers: ServerConnectionService;

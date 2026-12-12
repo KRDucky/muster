@@ -5,7 +5,7 @@ import MarkdownIt from 'markdown-it';
 import DOMPurify from 'dompurify';
 import type { Channel, TaskItem } from '@/types/models';
 import { services } from '@/services/container';
-import { qk, useCommunities, useDocContent, useMedia, useMeFor, useMembers, useMessages, usePolls, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
+import { qk, useCommunities, useMedia, useMeFor, useMembers, useMessages, usePolls, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
 import { renderMessage } from '@/features/messaging/markup';
 import { AttachmentList, MediaPreview } from '@/features/messaging/Attachments';
 import { useEmoteImages } from '@/features/messaging/emotes';
@@ -43,22 +43,6 @@ export function AnnouncementView({ channel }: { channel: Channel }) {
 }
 
 /** Welcome, rules and blog channels render a document owned by the channel. */
-export function PageView({ channel }: { channel: Channel }) {
-  const query = useDocContent(channel.id);
-  const [accepted, setAccepted] = useState(false);
-  return (
-    <div className="mu-panel mu-panel-scroll" style={{ padding: '18px 22px' }}>
-      <QueryState query={query} isEmpty={(c) => !c.markdown} empty={{ title: 'Nothing here yet', body: 'Moderators can write this page in the document editor.' }}>
-        {(c) => <div style={{ maxWidth: 760 }}>
-          {channel.type === 'welcome' && <div className="mu-placeholder" style={{ height: 110, marginBottom: 14 }}>community banner</div>}
-          <Prose markdown={c.markdown} />
-          {channel.type === 'rules' && <Button variant={accepted ? undefined : 'primary'} icon={accepted ? Check : undefined} onClick={() => setAccepted(true)}>{accepted ? 'Rules accepted' : 'I have read and accept the rules'}</Button>}
-        </div>}
-      </QueryState>
-    </div>
-  );
-}
-
 export function MediaView({ channel }: { channel: Channel }) {
   const [kind, setKind] = useState<'all' | 'image' | 'video'>('all');
   const query = useMedia(channel.id, kind === 'all' ? undefined : kind);

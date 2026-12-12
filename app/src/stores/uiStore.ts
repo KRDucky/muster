@@ -7,7 +7,8 @@ export interface UiState {
   overviewScope: Id | 'all';
   /** The occurrence the event details panel shows. */
   selectedOccurrence: { eventId: Id; occurrence: string } | null;
-  selectedDocumentId: Id;
+  /** The document the documents panels show, with its channel (null when not known, e.g. from a notification). */
+  selectedDocument: { id: Id; channelId: Id | null } | null;
   paletteOpen: boolean;
   libraryOpen: boolean;
   preferencesOpen: boolean;
@@ -21,7 +22,7 @@ export const useUi = create<UiState>()((set, get) => ({
   activeCommunityId: 'vgc',
   overviewScope: 'all',
   selectedOccurrence: null,
-  selectedDocumentId: 'comms',
+  selectedDocument: null,
   paletteOpen: false,
   libraryOpen: false,
   preferencesOpen: false,

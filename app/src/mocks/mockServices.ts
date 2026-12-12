@@ -1,5 +1,5 @@
 import type { AccountSession, Services, RealtimeEvent, ConnectionState, RegisterResult, ServerAccount, SignInResult, SteamState } from '@/services/types';
-import type { Attachment, Availability, Channel, Community, Emote, FormDefinition, Message, Poll, TaskItem } from '@/types/models';
+import type { Attachment, Availability, Channel, Community, DocumentNode, Emote, FormDefinition, Message, Poll, TaskItem } from '@/types/models';
 import { isCompatible, type ServerConnectionState } from '@/types/capabilities';
 import * as d from './data';
 import * as srv from './serverData';
@@ -23,6 +23,7 @@ const notFound = (what: string): never => { throw new Error(`${what} not found`)
 let seq = 1000;
 /** Mock invite codes → community ids. */
 const invites = new Map<string, string>();
+const rulesAccepted = new Map<string, number>();
 const nextId = (p: string) => `${p}${++seq}`;
 /** Mock emote and file pictures: the name on a tile. */
 const placeholderSvg = (label: string) => `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" rx="8" fill="#2a6f6a"/><text x="32" y="38" font-size="14" text-anchor="middle" fill="#fff" font-family="sans-serif">${label.replace(/[^\w]/g, '')}</text></svg>`;
@@ -80,6 +81,7 @@ export function createMockServices(): Services {
         return c;
       }),
       listMembers: () => call('communities', () => db.users),
+      getMyPermissions: () => call('communities', () => ['*']),
       markRead: (id) => call('communities', () => { const c = db.channels.find((x) => x.id === id); if (c) { c.unreadCount = 0; c.mentionCount = 0; } }),
       createCommunity: (serverId, input) => call('communities', () => {
         const c: Community = { id: nextId('k'), instanceId: serverId, name: input.name, tag: input.tag.toUpperCase(), description: input.description, memberCount: 1, onlineCount: 1, myRole: 'Owner', recruitment: 'closed', games: [], language: '', region: '', featured: false, affiliatedCommunityIds: [] };
@@ -239,14 +241,42 @@ export function createMockServices(): Services {
       }),
     },
     documents: {
-      listTree: (space) => call('documents', () => db.documents.filter((x) => !space || x.spaceId === space)),
-      getContent: (id) => call('documents', () => ({ id, markdown: db.documentBodies[id] ?? '', revision: 14 })),
-      save: (id, markdown, base) => call('documents', () => { db.documentBodies[id] = markdown; return { id, markdown, revision: base + 1 }; }),
-      publish: (id) => call('documents', () => { const n = db.documents.find((x) => x.id === id) ?? notFound('Document'); n.status = 'published'; return n; }),
+      listTree: (space) => call('documents', () => db.documents.filter((x) => x.spaceId === space)),
+      listPosts: (space) => call('documents', () => db.documents.filter((x) => x.spaceId === space && x.status === 'published').sort((x, y) => (y.publishedAt ?? '').localeCompare(x.publishedAt ?? ''))),
+      createDocument: (space, input) => call('documents', () => {
+        const n: DocumentNode = { id: nextId('doc'), spaceId: space, parentId: input.parentId ?? null, title: input.title, status: 'draft', revision: 1, updatedAt: new Date().toISOString(), publishedAt: null };
+        db.documents.push(n); db.documentBodies[n.id] = input.markdown ?? ''; return n;
+      }),
+      updateDocument: (id, patch) => call('documents', () => { const n = db.documents.find((x) => x.id === id) ?? notFound('Document'); Object.assign(n, patch); return n; }),
+      publish: (id) => call('documents', () => { const n = db.documents.find((x) => x.id === id) ?? notFound('Document'); n.status = 'published'; n.publishedAt ??= new Date().toISOString(); return n; }),
+      deleteDocument: (id) => call('documents', () => {
+        const gone = new Set([id]);
+        for (let grew = true; grew;) { grew = false; for (const n of db.documents) if (n.parentId && gone.has(n.parentId) && !gone.has(n.id)) { gone.add(n.id); grew = true; } }
+        db.documents = db.documents.filter((n) => !gone.has(n.id));
+      }),
+      getContent: (id) => call('documents', () => ({ id, markdown: db.documentBodies[id] ?? '', revision: db.documents.find((x) => x.id === id)?.revision ?? 1 })),
+      save: (id, markdown, base) => call('documents', () => {
+        const n = db.documents.find((x) => x.id === id) ?? notFound('Document');
+        if (base !== n.revision) throw Object.assign(new Error('Someone saved a newer revision'), { code: 'revision_conflict' });
+        db.documentBodies[id] = markdown; n.revision += 1; return { id, markdown, revision: n.revision };
+      }),
       listRevisions: () => call('documents', () => [14, 13, 12].map((revision, i) => ({ revision, authorId: ['juno', 'rook', 'juno'][i] ?? 'juno', createdAt: new Date(Date.now() - i * 864e5 * 4).toISOString(), note: ['Added broadcast rules', 'Clarified PTT timing', 'Table of nets'][i] ?? '' }))),
-      restoreRevision: (id, revision) => call('documents', () => ({ id, markdown: db.documentBodies[id] ?? '', revision: revision + 100 })),
+      getRevision: (id, revision) => call('documents', () => ({ revision, authorId: 'juno', createdAt: new Date().toISOString(), note: '', markdown: db.documentBodies[id] ?? '' })),
+      restoreRevision: (id, _revision) => call('documents', () => { const n = db.documents.find((x) => x.id === id) ?? notFound('Document'); n.revision += 1; return { id, markdown: db.documentBodies[id] ?? '', revision: n.revision }; }),
       listComments: () => call('documents', () => [{ id: 'dc1', authorId: 'rook', anchor: 'Whispers and broadcasts', body: 'Should we mention the Commander can mute a net?', createdAt: new Date().toISOString() }]),
       addComment: (_id, anchor, body) => call('documents', () => ({ id: nextId('dc'), authorId: d.ME_ID, anchor, body, createdAt: new Date().toISOString() })),
+      editComment: (id, body) => call('documents', () => ({ id, authorId: d.ME_ID, anchor: '', body, createdAt: new Date().toISOString() })),
+      deleteComment: () => call('documents', () => undefined),
+    },
+    pages: {
+      getPage: (channelId) => call('pages', () => {
+        const type = db.channels.find((c) => c.id === channelId)?.type;
+        const markdown = db.documentBodies[channelId] ?? '';
+        return { channelId, markdown, revision: markdown ? 1 : 0, updatedAt: markdown ? new Date().toISOString() : null, ...(type === 'rules' ? { acceptedRevision: rulesAccepted.get(channelId) ?? null } : {}) };
+      }),
+      savePage: (channelId, markdown) => call('pages', () => { db.documentBodies[channelId] = markdown; return { channelId, markdown, revision: 2, updatedAt: new Date().toISOString() }; }),
+      acceptRules: (channelId, revision) => call('pages', () => { rulesAccepted.set(channelId, revision); }),
+      listAcceptances: () => call('pages', () => []),
     },
     collaboration: {
       listThreads: (cid) => call('collaboration', () => db.threads.filter((t) => t.channelId === cid)),
