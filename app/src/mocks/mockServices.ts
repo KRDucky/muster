@@ -1,5 +1,6 @@
 import type { AccountSession, IconTarget, Services, RealtimeEvent, ConnectionState, RegisterResult, ServerAccount, SignInResult, SteamState } from '@/services/types';
-import type { Attachment, Availability, Channel, Community, Id, DocumentNode, Emote, FormDefinition, Message, Poll, TaskItem } from '@/types/models';
+import type { Attachment, Availability, Category, Channel, Community, Id, DocumentComment, DocumentNode, DocumentRevisionContent, Emote, FormDefinition, GameGroup, Message, Poll, TaskItem } from '@/types/models';
+import { ApiError } from '@/services/http/client';
 import { isCompatible, type ServerConnectionState } from '@/types/capabilities';
 import * as d from './data';
 import * as srv from './serverData';
@@ -21,6 +22,9 @@ async function call<T>(service: string, fn: () => T): Promise<T> {
   return structuredClone(fn());
 }
 const notFound = (what: string): never => { throw new Error(`${what} not found`); };
+/** Refusals the server answers with 409, in its words. */
+const conflict = (message: string): never => { throw new ApiError('conflict', message, 409); };
+const staleRevision = (): never => { throw new ApiError('revision_conflict', 'Someone saved a newer revision', 409); };
 let seq = 1000;
 /** Mock invite codes → community ids. */
 const invites = new Map<string, string>();
@@ -52,6 +56,31 @@ export function createMockServices(): Services {
   let conn: ConnectionState = 'online';
   let acceptNewDirect = true;
   const emit = (e: RealtimeEvent) => listeners.forEach((l) => l(e));
+  /** Member ids of communities made in this mock; the seeded ones have every mock user. */
+  const memberIds = new Map<Id, Id[]>();
+  /** A group's channels without a category, under "Channels" as the live client shows them. */
+  const looseOf = (group: GameGroup): Category => {
+    const id = `${group.id}#uncategorized`;
+    let loose = group.categories.find((c) => c.id === id);
+    if (!loose) { loose = { id, name: 'Channels', channelIds: [] }; group.categories.push(loose); }
+    return loose;
+  };
+  const groupOf = (c: Channel) => db.groups.find((g) => g.id === c.groupId) ?? db.groups.find((g) => g.categories.some((x) => x.channelIds.includes(c.id)));
+  /** Revisions per document, newest first, starting from the seeded text. */
+  const revisions = new Map<Id, DocumentRevisionContent[]>();
+  const historyOf = (id: Id) => {
+    let list = revisions.get(id);
+    if (!list) {
+      const n = db.documents.find((x) => x.id === id) ?? notFound('Document');
+      list = [{ revision: n.revision, authorId: 'juno', createdAt: n.updatedAt, note: '', markdown: db.documentBodies[id] ?? '' }];
+      revisions.set(id, list);
+    }
+    return list;
+  };
+  const docComments: (DocumentComment & { docId: Id })[] = [{ docId: 'comms', id: 'dc1', authorId: 'rook', anchor: 'Whispers and broadcasts', body: 'Should we mention the Commander can mute a net?', createdAt: new Date().toISOString() }];
+  const plainComment = ({ docId: _doc, ...c }: DocumentComment & { docId: Id }): DocumentComment => c;
+  const pageRevisions = new Map<Id, number>();
+  const pageRevision = (channelId: Id) => pageRevisions.get(channelId) ?? (db.documentBodies[channelId] ? 1 : 0);
   const patchMessage = (id: string, fn: (m: Message) => void) => {
     const m = db.messages.find((x) => x.id === id) ?? notFound('Message');
     fn(m);
@@ -85,12 +114,17 @@ export function createMockServices(): Services {
         db.channels.unshift(c);
         return c;
       }),
-      listMembers: () => call('communities', () => db.users),
+      listMembers: (cid) => call('communities', () => {
+        if (!db.communities.some((c) => c.id === cid)) notFound('Community');
+        const ids = memberIds.get(cid);
+        return ids ? db.users.filter((u) => ids.includes(u.id)) : db.users;
+      }),
       getMyPermissions: () => call('communities', () => ['*']),
       markRead: (id) => call('communities', () => { const c = db.channels.find((x) => x.id === id); if (c) { c.unreadCount = 0; c.mentionCount = 0; } }),
       createCommunity: (serverId, input) => call('communities', () => {
         const c: Community = { id: nextId('k'), instanceId: serverId, name: input.name, tag: input.tag.toUpperCase(), description: input.description, memberCount: 1, onlineCount: 1, myRole: 'Owner', recruitment: 'closed', games: [], language: '', region: '', featured: false, affiliatedCommunityIds: [] };
         db.communities.push(c);
+        memberIds.set(c.id, [d.ME_ID]);
         const group: (typeof db.groups)[number] = { id: nextId('g'), communityId: c.id, name: 'Community', game: null, categories: [] };
         db.groups.push(group);
         for (const category of STARTER_KINDS.find((k) => k.id === input.kind)?.categories ?? []) {
@@ -121,16 +155,19 @@ export function createMockServices(): Services {
         const invite = parseInvite(input);
         const id = invite ? invites.get(invite.code) : undefined;
         if (!id) throw new Error('This invite is unknown, used up, expired or revoked.');
+        const members = memberIds.get(id);
+        if (members && !members.includes(d.ME_ID)) members.push(d.ME_ID);
         return db.communities.find((x) => x.id === id) ?? notFound('Community');
       }),
       createChannel: (communityId, input) => call('communities', () => {
         const groups = db.groups.filter((g) => g.communityId === communityId);
         const group = groups.find((g) => g.id === input.groupId) ?? groups[0] ?? notFound('Group');
+        if (db.channels.filter((x) => x.communityId === communityId).length >= 500) conflict('A community can have at most 500 channels');
         const c: Channel = { id: nextId('c'), type: input.type, name: input.name, topic: input.topic ?? '', communityId, groupId: group.id, categoryId: input.categoryId, archived: false, unreadCount: 0, mentionCount: 0 };
         db.channels.push(c);
-        let cat = group.categories.find((x) => x.id === input.categoryId);
-        if (!cat) { cat = group.categories.find((x) => x.name === 'Channels') ?? { id: nextId('cat'), name: 'Channels', channelIds: [] }; if (!group.categories.includes(cat)) group.categories.push(cat); }
-        cat.channelIds.push(c.id);
+        const cat = group.categories.find((x) => x.id === input.categoryId);
+        if (!cat) c.categoryId = null;
+        (cat ?? looseOf(group)).channelIds.push(c.id);
         return c;
       }),
       updateChannel: (_communityId, channelId, patch) => call('communities', () => {
@@ -140,12 +177,14 @@ export function createMockServices(): Services {
         if (patch.archived !== undefined) c.archived = patch.archived;
         if (patch.position !== undefined) {
           const cat = db.groups.flatMap((g) => g.categories).find((x) => x.channelIds.includes(c.id));
-          if (cat) { cat.channelIds = cat.channelIds.filter((id) => id !== c.id); cat.channelIds.splice(patch.position, 0, c.id); }
+          if (cat) { cat.channelIds = cat.channelIds.filter((id) => id !== c.id); cat.channelIds.splice(Math.max(0, Math.min(patch.position, cat.channelIds.length)), 0, c.id); }
         }
         if (patch.categoryId !== undefined) {
+          const group = groupOf(c) ?? notFound('Group');
+          // Like the server: only a category of the channel's own group; none puts it with the group's loose channels.
+          const target = patch.categoryId === null || patch.categoryId.endsWith('#uncategorized') ? undefined : group.categories.find((x) => x.id === patch.categoryId) ?? notFound('Category');
           for (const g of db.groups) for (const cat of g.categories) cat.channelIds = cat.channelIds.filter((id) => id !== c.id);
-          const target = db.groups.flatMap((g) => g.categories).find((x) => x.id === patch.categoryId);
-          target?.channelIds.push(c.id);
+          (target ?? looseOf(group)).channelIds.push(c.id);
           c.categoryId = target ? target.id : null;
         }
         return c;
@@ -156,6 +195,7 @@ export function createMockServices(): Services {
       }),
       createCategory: (communityId, input) => call('communities', () => {
         const group = db.groups.find((g) => g.id === input.groupId) ?? db.groups.find((g) => g.communityId === communityId) ?? notFound('Group');
+        if (db.groups.filter((g) => g.communityId === communityId).flatMap((g) => g.categories).filter((c) => !c.id.endsWith('#uncategorized')).length >= 200) conflict('A community can have at most 200 categories');
         const cat = { id: nextId('cat'), name: input.name, channelIds: [] };
         group.categories.push(cat);
         return cat;
@@ -171,9 +211,15 @@ export function createMockServices(): Services {
         g.categories.splice(position, 0, cat);
       }),
       deleteCategory: (_communityId, categoryId) => call('communities', () => {
-        for (const g of db.groups) g.categories = g.categories.filter((x) => x.id !== categoryId);
+        const g = db.groups.find((x) => x.categories.some((c) => c.id === categoryId)) ?? notFound('Category');
+        const cat = g.categories.find((c) => c.id === categoryId)!;
+        g.categories = g.categories.filter((x) => x.id !== categoryId);
+        // Its channels are kept, loose in their group.
+        looseOf(g).channelIds.push(...cat.channelIds);
+        for (const c of db.channels) if (cat.channelIds.includes(c.id)) c.categoryId = null;
       }),
       createGroup: (communityId, input) => call('communities', () => {
+        if (db.groups.filter((x) => x.communityId === communityId).length >= 50) conflict('A community can have at most 50 groups');
         const g = { id: nextId('g'), communityId, name: input.name, game: input.game, categories: [] };
         db.groups.push(g);
         return g;
@@ -184,6 +230,7 @@ export function createMockServices(): Services {
         g.game = input.game;
       }),
       deleteGroup: (_communityId, groupId) => call('communities', () => {
+        if (db.roles.some((r) => r.groupId === groupId)) conflict("Delete the group's roles before the group");
         db.groups = db.groups.filter((x) => x.id !== groupId);
         db.channels = db.channels.filter((c) => c.groupId !== groupId);
       }),
@@ -277,7 +324,9 @@ export function createMockServices(): Services {
       listPosts: (space) => call('documents', () => db.documents.filter((x) => x.spaceId === space && x.status === 'published').sort((x, y) => (y.publishedAt ?? '').localeCompare(x.publishedAt ?? ''))),
       createDocument: (space, input) => call('documents', () => {
         const n: DocumentNode = { id: nextId('doc'), spaceId: space, parentId: input.parentId ?? null, title: input.title, status: 'draft', revision: 1, updatedAt: new Date().toISOString(), publishedAt: null };
-        db.documents.push(n); db.documentBodies[n.id] = input.markdown ?? ''; return n;
+        db.documents.push(n); db.documentBodies[n.id] = input.markdown ?? '';
+        revisions.set(n.id, [{ revision: 1, authorId: d.ME_ID, createdAt: n.updatedAt, note: '', markdown: input.markdown ?? '' }]);
+        return n;
       }),
       updateDocument: (id, patch) => call('documents', () => { const n = db.documents.find((x) => x.id === id) ?? notFound('Document'); Object.assign(n, patch); return n; }),
       publish: (id) => call('documents', () => { const n = db.documents.find((x) => x.id === id) ?? notFound('Document'); n.status = 'published'; n.publishedAt ??= new Date().toISOString(); return n; }),
@@ -287,26 +336,45 @@ export function createMockServices(): Services {
         db.documents = db.documents.filter((n) => !gone.has(n.id));
       }),
       getContent: (id) => call('documents', () => ({ id, markdown: db.documentBodies[id] ?? '', revision: db.documents.find((x) => x.id === id)?.revision ?? 1 })),
-      save: (id, markdown, base) => call('documents', () => {
+      save: (id, markdown, base, note) => call('documents', () => {
         const n = db.documents.find((x) => x.id === id) ?? notFound('Document');
-        if (base !== n.revision) throw Object.assign(new Error('Someone saved a newer revision'), { code: 'revision_conflict' });
-        db.documentBodies[id] = markdown; n.revision += 1; return { id, markdown, revision: n.revision };
+        const history = historyOf(id);
+        if (base !== n.revision) staleRevision();
+        db.documentBodies[id] = markdown; n.revision += 1; n.updatedAt = new Date().toISOString();
+        history.unshift({ revision: n.revision, authorId: d.ME_ID, createdAt: n.updatedAt, note: note ?? '', markdown });
+        return { id, markdown, revision: n.revision };
       }),
-      listRevisions: () => call('documents', () => [14, 13, 12].map((revision, i) => ({ revision, authorId: ['juno', 'rook', 'juno'][i] ?? 'juno', createdAt: new Date(Date.now() - i * 864e5 * 4).toISOString(), note: ['Added broadcast rules', 'Clarified PTT timing', 'Table of nets'][i] ?? '' }))),
-      getRevision: (id, revision) => call('documents', () => ({ revision, authorId: 'juno', createdAt: new Date().toISOString(), note: '', markdown: db.documentBodies[id] ?? '' })),
-      restoreRevision: (id, _revision) => call('documents', () => { const n = db.documents.find((x) => x.id === id) ?? notFound('Document'); n.revision += 1; return { id, markdown: db.documentBodies[id] ?? '', revision: n.revision }; }),
-      listComments: () => call('documents', () => [{ id: 'dc1', authorId: 'rook', anchor: 'Whispers and broadcasts', body: 'Should we mention the Commander can mute a net?', createdAt: new Date().toISOString() }]),
-      addComment: (_id, anchor, body) => call('documents', () => ({ id: nextId('dc'), authorId: d.ME_ID, anchor, body, createdAt: new Date().toISOString() })),
-      editComment: (id, body) => call('documents', () => ({ id, authorId: d.ME_ID, anchor: '', body, createdAt: new Date().toISOString() })),
-      deleteComment: () => call('documents', () => undefined),
+      listRevisions: (id) => call('documents', () => historyOf(id).map(({ markdown: _m, ...r }) => r)),
+      getRevision: (id, revision) => call('documents', () => historyOf(id).find((r) => r.revision === revision) ?? notFound('Revision')),
+      restoreRevision: (id, revision) => call('documents', () => {
+        const n = db.documents.find((x) => x.id === id) ?? notFound('Document');
+        const history = historyOf(id);
+        const old = history.find((r) => r.revision === revision) ?? notFound('Revision');
+        db.documentBodies[id] = old.markdown; n.revision += 1; n.updatedAt = new Date().toISOString();
+        history.unshift({ revision: n.revision, authorId: d.ME_ID, createdAt: n.updatedAt, note: `Restored revision ${revision}`, markdown: old.markdown });
+        return { id, markdown: old.markdown, revision: n.revision };
+      }),
+      listComments: (id) => call('documents', () => docComments.filter((c) => c.docId === id).map(plainComment)),
+      addComment: (id, anchor, body) => call('documents', () => {
+        const c = { docId: id, id: nextId('dc'), authorId: d.ME_ID, anchor, body, createdAt: new Date().toISOString() };
+        docComments.push(c);
+        return plainComment(c);
+      }),
+      editComment: (id, body) => call('documents', () => { const c = docComments.find((x) => x.id === id) ?? notFound('Comment'); c.body = body; return plainComment(c); }),
+      deleteComment: (id) => call('documents', () => { const i = docComments.findIndex((x) => x.id === id); if (i >= 0) docComments.splice(i, 1); }),
     },
     pages: {
       getPage: (channelId) => call('pages', () => {
         const type = db.channels.find((c) => c.id === channelId)?.type;
         const markdown = db.documentBodies[channelId] ?? '';
-        return { channelId, markdown, revision: markdown ? 1 : 0, updatedAt: markdown ? new Date().toISOString() : null, ...(type === 'rules' ? { acceptedRevision: rulesAccepted.get(channelId) ?? null } : {}) };
+        return { channelId, markdown, revision: pageRevision(channelId), updatedAt: markdown ? new Date().toISOString() : null, ...(type === 'rules' ? { acceptedRevision: rulesAccepted.get(channelId) ?? null } : {}) };
       }),
-      savePage: (channelId, markdown) => call('pages', () => { db.documentBodies[channelId] = markdown; return { channelId, markdown, revision: 2, updatedAt: new Date().toISOString() }; }),
+      savePage: (channelId, markdown, base) => call('pages', () => {
+        if (base !== pageRevision(channelId)) staleRevision();
+        db.documentBodies[channelId] = markdown;
+        pageRevisions.set(channelId, base + 1);
+        return { channelId, markdown, revision: base + 1, updatedAt: new Date().toISOString() };
+      }),
       acceptRules: (channelId, revision) => call('pages', () => { rulesAccepted.set(channelId, revision); }),
       listAcceptances: () => call('pages', () => []),
     },

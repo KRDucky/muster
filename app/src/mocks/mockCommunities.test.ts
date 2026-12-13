@@ -21,4 +21,43 @@ describe('mock communities', () => {
     const channels = await communities.getChannels(made.id);
     expect(channels.map((c) => [c.type, c.name])).toEqual([['text', 'general'], ['media', 'media'], ['voice', 'hangout']]);
   });
+
+  it("lists a community's members: only me in one I just made", async () => {
+    const { communities } = createMockServices();
+    const [server] = await communities.listInstances();
+    const made = await communities.createCommunity(server!.id, { name: 'Solo', tag: 'so', description: '' });
+    expect((await communities.listMembers(made.id)).map((u) => u.id)).toEqual(['kestrel']);
+    expect((await communities.listMembers('vgc')).length).toBeGreaterThan(1);
+    await expect(communities.listMembers('nowhere')).rejects.toThrow('not found');
+  });
+
+  it("moves a channel taken out of its category, or whose category is deleted, to its group's loose channels", async () => {
+    const { communities } = createMockServices();
+    const [server] = await communities.listInstances();
+    const made = await communities.createCommunity(server!.id, { name: 'Pals', tag: 'pl', description: '', kind: 'friends' });
+    const [general, media] = await communities.getChannels(made.id);
+    await communities.updateChannel(made.id, general!.id, { categoryId: null });
+    let [group] = await communities.getGroups(made.id);
+    expect(group!.categories.find((c) => c.id.endsWith('#uncategorized'))).toMatchObject({ name: 'Channels', channelIds: [general!.id] });
+    const category = group!.categories.find((c) => c.channelIds.includes(media!.id))!;
+    await communities.deleteCategory(made.id, category.id);
+    [group] = await communities.getGroups(made.id);
+    expect(group!.categories.find((c) => c.id === category.id)).toBeUndefined();
+    expect(group!.categories.find((c) => c.id.endsWith('#uncategorized'))?.channelIds).toEqual(expect.arrayContaining([general!.id, media!.id]));
+    expect((await communities.getChannels(made.id)).find((c) => c.id === media!.id)?.categoryId).toBeNull();
+  });
+
+  it('clamps a channel position into its category', async () => {
+    const { communities } = createMockServices();
+    await communities.updateChannel('vgc', 'logistics', { position: -1 });
+    const org = () => communities.getGroups('vgc').then((gs) => gs.flatMap((g) => g.categories).find((c) => c.channelIds.includes('logistics'))!.channelIds);
+    expect((await org())[0]).toBe('logistics');
+    await communities.updateChannel('vgc', 'logistics', { position: 999 });
+    expect((await org()).at(-1)).toBe('logistics');
+  });
+
+  it('refuses to delete a group that still has roles, like the server', async () => {
+    const { communities } = createMockServices();
+    await expect(communities.deleteGroup('vgc', 'vgc-sc')).rejects.toMatchObject({ status: 409 });
+  });
 });
