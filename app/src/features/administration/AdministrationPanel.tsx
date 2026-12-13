@@ -91,8 +91,8 @@ function Roles({ communityId }: { communityId: string }) {
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
             <input className="mu-input" aria-label="Role name" defaultValue={role.name} key={role.id} onBlur={(e) => void save({ ...role, name: e.target.value })} />
             <Button icon={Copy} onClick={() => void save({ ...role, id: crypto.randomUUID(), name: `${role.name} (copy)`, memberCount: 0, position: roles.length })}>Clone role</Button>
-            <ConfirmDialog trigger={<Button icon={Trash2} variant="danger">Delete role</Button>} title={`Delete ${role.name}?`}
-              body="Its members lose it and the permissions it gives. This is recorded in the moderation log." confirmLabel={`Delete ${role.name}`} onConfirm={() => remove(role)} />
+            {!role.isDefault && <ConfirmDialog trigger={<Button icon={Trash2} variant="danger">Delete role</Button>} title={`Delete ${role.name}?`}
+              body="Its members lose it and the permissions it gives. This is recorded in the moderation log." confirmLabel={`Delete ${role.name}`} onConfirm={() => remove(role)} />}
           </div>
           {refusal && <p className="mu-error-text" role="alert">{refusal}</p>}
           {PERMISSIONS.map(([g, items]) => <Section key={g} label={g}>{items.map(([id, label]) => { const has = role.permissions.includes('*') || role.permissions.includes(id); return (

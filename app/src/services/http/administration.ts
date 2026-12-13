@@ -42,6 +42,7 @@ function toRole(origin: string, communityId: Id, w: unknown): Role {
     position: r.position,
     permissions: strs(r.permissions),
     memberCount: num(r.memberCount) ? r.memberCount : 0,
+    isDefault: r.isDefault === true,
   };
 }
 

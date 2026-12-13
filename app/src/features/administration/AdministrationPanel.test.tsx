@@ -29,13 +29,21 @@ describe('administration', () => {
   });
 
   it("shows the server's refusal to delete a role", async () => {
-    vi.spyOn(services().administration, 'deleteRole').mockRejectedValue(new ApiError('conflict', 'The default role cannot be deleted', 409));
+    vi.spyOn(services().administration, 'deleteRole').mockRejectedValue(new ApiError('conflict', 'That role is in use', 409));
+    show();
+    tab('Roles & permissions');
+    fireEvent.click(await screen.findByText('SC · Pilot'));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete role' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete SC · Pilot' }));
+    expect(await screen.findByText('That role is in use')).toBeTruthy();
+  });
+
+  it('offers no Delete for the default role every member holds', async () => {
     show();
     tab('Roles & permissions');
     fireEvent.click(await screen.findByText('Member'));
-    fireEvent.click(screen.getByRole('button', { name: 'Delete role' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Delete Member' }));
-    expect(await screen.findByText('The default role cannot be deleted')).toBeTruthy();
+    expect(screen.getByRole('textbox', { name: 'Role name' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Delete role' })).toBeNull();
   });
 
   it("shows the server's field text when a template import is refused", async () => {

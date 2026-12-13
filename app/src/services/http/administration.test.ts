@@ -60,8 +60,8 @@ describe('administration (live part)', () => {
     ], nextCursor: null } } });
     const roles = await createAdministration(api, { updateChannel: vi.fn() }).listRoles(k1);
     expect(roles).toEqual([
-      { id: tag(A, 'r2'), communityId: k1, groupId: tag(A, 'g1'), name: 'Pilot', color: '#3366ff', position: 1, permissions: ['voice.whisper'], memberCount: 4 },
-      { id: tag(A, 'r1'), communityId: k1, groupId: null, name: 'Everyone', color: 'var(--mu-text-2)', position: 0, permissions: ['channels.view'], memberCount: 9 },
+      { id: tag(A, 'r2'), communityId: k1, groupId: tag(A, 'g1'), name: 'Pilot', color: '#3366ff', position: 1, permissions: ['voice.whisper'], memberCount: 4, isDefault: false },
+      { id: tag(A, 'r1'), communityId: k1, groupId: null, name: 'Everyone', color: 'var(--mu-text-2)', position: 0, permissions: ['channels.view'], memberCount: 9, isDefault: true },
     ]);
   });
 
