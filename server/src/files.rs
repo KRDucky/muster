@@ -77,6 +77,7 @@ pub(crate) async fn used(conn: &mut PgConnection, community: Uuid) -> Result<i64
     sqlx::query_scalar(
         "SELECT (coalesce((SELECT sum(size_bytes) FROM files WHERE community_id = $1), 0)
                + coalesce((SELECT sum(size_bytes) FROM emotes WHERE community_id = $1), 0)
+               + coalesce((SELECT sum(size_bytes) FROM icons WHERE community_id = $1), 0)
                 )::bigint",
     )
     .bind(community)

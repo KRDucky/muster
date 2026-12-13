@@ -25,6 +25,18 @@ pub(super) struct Group {
     name: String,
     game: Option<String>,
     position: i32,
+    /// The group's custom icon, served at `/api/v1/icons/{iconId}`.
+    icon_id: Option<Uuid>,
+}
+
+/// Columns read into `Group`, from `community_groups` (unaliased).
+macro_rules! group_columns {
+    () => {
+        "id, name, game, position,
+         (SELECT i.id FROM icons i
+          WHERE i.community_id = community_groups.community_id
+            AND i.group_id = community_groups.id) AS icon_id"
+    };
 }
 
 #[derive(Deserialize)]
@@ -75,10 +87,11 @@ pub(super) async fn list(
 ) -> ApiResult<Json<Page<Group>>> {
     let mut conn = state.db.acquire().await?;
     permissions::check(&mut conn, id, user.user_id, Need::View).await?;
-    let items = sqlx::query_as(
-        "SELECT id, name, game, position FROM community_groups
-         WHERE community_id = $1 ORDER BY position, id",
-    )
+    let items = sqlx::query_as(concat!(
+        "SELECT ",
+        group_columns!(),
+        " FROM community_groups WHERE community_id = $1 ORDER BY position, id"
+    ))
     .bind(id)
     .fetch_all(&mut *conn)
     .await?;
@@ -113,10 +126,11 @@ pub(super) async fn create(
     if count >= MAX_GROUPS {
         return Err(ApiError::conflict("A community can have at most 50 groups"));
     }
-    let group: Group = sqlx::query_as(
+    let group: Group = sqlx::query_as(concat!(
         "INSERT INTO community_groups (id, community_id, name, game, position)
-         VALUES ($1, $2, $3, $4, $5) RETURNING id, name, game, position",
-    )
+             VALUES ($1, $2, $3, $4, $5) RETURNING ",
+        group_columns!()
+    ))
     .bind(Uuid::now_v7())
     .bind(id)
     .bind(&name)
@@ -147,10 +161,11 @@ pub(super) async fn update(
         Need::Permission(Permission::ChannelsManage),
     )
     .await?;
-    let group: Group = sqlx::query_as(
+    let group: Group = sqlx::query_as(concat!(
         "UPDATE community_groups SET name = $3, game = $4, position = $5
-         WHERE community_id = $1 AND id = $2 RETURNING id, name, game, position",
-    )
+             WHERE community_id = $1 AND id = $2 RETURNING ",
+        group_columns!()
+    ))
     .bind(id)
     .bind(group_id)
     .bind(&name)
