@@ -273,6 +273,7 @@ export function createMockServices(): Services {
     },
     documents: {
       listTree: (space) => call('documents', () => db.documents.filter((x) => x.spaceId === space)),
+      getDocument: (id) => call('documents', () => db.documents.find((x) => x.id === id) ?? notFound('Document')),
       listPosts: (space) => call('documents', () => db.documents.filter((x) => x.spaceId === space && x.status === 'published').sort((x, y) => (y.publishedAt ?? '').localeCompare(x.publishedAt ?? ''))),
       createDocument: (space, input) => call('documents', () => {
         const n: DocumentNode = { id: nextId('doc'), spaceId: space, parentId: input.parentId ?? null, title: input.title, status: 'draft', revision: 1, updatedAt: new Date().toISOString(), publishedAt: null };

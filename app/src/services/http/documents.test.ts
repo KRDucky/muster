@@ -19,6 +19,13 @@ describe('live documents', () => {
     expect([p2?.parentId, p2?.status, p2?.publishedAt]).toEqual([tag(A, 'p1'), 'draft', null]);
   });
 
+  it('reads one document, which names its channel', async () => {
+    const { api, calls } = fakeApi({ [A]: { 'GET /documents/p1': node('p1') } });
+    const doc = await createDocuments(api).getDocument(tag(A, 'p1'));
+    expect(doc).toMatchObject({ id: tag(A, 'p1'), spaceId: tag(A, 'd1') });
+    expect(calls[0]).toMatchObject({ origin: A, method: 'GET', path: '/documents/p1' });
+  });
+
   it('creates, changes, publishes and deletes documents', async () => {
     const { api, calls } = fakeApi({ [A]: {
       'POST /channels/d1/documents': node('p3', { status: 'draft' }), 'PATCH /documents/p3': node('p3'), 'POST /documents/p3/publish': node('p3'), 'DELETE /documents/p3': null,

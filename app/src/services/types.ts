@@ -140,6 +140,8 @@ export interface DocumentService {
   listTree(channelId: Id): Promise<DocumentNode[]>;
   /** A blog's published posts, newest first. */
   listPosts(channelId: Id): Promise<DocumentNode[]>;
+  /** One document; its `spaceId` is the channel it lives in. */
+  getDocument(docId: Id): Promise<DocumentNode>;
   createDocument(channelId: Id, input: { title: string; parentId?: Id | null; markdown?: string }): Promise<DocumentNode>;
   /** `parentId: null` moves it to the top level. */
   updateDocument(docId: Id, patch: { title?: string; parentId?: Id | null; status?: DocumentStatus }): Promise<DocumentNode>;

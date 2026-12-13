@@ -54,6 +54,7 @@ export function createDocuments(api: ServerApi): DocumentService {
       if (!Array.isArray(w)) throw unexpected();
       return w.map((n) => toNode(origin, n));
     },
+    async getDocument(docId) { const { origin, id } = untag(docId); return toNode(origin, await api.call(origin, `/documents/${id}`)); },
     async listPosts(channelId) { const { origin, id } = untag(channelId); return paged(origin, `/channels/${id}/posts`, toNode); },
     async createDocument(channelId, input) {
       const { origin, id } = untag(channelId);
