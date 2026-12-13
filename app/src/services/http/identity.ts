@@ -9,6 +9,7 @@ import { hostOf, originOf, tag, untag } from './scopedId';
 export interface WireUser { id: string; username: string; displayName: string }
 
 export interface UserDirectory {
+  /** Records or refreshes someone; an empty username or no presence keeps what was known. */
   put(origin: string, wire: WireUser, presence?: User['presence']): User;
   get(id: Id): User | undefined;
 }
@@ -26,8 +27,13 @@ function unknown(id: Id): User {
 export function createIdentity(api: ServerApi): IdentityService & { directory: UserDirectory } {
   const users = new Map<Id, User>();
   const directory: UserDirectory = {
-    put(origin, wire, presence = 'offline') {
-      const user: User = { id: tag(origin, wire.id), handle: wire.username, instanceHost: hostOf(origin), displayName: wire.displayName, presence, activity: null };
+    put(origin, wire, presence) {
+      const id = tag(origin, wire.id);
+      const known = users.get(id);
+      const user: User = {
+        id, handle: wire.username || known?.handle || '', instanceHost: hostOf(origin), displayName: wire.displayName,
+        presence: presence ?? known?.presence ?? 'offline', activity: known?.activity ?? null,
+      };
       users.set(user.id, user);
       return user;
     },

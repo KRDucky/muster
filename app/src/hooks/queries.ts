@@ -1,5 +1,5 @@
-import { keepPreviousData, useInfiniteQuery, useQuery } from '@tanstack/react-query';
-import type { Id, Message } from '@/types/models';
+import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import type { Channel, Id, Message } from '@/types/models';
 import { services } from '@/services/container';
 import { originOf } from '@/services/http/scopedId';
 
@@ -75,7 +75,22 @@ export const useCommunityKinds = (serverId: Id | undefined) =>
   useQuery({ queryKey: qk.communityKinds(serverId), queryFn: () => services().communities.listKinds(serverId!), enabled: !!serverId, retry: false });
 export const useCommunities = () => useQuery({ queryKey: qk.communities, queryFn: () => services().communities.listMyCommunities() });
 export const useGroups = (c: Id) => useQuery({ queryKey: qk.groups(c), queryFn: () => services().communities.getGroups(c) });
-export const useChannels = (c: Id) => useQuery({ queryKey: qk.channels(c), queryFn: () => services().communities.getChannels(c) });
+/**
+ * Single channels of community `c` that its fresh list no longer has were deleted (by me or anyone):
+ * closed ones are dropped, open ones asked again so their panel says the channel is gone.
+ */
+function forgetGone(qc: QueryClient, c: Id, list: Channel[]) {
+  const kept = new Set(list.map((ch) => ch.id));
+  for (const [key, data] of qc.getQueriesData<Channel>({ queryKey: ['channel'] })) {
+    if (!data || data.communityId !== c || kept.has(data.id)) continue;
+    qc.removeQueries({ queryKey: key, exact: true, type: 'inactive' });
+    void qc.invalidateQueries({ queryKey: key, exact: true });
+  }
+}
+export function useChannels(c: Id) {
+  const qc = useQueryClient();
+  return useQuery({ queryKey: qk.channels(c), queryFn: async () => { const list = await services().communities.getChannels(c); forgetGone(qc, c, list); return list; } });
+}
 export const useChannel = (id: Id | undefined) => useQuery({ queryKey: qk.channel(id ?? ''), queryFn: () => services().communities.getChannel(id!), enabled: !!id });
 export const useMembers = (c: Id) => useQuery({ queryKey: qk.members(c), queryFn: () => services().communities.listMembers(c), enabled: !!c });
 export const useDirectChannels = () => useQuery({ queryKey: qk.dms, queryFn: () => services().communities.listDirectChannels() });

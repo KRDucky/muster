@@ -117,18 +117,37 @@ export function createCommunities(
     return list.map((w) => toCommunity(origin, w, me)).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
   }
 
-  async function channelsOf(communityId: Id): Promise<{ origin: string; wire: WireChannel[]; channels: Channel[] }> {
+  /** One read at a time per key: callers that ask while it runs share it; nothing is kept after. */
+  const shared = <T>(reads: Map<string, Promise<T>>, key: string, read: () => Promise<T>): Promise<T> => {
+    let running = reads.get(key);
+    if (!running) {
+      running = read().finally(() => reads.delete(key));
+      reads.set(key, running);
+    }
+    return running;
+  };
+  const channelReads = new Map<Id, Promise<{ origin: string; wire: WireChannel[]; channels: Channel[] }>>();
+  const directReads = new Map<string, Promise<Channel[]>>();
+
+  /** A community's channels: its groups and its channel list load together and read them once. */
+  const channelsOf = (communityId: Id) => shared(channelReads, communityId, async () => {
     const { origin, id } = untag(communityId);
     const wire = await all(origin, `/communities/${id}/channels`, isChannel);
     const channels = wire.map((w) => toChannel(origin, communityId, w)).filter((c): c is Channel => c !== null);
+    // A channel the list no longer has was deleted (or hidden from me): forget it.
+    for (const [cid, c] of channelCache) if (c.communityId === communityId) channelCache.delete(cid);
     channels.forEach((c) => channelCache.set(c.id, c));
     return { origin, wire: wire.filter((w) => channels.some((c) => c.id === tag(origin, w.id))), channels };
-  }
+  });
 
-  /** A conversation: the other participant's name comes with it, so the directory learns it. */
+  /**
+   * A conversation: the other participant's name comes with it, so the directory learns it (and
+   * renames). The list has no username, so a handle already known is kept. Without my own id there
+   * is no telling who "the other" is, so nobody is named.
+   */
   function toDirect(origin: string, w: WireDirect, me: string | undefined): Channel {
-    const other = w.participantIds.find((p) => p !== me);
-    if (other && !directory.get(tag(origin, other))) directory.put(origin, { id: other, username: w.name, displayName: w.name });
+    const other = me === undefined ? undefined : w.participantIds.find((p) => p !== me);
+    if (other) directory.put(origin, { id: other, username: '', displayName: w.name });
     const channel: Channel = {
       id: tag(origin, w.id), type: 'dm', name: w.name, topic: '', communityId: null, groupId: null, categoryId: null, archived: false,
       unreadCount: w.unreadCount, mentionCount: w.mentionCount, participantIds: w.participantIds.map((p) => tag(origin, p)),
@@ -137,10 +156,11 @@ export function createCommunities(
     return channel;
   }
 
-  async function directOn(origin: string): Promise<Channel[]> {
+  /** One server's conversations; parallel channel lookups share one read. */
+  const directOn = (origin: string) => shared(directReads, origin, async () => {
     const [list, me] = await Promise.all([all(origin, '/direct-channels', isDirect), myId(origin)]);
     return list.map((w) => toDirect(origin, w, me));
-  }
+  });
 
   const live = {
     listInstances: () => servers.list(),
@@ -382,6 +402,8 @@ export function createCommunities(
     async deleteGroup(communityId: Id, groupId: Id) {
       const origin = sameServer(communityId, groupId);
       await api.call(origin, `/communities/${untag(communityId).id}/groups/${untag(groupId).id}`, { method: 'DELETE' });
+      // Its channels went with it.
+      for (const [id, c] of channelCache) if (c.groupId === groupId) channelCache.delete(id);
     },
   };
   return live;
