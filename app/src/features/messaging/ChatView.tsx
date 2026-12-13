@@ -19,6 +19,11 @@ import { EmotePicker, useEmoteImages } from './emotes';
 
 /** The server takes at most this many files with one message (API.md "Files and attachments"). */
 const MAX_FILES = 10;
+/** The server's limit on a message body, in characters (code points, not UTF-16 units). */
+const MAX_BODY = 4000;
+/** The counter shows from here on. */
+const COUNT_FROM = 3500;
+const charCount = (text: string) => [...text].length;
 
 const focusSearch = (input: HTMLInputElement | null) => { input?.focus(); };
 const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -76,8 +81,14 @@ export function ChatView({ channel }: { channel: Channel }) {
   const [replyTo, setReplyTo] = useState<Message | null>(null);
   const [editing, setEditing] = useState<Message | null>(null);
   const [q, setQ] = useState<string | null>(null);
-  const [pending, setPending] = useState<Attachment[]>([]);
+  const [pending, setPendingState] = useState<Attachment[]>([]);
   const [uploading, setUploading] = useState(0);
+  // Files attached or still uploading, counted at once: picks in quick succession see each other.
+  const pendingNow = useRef<Attachment[]>([]);
+  const inFlight = useRef(0);
+  const setPending = (next: (list: Attachment[]) => Attachment[]) => { pendingNow.current = next(pendingNow.current); setPendingState(pendingNow.current); };
+  // One key per message until the server has it: a resend after a lost answer is not posted twice.
+  const sendKey = useRef<{ key: string; of: string } | null>(null);
   const filePicker = useRef<HTMLInputElement>(null);
   const caps = useCapabilities(originOf(channel.id)).data;
   const canAttach = offersFeature(caps, 'files');
@@ -97,17 +108,23 @@ export function ChatView({ channel }: { channel: Channel }) {
   const searchProblem = q === null ? null : (() => { const t = searchText(q); return 'problem' in t ? t.problem : null; })();
   const searching = q !== null && searchProblem === null;
 
-  // Reading the newest message moves my read position (unread counts elsewhere clear).
+  // Reading the newest message moves my read position (unread counts elsewhere clear), now or when the tab is seen again.
   const newestId = query.data?.items.at(-1)?.id;
   // A failure is said once per channel: every new message would otherwise repeat it.
   const readFailed = useRef<string | null>(null);
   useEffect(() => {
-    if (!newestId || document.visibilityState === 'hidden') return;
-    services().communities.markRead(channel.id).then(() => { readFailed.current = null; }, (error: unknown) => {
-      if (readFailed.current === channel.id) return;
-      readFailed.current = channel.id;
-      useUi.getState().toast(`Couldn't mark #${channel.name} as read: ${error instanceof Error ? error.message : 'try again later'}`);
-    });
+    if (!newestId) return undefined;
+    const markRead = () => {
+      if (document.visibilityState === 'hidden') return;
+      services().communities.markRead(channel.id).then(() => { readFailed.current = null; }, (error: unknown) => {
+        if (readFailed.current === channel.id) return;
+        readFailed.current = channel.id;
+        useUi.getState().toast(`Couldn't mark #${channel.name} as read: ${error instanceof Error ? error.message : 'try again later'}`);
+      });
+    };
+    markRead();
+    document.addEventListener('visibilitychange', markRead);
+    return () => document.removeEventListener('visibilitychange', markRead);
   }, [newestId, channel.id, channel.name]);
 
   const lastTyping = useRef(0);
@@ -123,26 +140,38 @@ export function ChatView({ channel }: { channel: Channel }) {
 
   /** Uploads at once (the server keeps unsent files a day); a refusal names the file and leaves the rest. */
   const attach = async (chosen: File[]) => {
-    const room = MAX_FILES - pending.length;
+    const room = Math.max(0, MAX_FILES - pendingNow.current.length - inFlight.current);
     if (chosen.length > room) toast(`At most ${MAX_FILES} files go with one message.`);
-    await Promise.all(chosen.slice(0, Math.max(0, room)).map(async (file) => {
+    const taken = chosen.slice(0, room);
+    inFlight.current += taken.length;
+    await Promise.all(taken.map(async (file) => {
       setUploading((n) => n + 1);
       try {
         const uploaded = await services().files.upload(channel.id, file);
         setPending((list) => [...list, uploaded]);
-      } catch (e) { toast(`${file.name}: ${reasonOf(e)}`); } finally { setUploading((n) => n - 1); }
+      } catch (e) { toast(`${file.name}: ${reasonOf(e)}`); } finally { inFlight.current -= 1; setUploading((n) => n - 1); }
     }));
+    // Uploads count against the community's storage (Administration › Emotes shows it).
+    if (taken.length) void qc.invalidateQueries({ queryKey: ['storage'] });
   };
 
+  const tooLong = charCount(draft.trim()) > MAX_BODY;
   const submit = async () => {
     const body = draft.trim();
     const files = editing ? [] : pending;
-    // Enter while a file is uploading waits for it, like the Send button.
-    if (uploading > 0 || (!body && !files.length)) return;
+    // Enter while a file is uploading waits for it, like the Send button; a body over the limit is not sent.
+    if (uploading > 0 || (!body && !files.length) || charCount(body) > MAX_BODY) return;
     try {
       if (editing) await services().messaging.edit(editing.id, body);
-      else await services().messaging.send(channel.id, body, { replyToId: replyTo?.id, markup: /\[\/?\w+\]/.test(body) ? 'bbcode' : 'markdown', ...(files.length ? { attachmentIds: files.map((f) => f.id) } : {}) });
-      setDraft(''); setReplyTo(null); setEditing(null); if (!editing) setPending([]); refresh();
+      else {
+        const attachmentIds = files.map((f) => f.id);
+        // The same message tried again keeps its key; anything changed is a new message.
+        const of = JSON.stringify([body, replyTo?.id ?? null, attachmentIds]);
+        if (sendKey.current?.of !== of) sendKey.current = { key: crypto.randomUUID(), of };
+        await services().messaging.send(channel.id, body, { replyToId: replyTo?.id, markup: /\[\/?\w+\]/.test(body) ? 'bbcode' : 'markdown', idempotencyKey: sendKey.current.key, ...(files.length ? { attachmentIds } : {}) });
+        sendKey.current = null;
+      }
+      setDraft(''); setReplyTo(null); setEditing(null); if (!editing) setPending(() => []); refresh();
     } catch (e) { toast(reasonOf(e)); }
   };
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -162,7 +191,7 @@ export function ChatView({ channel }: { channel: Channel }) {
       {searchProblem && <div role="status" style={{ padding: '6px 14px', fontSize: 12, color: 'var(--mu-text-3)' }}>{searchProblem}</div>}
       <div className="mu-panel-scroll" style={{ display: 'flex', flexDirection: 'column-reverse' }} role="log" aria-live="polite" aria-label={`Messages in ${channel.name}`}>
         <QueryState<{ items: Message[] }>
-          query={(searching ? { ...search, data: search.data && { items: [...search.data].reverse() } } : query) as never}
+          query={searching ? { ...search, data: search.data && { items: [...search.data].reverse() } } : query}
           isEmpty={(d) => d.items.length === 0}
           empty={searching ? { title: 'No messages match', body: 'Try other words, or "an exact phrase".' } : { title: 'No messages yet', body: `Start the conversation in ${channel.type === 'text' ? '#' : ''}${channel.name}.` }}>
           {(data) => (
@@ -243,7 +272,8 @@ export function ChatView({ channel }: { channel: Channel }) {
             {canEmote && <EmotePicker communityId={channel.communityId} onPick={(text) => onDraft(`${draft}${draft && !draft.endsWith(' ') ? ' ' : ''}${text} `)} />}
             <IconButton icon={Search} label="Search messages" onClick={() => setQ(q === null ? '' : null)} />
             <span style={{ flex: 1, fontSize: 10.5, color: 'var(--mu-text-3)', paddingLeft: 6 }}>{draft ? 'Draft saved · Shift+Enter for a new line' : 'Markdown and BBCode supported'}</span>
-            <Button variant="primary" disabled={uploading > 0 || (!draft.trim() && !(pending.length && !editing))} onClick={() => void submit()}>{uploading ? 'Uploading…' : 'Send'}</Button>
+            {charCount(draft.trim()) >= COUNT_FROM && <span className={tooLong ? 'mu-error-text mu-mono' : 'mu-mono'} aria-live="polite" title={`At most ${MAX_BODY} characters`} style={{ fontSize: 10.5, color: tooLong ? undefined : 'var(--mu-text-3)', padding: '0 6px' }}>{charCount(draft.trim())}/{MAX_BODY}</span>}
+            <Button variant="primary" disabled={uploading > 0 || tooLong || (!draft.trim() && !(pending.length && !editing))} onClick={() => void submit()}>{uploading ? 'Uploading…' : 'Send'}</Button>
           </div>
         </div>
       </div>

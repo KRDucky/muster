@@ -14,6 +14,7 @@ const messaging = {
   search: vi.fn(async () => [] as Message[]), typing: vi.fn(async () => undefined),
 };
 const markRead = vi.fn(async () => undefined);
+const upload = vi.fn();
 const people: User[] = [
   { id: 'https://a.example|u1', handle: 'alice', instanceHost: 'a.example', displayName: 'Alice', presence: 'online', activity: null },
   { id: 'https://a.example|u2', handle: 'bob', instanceHost: 'a.example', displayName: 'Bob', presence: 'online', activity: null },
@@ -22,6 +23,7 @@ vi.mock('@/services/container', () => ({
   services: () => ({
     messaging,
     communities: { markRead },
+    files: { upload },
     identity: { me: async () => people[0], getUsers: async (ids: string[]) => people.filter((u) => ids.includes(u.id)) },
   }),
   desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
@@ -62,6 +64,69 @@ describe('chat', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Load older messages' }));
     expect(await screen.findByText('body m0')).toBeTruthy();
     expect(messaging.listMessages).toHaveBeenLastCalledWith(CH, 'c2');
+  });
+
+  it('keeps the messages when loading older ones fails, and says so', async () => {
+    messaging.listMessages.mockImplementation(async (_c: string, cursor?: string) => {
+      if (cursor) throw new Error('Server unavailable');
+      return page([msg('m1')], 'c2');
+    });
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Load older messages' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Server unavailable');
+    expect(screen.getByText('body m1')).toBeTruthy();
+    expect(screen.queryByText('Could not load this')).toBeNull();
+  });
+
+  it('uses one idempotency key for every try of one message, and a new one for the next', async () => {
+    messaging.send.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValue(msg('m5'));
+    show();
+    const box = await screen.findByRole('textbox', { name: 'Message lobby' });
+    fireEvent.change(box, { target: { value: 'hello' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(messaging.send).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(useUi.getState().toasts).toHaveLength(1));
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(messaging.send).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect((box as HTMLTextAreaElement).value).toBe(''));
+    fireEvent.change(box, { target: { value: 'next one' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(messaging.send).toHaveBeenCalledTimes(3));
+    const keys = messaging.send.mock.calls.map((c) => (c[2] as { idempotencyKey?: string }).idempotencyKey);
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).not.toBe(keys[0]);
+  });
+
+  it('counts characters as the server does, and will not send past the limit', async () => {
+    show();
+    const box = await screen.findByRole('textbox', { name: 'Message lobby' });
+    // 4000 emoji are 8000 UTF-16 units but 4000 characters: still sendable.
+    fireEvent.change(box, { target: { value: '😀'.repeat(4000) } });
+    expect(screen.getByText('4000/4000')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Send' }) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.change(box, { target: { value: '😀'.repeat(4001) } });
+    expect(screen.getByText('4001/4000')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Send' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(box, { key: 'Enter' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(messaging.send).not.toHaveBeenCalled();
+  });
+
+  it('attaches at most 10 files, counting uploads still running', async () => {
+    const pending: ((v: unknown) => void)[] = [];
+    upload.mockImplementation((_c: string, f: File) => new Promise((resolve) => { pending.push(() => resolve({ id: `https://a.example|${f.name}`, name: f.name, sizeBytes: 1, kind: 'file', url: '' })); }));
+    const client = show();
+    client.setQueryData(['storage', 'https://a.example|k1'], { usedBytes: 0, quotaBytes: 1, maxUploadBytes: 1 });
+    const picker = await screen.findByLabelText('Choose files to attach');
+    const files = (from: number) => Array.from({ length: 6 }, (_, i) => new File(['x'], `f${from + i}`));
+    fireEvent.change(picker, { target: { files: files(0) } });
+    fireEvent.change(picker, { target: { files: files(6) } });
+    expect(upload).toHaveBeenCalledTimes(10);
+    expect(useUi.getState().toasts.map((t) => t.text)).toContain('At most 10 files go with one message.');
+    await act(async () => { pending.forEach((done) => done(undefined)); });
+    // What was uploaded now counts against the storage quota.
+    await waitFor(() => expect(client.getQueryState(['storage', 'https://a.example|k1'])?.isInvalidated).toBe(true));
   });
 
   it("keeps the draft and shows the server's reason when sending fails", async () => {
@@ -130,6 +195,20 @@ describe('chat', () => {
     await screen.findByText('body m2');
     await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
     expect(markRead).toHaveBeenLastCalledWith(CH);
+  });
+
+  it('marks the channel read again when the tab comes back into view', async () => {
+    show();
+    await screen.findByText('body m1');
+    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
+    const state = vi.spyOn(document, 'visibilityState', 'get');
+    state.mockReturnValue('hidden');
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(markRead).toHaveBeenCalledTimes(1);
+    state.mockReturnValue('visible');
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
+    state.mockRestore();
   });
 
   it("says once when the channel can't be marked read, not on every new message", async () => {

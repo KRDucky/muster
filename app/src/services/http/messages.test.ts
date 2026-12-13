@@ -63,6 +63,14 @@ describe('live messaging', () => {
     expect(m.id).toBe(tag(A, 'm9'));
   });
 
+  it('sends the caller\'s idempotency key, so a resend of the same message is the same send', async () => {
+    const { api, calls } = fakeApi({ [A]: { 'POST /channels/c1/messages': wire('m9') } });
+    await createMessaging(api).send(tag(A, 'c1'), 'hi', { idempotencyKey: 'draft-key-1' });
+    await createMessaging(api).send(tag(A, 'c1'), 'hi', { idempotencyKey: 'draft-key-1' });
+    expect(calls.map((c) => c.settings.idempotencyKey)).toEqual(['draft-key-1', 'draft-key-1']);
+    expect(calls[0]?.body).toEqual({ body: 'hi', markup: 'markdown' });
+  });
+
   it('refuses a reply on another server', async () => {
     const { api, calls } = fakeApi({ [A]: {}, [B]: {} });
     await expect(createMessaging(api).send(tag(A, 'c1'), 'hi', { replyToId: tag(B, 'm0') })).rejects.toMatchObject({ code: 'invalid_id' });
