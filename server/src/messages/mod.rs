@@ -195,10 +195,6 @@ fn posting_permission(kind: &str) -> ApiResult<Permission> {
     }
 }
 
-fn archived() -> ApiError {
-    ApiError::conflict("The channel is archived")
-}
-
 fn allow_send(user: Uuid) -> bool {
     static LIMITER: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
     LIMITER

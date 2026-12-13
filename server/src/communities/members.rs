@@ -271,21 +271,8 @@ pub(super) async fn kick(
     )
     .await?;
     require_actionable(&mut tx, &me, target).await?;
-    sqlx::query("DELETE FROM community_members WHERE community_id = $1 AND user_id = $2")
-        .bind(id)
-        .bind(target)
-        .execute(&mut *tx)
-        .await?;
+    remove_member(&mut tx, state.instance_id, id, target, "kicked").await?;
     record(&mut tx, id, user.user_id, "member.kick", Some(target)).await?;
-    crate::webhooks::outbox::member(
-        &mut tx,
-        state.instance_id,
-        id,
-        target,
-        "member.left",
-        ("reason", "kicked"),
-    )
-    .await?;
     tx.commit().await?;
     crate::voice::nudge(&state);
     Ok(StatusCode::NO_CONTENT)
@@ -305,22 +292,41 @@ pub(super) async fn leave(
             "Transfer ownership before leaving the community",
         ));
     }
-    sqlx::query("DELETE FROM community_members WHERE community_id = $1 AND user_id = $2")
-        .bind(id)
-        .bind(user.user_id)
-        .execute(&mut *tx)
-        .await?;
+    remove_member(&mut tx, state.instance_id, id, user.user_id, "left").await?;
     record(&mut tx, id, user.user_id, "member.leave", None).await?;
-    crate::webhooks::outbox::member(
-        &mut tx,
-        state.instance_id,
-        id,
-        user.user_id,
-        "member.left",
-        ("reason", "left"),
-    )
-    .await?;
     tx.commit().await?;
     crate::voice::nudge(&state);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Takes `user` out of the community and, if they were a member, queues the
+/// `member.left` webhook with `reason` (kicked, left or banned). The caller
+/// records the audit entry and nudges voice after committing.
+pub(super) async fn remove_member(
+    conn: &mut PgConnection,
+    instance_id: Uuid,
+    community: Uuid,
+    user: Uuid,
+    reason: &str,
+) -> ApiResult<bool> {
+    let removed =
+        sqlx::query("DELETE FROM community_members WHERE community_id = $1 AND user_id = $2")
+            .bind(community)
+            .bind(user)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected()
+            > 0;
+    if removed {
+        crate::webhooks::outbox::member(
+            conn,
+            instance_id,
+            community,
+            user,
+            "member.left",
+            ("reason", reason),
+        )
+        .await?;
+    }
+    Ok(removed)
 }
