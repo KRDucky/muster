@@ -28,9 +28,12 @@ export const hostOf = (origin: string): string => new URL(origin).host;
 
 export const tagOrNull = (origin: string, id: string | null): Id | null => (id === null ? null : tag(origin, id));
 
+/** A server id goes into a request path as it is: one that could change the path is never sent. */
+const unsafePart = (part: string) => /[/#?\\]/.test(part) || part === '.' || part === '..';
+
 export function untag(id: Id): { origin: string; id: string } {
   const parts = split(id);
-  if (!parts) throw badId();
+  if (!parts || unsafePart(parts.id)) throw badId();
   return parts;
 }
 
