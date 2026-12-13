@@ -17,6 +17,9 @@ import { createCollaboration } from './collaboration';
 import { createCalendar } from './calendar';
 import { createDocuments, createPages } from './documents';
 
+/** Features that need bytes over HTTP, which the desktop's text-only bridge can't carry yet. */
+const TEXT_ONLY_REFUSES = new Set(['files', 'emotes']);
+
 export interface HttpServiceOptions extends Omit<ServerAccessOptions, 'fetcher'> {
   /** How realtime sockets are opened: the browser's WebSocket unless the desktop passes its Rust link. */
   openLink?: OpenLink;
@@ -40,6 +43,14 @@ export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceO
   const access = createServerAccess({ ...accessOptions, fetcher });
   const identity = createIdentity(access.api);
   const communities = liveCommunities(mocks.communities, createCommunities(access.api, identity.directory, access.servers, onLeftOut));
+  // Without binary transport, files and emotes are refused: don't offer them, so attach and the emote picker stay hidden.
+  const servers: Services['servers'] = binary ? access.servers : {
+    ...access.servers,
+    async capabilities(origin) {
+      const caps = await access.servers.capabilities(origin);
+      return { ...caps, features: caps.features?.filter((f) => !TEXT_ONLY_REFUSES.has(f)) };
+    },
+  };
   return {
     ...pending,
     identity,
@@ -56,7 +67,7 @@ export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceO
       // The desktop transport carries text only for now; the export arrives as a file.
       exportIcs: () => Promise.reject(new ApiError('not_available', 'Calendar export works in the web client for now.')),
     },
-    servers: access.servers,
+    servers,
     accounts: access.accounts,
     realtime: createRealtime(access.servers, access.session, openLink),
     discovery: {
