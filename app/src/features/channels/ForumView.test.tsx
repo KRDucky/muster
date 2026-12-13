@@ -17,11 +17,12 @@ const collaboration = {
   getThread: vi.fn(async () => ({ thread: thread(), posts: [{ id: `${A}|t1`, threadId: `${A}|t1`, authorId: `${A}|u2`, body: 'Opening', markup: 'markdown', createdAt: '2026-12-11T10:00:00Z', editedAt: null, replyToId: null }] })),
   reply: vi.fn(), createThread: vi.fn(), updateThread: vi.fn(async () => thread()), deleteThread: vi.fn(async () => undefined),
 };
+const markRead = vi.fn(async () => undefined);
 vi.mock('@/services/container', () => ({
   services: () => ({
     collaboration,
     identity: { me: async () => people[0], getUsers: async (ids: string[]) => people.filter((u) => ids.includes(u.id)) },
-    communities: { listMyCommunities: async () => [{ id: `${A}|k1`, name: 'Wing', myRole: role }] },
+    communities: { listMyCommunities: async () => [{ id: `${A}|k1`, name: 'Wing', myRole: role }], markRead },
     files: { listEmotes: async () => [], emoteImage: async () => new Blob() },
     servers: { capabilities: async () => ({ features: ['forums'] }) },
   }),
@@ -77,5 +78,49 @@ describe('forum', () => {
     show();
     fireEvent.click(await screen.findByRole('button', { name: 'All forums' }));
     expect(actions.openForumBoard).toHaveBeenCalledWith(`${A}|k1`);
+  });
+
+  it('marks the forum read when its board is opened', async () => {
+    show();
+    await screen.findByText('Loadouts');
+    await waitFor(() => expect(markRead).toHaveBeenCalledWith(`${A}|f1`));
+  });
+
+  it('gives moderators the reply box in a locked thread, with a note', async () => {
+    role = 'Owner';
+    collaboration.getThread.mockResolvedValueOnce({ thread: thread({ locked: true }), posts: [] });
+    show();
+    fireEvent.click(await screen.findByText('Loadouts'));
+    expect(await screen.findByLabelText('Write a reply')).toBeTruthy();
+    expect(screen.getByText(/Locked: only moderators can reply/)).toBeTruthy();
+  });
+
+  it('gives members no reply box in a locked thread', async () => {
+    collaboration.getThread.mockResolvedValueOnce({ thread: thread({ locked: true }), posts: [] });
+    show();
+    fireEvent.click(await screen.findByText('Loadouts'));
+    expect(await screen.findByText(/Replies are closed/)).toBeTruthy();
+    expect(screen.queryByLabelText('Write a reply')).toBeNull();
+  });
+
+  it('keeps an open title edit when the thread is pinned', async () => {
+    role = 'Owner';
+    show();
+    fireEvent.click(await screen.findByText('Loadouts'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit thread' }));
+    fireEvent.change(screen.getByLabelText('Thread title'), { target: { value: 'Half typed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Pin thread' }));
+    await waitFor(() => expect(collaboration.updateThread).toHaveBeenCalledWith(`${A}|t1`, { pinned: true }));
+    await waitFor(() => expect(collaboration.getThread).toHaveBeenCalledTimes(2));
+    expect((screen.getByLabelText('Thread title') as HTMLInputElement).value).toBe('Half typed');
+  });
+
+  it('offers a way back when the thread is gone', async () => {
+    collaboration.getThread.mockRejectedValueOnce(new Error('Not found'));
+    show();
+    fireEvent.click(await screen.findByText('Loadouts'));
+    expect(await screen.findByText('Could not load this')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Threads' }));
+    expect(await screen.findByRole('button', { name: /New thread/ })).toBeTruthy();
   });
 });
