@@ -342,7 +342,8 @@ export interface AdministrationService {
 }
 
 export interface NotificationService {
-  list(): Promise<AppNotification[]>;
+  /** The newest page per server; `all` reads every page (the full list). */
+  list(options?: { all?: boolean }): Promise<AppNotification[]>;
   markRead(ids: Id[], read: boolean): Promise<void>;
   snooze(id: Id, until: string): Promise<void>;
 }

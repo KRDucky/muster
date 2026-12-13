@@ -128,7 +128,8 @@ export const useThread = (id: Id) => useQuery({ queryKey: qk.thread(id), queryFn
 export const useTasks = (ch: Id | null) => useQuery({ queryKey: qk.tasks(ch), queryFn: () => services().collaboration.listTasks(ch), refetchInterval: 30_000 });
 export const usePolls = (ch: Id) => useQuery({ queryKey: qk.polls(ch), queryFn: () => services().collaboration.listPolls(ch), refetchInterval: 30_000 });
 export const useForm = (ch: Id) => useQuery({ queryKey: qk.form(ch), queryFn: () => services().collaboration.getForm(ch) });
-export const useNotifications = () => useQuery({ queryKey: qk.notifications, queryFn: () => services().notifications.list() });
+/** The newest notifications per server (the bell, the overview); `all` reads every page (the full list). */
+export const useNotifications = (all = false) => useQuery({ queryKey: [...qk.notifications, all ? 'all' : 'newest'], queryFn: () => services().notifications.list(all ? { all } : undefined) });
 export const useRoles = (c: Id) => useQuery({ queryKey: qk.roles(c), queryFn: () => services().administration.listRoles(c) });
 export const useApplications = (c: Id) => useQuery({ queryKey: qk.applications(c), queryFn: () => services().administration.listApplications(c) });
 export const useModLog = (c: Id) => useQuery({ queryKey: qk.modLog(c), queryFn: () => services().administration.moderationLog(c) });
