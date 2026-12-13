@@ -168,3 +168,26 @@ img.mu-emote { display: inline-block; width: auto; height: 1.6em; max-width: 4em
 .mu-rail-item:focus-visible { outline: 2px solid var(--mu-accent); outline-offset: 2px; }
 .mu-rail-add { color: var(--mu-accent); }
 .mu-rail-sep { width: 28px; height: 2px; border-radius: 2px; background: var(--mu-line-2); flex: none; }
+
+/* Create a community: kind cards beside a preview (mockup C, 2026-12-12). */
+.mu-kind-fields { display: grid; grid-template-columns: minmax(0, 1fr) 160px; gap: 10px; align-items: start; }
+.mu-kind-fields > * { min-width: 0; }
+.mu-kind-fields input { width: 100%; box-sizing: border-box; }
+.mu-kind-pick { display: grid; grid-template-columns: 1.3fr 1fr; gap: 12px; }
+.mu-kind-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; align-content: start; }
+.mu-kind {
+  display: grid; justify-items: start; gap: 2px; text-align: left; padding: 10px;
+  background: var(--mu-bg-2); color: var(--mu-text); border: 1px solid var(--mu-line); border-radius: 10px; cursor: pointer; font: inherit;
+}
+.mu-kind:hover { border-color: var(--mu-text-3); }
+.mu-kind:focus-visible { outline: 2px solid var(--mu-accent); outline-offset: 2px; }
+.mu-kind[aria-pressed='true'] { border-color: var(--mu-accent); box-shadow: inset 0 0 0 1px var(--mu-accent); }
+.mu-kind-icon { width: 26px; height: 26px; border-radius: 8px; background: var(--mu-bg-3); display: grid; place-items: center; margin-bottom: 4px; }
+.mu-kind-summary { color: var(--mu-text-3); font-size: 12px; }
+.mu-kind-preview { background: var(--mu-bg-1); border: 1px solid var(--mu-line); border-radius: 10px; padding: 10px 12px; }
+.mu-kind-preview ul { list-style: none; margin: 0; padding: 0; }
+.mu-kind-cat { color: var(--mu-text-3); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; margin: 8px 0 3px; }
+.mu-kind-ch { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
+@media (max-width: 560px) {
+  .mu-kind-pick, .mu-kind-fields { grid-template-columns: 1fr; }
+}
