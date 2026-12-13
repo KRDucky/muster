@@ -38,7 +38,7 @@ export function EmotesTab({ communityId }: { communityId: Id }) {
 
   return (
     <div style={{ padding: 16, display: 'grid', gap: 14, maxWidth: 640 }}>
-      <p style={{ margin: 0, color: 'var(--mu-text-2)' }}>Members write emotes as <code>:name:</code> in messages. PNG, JPEG, GIF or WebP, up to 256 KB each.</p>
+      <p style={{ margin: 0, color: 'var(--mu-text-2)' }}>Members write emotes as <code>:name:</code> in messages. PNG, JPEG, GIF or WebP, up to 256 KB each (less if the server's upload limit is lower).</p>
       {storage.data && <p style={{ margin: 0, fontSize: 12, color: 'var(--mu-text-3)' }}>{formatBytes(storage.data.usedBytes)} of {formatBytes(storage.data.quotaBytes)} used by files and emotes</p>}
       <form style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }} onSubmit={(e) => { e.preventDefault(); void add(); }}>
         <input className="mu-input" aria-label="Emote name" placeholder="name" required pattern="\w{2,32}" title="2 to 32 letters, digits or underscores" value={name} onChange={(e) => setName(e.target.value)} style={{ width: 160 }} />

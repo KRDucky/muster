@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createFiles } from './files';
 import { fakeApi, page } from './fakeApi.testutil';
 import { tag } from './scopedId';
+import { ApiError } from './client';
 
 const A = 'https://a.example';
 const B = 'https://b.example';
@@ -22,6 +23,21 @@ describe('live files', () => {
     expect(calls.map((c) => c.settings.method ?? 'GET')).toEqual(['PUT', 'PUT', 'DELETE', 'DELETE']);
     expect(await files.iconImage(tag(A, 'i1'))).toBe(blob);
     expect(calls[4]?.settings.as).toBe('blob');
+  });
+
+  it("removes a group's icon at the group's own path", async () => {
+    const { api, calls } = fakeApi({ [A]: { 'DELETE /communities/k1/groups/g1/icon': null } });
+    await createFiles(api).removeIcon({ communityId: tag(A, 'k1'), groupId: tag(A, 'g1') });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ origin: A, method: 'DELETE', path: '/communities/k1/groups/g1/icon' });
+  });
+
+  it('passes a 403 on icon upload on and asks nothing more', async () => {
+    const refused = new ApiError('forbidden', 'You may not change this icon', 403);
+    const { api, calls } = fakeApi({ [A]: { 'PUT /communities/k1/icon': refused } });
+    const image = new File([new Uint8Array([1])], 'crest.png', { type: 'image/png' });
+    await expect(createFiles(api).setIcon({ communityId: tag(A, 'k1') }, image)).rejects.toBe(refused);
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['PUT /communities/k1/icon']);
   });
 
   it('uploads the raw file to its channel by display name and tags the answer', async () => {
