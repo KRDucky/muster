@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/services/http/client';
@@ -61,6 +61,30 @@ describe('community dialogs', () => {
     expect(await screen.findByText('Use 1–4 letters or digits.')).toBeInTheDocument();
     expect(screen.getByLabelText('Tag')).toHaveAttribute('aria-invalid', 'true');
     expect(communities.createCommunity).toHaveBeenCalledWith(A, { name: 'Heresy', tag: 'TOOLONG', description: '', kind: 'milsim' });
+  });
+
+  it('creates once, however fast the form is sent twice', async () => {
+    communities.createCommunity.mockReturnValue(new Promise(() => {}));
+    show(<CreateCommunityDialog open onOpenChange={() => {}} />);
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Hangar' } });
+    fireEvent.change(screen.getByLabelText('Tag'), { target: { value: 'HG' } });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Create' })).toBeEnabled());
+    const form = screen.getByRole('button', { name: 'Create' }).closest('form')!;
+    // Both land before React renders the busy state.
+    act(() => { fireEvent.submit(form); fireEvent.submit(form); });
+    await waitFor(() => expect(communities.createCommunity).toHaveBeenCalled());
+    expect(communities.createCommunity).toHaveBeenCalledTimes(1);
+  });
+
+  it('joins once, however fast the form is sent twice', async () => {
+    communities.joinByInvite.mockReturnValue(new Promise(() => {}));
+    show(<JoinCommunityDialog open onOpenChange={() => {}} />);
+    fireEvent.change(screen.getByLabelText('Invite link or code'), { target: { value: `${A}/invite/AbC123` } });
+    const form = screen.getByRole('button', { name: 'Join' }).closest('form')!;
+    // Both land before React renders the busy state.
+    act(() => { fireEvent.submit(form); fireEvent.submit(form); });
+    await waitFor(() => expect(communities.joinByInvite).toHaveBeenCalled());
+    expect(communities.joinByInvite).toHaveBeenCalledTimes(1);
   });
 
   it('offers to add a server it does not know before signing in there', async () => {

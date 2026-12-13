@@ -1,6 +1,7 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { AlertTriangle } from 'lucide-react';
+import { useBusy } from '@/hooks/useBusy';
 import { Button } from './primitives';
 
 /** Explicit confirmation for destructive operations. `requireText` forces typing a name. */
@@ -13,14 +14,10 @@ export function ConfirmDialog({ trigger, title, body, confirmLabel, requireText,
   const open = shown ?? own;
   const setOpen = (o: boolean) => { setOwn(o); onOpenChange?.(o); };
   const [typed, setTyped] = useState('');
-  // The action runs once at a time: a ref, since a second click can land before the busy render.
-  const running = useRef(false);
-  const [busy, setBusy] = useState(false);
+  // The action runs once at a time, even for a second click before the busy render.
+  const { busy, run } = useBusy();
   const [failed, setFailed] = useState<string | null>(null);
-  const confirm = async () => {
-    if (running.current) return;
-    running.current = true;
-    setBusy(true);
+  const confirm = () => run(async () => {
     setFailed(null);
     try {
       await onConfirm();
@@ -28,11 +25,8 @@ export function ConfirmDialog({ trigger, title, body, confirmLabel, requireText,
     } catch (error) {
       // Said here, and the dialog stays open to try again.
       setFailed(error instanceof Error ? error.message : 'That did not work. Try again.');
-    } finally {
-      running.current = false;
-      setBusy(false);
     }
-  };
+  });
   return (
     <Dialog.Root open={open} onOpenChange={(o) => { setOpen(o); setTyped(''); setFailed(null); }}>
       {trigger && <Dialog.Trigger asChild>{trigger}</Dialog.Trigger>}

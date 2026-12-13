@@ -4,6 +4,7 @@ import type { Id } from '@/types/models';
 import type { IconTarget } from '@/services/types';
 import { services } from '@/services/container';
 import { qk } from '@/hooks/queries';
+import { useBusy } from '@/hooks/useBusy';
 import { Button } from '@/components/ui/primitives';
 import { CommunityIcon } from '@/components/ui/CommunityIcon';
 import { Problem } from './CommunityDialogs';
@@ -14,21 +15,21 @@ const ACCEPT = 'image/png,image/jpeg,image/gif,image/webp';
 export function IconPicker({ target, name, iconId, onChanged }: { target: IconTarget; name: string; iconId?: Id | null; onChanged?: () => void }) {
   const client = useQueryClient();
   const input = useRef<HTMLInputElement>(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, run: once } = useBusy();
   const [problem, setProblem] = useState<string | null>(null);
   /** The icon now: callers may hold a snapshot taken before this picker changed it. */
   const [current, setCurrent] = useState(iconId ?? null);
   // …and follows the caller when its icon changes (another device, a refetch).
   const [given, setGiven] = useState(iconId ?? null);
   if ((iconId ?? null) !== given) { setGiven(iconId ?? null); setCurrent(iconId ?? null); }
-  const run = async (work: () => Promise<Id | null>) => {
-    setBusy(true); setProblem(null);
+  const run = (work: () => Promise<Id | null>) => once(async () => {
+    setProblem(null);
     try {
       setCurrent(await work());
       await Promise.all([client.invalidateQueries({ queryKey: qk.communities }), client.invalidateQueries({ queryKey: qk.groups(target.communityId) })]);
       onChanged?.();
-    } catch (e) { setProblem((e as Error).message); } finally { setBusy(false); }
-  };
+    } catch (e) { setProblem((e as Error).message); }
+  });
   const chosen = (file: File | undefined) => { if (file) void run(() => services().files.setIcon(target, file)); };
   const remove = () => void run(async () => { await services().files.removeIcon(target); return null; });
   return (
