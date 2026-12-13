@@ -51,14 +51,14 @@ function typingLine(names: string[]): string | null {
   return 'Several people are typing…';
 }
 
-/** Who is typing in the channel, re-checked every second so indicators expire. */
+/** Who is typing in the channel, re-checked every second while anyone is; expired indicators are dropped. */
 function useTypingIn(channelId: string): string[] {
   const byChannel = useTyping((s) => s.byChannel[channelId]);
   const [now, setNow] = useState(() => Date.now());
   const active = Object.keys(byChannel ?? {}).length > 0;
   useEffect(() => {
     if (!active) return;
-    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    const timer = setInterval(() => { useTyping.getState().prune(); setNow(Date.now()); }, 1_000);
     return () => clearInterval(timer);
   }, [active]);
   return useTyping.getState().typingIn(channelId, Math.max(now, Date.now()));
@@ -114,7 +114,8 @@ export function ChatView({ channel }: { channel: Channel }) {
   const onDraft = (value: string) => {
     setDraft(value);
     const now = Date.now();
-    if (value && now - lastTyping.current >= TYPING_EVERY_MS) {
+    // Editing a sent message is not "typing" a new one.
+    if (value && !editing && now - lastTyping.current >= TYPING_EVERY_MS) {
       lastTyping.current = now;
       void services().messaging.typing(channel.id).catch(() => undefined);
     }

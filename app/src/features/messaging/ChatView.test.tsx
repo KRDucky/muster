@@ -100,6 +100,27 @@ describe('chat', () => {
     expect(await screen.findByText('Bob is typing…')).toBeTruthy();
   });
 
+  it('drops an expired typing indicator, so the chat stops re-checking every second', async () => {
+    show();
+    await screen.findByText('body m1');
+    act(() => useTyping.getState().started(CH, 'https://a.example|u2', Date.now() - 9_500));
+    expect(await screen.findByText('Bob is typing…')).toBeTruthy();
+    await waitFor(() => expect(screen.queryByText('Bob is typing…')).toBeNull(), { timeout: 2_000 });
+    expect(useTyping.getState().byChannel).toEqual({});
+  });
+
+  it('says I am typing while I write a message, but not while I edit one', async () => {
+    messaging.listMessages.mockResolvedValue(page([msg('m1', { authorId: 'https://a.example|u1', body: 'mine' })]));
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    const box = screen.getByRole('textbox', { name: 'Message lobby' });
+    fireEvent.change(box, { target: { value: 'mine, fixed' } });
+    expect(messaging.typing).not.toHaveBeenCalled();
+    fireEvent.keyDown(box, { key: 'Escape' });
+    fireEvent.change(box, { target: { value: 'something new' } });
+    expect(messaging.typing).toHaveBeenCalledWith(CH);
+  });
+
   it('marks the channel read when a new message arrives', async () => {
     const client = show();
     await screen.findByText('body m1');

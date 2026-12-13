@@ -11,6 +11,8 @@ interface TypingState {
   stopped(channelId: Id, userId: Id): void;
   /** Members typing in the channel now, in the order they started. */
   typingIn(channelId: Id, now?: number): Id[];
+  /** Drops expired indicators, and channels left with none. */
+  prune(now?: number): void;
 }
 
 export const useTyping = create<TypingState>((set, get) => ({
@@ -20,6 +22,16 @@ export const useTyping = create<TypingState>((set, get) => ({
     if (!s.byChannel[channelId]?.[userId]) return s;
     const { [userId]: _gone, ...rest } = s.byChannel[channelId];
     return { byChannel: { ...s.byChannel, [channelId]: rest } };
+  }),
+  prune: (now = Date.now()) => set((s) => {
+    const byChannel: TypingState['byChannel'] = {};
+    let changed = false;
+    for (const [channelId, members] of Object.entries(s.byChannel)) {
+      const live = Object.fromEntries(Object.entries(members).filter(([, at]) => now - at < TYPING_SHOWN_MS));
+      if (!Object.keys(live).length || Object.keys(live).length !== Object.keys(members).length) changed = true;
+      if (Object.keys(live).length) byChannel[channelId] = live;
+    }
+    return changed ? { byChannel } : s;
   }),
   typingIn: (channelId, now = Date.now()) => Object.entries(get().byChannel[channelId] ?? {}).filter(([, at]) => now - at < TYPING_SHOWN_MS).map(([id]) => id),
 }));
