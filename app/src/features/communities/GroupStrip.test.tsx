@@ -39,8 +39,9 @@ describe('GroupStrip', () => {
 
   it('marks groups with mentions or unread messages', () => {
     strip({ channels: [channel('c2', 2, 1), channel('c3', 4)] });
-    expect(screen.getByRole('button', { name: 'Star Citizen' }).querySelector('.mu-group-dot')?.textContent).toBe('@');
-    expect(screen.getByRole('button', { name: 'Helldivers 2' }).querySelector('.mu-group-dot')).not.toBeNull();
+    expect(screen.getByRole('button', { name: 'Star Citizen, mentioned' }).querySelector('.mu-group-dot')?.textContent).toBe('@');
+    expect(screen.getByRole('button', { name: 'Helldivers 2, unread' }).querySelector('.mu-group-dot')).not.toBeNull();
+    expect(screen.getByRole('button', { name: 'Helldivers 2, unread' }).getAttribute('title')).toBe('Helldivers 2');
     expect(screen.getByRole('button', { name: 'Server home' }).querySelector('.mu-group-dot')).toBeNull();
   });
 });
@@ -48,7 +49,7 @@ describe('GroupStrip', () => {
 describe('GroupPicker', () => {
   it('is a select of the groups that switches on change', () => {
     const onSelect = vi.fn();
-    render(<GroupPicker groups={groups} selectedId="a|g1" onSelect={onSelect} />);
+    render(<GroupPicker groups={groups} channels={[]} selectedId="a|g1" onSelect={onSelect} />);
     const select = screen.getByRole('combobox', { name: 'Game group' }) as HTMLSelectElement;
     expect([...select.options].map((o) => o.textContent)).toEqual(['Server home', 'Star Citizen', 'Helldivers 2']);
     expect(select.value).toBe('a|g1');
@@ -57,10 +58,19 @@ describe('GroupPicker', () => {
   });
 });
 
+describe('GroupPicker activity', () => {
+  it('marks groups with mentions or unread in the option text', () => {
+    render(<GroupPicker groups={groups} channels={[channel('c2', 2, 1), channel('c3', 4)]} selectedId={`${K}#community`} onSelect={vi.fn()} />);
+    const select = screen.getByRole('combobox', { name: 'Game group' }) as HTMLSelectElement;
+    expect([...select.options].map((o) => o.textContent)).toEqual(['Server home', 'Star Citizen (mentioned)', 'Helldivers 2 (unread)']);
+  });
+});
+
 describe('groupActivity', () => {
   const g = group('a|g1', 'Star Citizen', ['c1', 'c2']);
-  it('ignores muted channels', () => {
-    expect(groupActivity(g, [channel('c1', 5, 2)], { c1: true })).toBeNull();
+  it('muted channels add no unread, but their mentions still count', () => {
+    expect(groupActivity(g, [channel('c1', 5)], { c1: true })).toBeNull();
+    expect(groupActivity(g, [channel('c1', 5, 2)], { c1: true })).toBe('mention');
   });
   it('a mention anywhere wins over unread', () => {
     expect(groupActivity(g, [channel('c1', 5), channel('c2', 1, 1)], {})).toBe('mention');

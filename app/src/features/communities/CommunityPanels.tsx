@@ -82,7 +82,7 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
       <div className="mu-panel">
       <div style={{ padding: 8, display: 'grid', gap: 6 }}>
         {community && <CommunityMenu community={community} />}
-        {strip && narrow && <GroupPicker groups={all} selectedId={selected?.id} onSelect={select} />}
+        {strip && narrow && <GroupPicker groups={all} channels={channels} muted={muted} selectedId={selected?.id} onSelect={select} />}
         <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
           <input className="mu-input" style={{ flex: 1 }} aria-label="Filter channels" placeholder="Filter channels" value={q} onChange={(e) => setQ(e.target.value)} />
           {owner && <StructureMenu community={community} groups={groups.data ?? []} caps={caps} />}

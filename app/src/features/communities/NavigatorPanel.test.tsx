@@ -155,6 +155,6 @@ describe('game groups', () => {
     two();
     useShell.setState({ lastGroup: { [COMMUNITY]: `${S}|gone` } });
     await show();
-    expect(screen.getByRole('button', { name: 'Server home' }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByRole('button', { name: /^Server home/ }).getAttribute('aria-pressed')).toBe('true');
   });
 });
