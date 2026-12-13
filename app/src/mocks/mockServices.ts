@@ -1,5 +1,5 @@
 import type { AccountSession, IconTarget, Services, RealtimeEvent, ConnectionState, RegisterResult, ServerAccount, SignInResult, SteamState } from '@/services/types';
-import type { Attachment, Availability, Category, Channel, Community, Id, DocumentComment, DocumentNode, DocumentRevisionContent, Emote, FormDefinition, GameGroup, Message, Poll, TaskItem } from '@/types/models';
+import type { Attachment, Availability, Category, Channel, Community, Id, DocumentComment, DocumentNode, DocumentRevisionContent, Emote, FormDefinition, FormResponse, GameGroup, Message, Poll, TaskItem } from '@/types/models';
 import { ApiError } from '@/services/http/client';
 import { isCompatible, type ServerConnectionState } from '@/types/capabilities';
 import * as d from './data';
@@ -22,8 +22,10 @@ async function call<T>(service: string, fn: () => T): Promise<T> {
   return structuredClone(fn());
 }
 const notFound = (what: string): never => { throw new Error(`${what} not found`); };
-/** Refusals the server answers with 409, in its words. */
+/** Refusals in the server's shape (server/src/api/error.rs); 409s in its words. */
+const invalid = (fields: Record<string, string>): never => { throw new ApiError('validation_failed', 'One or more fields are invalid', 400, fields); };
 const conflict = (message: string): never => { throw new ApiError('conflict', message, 409); };
+const forbidden = (): never => { throw new ApiError('forbidden', 'You do not have permission to do that', 403); };
 const staleRevision = (): never => { throw new ApiError('revision_conflict', 'Someone saved a newer revision', 409); };
 let seq = 1000;
 /** Mock invite codes → community ids. */
@@ -37,6 +39,9 @@ export function createMockServices(): Services {
   const db = structuredClone({ ...d, ...srv });
   const serverState: Record<string, ServerConnectionState> = { ...srv.initialConnectionState };
   const uploads = new Map<string, { attachment: Attachment; blob: Blob }>();
+  /** Form responses by channel. */
+  const responses = new Map<string, FormResponse[]>();
+  const managesChannel = (channelId: Id) => db.communities.find((c) => c.id === db.channels.find((ch) => ch.id === channelId)?.communityId)?.myRole === 'Owner';
   // The mock's emotes, in every community ('*'); pictures are drawn from the name.
   let emotes: Emote[] = ['o7', 'gg', 'pog', 'hullc', 'salute'].map((name) => ({ id: `emote-${name}`, communityId: '*', name, animated: false }));
   const emoteBlobs = new Map<string, Blob>();
@@ -407,7 +412,12 @@ export function createMockServices(): Services {
       deleteThread: (tid) => call('collaboration', () => { db.threads = db.threads.filter((t) => t.id !== tid); db.forumPosts = db.forumPosts.filter((p) => p.threadId !== tid); }),
       listTasks: (cid) => call('collaboration', () => db.tasks.filter((t) => cid === null ? t.assigneeId === d.ME_ID || (t.channelId === null && t.creatorId === d.ME_ID) : t.channelId === cid)),
       createTask: (cid, input) => call('collaboration', () => {
-        const t: TaskItem = { id: nextId('task'), channelId: cid, creatorId: d.ME_ID, title: input.title, assigneeId: input.assigneeId ?? (cid === null ? d.ME_ID : null), due: input.due ?? null, priority: input.priority ?? 'medium', done: false };
+        // As server/src/tasks.rs: a one-line title of 1–200 characters; a personal task is mine or nobody's.
+        const title = input.title.trim();
+        if (!title || title.length > 200 || /[\u0000-\u001f\u007f]/.test(title)) invalid({ title: '1 to 200 characters on one line, without control characters' });
+        if (input.priority && !['high', 'medium', 'low'].includes(input.priority)) invalid({ priority: 'high, medium or low' });
+        if (cid === null && input.assigneeId && input.assigneeId !== d.ME_ID) invalid({ assigneeId: "Personal tasks are yours or nobody's" });
+        const t: TaskItem = { id: nextId('task'), channelId: cid, creatorId: d.ME_ID, title, assigneeId: input.assigneeId ?? (cid === null ? d.ME_ID : null), due: input.due ?? null, priority: input.priority ?? 'medium', done: false };
         db.tasks.push(t);
         return t;
       }),
@@ -421,7 +431,9 @@ export function createMockServices(): Services {
       }),
       vote: (id, i) => call('collaboration', () => {
         const p = db.polls.find((x) => x.id === id) ?? notFound('Poll');
-        if (p.closed) throw new Error('This poll is closed.');
+        // As server/src/polls.rs: 409 once closed; an option must index the poll's options.
+        if (p.closed) conflict('The poll is closed');
+        if (i !== null && !(Number.isInteger(i) && i >= 0 && i < p.options.length)) invalid({ option: "An index into the poll's options" });
         // Counts include my vote, as on the server.
         if (p.myVote !== null) { p.options[p.myVote]!.votes--; p.totalVotes--; }
         if (i !== null) { p.options[i]!.votes++; p.totalVotes++; }
@@ -443,10 +455,25 @@ export function createMockServices(): Services {
         for (const field of f.fields) { const v = answers[field.id]?.trim() ?? ''; if (field.required && !v) throw new Error(`${field.label} is required`); if (field.minLength && v.length < field.minLength) throw new Error(`${field.label} needs at least ${field.minLength} characters`); }
         if (!f.myResponse) f.responseCount++;
         f.myResponse = answers; f.myStatus = f.kind === 'application' ? 'pending' : 'submitted';
+        const list = responses.get(cid) ?? [];
+        const mine: FormResponse = { id: `resp-${cid}`, channelId: cid, userId: d.ME_ID, fields: f.fields, answers, status: f.myStatus, reviewerId: null, createdAt: new Date().toISOString() };
+        responses.set(cid, [...list.filter((r) => r.userId !== d.ME_ID), mine]);
         return f;
       }),
-      listResponses: (cid) => call('collaboration', () => { const f = db.forms.find((x) => x.channelId === cid); return f?.myResponse ? [{ id: `resp-${cid}`, channelId: cid, userId: d.ME_ID, fields: f.fields, answers: f.myResponse, status: f.myStatus ?? 'submitted', reviewerId: null, createdAt: new Date().toISOString() }] : []; }),
-      decideResponse: (rid, decision) => call('collaboration', () => { const f = db.forms.find((x) => `resp-${x.channelId}` === rid); if (f) f.myStatus = decision === 'approve' ? 'approved' : 'denied'; }),
+      // As server/src/forms.rs: every response, oldest first, to whoever manages the channel (owners in the mock).
+      listResponses: (cid) => call('collaboration', () => {
+        if (!managesChannel(cid)) forbidden();
+        return responses.get(cid) ?? [];
+      }),
+      decideResponse: (rid, decision) => call('collaboration', () => {
+        const r = [...responses.values()].flat().find((x) => x.id === rid) ?? notFound('Response');
+        if (!managesChannel(r.channelId)) forbidden();
+        if (r.status !== 'pending') conflict('Only pending applications can be decided');
+        r.status = decision === 'approve' ? 'approved' : 'denied';
+        r.reviewerId = d.ME_ID;
+        const f = db.forms.find((x) => x.channelId === r.channelId);
+        if (f && r.userId === d.ME_ID) f.myStatus = r.status;
+      }),
     },
     discovery: {
       listIndexers: () => call('discovery', () => db.indexers),
