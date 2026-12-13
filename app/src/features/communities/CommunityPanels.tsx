@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ChevronDown, ChevronRight, LayoutList, LogIn, Plus, Settings, UserPlus } from 'lucide-react';
+import { LayoutList, LogIn, Plus, Settings, UserPlus } from 'lucide-react';
 import { ChannelRow } from './ChannelRow';
 import { CreateCommunityDialog, InviteDialog, JoinCommunityDialog } from './CommunityDialogs';
 import { CommunityMenu } from './CommunityMenu';
@@ -15,6 +15,11 @@ import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, IconButton, Row, Section } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
 import { openForumBoard } from '@/features/workspaces/actions';
+import { useNarrow } from '@/features/workspaces/narrow';
+import { useShell } from '@/stores/shellStore';
+import { useSettings } from '@/stores/settingsStore';
+import { GroupPicker, GroupStrip } from './GroupStrip';
+import { selectedGroup } from './groups';
 
 /** Communities grouped by the server that hosts them. Each server has its own account and state. */
 export function CommunitiesPanel() {
@@ -61,12 +66,23 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
   const caps = useCapabilities(serverId).data;
   // Channels of disabled server modules disappear from navigation.
   const channels = (useChannels(active).data ?? []).filter((c) => isChannelAvailable(caps, c.type));
-  const [open, setOpen] = useState<Record<string, boolean>>({});
   const [q, setQ] = useState('');
+  const narrow = useNarrow();
+  const muted = useSettings((s) => s.mutedChannels);
+  const all = groups.data ?? [];
+  // One group at a time (Guilded's strip); the base group only, until a game group exists.
+  const selected = selectedGroup(all, useShell((s) => s.lastGroup[active]));
+  const select = (id: string) => useShell.getState().rememberGroup(active, id);
+  const strip = all.length > 1;
+  const settingsFor = (g: GameGroup) => owner && !g.id.endsWith('#community')
+    ? <span className="mu-row-actions"><IconButton icon={Settings} label={`Group settings for ${g.name}`} onClick={() => setEditing({ group: g })} /></span> : null;
   return (
-    <div className="mu-panel">
+    <div className="mu-panel mu-navigator">
+      {strip && !narrow && community && <GroupStrip community={community} groups={all} channels={channels} muted={muted} selectedId={selected?.id} onSelect={select} canAdd={owner} />}
+      <div className="mu-panel">
       <div style={{ padding: 8, display: 'grid', gap: 6 }}>
         {community && <CommunityMenu community={community} />}
+        {strip && narrow && <GroupPicker groups={all} channels={channels} muted={muted} selectedId={selected?.id} onSelect={select} />}
         <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
           <input className="mu-input" style={{ flex: 1 }} aria-label="Filter channels" placeholder="Filter channels" value={q} onChange={(e) => setQ(e.target.value)} />
           {owner && <StructureMenu community={community} groups={groups.data ?? []} caps={caps} />}
@@ -76,13 +92,13 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
         <ServerGate serverId={serverId}>
         {channels.some((c) => c.type === 'forum') && !q && <Row onClick={() => openForumBoard(active)} leading={<LayoutList size={16} aria-hidden />} title="Forums" sub="Every forum, by group and category" />}
         <QueryState query={groups}>
-          {(gs) => <>{gs.map((g) => {
-            const isOpen = q !== '' || (open[g.id] ?? true);
+          {(gs) => <>{(q ? gs : gs.filter((g) => g.id === selected?.id)).map((g) => {
+            // Searching lists every group under its heading; otherwise only the selected group, with its settings for owners.
+            const heading = q || settingsFor(g);
             return (
               <div key={g.id}>
-                <Row onClick={() => setOpen({ ...open, [g.id]: !isOpen })} leading={isOpen ? <ChevronDown size={16} aria-hidden /> : <ChevronRight size={16} aria-hidden />} title={g.name} sub={g.game ? `Game group · ${g.game}` : 'Community-wide'}
-                  trailing={owner && !g.id.endsWith('#community') ? <span className="mu-row-actions"><IconButton icon={Settings} label={`Group settings for ${g.name}`} onClick={() => setEditing({ group: g })} /></span> : null} />
-                {isOpen && g.categories.map((cat) => (
+                {heading && <Row title={g.name} sub={g.game ? `Game group · ${g.game}` : 'Community-wide'} trailing={settingsFor(g)} />}
+                {g.categories.map((cat) => (
                   <div key={cat.id}>
                     <div className="mu-section-label mu-category" style={{ paddingLeft: 30 }}><span style={{ flex: 1 }}>{cat.name}</span>{owner && !cat.id.endsWith('#uncategorized') && <span className="mu-row-actions"><IconButton icon={Settings} label={`Category settings for ${cat.name}`} onClick={() => setEditing({ category: cat })} /></span>}</div>
                     {cat.channelIds.map((id) => channels.find((c) => c.id === id)).filter((c): c is Channel => !!c && c.name.includes(q)).map((c) => (
@@ -95,6 +111,7 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
           })}</>}
         </QueryState>
         </ServerGate>
+      </div>
       </div>
       {editing && 'channel' in editing && <ChannelSettingsDialog key={editing.channel.id} communityId={active} channel={editing.channel} groups={groups.data ?? []} open onOpenChange={closeEditing} />}
       {editing && 'category' in editing && <CategorySettingsDialog key={editing.category.id} communityId={active} category={editing.category} open onOpenChange={closeEditing} />}

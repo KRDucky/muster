@@ -7,6 +7,7 @@ import { addModulePanel } from './layout';
 import { getModule } from './modules';
 import { STREAM_SIDE } from './presets';
 import { focusInto, visualOrder, stepFrom } from './panelFocus';
+import { groupOfChannel } from '@/features/communities/groups';
 
 /**
  * Imperative workspace actions used by panels, the palette and shortcuts.
@@ -123,6 +124,8 @@ export async function openChannel(channelId: Id) {
   // Direct messages live on Home, as in Guilded.
   if (channel.type === 'dm' || channel.type === 'group-dm') { openConversation(channelId); return; }
   if (channel.type === 'text' && channel.communityId) useShell.getState().rememberText(channel.communityId, channelId);
+  // The navigator follows to the channel's game group (search, links and notifications land here).
+  if (channel.communityId) useShell.getState().rememberGroup(channel.communityId, groupOfChannel(channel));
   // The dock may have been replaced while the channel loaded: use the one bound now.
   const api = current;
   if (!api) return;
