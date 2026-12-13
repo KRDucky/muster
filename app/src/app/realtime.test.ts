@@ -160,4 +160,45 @@ describe('bindRealtime', () => {
     expect(data?.pages.map((p) => p.items.map((m) => `${m.id}:${m.body}`))).toEqual([['m2:new', 'm1:first, edited'], []]);
     expect(spy.mock.calls.map(([f]) => f?.queryKey)).not.toContainEqual(qk.messages('c8'));
   });
+
+  it('clears the unread count in place when my read reaches the newest message it holds', () => {
+    const qc = new QueryClient();
+    qc.setQueryData(qk.messages('c1'), { pages: [{ items: [{ ...message('c1', 'u2'), id: 'm9' }], nextCursor: null }], pageParams: [undefined] });
+    qc.setQueryData(qk.channels('k1'), [{ ...dmChannel('c1'), type: 'text', communityId: 'k1', unreadCount: 1, mentionCount: 1 }]);
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+    bindRealtime(qc);
+    push({ type: 'channel.read', channelId: 'c1', lastReadId: 'm9' });
+    expect(spy.mock.calls.map(([f]) => JSON.stringify(f?.queryKey))).not.toContain('["channels"]');
+    expect(qc.getQueryData<{ unreadCount: number; mentionCount: number }[]>(qk.channels('k1'))?.[0]).toMatchObject({ unreadCount: 0, mentionCount: 0 });
+    // A read that stops short of what this client holds still asks the server.
+    push({ type: 'channel.read', channelId: 'c1', lastReadId: 'm8' });
+    expect(spy.mock.calls.map(([f]) => JSON.stringify(f?.queryKey))).toContain('["channels"]');
+  });
+
+  const post = { id: 'p2', threadId: 't3', authorId: 'u2', body: 'Reply', markup: 'markdown' as const, createdAt: '2026-12-11T10:00:00Z', editedAt: null, replyToId: null };
+
+  it('refreshes the open thread and the board when a forum post is edited or deleted', () => {
+    const qc = new QueryClient();
+    qc.setQueryData(qk.thread('t3'), { thread: { id: 't3', channelId: 'f1' }, posts: [{ ...post, id: 't3' }, post] });
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+    bindRealtime(qc);
+    const keys = () => spy.mock.calls.map(([f]) => JSON.stringify(f?.queryKey));
+    push({ type: 'message.updated', message: { ...message('f1', 'u2'), id: 'p2', threadId: 't3' } });
+    expect(keys()).toEqual(expect.arrayContaining([JSON.stringify(qk.thread('t3')), JSON.stringify(qk.threads('f1')), JSON.stringify(['forumSummaries'])]));
+    spy.mockClear();
+    push({ type: 'message.deleted', messageId: 'p2', channelId: 'f1' });
+    expect(keys()).toEqual(expect.arrayContaining([JSON.stringify(qk.thread('t3')), JSON.stringify(qk.threads('f1')), JSON.stringify(['forumSummaries'])]));
+  });
+
+  it('refreshes the gallery when a message with files arrives', () => {
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+    bindRealtime(qc);
+    const keys = () => spy.mock.calls.map(([f]) => JSON.stringify(f?.queryKey));
+    push({ type: 'message.created', message: message('g1', 'u2') });
+    expect(keys()).not.toContain(JSON.stringify(['media', 'g1']));
+    const file = { id: 'a1', name: 'shot.png', contentType: 'image/png', size: 1, url: '' };
+    push({ type: 'message.created', message: { ...message('g1', 'u2'), id: 'm10', attachments: [file] } as never });
+    expect(keys()).toContain(JSON.stringify(['media', 'g1']));
+  });
 });
