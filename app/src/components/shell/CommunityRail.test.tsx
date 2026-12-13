@@ -42,21 +42,22 @@ describe('community rail', () => {
   it('lists every community and switches to it, leaving Home', async () => {
     wrap(<CommunityRail />);
     const test = await screen.findByRole('button', { name: 'Test Wing' });
-    expect(screen.getByRole('button', { name: 'Weekend Wing' }).getAttribute('aria-pressed')).toBe('false'); // on Home, no community is pressed
+    expect(screen.getByRole('button', { name: 'Weekend Wing' }).getAttribute('aria-current')).toBeNull(); // on Home, no community is current
     fireEvent.click(test);
     expect(useUi.getState().activeCommunityId).toBe(`${A}|k2`);
     expect(useShell.getState().view).toBe('events');
-    expect(test.getAttribute('aria-pressed')).toBe('true');
+    expect(test.getAttribute('aria-current')).toBe('true');
+    expect(test.hasAttribute('aria-pressed')).toBe(false);
   });
 
   it('Home shows the Home view', async () => {
     useShell.setState({ view: 'community' });
     wrap(<CommunityRail />);
     const home = screen.getByRole('button', { name: 'Home' });
-    expect(home.getAttribute('aria-pressed')).toBe('false');
+    expect(home.getAttribute('aria-current')).toBeNull();
     fireEvent.click(home);
     expect(useShell.getState().view).toBe('home');
-    expect(home.getAttribute('aria-pressed')).toBe('true');
+    expect(home.getAttribute('aria-current')).toBe('true');
   });
 
   it('the add button offers create, join and discover', async () => {

@@ -48,20 +48,20 @@ export function CommunityRail() {
       <Popover.Trigger className="mu-icon-btn mu-rail-narrow" aria-label="Communities"><Users size={18} aria-hidden /></Popover.Trigger>
       <Popover.Portal>
         <Popover.Content className="mu-menu" sideOffset={4} align="start" style={{ width: 260, padding: 4 }}>
-          <Popover.Close asChild><button type="button" className="mu-row" aria-pressed={home} onClick={() => useShell.getState().goHome()}><House size={16} aria-hidden />Home</button></Popover.Close>
+          <Popover.Close asChild><button type="button" className="mu-row" aria-current={home || undefined} onClick={() => useShell.getState().goHome()}><House size={16} aria-hidden />Home</button></Popover.Close>
           {failed && retry}
-          {communities.map((c) => <Popover.Close asChild key={c.id}><button type="button" className="mu-row" aria-pressed={!home && c.id === active} onClick={() => selectCommunity(c.id)}><CommunityIcon name={c.name} iconId={c.iconId} size={20} />{c.name}</button></Popover.Close>)}
+          {communities.map((c) => <Popover.Close asChild key={c.id}><button type="button" className="mu-row" aria-current={(!home && c.id === active) || undefined} onClick={() => selectCommunity(c.id)}><CommunityIcon name={c.name} iconId={c.iconId} size={20} />{c.name}</button></Popover.Close>)}
           <AddActions onPick={setDialog} />
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
   ) : (
     <nav className="mu-rail" aria-label="Communities">
-      <button type="button" className="mu-rail-item" aria-label="Home" title="Home" aria-pressed={home} onClick={() => useShell.getState().goHome()}><House size={20} aria-hidden /></button>
+      <button type="button" className="mu-rail-item" aria-label="Home" title="Home" aria-current={home || undefined} onClick={() => useShell.getState().goHome()}><House size={20} aria-hidden /></button>
       <span className="mu-rail-sep" aria-hidden />
       {failed && retry}
       {communities.map((c) => (
-        <button key={c.id} type="button" className="mu-rail-item" aria-label={c.name} title={c.name} aria-pressed={!home && c.id === active} onClick={() => selectCommunity(c.id)}>
+        <button key={c.id} type="button" className="mu-rail-item" aria-label={c.name} title={c.name} aria-current={(!home && c.id === active) || undefined} onClick={() => selectCommunity(c.id)}>
           <CommunityIcon name={c.name} iconId={c.iconId} size={40} />
         </button>
       ))}

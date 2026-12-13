@@ -14,13 +14,14 @@ const strip = (props: Partial<Parameters<typeof GroupStrip>[0]> = {}) =>
   render(<QueryClientProvider client={new QueryClient()}><GroupStrip community={community} groups={groups} channels={[]} selectedId={`${K}#community`} onSelect={vi.fn()} canAdd={false} {...props} /></QueryClientProvider>);
 
 describe('GroupStrip', () => {
-  it('lists Server home, then the groups in order, with the selected one pressed', () => {
+  it('lists Server home, then the groups in order, with the selected one current', () => {
     strip({ selectedId: 'a|g1' });
     const nav = screen.getByRole('navigation', { name: 'Game groups' });
     const buttons = within(nav).getAllByRole('button');
     expect(buttons.map((b) => b.getAttribute('aria-label'))).toEqual(['Server home', 'Star Citizen', 'Helldivers 2']);
     expect(buttons.map((b) => b.getAttribute('title'))).toEqual(['Server home', 'Star Citizen', 'Helldivers 2']);
-    expect(buttons.map((b) => b.getAttribute('aria-pressed'))).toEqual(['false', 'true', 'false']);
+    expect(buttons.map((b) => b.getAttribute('aria-current'))).toEqual([null, 'true', null]);
+    expect(buttons.some((b) => b.hasAttribute('aria-pressed'))).toBe(false);
   });
 
   it('clicking a group selects it', () => {

@@ -35,7 +35,7 @@ export function GroupStrip({ community, groups, channels, muted = {}, selectedId
         const name = label(g, i);
         const activity = groupActivity(g, channels, muted);
         return (
-          <button key={g.id} type="button" className="mu-group-item" aria-label={activity ? `${name}, ${spoken(activity)}` : name} title={name} aria-pressed={g.id === selectedId} onClick={() => onSelect(g.id)}>
+          <button key={g.id} type="button" className="mu-group-item" aria-label={activity ? `${name}, ${spoken(activity)}` : name} title={name} aria-current={g.id === selectedId || undefined} onClick={() => onSelect(g.id)}>
             <CommunityIcon name={name} iconId={g.iconId} size={36} />
             {activity && <span className="mu-group-dot" data-tone={activity} aria-hidden>{activity === 'mention' ? '@' : ''}</span>}
           </button>
