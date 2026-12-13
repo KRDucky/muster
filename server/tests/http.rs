@@ -24446,11 +24446,24 @@ async fn community_and_group_icons() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(icon_rows(Some(group_uuid)).await, 0);
 
-    // Removing.
-    let (status, _, _) = h
+    // Removing frees space, so it works even when the community is over its quota.
+    let quota: i64 = sqlx::query_scalar("SELECT community_storage_bytes FROM instance_settings")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE instance_settings SET community_storage_bytes = 1")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, _, body) = h
         .call(Method::DELETE, &format!("{base}/icon"), Some(&owner), None)
         .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    sqlx::query("UPDATE instance_settings SET community_storage_bytes = $1")
+        .bind(quota)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     let (_, _, shown) = h.call(Method::GET, &base, Some(&owner), None).await;
     assert!(shown["iconId"].is_null(), "{shown}");
     let (status, _, _) = h

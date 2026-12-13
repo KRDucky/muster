@@ -51,9 +51,10 @@ impl Owner {
     }
 }
 
-/// Checks who may change the icon (and that the group exists), and that
-/// `pending` bytes fit; returns the size limit.
-async fn admit(conn: &mut PgConnection, owner: Owner, user: Uuid, pending: i64) -> ApiResult<i64> {
+/// Checks who may change the icon, and that the group exists. Takes the
+/// community lock, so it comes before touching any icon row (the order group
+/// and community deletion lock in).
+async fn authorize(conn: &mut PgConnection, owner: Owner, user: Uuid) -> ApiResult<()> {
     match owner.group {
         None => {
             permissions::check_in_shared(
@@ -86,12 +87,17 @@ async fn admit(conn: &mut PgConnection, owner: Owner, user: Uuid, pending: i64) 
             }
         }
     }
+    Ok(())
+}
+
+/// That `pending` more bytes fit; returns the size limit.
+async fn room(conn: &mut PgConnection, community: Uuid, pending: i64) -> ApiResult<i64> {
     let limits = files::limits(conn).await?;
     let max = MAX_ICON_BYTES.min(limits.max_upload_bytes);
     if pending > max {
         return Err(files::too_large(max));
     }
-    let used = files::used(conn, owner.community).await?;
+    let used = files::used(conn, community).await?;
     if used.saturating_add(pending) > limits.community_storage_bytes {
         return Err(files::storage_full());
     }
@@ -111,7 +117,8 @@ async fn set(
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(0);
     let mut tx = state.db.begin().await?;
-    let max = admit(&mut tx, owner, user, declared).await?;
+    authorize(&mut tx, owner, user).await?;
+    let max = room(&mut tx, owner.community, declared).await?;
     tx.rollback().await?;
 
     let id = Uuid::now_v7();
@@ -148,12 +155,13 @@ async fn replace(
 ) -> ApiResult<()> {
     let mut tx = state.db.begin().await?;
     files::lock_quota(&mut tx, owner.community).await?;
+    authorize(&mut tx, owner, user).await?;
     sqlx::query("DELETE FROM icons WHERE community_id = $1 AND group_id IS NOT DISTINCT FROM $2")
         .bind(owner.community)
         .bind(owner.group)
         .execute(&mut *tx)
         .await?;
-    admit(&mut tx, owner, user, stored.size).await?;
+    room(&mut tx, owner.community, stored.size).await?;
     let inserted = sqlx::query(
         "INSERT INTO icons (id, community_id, group_id, size_bytes, sha256, content_type)
          VALUES ($1, $2, $3, $4, $5, $6)",
@@ -188,7 +196,9 @@ async fn replace(
 
 async fn remove(state: &AppState, owner: Owner, user: Uuid) -> ApiResult<StatusCode> {
     let mut tx = state.db.begin().await?;
-    admit(&mut tx, owner, user, 0).await?;
+    // Removing frees space: no quota check, but the same lock as replacing.
+    files::lock_quota(&mut tx, owner.community).await?;
+    authorize(&mut tx, owner, user).await?;
     let removed = sqlx::query(
         "DELETE FROM icons WHERE community_id = $1 AND group_id IS NOT DISTINCT FROM $2",
     )
