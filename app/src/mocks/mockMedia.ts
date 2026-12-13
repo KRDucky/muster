@@ -28,13 +28,6 @@ export function createMockMediaService(participants: () => string[]): MediaServi
   const stopTicker = () => { if (timer) clearInterval(timer); timer = null; };
 
   return {
-    async listDevices() {
-      return {
-        inputs: [{ id: 'mv7', label: 'Shure MV7 (USB)' }, { id: 'headset', label: 'Headset microphone' }, { id: 'default', label: 'System default' }],
-        outputs: [{ id: 'hp', label: 'Headphones (Realtek)' }, { id: 'spk', label: 'Speakers' }, { id: 'default', label: 'System default' }],
-        cameras: [{ id: 'cam', label: 'Integrated camera' }],
-      };
-    },
     async listShareSources() {
       return [
         { id: 'd1', kind: 'screen', label: 'Display 1', detail: '2560 × 1440' },

@@ -1,9 +1,7 @@
-import { useEffect, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Tabs from '@radix-ui/react-tabs';
 import * as Switch from '@radix-ui/react-switch';
-import type { ReactNode } from 'react';
-import { VOICE_PROFILES, type AudioProcessing, type AudioSettings, type MediaDevices, type VoiceProfileId } from '@/services/media';
+import { VOICE_PROFILES, type AudioProcessing, type AudioSettings, type VoiceProfileId } from '@/services/media';
 import { media } from '@/services/container';
 import { useSettings, type Accent, type Density, type ShortcutId, type Theme } from '@/stores/settingsStore';
 import { useCapabilities, useCommunities } from '@/hooks/queries';
@@ -13,10 +11,9 @@ import { useSession } from '@/stores/sessionStore';
 import { useUi } from '@/stores/uiStore';
 import { Segmented } from '@/components/ui/primitives';
 import { AccountSettings } from '@/features/servers/AccountSettings';
+import { DeviceSettings } from './DeviceSettings';
+import { Setting } from './Setting';
 
-function Setting({ label, help, children }: { label: string; help?: string; children: ReactNode }) {
-  return <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '9px 0', borderBottom: '1px solid var(--mu-line)' }}><div style={{ flex: 1 }}><div>{label}</div>{help && <div style={{ fontSize: 11.5, color: 'var(--mu-text-3)' }}>{help}</div>}</div>{children}</div>;
-}
 function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label: string }) {
   return <Switch.Root checked={checked} onCheckedChange={onChange} aria-label={label} style={{ width: 36, height: 20, borderRadius: 10, border: '1px solid var(--mu-line-2)', background: checked ? 'var(--mu-accent)' : 'var(--mu-bg-3)', position: 'relative', padding: 0 }}><Switch.Thumb style={{ display: 'block', width: 14, height: 14, borderRadius: '50%', background: checked ? 'var(--mu-accent-text)' : 'var(--mu-text-2)', transform: `translateX(${checked ? 18 : 2}px)` }} /></Switch.Root>;
 }
@@ -32,8 +29,6 @@ export function PreferencesDialog() {
   const open = useUi((s) => s.preferencesOpen);
   const s = useSettings();
   const session = useSession();
-  const [devices, setDevices] = useState<MediaDevices | null>(null);
-  useEffect(() => { if (open) void media().listDevices().then(setDevices); }, [open]);
   const active = useUi((x) => x.activeCommunityId);
   const caps = useCapabilities(useCommunities().data?.find((c) => c.id === active)?.instanceId).data;
   const setAudio = (patch: Partial<AudioSettings>) => { const audio = { ...s.audio, ...patch }; s.set({ audio }); void media().applyAudioSettings(audio); };
@@ -61,8 +56,7 @@ export function PreferencesDialog() {
                 <Setting label="Reduce motion"><Toggle label="Reduce motion" checked={s.reducedMotion} onChange={(v) => s.set({ reducedMotion: v })} /></Setting>
               </Tabs.Content>
               <Tabs.Content value="voice">
-                <Setting label="Input device"><select className="mu-input" aria-label="Input device" value={s.audio.inputDeviceId} onChange={(e) => setAudio({ inputDeviceId: e.target.value })}>{devices?.inputs.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}</select></Setting>
-                <Setting label="Output device"><select className="mu-input" aria-label="Output device" value={s.audio.outputDeviceId} onChange={(e) => setAudio({ outputDeviceId: e.target.value })}>{devices?.outputs.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}</select></Setting>
+                <DeviceSettings inputId={s.audio.inputDeviceId} outputId={s.audio.outputDeviceId} onChange={setAudio} />
                 <Setting label="Voice quality" help={`Opus, 48 kHz. ${caps ? `This server allows up to ${caps.limits.maxAudioKbps} kbps.` : ''} Every profile is free.`}>
                   <select className="mu-input" aria-label="Voice quality" value={s.audio.profile} onChange={(e) => setAudio({ profile: e.target.value as VoiceProfileId })}>
                     {VOICE_PROFILES.map((v) => <option key={v.id} value={v.id} disabled={!!caps && v.kbps > caps.limits.maxAudioKbps}>{v.label} · {v.kbps} kbps {v.channels === 2 ? 'stereo' : 'mono'}{caps && v.kbps > caps.limits.maxAudioKbps ? ' (above server limit)' : ''}</option>)}
