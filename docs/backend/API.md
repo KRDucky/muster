@@ -588,8 +588,28 @@ becomes its owner; anyone else gets `403 forbidden`. Once the server has a
 community, including a suspended one or one in its deletion grace period,
 creating another is `409 community_exists`; after the old one is deleted, an
 administrator can create a new one. Servers that already held several keep
-them. (An account owns at most 10.) `tag` is 1–4 letters or digits, stored uppercase. A community is
-returned as:
+them. (An account owns at most 10.) `tag` is 1–4 letters or digits, stored uppercase. 
+**Starter kinds** (design 2026-12-12). Create may also take `"kind"`:
+`milsim`, `clan`, `friends`, `creator` or `blank`. A kind makes its
+categories and channels in the same transaction as the community, with no
+group and positions in order, and without `channel.create` audit entries
+(the creation is the one entry). Channels left open by their type that
+belong to staff start restricted: the default role is denied the permission
+and the named preset roles are allowed it (milsim `operations`:
+`messages.send` for Admin, Moderator, Officer; milsim `command net`:
+`net.transmit` for the same; creator `polls`: `messages.send` for Admin,
+Moderator). No `kind`, or `blank`, makes an empty community as before; an
+unknown kind is `400` keyed `kind`. `GET /api/v1/communities/kinds` (any
+session) lists them, `blank` included:
+
+```json
+{ "items": [ { "id": "milsim", "name": "Milsim unit",
+  "summary": "Ops calendar, applications, squad voice",
+  "categories": [ { "name": "Information",
+    "channels": [ { "type": "announcement", "name": "announcements" }, … ] }, … ] }, … ] }
+```
+
+A community is returned as:
 
 ```json
 { "id": "…", "name": "Heresy Gaming", "tag": "HGN", "description": "",
@@ -2246,6 +2266,7 @@ was created with: editing the message does not change it.
 | `DELETE /api/v1/admin/invites/{id}` | instance admin | Backend 02 |
 | `GET /api/v1/permissions` | none | Backend 03 |
 | `GET`, `POST /api/v1/communities`; `POST /api/v1/communities/join` | session | Backend 03 |
+| `GET /api/v1/communities/kinds` | session | Starter kinds |
 | `GET`, `PUT`, `DELETE /api/v1/communities/{id}`; `POST …/owner`, `POST …/leave`, `GET …/audit` | member (+ permission or owner) | Backend 03 |
 | `POST /api/v1/communities/{id}/restore` | owner | Backend 09 |
 | `GET`, `POST …/roles`; `PUT`, `DELETE …/roles/{roleId}` | member (+ `roles.manage`) | Backend 03 |
