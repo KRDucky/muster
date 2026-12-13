@@ -112,6 +112,20 @@ describe('communities from the real server', () => {
     expect(groups.every((g) => g.communityId === k1)).toBe(true);
   });
 
+  it("shows a channel filed under another group's category as loose in its own group", async () => {
+    const { communities } = setup({
+      [A]: {
+        'GET /communities/k1/groups': page([{ id: 'g1', name: 'SC', game: 'Star Citizen', position: 1 }]),
+        'GET /communities/k1/categories': page([{ id: 'cat2', groupId: 'g1', name: 'Ops', position: 0 }]),
+        'GET /communities/k1/channels': page([channel('misfiled', { categoryId: 'cat2' })]),
+        'GET /communities/k1/members': page([]),
+      },
+    });
+    const groups = await communities.getGroups(tag(A, 'k1'));
+    expect(groups[0]!.categories).toEqual([{ id: `${tag(A, 'k1')}#community#uncategorized`, name: 'Channels', channelIds: [tag(A, 'misfiled')] }]);
+    expect(groups[1]!.categories).toEqual([{ id: tag(A, 'cat2'), name: 'Ops', channelIds: [] }]);
+  });
+
   it('maps channels, keeps radio nets as nets, and drops unknown types', async () => {
     const { communities } = setup({
       [A]: { 'GET /communities/k1/channels': page([channel('t'), channel('n', { type: 'net' }), channel('x', { type: 'hologram' })]) },
