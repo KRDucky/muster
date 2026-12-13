@@ -3,7 +3,7 @@ import type { DockviewApi } from 'dockview';
 import { useShell } from '@/stores/shellStore';
 import { applyPending, bindDockviewApi, contentGroup, moduleHome, replaceCard, openChannel, openConversation, openForumBoard, openModule, retargetStaleChannel, routeOpen, unbindDockviewApi } from './actions';
 
-const getChannel = vi.fn(async (id: string) => ({ id, name: `name-${id}`, type: id.startsWith('v') ? 'voice' : id.startsWith('d') ? 'dm' : id.startsWith('f') ? 'forum' : id.startsWith('cal') ? 'calendar' : 'text', communityId: id.startsWith('d') ? null : 'k1' }));
+const getChannel = vi.fn(async (id: string) => ({ id, name: `name-${id}`, groupId: id === 'c7' ? 'g7' : null, type: id.startsWith('v') ? 'voice' : id.startsWith('d') ? 'dm' : id.startsWith('f') ? 'forum' : id.startsWith('cal') ? 'calendar' : 'text', communityId: id.startsWith('d') ? null : 'k1' }));
 vi.mock('@/services/container', () => ({
   services: () => ({ communities: { getChannel: (id: string) => getChannel(id), markRead: async () => undefined } }),
   desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
@@ -32,6 +32,20 @@ describe('openChannel', () => {
     await openChannel('c9');
     await openChannel('v1');
     expect(useShell.getState().lastText).toEqual({ k1: 'c9' });
+    unbindDockviewApi(api);
+  });
+
+  it("selects the opened channel's game group in its community", async () => {
+    useShell.setState({ lastGroup: { k2: 'g2' } });
+    const card = channelPanel('c1');
+    const api = { panels: [card], activePanel: card, addPanel: vi.fn(), groups: [] } as unknown as DockviewApi;
+    bindDockviewApi(api);
+    await openChannel('c7');
+    expect(useShell.getState().lastGroup).toEqual({ k1: 'g7', k2: 'g2' });
+    await openChannel('v1');
+    expect(useShell.getState().lastGroup).toEqual({ k1: 'k1#community', k2: 'g2' });
+    await openChannel('d1');
+    expect(useShell.getState().lastGroup).toEqual({ k1: 'k1#community', k2: 'g2' });
     unbindDockviewApi(api);
   });
 });

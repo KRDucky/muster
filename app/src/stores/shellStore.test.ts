@@ -52,4 +52,19 @@ describe('shell store', () => {
     useShell.getState().rememberText('k2', 'c2');
     expect(useShell.getState().lastText).toEqual({ k1: 'c1', k2: 'c2' });
   });
+
+  it('remembers one game group per community and saves it', () => {
+    useShell.setState({ lastGroup: {} });
+    useShell.getState().rememberGroup('k1', 'g1');
+    useShell.getState().rememberGroup('k2', 'g2');
+    useShell.getState().rememberGroup('k1', 'g3');
+    expect(useShell.getState().lastGroup).toEqual({ k1: 'g3', k2: 'g2' });
+    expect(JSON.parse(stored.get('muster.shell.v1') ?? '{}').state.lastGroup).toEqual({ k1: 'g3', k2: 'g2' });
+  });
+
+  it('drops a stored lastGroup that is not a map of ids', () => {
+    expect(sanitizeShell({ lastGroup: 5 }).lastGroup).toEqual({});
+    expect(sanitizeShell({ lastGroup: { k: 3 } }).lastGroup).toEqual({});
+    expect(sanitizeShell({ lastGroup: { k: 'g', j: null } }).lastGroup).toEqual({ k: 'g' });
+  });
 });

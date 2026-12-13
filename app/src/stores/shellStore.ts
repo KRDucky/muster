@@ -15,6 +15,8 @@ export interface ShellState {
   lastPreset: PresetId;
   /** Per community, the text channel last opened: the presets open it again. */
   lastText: Record<Id, Id>;
+  /** Per community, the game group the navigator shows. */
+  lastGroup: Record<Id, Id>;
   /** The community last picked, restored after a reload (useUi holds the live value). */
   lastCommunity: Id | null;
   /** Opened in a view that had no card for it: applied after that view is built. Not saved. */
@@ -25,6 +27,7 @@ export interface ShellState {
   goHome(): void;
   leaveHome(): void;
   rememberText(communityId: Id, channelId: Id): void;
+  rememberGroup(communityId: Id, groupId: Id): void;
   /** Switch to a view and open something in it once built. */
   openIn(view: ShellView, open: PendingOpen): void;
   rebuild(): void;
@@ -32,22 +35,28 @@ export interface ShellState {
   takePending(): PendingOpen | null;
 }
 
-type Persisted = Pick<ShellState, 'view' | 'lastPreset' | 'lastText' | 'lastCommunity'>;
+type Persisted = Pick<ShellState, 'view' | 'lastPreset' | 'lastText' | 'lastGroup' | 'lastCommunity'>;
+
+/** A stored id-to-id map, keeping only string values (anything else is dropped). */
+const idMap = (raw: unknown): Record<Id, Id> =>
+  raw && typeof raw === 'object' ? Object.fromEntries(Object.entries(raw).filter(([, v]) => typeof v === 'string')) as Record<Id, Id> : {};
 
 /** Stored state from an older or tampered store: unknown views and presets become Community. */
 export function sanitizeShell(raw: unknown): Persisted {
   const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const lastPreset = isPresetId(r.lastPreset) ? r.lastPreset : 'community';
   const view: ShellView = r.view === 'home' || isPresetId(r.view) ? r.view : 'community';
-  const lastText = r.lastText && typeof r.lastText === 'object' ? Object.fromEntries(Object.entries(r.lastText).filter(([, v]) => typeof v === 'string')) as Record<Id, Id> : {};
+  const lastText = idMap(r.lastText);
+  const lastGroup = idMap(r.lastGroup);
   const lastCommunity = typeof r.lastCommunity === 'string' && r.lastCommunity ? r.lastCommunity : null;
-  return { view, lastPreset, lastText, lastCommunity };
+  return { view, lastPreset, lastText, lastGroup, lastCommunity };
 }
 
 export const useShell = create<ShellState>()(persist((set, get) => ({
   view: 'community',
   lastPreset: 'community',
   lastText: {},
+  lastGroup: {},
   lastCommunity: null,
   pending: null,
   nonce: 0,
@@ -55,6 +64,7 @@ export const useShell = create<ShellState>()(persist((set, get) => ({
   goHome: () => set({ view: 'home' }),
   leaveHome: () => set({ view: get().lastPreset }),
   rememberText: (communityId, channelId) => set({ lastText: { ...get().lastText, [communityId]: channelId } }),
+  rememberGroup: (communityId, groupId) => set({ lastGroup: { ...get().lastGroup, [communityId]: groupId } }),
   openIn: (view, open) => set({ view, ...(view === 'home' ? {} : { lastPreset: view }), pending: open, nonce: get().nonce + 1 }),
   rebuild: () => set({ nonce: get().nonce + 1 }),
   takePending: () => { const p = get().pending; if (p) set({ pending: null }); return p; },
@@ -62,7 +72,7 @@ export const useShell = create<ShellState>()(persist((set, get) => ({
   name: 'muster.shell.v1',
   version: 1,
   storage: createJSONStorage(() => bridgeStorage),
-  partialize: (s) => ({ view: s.view, lastPreset: s.lastPreset, lastText: s.lastText, lastCommunity: s.lastCommunity }),
+  partialize: (s) => ({ view: s.view, lastPreset: s.lastPreset, lastText: s.lastText, lastGroup: s.lastGroup, lastCommunity: s.lastCommunity }),
   merge: (stored, current) => ({ ...current, ...sanitizeShell(stored) }),
   // The saved community becomes the active one; useActiveCommunityFallback corrects it if it is gone.
   onRehydrateStorage: () => (state) => { if (state?.lastCommunity) useUi.getState().set({ activeCommunityId: state.lastCommunity }); },
