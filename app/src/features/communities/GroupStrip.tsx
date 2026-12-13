@@ -3,9 +3,7 @@ import { Plus } from 'lucide-react';
 import type { Channel, Community, GameGroup, Id } from '@/types/models';
 import { CommunityIcon } from '@/components/ui/CommunityIcon';
 import { NewGroupDialog } from './StructureDialogs';
-
-/** The base group (community-wide channels) is "Server home", as in Guilded. */
-const label = (g: GameGroup, i: number) => (i === 0 ? 'Server home' : g.name);
+import { groupLabel as label } from './groups';
 
 /** What a group's channels hold that the member has not seen: a mention wins over unread. Muted channels count mentions only, as their rows do. */
 export function groupActivity(group: GameGroup, channels: Channel[], muted: Record<Id, boolean>): 'mention' | 'unread' | null {

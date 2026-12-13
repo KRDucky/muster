@@ -8,6 +8,7 @@ import { services } from '@/services/container';
 import { toProblem } from '@/services/http/serverAccess';
 import type { ApiProblem } from '@/services/types';
 import { qk } from '@/hooks/queries';
+import { useShell } from '@/stores/shellStore';
 import { Button, IconButton } from '@/components/ui/primitives';
 import { Field } from '@/components/ui/Field';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
@@ -146,7 +147,12 @@ export function NewGroupDialog({ community, open, onOpenChange }: DialogProps & 
   const change = useChange(community.id, ['name', 'game']);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (await change.run(() => services().communities.createGroup(community.id, { name: form.name, game: form.game.trim() || null }))) { onOpenChange(false); setForm({ name: '', game: '' }); }
+    const made = await change.run(() => services().communities.createGroup(community.id, { name: form.name, game: form.game.trim() || null }));
+    if (!made) return;
+    // The new group is the one shown next, as Guilded switches to it.
+    useShell.getState().rememberGroup(community.id, made.id);
+    onOpenChange(false);
+    setForm({ name: '', game: '' });
   };
   return (
     <Shell title="New game group" open={open} onOpenChange={onOpenChange}>

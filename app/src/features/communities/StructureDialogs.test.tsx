@@ -13,11 +13,15 @@ const communities = {
   createGroup: vi.fn(), updateGroup: vi.fn(), deleteGroup: vi.fn(),
 };
 const administration = { importDiscordTemplate: vi.fn() };
-vi.mock('@/services/container', () => ({ services: () => ({ communities, administration }) }));
+vi.mock('@/services/container', () => ({
+  services: () => ({ communities, administration }),
+  desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
+}));
 const openChannel = vi.fn();
 vi.mock('@/features/workspaces/actions', () => ({ openChannel: (id: string) => openChannel(id) }));
 
-const { StructureMenu, GroupSettingsDialog } = await import('./StructureDialogs');
+const { StructureMenu, GroupSettingsDialog, NewGroupDialog } = await import('./StructureDialogs');
+const { useShell } = await import('@/stores/shellStore');
 
 const community = (myRole: string): Community => ({
   id: k1, instanceId: A, name: 'Hangar', tag: 'HG', description: '', memberCount: 2, onlineCount: null, myRole,
@@ -121,5 +125,15 @@ describe('community structure', () => {
     expect(await screen.findByText('Imported 2 categories, 5 channels and 0 roles.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Import' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
+  });
+
+  it('selects a new game group once it is made', async () => {
+    communities.createGroup.mockResolvedValue({ id: `${A}|g9`, communityId: k1, name: 'Arma', game: null, categories: [] });
+    const onOpenChange = vi.fn();
+    show(<NewGroupDialog community={community('Owner')} open onOpenChange={onOpenChange} />);
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Arma' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create group' }));
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(useShell.getState().lastGroup[k1]).toBe(`${A}|g9`);
   });
 });

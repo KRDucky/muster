@@ -28,6 +28,8 @@ export interface ShellState {
   leaveHome(): void;
   rememberText(communityId: Id, channelId: Id): void;
   rememberGroup(communityId: Id, groupId: Id): void;
+  /** Drops a community's remembered group (it no longer exists). */
+  forgetGroup(communityId: Id): void;
   /** Switch to a view and open something in it once built. */
   openIn(view: ShellView, open: PendingOpen): void;
   rebuild(): void;
@@ -65,6 +67,7 @@ export const useShell = create<ShellState>()(persist((set, get) => ({
   leaveHome: () => set({ view: get().lastPreset }),
   rememberText: (communityId, channelId) => set({ lastText: { ...get().lastText, [communityId]: channelId } }),
   rememberGroup: (communityId, groupId) => set({ lastGroup: { ...get().lastGroup, [communityId]: groupId } }),
+  forgetGroup: (communityId) => { const { [communityId]: _gone, ...rest } = get().lastGroup; set({ lastGroup: rest }); },
   openIn: (view, open) => set({ view, ...(view === 'home' ? {} : { lastPreset: view }), pending: open, nonce: get().nonce + 1 }),
   rebuild: () => set({ nonce: get().nonce + 1 }),
   takePending: () => { const p = get().pending; if (p) set({ pending: null }); return p; },
