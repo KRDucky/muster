@@ -10,13 +10,11 @@
 //! on the default role and an allow for each preset role that keeps the
 //! permission (a default-role deny would otherwise take it from Admin too).
 
-use axum::extract::State;
 use serde::Serialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::{
-    AppState,
     api::{ApiError, ApiResult, Json},
     auth::Authenticated,
     permissions::Permission,
@@ -192,7 +190,7 @@ pub(super) fn resolve(kind: Option<&str>) -> ApiResult<Option<&'static Kind>> {
 }
 
 /// `GET /api/v1/communities/kinds`: every kind and what it makes.
-pub(super) async fn list(State(_): State<AppState>, _: Authenticated) -> Json<serde_json::Value> {
+pub(super) async fn list(_: Authenticated) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "items": KINDS }))
 }
 
@@ -279,4 +277,58 @@ async fn restrict(
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::permissions::PRESET_ROLES;
+
+    #[test]
+    fn every_channel_is_a_real_type() {
+        for kind in KINDS {
+            for channel in kind.categories.iter().flat_map(|c| c.channels) {
+                assert!(
+                    super::super::channels::CHANNEL_TYPES.contains(&channel.kind),
+                    "{}: {}",
+                    kind.id,
+                    channel.kind
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn staff_channels_name_preset_roles_and_a_channel_permission() {
+        for kind in KINDS {
+            for channel in kind.categories.iter().flat_map(|c| c.channels) {
+                let Some((permission, roles)) = channel.staff else {
+                    continue;
+                };
+                assert!(permission.channel_scoped(), "{}: {}", kind.id, channel.name);
+                for role in roles {
+                    assert!(
+                        PRESET_ROLES.iter().any(|(name, _)| name == role),
+                        "{}: no preset role {role}",
+                        kind.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_web_clients_mock_matches() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../app/src/mocks/starterKinds.json"
+        );
+        let mock: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect(path)).unwrap();
+        assert_eq!(
+            serde_json::to_value(KINDS).unwrap(),
+            mock,
+            "update app/src/mocks/starterKinds.json to match"
+        );
+    }
 }

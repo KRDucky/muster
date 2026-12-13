@@ -25,13 +25,15 @@ FROM scratch AS binaries
 COPY --from=build /usr/local/bin/muster-server /usr/local/bin/muster-indexer /
 
 # The web client, built to talk to the server that serves it (same origin).
-FROM node:22-bookworm-slim AS web
+FROM node:24-bookworm-slim AS web
 WORKDIR /app
 COPY --from=app package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY --from=app . .
-RUN VITE_API_MODE=http npm run build \
-    && ! grep -rq "127.0.0.1:8781" dist
+# VITE_MUSTER_SERVER empty: the page talks to its own origin. The guard checks
+# the shipped code (not source maps) for any development server address.
+RUN VITE_API_MODE=http VITE_MUSTER_SERVER= npm run build \
+    && ! grep -rqE --include='*.js' --include='*.html' "(127\.0\.0\.1|localhost):[0-9]+" dist
 
 FROM debian:bookworm-slim
 LABEL org.opencontainers.image.source=https://github.com/KRDucky/muster \

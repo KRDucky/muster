@@ -30,7 +30,8 @@ services:
   muster:
     # Published for amd64 and arm64. MUSTER_VERSION pins a release (1.2.0,
     # or 1.2 for its latest patch); to run your own build instead:
-    #   docker build -t ghcr.io/krducky/muster-server:local server
+    #   docker buildx build --build-context app=../app \
+    #     -t ghcr.io/krducky/muster-server:local ../server
     #   and set MUSTER_VERSION=local.
     image: ghcr.io/krducky/muster-server:${MUSTER_VERSION:-latest}
     restart: unless-stopped

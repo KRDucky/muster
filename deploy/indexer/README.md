@@ -92,6 +92,6 @@ Upgrade by setting `MUSTER_VERSION` in `.env` (or keep `latest`), then
 database migrations at start.
 
 Back up with
-`docker compose exec postgres pg_dump -U muster_indexer muster_indexer > indexer.sql`.
+`docker compose exec -T postgres pg_dump -U muster_indexer muster_indexer > indexer.sql`.
 The directory rebuilds itself from resubmissions anyway, so the only thing
 you would really lose is your block list.

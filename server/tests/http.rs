@@ -24632,6 +24632,28 @@ async fn community_and_group_icons() {
             .await
             .unwrap();
     assert!(queued);
+
+    // With the quota exactly full, a same-size replacement still fits: the old icon's bytes go.
+    let quota: i64 = sqlx::query_scalar("SELECT community_storage_bytes FROM instance_settings")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE instance_settings SET community_storage_bytes =
+           (SELECT COALESCE(sum(size_bytes), 0) FROM icons WHERE community_id = $1)",
+    )
+    .bind(community_id)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (status, third) = put(&owner, format!("{base}/icon"), png.clone()).await;
+    sqlx::query("UPDATE instance_settings SET community_storage_bytes = $1")
+        .bind(quota)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{third}");
+
     let (status, body) = put(
         &owner,
         format!("{base}/icon"),

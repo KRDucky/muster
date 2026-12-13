@@ -52,8 +52,9 @@ unset p
 ```
 
 The username is 3–32 lowercase letters, digits or underscores. It works once: when an
-administrator exists it refuses. Sign in with that account on the web, then open
-`https://<your domain>/admin` (the server's admin page) for registration and invites.
+administrator exists it refuses. Open `https://<your domain>/admin` (the server's admin
+page) for registration and invites. It has its own sign-in: use the same administrator
+username and password (signing in to the web client does not carry over).
 
 ## 4. Letting testers in
 
@@ -83,14 +84,14 @@ server yet".
 ## 6. Listing in an indexer (optional)
 
 To appear in a discovery indexer, set `MUSTER_DISCOVERY_INDEXERS` in `.env` (for example
-`https://index.servebeer.xyz`), run `docker compose up -d`, then turn on **Public listing** on
-`/admin`. The server submits itself and keeps its entry fresh.
+`https://index.servebeer.xyz`), run `docker compose up -d`, then tick **List this instance
+publicly** on `/admin`. The server submits itself and keeps its entry fresh.
 
 ## Running it
 
 - **Logs:** `docker compose logs -f muster`
 - **Upgrade:** set `MUSTER_VERSION` in `.env` to the new release, then
   `docker compose pull && docker compose up -d`. Migrations run on start.
-- **Backup:** `docker compose exec postgres pg_dump -U muster muster > muster.sql`, plus the
+- **Backup:** `docker compose exec -T postgres pg_dump -U muster muster > muster.sql`, plus the
   `muster-data` volume (uploaded files).
 - **Stop:** `docker compose down` (keeps the data). `down -v` deletes everything.

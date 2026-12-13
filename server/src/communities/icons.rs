@@ -5,6 +5,11 @@
 //! image type, the bytes count against the community's storage, and a
 //! replaced or removed icon's bytes are queued for deletion by the trigger.
 
+use std::{
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
+
 use axum::{
     body::Body,
     extract::State,
@@ -22,10 +27,22 @@ use crate::{
     auth::Authenticated,
     files,
     permissions::{self, Need, Permission, Scope},
+    rate_limit::FixedWindow,
 };
 
 /// The largest icon accepted: the emote limit.
 const MAX_ICON_BYTES: i64 = 256 * 1024;
+/// Icon uploads one account may start per `UPLOAD_WINDOW` (as for emotes).
+const UPLOAD_LIMIT: u32 = 30;
+const UPLOAD_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+fn allow_upload(user: Uuid) -> bool {
+    static LIMITER: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
+    LIMITER
+        .get_or_init(|| Mutex::new(FixedWindow::new(UPLOAD_LIMIT, UPLOAD_WINDOW)))
+        .lock()
+        .is_ok_and(|mut limiter| limiter.hit(user))
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -74,30 +91,26 @@ async fn authorize(conn: &mut PgConnection, owner: Owner, user: Uuid) -> ApiResu
                 Scope::Group(group),
                 Need::Permission(Permission::ChannelsManage),
             )
+            // A group that does not exist is not_found there.
             .await?;
-            let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM community_groups WHERE community_id = $1 AND id = $2)",
-            )
-            .bind(owner.community)
-            .bind(group)
-            .fetch_one(&mut *conn)
-            .await?;
-            if !exists {
-                return Err(ApiError::not_found());
-            }
         }
     }
     Ok(())
 }
 
-/// That `pending` more bytes fit; returns the size limit.
-async fn room(conn: &mut PgConnection, community: Uuid, pending: i64) -> ApiResult<i64> {
+/// That `pending` more bytes fit once `freed` bytes go; returns the size limit.
+async fn room(
+    conn: &mut PgConnection,
+    community: Uuid,
+    pending: i64,
+    freed: i64,
+) -> ApiResult<i64> {
     let limits = files::limits(conn).await?;
     let max = MAX_ICON_BYTES.min(limits.max_upload_bytes);
     if pending > max {
         return Err(files::too_large(max));
     }
-    let used = files::used(conn, community).await?;
+    let used = files::used(conn, community).await?.saturating_sub(freed);
     if used.saturating_add(pending) > limits.community_storage_bytes {
         return Err(files::storage_full());
     }
@@ -118,8 +131,20 @@ async fn set(
         .unwrap_or(0);
     let mut tx = state.db.begin().await?;
     authorize(&mut tx, owner, user).await?;
-    let max = room(&mut tx, owner.community, declared).await?;
+    // The icon being replaced goes, so its bytes do not count against the new one.
+    let current: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(size_bytes), 0)::bigint FROM icons
+         WHERE community_id = $1 AND group_id IS NOT DISTINCT FROM $2",
+    )
+    .bind(owner.community)
+    .bind(owner.group)
+    .fetch_one(&mut *tx)
+    .await?;
+    let max = room(&mut tx, owner.community, declared, current).await?;
     tx.rollback().await?;
+    if !allow_upload(user) {
+        return Err(ApiError::rate_limited());
+    }
 
     let id = Uuid::now_v7();
     let stored = match files::store(&state.storage, &files::object_key(id), body, max).await {
@@ -161,7 +186,7 @@ async fn replace(
         .bind(owner.group)
         .execute(&mut *tx)
         .await?;
-    room(&mut tx, owner.community, stored.size).await?;
+    room(&mut tx, owner.community, stored.size, 0).await?;
     let inserted = sqlx::query(
         "INSERT INTO icons (id, community_id, group_id, size_bytes, sha256, content_type)
          VALUES ($1, $2, $3, $4, $5, $6)",

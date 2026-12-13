@@ -22,7 +22,7 @@ pub(super) const MAX_CHANNELS: i64 = 500;
 
 /// Channel types a community can create. Direct messages are not community
 /// channels.
-const CHANNEL_TYPES: &[&str] = &[
+pub(super) const CHANNEL_TYPES: &[&str] = &[
     "text",
     "announcement",
     "forum",

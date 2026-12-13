@@ -72,7 +72,7 @@ pub(crate) async fn limits(conn: &mut PgConnection) -> Result<Limits, sqlx::Erro
     .await
 }
 
-/// Bytes the community's files and emotes use.
+/// Bytes the community's files, emotes and icons use.
 pub(crate) async fn used(conn: &mut PgConnection, community: Uuid) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT (coalesce((SELECT sum(size_bytes) FROM files WHERE community_id = $1), 0)
