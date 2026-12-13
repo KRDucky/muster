@@ -1,5 +1,5 @@
 import type { Id, MemberApplication, Role } from '@/types/models';
-import type { AdministrationService, CommunityService } from '../types';
+import type { AdministrationService, CommunityService, PermissionInfo, RoleInput } from '../types';
 import type { ServerApi } from './serverAccess';
 import { ApiError } from './client';
 import { notAvailable } from './notAvailable';
@@ -28,6 +28,16 @@ function toApplication(origin: string, w: unknown): MemberApplication {
   };
 }
 
+/** The raw id of `tagged`, refused unless it is on `origin`. */
+function sameServer(origin: string, tagged: Id): string {
+  const { origin: o, id } = untag(tagged);
+  if (o !== origin) throw new ApiError('invalid_id', 'That is not from this community.');
+  return id;
+}
+
+/** A role's editable fields as the server takes them; only `#rrggbb` is a colour. */
+const wireRole = (r: RoleInput) => ({ name: r.name.trim(), color: /^#[0-9a-f]{6}$/i.test(r.color) ? r.color : null, permissions: r.permissions });
+
 /** A role as the server sends it (API.md "Roles"). */
 function toRole(origin: string, communityId: Id, w: unknown): Role {
   const r = w as Record<string, unknown> | null;
@@ -46,7 +56,7 @@ function toRole(origin: string, communityId: Id, w: unknown): Role {
   };
 }
 
-/** What has landed of community administration: Discord import, channel archiving, applications, and listing and deleting roles. */
+/** What has landed of community administration: Discord import, channel archiving, applications, and roles. */
 export function createAdministration(api: ServerApi, communities: Pick<CommunityService, 'updateChannel'>) {
   return {
     async listApplications(communityId: Id): Promise<MemberApplication[]> {
@@ -75,6 +85,27 @@ export function createAdministration(api: ServerApi, communities: Pick<Community
       const items = (result as { items?: unknown } | null)?.items;
       if (!Array.isArray(items)) throw new ApiError('invalid_response', 'The server sent an unexpected answer.');
       return items.map((w) => toRole(origin, communityId, w));
+    },
+    async listPermissions(communityId: Id): Promise<PermissionInfo[]> {
+      const result = await api.call<unknown>(untag(communityId).origin, '/permissions');
+      if (!Array.isArray(result)) throw new ApiError('invalid_response', 'The server sent an unexpected answer.');
+      return result.filter((p): p is PermissionInfo => !!p && str(p.name) && str(p.description)).map((p) => ({ name: p.name, description: p.description, channelScoped: p.channelScoped === true }));
+    },
+    async createRole(communityId: Id, input: RoleInput & { groupId?: Id | null }): Promise<Role> {
+      const { origin, id } = untag(communityId);
+      const groupId = input.groupId ? sameServer(origin, input.groupId) : undefined;
+      const created = await api.call<unknown>(origin, `/communities/${id}/roles`, { method: 'POST', body: { ...wireRole(input), ...(groupId ? { groupId } : {}) } });
+      return toRole(origin, communityId, created);
+    },
+    async updateRole(communityId: Id, roleId: Id, input: RoleInput & { position: number }): Promise<Role> {
+      const { origin, id } = untag(communityId);
+      const updated = await api.call<unknown>(origin, `/communities/${id}/roles/${sameServer(origin, roleId)}`, { method: 'PUT', body: { ...wireRole(input), position: input.position } });
+      return toRole(origin, communityId, updated);
+    },
+    async cloneRole(communityId: Id, roleId: Id): Promise<Role> {
+      const { origin, id } = untag(communityId);
+      const copy = await api.call<unknown>(origin, `/communities/${id}/roles/${sameServer(origin, roleId)}/clone`, { method: 'POST', body: {} });
+      return toRole(origin, communityId, copy);
     },
     async deleteRole(communityId: Id, roleId: Id) {
       const { origin, id } = untag(communityId);

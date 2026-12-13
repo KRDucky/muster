@@ -323,10 +323,21 @@ export interface SteamService {
   invite(steamId: string): Promise<void>;
 }
 
+/** A permission a role can hold; `channelScoped` ones may be in group roles and overrides. */
+export interface PermissionInfo { name: string; description: string; channelScoped: boolean }
+/** What a role is made of; `color` other than `#rrggbb` means none. */
+export interface RoleInput { name: string; color: string; permissions: string[] }
+
 export interface AdministrationService {
   listRoles(communityId: Id): Promise<Role[]>;
-  saveRole(role: Role): Promise<Role>;
-  reorderRoles(communityId: Id, orderedIds: Id[]): Promise<void>;
+  /** Every permission a role can hold, from the server (`GET /permissions`). */
+  listPermissions(communityId: Id): Promise<PermissionInfo[]>;
+  /** A new role just above the default one; `groupId` makes a group role (channel permissions only). */
+  createRole(communityId: Id, input: RoleInput & { groupId?: Id | null }): Promise<Role>;
+  /** Replaces name, colour and permissions and moves the role to `position` (0 is the default role). */
+  updateRole(communityId: Id, roleId: Id, input: RoleInput & { position: number }): Promise<Role>;
+  /** A copy just above the default role, with the source's colour, permissions and group. */
+  cloneRole(communityId: Id, roleId: Id): Promise<Role>;
   /** Members lose the role. The server refuses the default role and roles at or above your own. */
   deleteRole(communityId: Id, roleId: Id): Promise<void>;
   listApplications(communityId: Id): Promise<MemberApplication[]>;

@@ -53,6 +53,7 @@ export const qk = {
   steam: ['steam'] as const,
   steamFriends: ['steamFriends'] as const,
   roles: (c: Id) => ['roles', c] as const,
+  permissionCatalogue: (c: Id) => ['permissionCatalogue', c] as const,
   applications: (c: Id) => ['applications', c] as const,
   modLog: (c: Id) => ['modLog', c] as const,
   notifications: ['notifications'] as const,
@@ -130,5 +131,7 @@ export const usePolls = (ch: Id) => useQuery({ queryKey: qk.polls(ch), queryFn: 
 export const useForm = (ch: Id) => useQuery({ queryKey: qk.form(ch), queryFn: () => services().collaboration.getForm(ch) });
 export const useNotifications = () => useQuery({ queryKey: qk.notifications, queryFn: () => services().notifications.list() });
 export const useRoles = (c: Id) => useQuery({ queryKey: qk.roles(c), queryFn: () => services().administration.listRoles(c) });
+/** The permissions a role can hold on this community's server; they change only with the server. */
+export const usePermissionCatalogue = (c: Id) => useQuery({ queryKey: qk.permissionCatalogue(c), queryFn: () => services().administration.listPermissions(c), staleTime: Infinity });
 export const useApplications = (c: Id) => useQuery({ queryKey: qk.applications(c), queryFn: () => services().administration.listApplications(c) });
 export const useModLog = (c: Id) => useQuery({ queryKey: qk.modLog(c), queryFn: () => services().administration.moderationLog(c) });
