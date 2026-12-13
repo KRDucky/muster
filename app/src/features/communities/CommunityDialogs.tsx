@@ -1,11 +1,13 @@
 import { useState, type FormEvent, type ReactNode } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { useQueryClient } from '@tanstack/react-query';
-import type { Community, Id } from '@/types/models';
+import { Crosshair, Gamepad2, Megaphone, Square, Users, type LucideIcon } from 'lucide-react';
+import type { Community, CommunityKind, Id } from '@/types/models';
 import { services } from '@/services/container';
 import { toProblem } from '@/services/http/serverAccess';
 import type { ApiProblem } from '@/services/types';
-import { qk, useServers } from '@/hooks/queries';
+import { qk, useCommunityKinds, useServers } from '@/hooks/queries';
+import { CHANNEL_TYPE_META } from '@/features/channels/channelTypes';
 import { parseInvite } from '@/lib/inviteLink';
 import { useServerConnections } from '@/stores/serverStore';
 import { useUi } from '@/stores/uiStore';
@@ -15,12 +17,12 @@ import { ServerPicker, useDefaultServer } from '@/components/ui/ServerPicker';
 
 interface DialogProps { open: boolean; onOpenChange: (open: boolean) => void }
 
-export function Shell({ title, open, onOpenChange, children }: DialogProps & { title: string; children: ReactNode }) {
+export function Shell({ title, open, onOpenChange, children, width = 440 }: DialogProps & { title: string; children: ReactNode; width?: number }) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="mu-overlay" />
-        <Dialog.Content className="mu-dialog" style={{ width: 'min(440px, 94vw)', padding: 16, gap: 12 }} aria-describedby={undefined}>
+        <Dialog.Content className="mu-dialog" style={{ width: `min(${width}px, 94vw)`, padding: 16, gap: 12 }} aria-describedby={undefined}>
           <Dialog.Title style={{ margin: 0, fontSize: 16 }}>{title}</Dialog.Title>
           {children}
         </Dialog.Content>
@@ -40,32 +42,62 @@ function useOpenCommunity() {
   };
 }
 
+const KIND_ICON: Record<string, LucideIcon> = { milsim: Crosshair, clan: Gamepad2, friends: Users, creator: Megaphone, blank: Square };
+const BLANK: CommunityKind = { id: 'blank', name: 'Blank', summary: 'Start empty', categories: [] };
+
+/** Kind cards beside a preview of exactly what the picked kind makes (mockup C, 2026-12-12). */
+function KindPicker({ kinds, value, onChange }: { kinds: CommunityKind[]; value: string; onChange: (id: string) => void }) {
+  const picked = kinds.find((k) => k.id === value) ?? BLANK;
+  return (
+    <div className="mu-kind-pick">
+      <div className="mu-kind-grid" role="group" aria-label="Kind of community">
+        {kinds.map((k) => {
+          const Icon = KIND_ICON[k.id] ?? Square;
+          return (
+            <button key={k.id} type="button" className="mu-kind" aria-pressed={k.id === value} onClick={() => onChange(k.id)}>
+              <span className="mu-kind-icon"><Icon size={16} aria-hidden /></span>
+              <b>{k.name}</b>
+              <span className="mu-kind-summary">{k.summary}</span>
+            </button>
+          );
+        })}
+      </div>
+      <div className="mu-kind-preview">
+        <div className="mu-kind-summary">You'll start with</div>
+        <ul aria-label="You'll start with">
+          {picked.categories.length === 0 && <li className="mu-kind-summary">No channels: add them yourself.</li>}
+          {picked.categories.flatMap((c) => [
+            <li key={`c:${c.name}`} className="mu-kind-cat">{c.name}</li>,
+            ...c.channels.map((ch) => {
+              const Icon = CHANNEL_TYPE_META[ch.type].icon;
+              return <li key={`${c.name}:${ch.name}`} className="mu-kind-ch"><Icon size={13} aria-hidden /> {ch.name}</li>;
+            }),
+          ])}
+        </ul>
+      </div>
+    </div>
+  );
+}
+
 export function CreateCommunityDialog({ open, onOpenChange }: DialogProps) {
   const fallback = useDefaultServer();
   const [server, setServer] = useState<Id | undefined>();
   const [form, setForm] = useState({ name: '', tag: '', description: '' });
-  const [starter, setStarter] = useState(true);
+  const [picked, setPicked] = useState<string | null>(null);
   const [problem, setProblem] = useState<ApiProblem | null>(null);
   const [busy, setBusy] = useState(false);
   const show = useOpenCommunity();
   const target = server ?? fallback;
+  const kindsQuery = useCommunityKinds(target);
+  const kinds = kindsQuery.isError ? [BLANK] : (kindsQuery.data ?? []);
+  const kind = picked && kinds.some((k) => k.id === picked) ? picked : (kinds.find((k) => k.id === 'milsim') ?? kinds[0] ?? BLANK).id;
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!target) return;
+    if (!target || busy) return;
     setBusy(true);
     setProblem(null);
     try {
-      const community = await services().communities.createCommunity(target, form);
-      // A new community has no channels; the owner usually wants one to talk in straight away.
-      if (starter) {
-        try {
-          await services().communities.createChannel(community.id, { name: 'general', type: 'text', groupId: null, categoryId: null });
-        } catch (error) {
-          await show(community);
-          setProblem({ code: 'starter_failed', message: `The community was created, but #general could not be: ${toProblem(error, target).message}` });
-          return;
-        }
-      }
+      const community = await services().communities.createCommunity(target, { ...form, kind });
       await show(community);
       onOpenChange(false);
     } catch (error) {
@@ -76,24 +108,23 @@ export function CreateCommunityDialog({ open, onOpenChange }: DialogProps) {
   };
   const field = (name: keyof typeof form) => problem?.fields?.[name] ?? null;
   return (
-    <Shell title="Create a community" open={open} onOpenChange={onOpenChange}>
+    <Shell title="Create a community" open={open} onOpenChange={onOpenChange} width={640}>
       <form onSubmit={submit} style={{ display: 'grid', gap: 10 }}>
         <ServerPicker value={target} onChange={setServer} />
-        <Field label="Name" required maxLength={100} value={form.name} error={field('name')} onChange={(e) => setForm({ ...form, name: e.target.value })} />
-        <Field label="Tag" required hint="1–4 letters or digits, shown as a badge." value={form.tag} error={field('tag')} onChange={(e) => setForm({ ...form, tag: e.target.value })} />
+        <div className="mu-kind-fields">
+          <Field label="Name" required maxLength={100} value={form.name} error={field('name')} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+          <Field label="Tag" required hint="1–4 letters or digits, shown as a badge." value={form.tag} error={field('tag')} onChange={(e) => setForm({ ...form, tag: e.target.value })} />
+        </div>
         <Field label="Description" value={form.description} error={field('description')} onChange={(e) => setForm({ ...form, description: e.target.value })} />
-        <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 }}>
-          <input type="checkbox" checked={starter} onChange={(e) => setStarter(e.target.checked)} />Start with a #general channel
-        </label>
+        {kindsQuery.isError && <p className="mu-kind-summary" style={{ margin: 0 }}>Starter layouts aren't available from this server.</p>}
+        {kinds.length > 0 && <KindPicker kinds={kinds} value={kind} onChange={setPicked} />}
+        {problem?.fields?.kind && <Problem>{problem.fields.kind}</Problem>}
         {!target && <Problem>Sign in to a server first.</Problem>}
         {problem && !problem.fields && <Problem>{problem.message}</Problem>}
-        {/* The community exists now: creating again would make a second one. */}
-        {problem?.code === 'starter_failed'
-          ? <div style={{ display: 'flex', justifyContent: 'flex-end' }}><Button type="button" variant="primary" onClick={() => { setProblem(null); onOpenChange(false); }}>Close</Button></div>
-          : <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
-            <Button type="button" onClick={() => onOpenChange(false)}>Cancel</Button>
-            <Button type="submit" variant="primary" disabled={busy || !target}>{busy ? 'Creating…' : 'Create'}</Button>
-          </div>}
+        <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+          <Button type="button" onClick={() => onOpenChange(false)}>Cancel</Button>
+          <Button type="submit" variant="primary" disabled={busy || !target || kindsQuery.isLoading}>{busy ? 'Creating…' : 'Create'}</Button>
+        </div>
       </form>
     </Shell>
   );
