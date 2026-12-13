@@ -45,7 +45,7 @@ export function EmotesTab({ communityId }: { communityId: Id }) {
         <input key={picker} type="file" aria-label="Emote picture" accept="image/png,image/jpeg,image/gif,image/webp" onChange={(e) => setImage(e.target.files?.[0] ?? null)} />
         <Button variant="primary" type="submit" disabled={busy || !image}>Add emote</Button>
       </form>
-      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+      {problem && <p role="alert" className="mu-error-text">{problem}</p>}
       <QueryState query={query} isEmpty={(list) => !list.length} empty={{ title: 'No emotes yet', body: 'Add the first one above.' }}>
         {(list) => (
           <Section label={`Emotes · ${list.length}`}>

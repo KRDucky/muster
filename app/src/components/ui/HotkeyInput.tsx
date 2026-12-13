@@ -20,7 +20,7 @@ export function HotkeyInput({ value, onChange, label, conflict }: { value: strin
         }}>
         {recording ? 'Press keys…' : value || 'Not set'}
       </button>
-      {!!conflict?.length && <span id={conflictId} role="alert" style={{ fontSize: 11, color: 'var(--mu-err)' }}>Also used by {conflict.join(', ')}</span>}
+      {!!conflict?.length && <span id={conflictId} role="alert" className="mu-error-text" style={{ fontSize: 11 }}>Also used by {conflict.join(', ')}</span>}
     </span>
   );
 }

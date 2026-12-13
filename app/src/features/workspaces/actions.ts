@@ -30,7 +30,7 @@ const HOMES: Partial<Record<ModuleId, ShellView>> = {
   'direct-messages': 'home', friends: 'home', 'steam-friends': 'home',
   'voice-room': 'operations', 'transmit-targets': 'operations', operation: 'operations', objectives: 'operations',
   calendar: 'events', 'event-details': 'events', availability: 'events',
-  'stream-player': 'streaming', 'stream-chat': 'streaming', 'stream-browser': 'streaming', viewers: 'streaming', broadcast: 'streaming',
+  'stream-player': 'streaming', 'stream-chat': 'streaming', viewers: 'streaming', broadcast: 'streaming',
 };
 
 /** The layout a module belongs to: where it opens when the current layout has no card for it. */

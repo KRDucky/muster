@@ -169,7 +169,7 @@ function SignInFlow({ serverId, host, invite, onDone }: { serverId: Id; host: st
       </p>
 
       {problem && (
-        <p ref={errorRef} tabIndex={-1} role="alert" style={{ margin: 0, color: 'var(--mu-err)', display: 'flex', gap: 6 }}>
+        <p ref={errorRef} tabIndex={-1} role="alert" className="mu-error-text" style={{ display: 'flex', gap: 6 }}>
           <ShieldAlert size={15} aria-hidden style={{ flex: 'none', marginTop: 1 }} />
           <span>{describeProblem(problem, host)}</span>
         </p>

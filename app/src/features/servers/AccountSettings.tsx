@@ -85,8 +85,8 @@ function Sessions({ serverId, host }: { serverId: Id; host: string }) {
         Nobody else sees your address, administrators included.
       </p>
       {query.isPending && <p style={{ fontSize: 12 }}>Loading sessions…</p>}
-      {query.isError && <p role="alert" style={{ fontSize: 12, color: 'var(--mu-err)' }}>{describeProblem(toProblem(query.error, serverId), host)}</p>}
-      {problem && <p role="alert" style={{ fontSize: 12, color: 'var(--mu-err)' }}>{describeProblem(problem, host)}</p>}
+      {query.isError && <p role="alert" className="mu-error-text" style={{ fontSize: 12, margin: '6px 0' }}>{describeProblem(toProblem(query.error, serverId), host)}</p>}
+      {problem && <p role="alert" className="mu-error-text" style={{ fontSize: 12, margin: '6px 0' }}>{describeProblem(problem, host)}</p>}
       {sessions.map((s) => (
         <Row key={s.id} leading={<MonitorSmartphone size={15} aria-hidden />}
           title={<span title={s.userAgent ?? undefined}>{s.device}{s.current && <span className="mu-tag" style={{ marginLeft: 6, color: 'var(--mu-accent)' }}>This session</span>}</span>}
@@ -128,7 +128,7 @@ export function DirectMessagesSetting({ serverId, host }: { serverId: Id; host: 
         Accept new direct messages
       </label>
       <span style={{ color: 'var(--mu-text-3)' }}>Off: only people you already have a conversation with can message you here.</span>
-      {problem && <span role="alert" style={{ color: 'var(--mu-err)' }}>{problem}</span>}
+      {problem && <span role="alert" className="mu-error-text">{problem}</span>}
     </div>
   );
 }

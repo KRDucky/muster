@@ -42,7 +42,7 @@ export function MembersPanel() {
   };
   return (
     <div className="mu-panel mu-panel-scroll">
-      {problem && <p role="alert" style={{ margin: 8, fontSize: 12, color: 'var(--mu-err)' }}>{problem}</p>}
+      {problem && <p role="alert" className="mu-error-text" style={{ margin: 8, fontSize: 12 }}>{problem}</p>}
       <QueryState query={query} isEmpty={(l) => !l.length} empty={{ title: 'No members to show', body: 'Pick a community to see its members.' }}>
         {(list) => (
           <Section label={community ? `${community.name} · ${list.length}` : 'Members'}>

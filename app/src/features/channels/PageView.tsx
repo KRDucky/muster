@@ -61,7 +61,7 @@ function ChannelPage({ channel }: { channel: Channel }) {
       <QueryState query={query}>
         {(page) => (
           <div style={{ maxWidth: 760, display: 'grid', gap: 12 }}>
-            {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+            {problem && <p role="alert" className="mu-error-text">{problem}</p>}
             {editing ? (
               <>
                 <textarea className="mu-input mu-mono" aria-label="Page text" spellCheck rows={18} value={editing.text} onChange={(e) => setEditing({ ...editing, text: e.target.value })} />

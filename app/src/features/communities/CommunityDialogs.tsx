@@ -31,7 +31,7 @@ export function Shell({ title, open, onOpenChange, children, width = 440 }: Dial
   );
 }
 
-export const Problem = ({ children }: { children: ReactNode }) => <p role="alert" style={{ margin: 0, fontSize: 12, color: 'var(--mu-err)' }}>{children}</p>;
+export const Problem = ({ children }: { children: ReactNode }) => <p role="alert" className="mu-error-text" style={{ fontSize: 12 }}>{children}</p>;
 
 /** After a create or join: show the community at once. */
 function useOpenCommunity() {

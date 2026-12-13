@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -21,7 +21,7 @@ vi.mock('@/services/container', () => ({
   }),
   desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
 }));
-const { DocumentEditorPanel, DocumentTreePanel } = await import('./DocumentPanels');
+const { DocumentEditorPanel } = await import('./DocumentPanels');
 const wrap = (el: React.ReactNode) => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><Tooltip.Provider>{el}</Tooltip.Provider></QueryClientProvider>);
 
 beforeEach(() => { vi.clearAllMocks(); useUi.setState({ selectedDocument: { id: node.id, channelId: D } }); });
@@ -31,12 +31,5 @@ describe('documents workspace panels', () => {
     wrap(<DocumentEditorPanel {...({ params: { documentId: 'comms' } } as unknown as IDockviewPanelProps<ModuleParams>)} />);
     await waitFor(() => expect(documents.getContent).toHaveBeenCalledWith(node.id));
     expect(documents.getContent).not.toHaveBeenCalledWith('comms');
-  });
-
-  it('the tree panel is a tree only, so one page never has two editors', async () => {
-    wrap(<DocumentTreePanel />);
-    expect(await screen.findByRole('button', { name: /Comms/ })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Markdown' })).toBeNull();
-    expect(screen.queryByRole('tablist', { name: 'Page views' })).toBeNull();
   });
 });

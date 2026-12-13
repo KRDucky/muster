@@ -8,14 +8,14 @@ import { ServerGate } from '@/components/ui/ServerGates';
 import { useCommunities } from '@/hooks/queries';
 import { useUi } from '@/stores/uiStore';
 import { ChannelPanel } from '@/features/channels/ChannelPanel';
-import { CommunitiesPanel, NavigatorPanel } from '@/features/communities/CommunityPanels';
+import { NavigatorPanel } from '@/features/communities/CommunityPanels';
 import { DirectMessagesPanel } from '@/features/messaging/DirectMessagesPanel';
 import { CallPanel, VoiceRoomPanel } from '@/features/voice/VoicePanels';
 import { TransmitTargetsPanel } from '@/features/voice/TransmitTargetsPanel';
-import { BroadcastPanel, StreamBrowserPanel, StreamChatPanel, StreamPlayerPanel, ViewersPanel } from '@/features/streaming/StreamingPanels';
+import { BroadcastPanel, StreamChatPanel, StreamPlayerPanel, ViewersPanel } from '@/features/streaming/StreamingPanels';
 import { AvailabilityPanel, CalendarPanel, EventDetailsPanel } from '@/features/calendar/CalendarPanels';
-import { DocumentCommentsPanel, DocumentEditorPanel, DocumentOutlinePanel, DocumentRelatedPanel, DocumentRevisionsPanel, DocumentTreePanel } from '@/features/documents/DocumentPanels';
-import { ActiveVoicePanel, ActivityPanel, AnnouncementsWidget, FriendsPanel, InvitationsPanel, LiveNowPanel, MembersPanel, MyTasksPanel, NotificationsPanel, UnreadPanel, UpcomingEventsPanel } from '@/features/overview/OverviewPanels';
+import { DocumentEditorPanel } from '@/features/documents/DocumentPanels';
+import { ActiveVoicePanel, FriendsPanel, LiveNowPanel, MembersPanel, MyTasksPanel } from '@/features/overview/OverviewPanels';
 import { ObjectivesPanel, OperationPanel } from '@/features/operations/OperationPanels';
 import { DiscoverPanel } from '@/features/discovery/DiscoverPanel';
 import { CapabilitiesPanel, ConnectionsPanel, SteamFriendsPanel } from '@/features/servers/ServerPanels';
@@ -34,16 +34,14 @@ type PanelComponent = FunctionComponent<PanelProps>;
 const PANELS: Record<ModuleId, ComponentType<PanelProps> | ComponentType> = {
   navigator: NavigatorPanel, channel: ChannelPanel, 'direct-messages': DirectMessagesPanel,
   'voice-room': VoiceRoomPanel, 'transmit-targets': TransmitTargetsPanel, call: CallPanel,
-  members: MembersPanel, friends: FriendsPanel, 'steam-friends': SteamFriendsPanel, communities: CommunitiesPanel,
-  activity: ActivityPanel, unread: UnreadPanel, 'upcoming-events': UpcomingEventsPanel, 'home-overview': HomeOverviewPanel, 'active-voice': ActiveVoicePanel,
-  'live-now': LiveNowPanel, invitations: InvitationsPanel, announcements: AnnouncementsWidget, 'my-tasks': MyTasksPanel,
-  notifications: () => <NotificationsPanel />,
-  'stream-player': StreamPlayerPanel, 'stream-chat': StreamChatPanel, 'stream-browser': StreamBrowserPanel, viewers: ViewersPanel, broadcast: BroadcastPanel,
+  members: MembersPanel, friends: FriendsPanel, 'steam-friends': SteamFriendsPanel,
+  'home-overview': HomeOverviewPanel, 'active-voice': ActiveVoicePanel,
+  'live-now': LiveNowPanel, 'my-tasks': MyTasksPanel,
+  'stream-player': StreamPlayerPanel, 'stream-chat': StreamChatPanel, viewers: ViewersPanel, broadcast: BroadcastPanel,
   calendar: CalendarPanel, availability: AvailabilityPanel, 'event-details': EventDetailsPanel,
   operation: OperationPanel, objectives: ObjectivesPanel,
   'forum-board': ForumBoardPanel,
-  'document-tree': DocumentTreePanel, 'document-editor': DocumentEditorPanel, 'document-outline': DocumentOutlinePanel,
-  'document-revisions': DocumentRevisionsPanel, 'document-comments': DocumentCommentsPanel, 'document-related': DocumentRelatedPanel,
+  'document-editor': DocumentEditorPanel,
   administration: AdministrationPanel, discover: DiscoverPanel, connections: ConnectionsPanel, capabilities: CapabilitiesPanel,
 };
 

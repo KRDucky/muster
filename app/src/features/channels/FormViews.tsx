@@ -72,7 +72,7 @@ function AnswerForm({ form: f }: { form: FormDefinition }) {
       {f.myStatus && <output style={{ margin: 0, color: f.myStatus === 'denied' ? 'var(--mu-err)' : 'var(--mu-ok)' }}>{STATUS_LINE[f.myStatus]}</output>}
       {f.fields.map((field) => {
         const err = fieldErrors[field.id];
-        const errLine = err ? <span style={{ fontWeight: 400, color: 'var(--mu-err)' }}>{err}</span> : null;
+        const errLine = err ? <span className="mu-error-text" style={{ fontWeight: 400 }}>{err}</span> : null;
         const name = <span>{field.label}{field.required && <span aria-hidden style={{ color: 'var(--mu-err)' }}> *</span>}</span>;
         const help = field.help ? <span style={{ fontWeight: 400, color: 'var(--mu-text-3)' }}>{field.help}</span> : null;
         if (field.kind === 'choice') return (
@@ -92,7 +92,7 @@ function AnswerForm({ form: f }: { form: FormDefinition }) {
           </label>
         );
       })}
-      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+      {problem && <p role="alert" className="mu-error-text">{problem}</p>}
       {!decided && <div><Button variant="primary" type="submit">{f.myResponse ? 'Update response' : f.kind === 'application' ? 'Submit application' : 'Submit response'}</Button></div>}
     </form>
   );
@@ -159,7 +159,7 @@ function FormBuilder({ channel, form, onDone }: { channel: Channel; form: FormDe
         );
       })}
       <div><Button icon={Plus} disabled={fields.length >= 20} onClick={() => setFields((fs) => [...fs, { id: null, label: '', kind: 'text', required: false, help: '', choices: '' }])}>Add field</Button></div>
-      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+      {problem && <p role="alert" className="mu-error-text">{problem}</p>}
       <div style={{ display: 'flex', gap: 8 }}><Button variant="primary" type="submit">Save form</Button><Button variant="ghost" onClick={onDone}>Cancel</Button></div>
     </form>
   );
@@ -178,7 +178,7 @@ function FormResponses({ form }: { form: FormDefinition }) {
   };
   return (
     <div style={{ display: 'grid', gap: 10, maxWidth: 720 }}>
-      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+      {problem && <p role="alert" className="mu-error-text">{problem}</p>}
       <QueryState query={query} isEmpty={(r) => !r.length} empty={{ title: 'No responses yet', body: 'Answers appear here as members respond.' }}>
         {(responses) => <>{responses.map((r) => {
           const who = users.find((u) => u.id === r.userId)?.displayName ?? 'A member';

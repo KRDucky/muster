@@ -78,7 +78,7 @@ export function CalendarPanel({ params, api, channel }: IDockviewPanelProps<Modu
         </div>
       )}
       {!scope && <LeftOutNotice list="events" queryKey={qk.events} />}
-      {problem && <p role="alert" style={{ margin: '6px 10px', color: 'var(--mu-err)' }}>{problem}</p>}
+      {problem && <p role="alert" className="mu-error-text" style={{ margin: '6px 10px' }}>{problem}</p>}
       <QueryState query={query}>
         {() => {
           if (view === 'agenda') return <Agenda events={visible} from={cursor} tz={tz} />;
@@ -208,7 +208,7 @@ export function EventDetailsPanel() {
                 {e.goingCount}{e.participantLimit !== null && ` of ${e.participantLimit}`} going · {e.maybeCount} maybe{e.waitlistCount > 0 && ` · ${e.waitlistCount} waiting`}
               </div>
             </>}
-            {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+            {problem && <p role="alert" className="mu-error-text">{problem}</p>}
             {e.description && <p style={{ margin: 0, color: 'var(--mu-text-2)', whiteSpace: 'pre-wrap' }}>{e.description}</p>}
             <dl style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '4px 12px', fontSize: 12, margin: 0 }}>
               {e.location && <><dt style={{ color: 'var(--mu-text-3)' }}>Location</dt><dd style={{ margin: 0 }}>{e.location}</dd></>}
@@ -264,7 +264,7 @@ function Answers({ event: e }: { event: CalendarEvent }) {
         </section>
       ))}
       {marks && lists.going.length > 0 && <p style={{ margin: 0, fontSize: 11.5, color: 'var(--mu-text-3)' }}>Tick who attended this occurrence.</p>}
-      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+      {problem && <p role="alert" className="mu-error-text">{problem}</p>}
     </div>
   );
 }
@@ -320,7 +320,7 @@ function AvailabilityWeek({ channelId, communityId }: { channelId: string; commu
         <span style={{ flex: 1 }} />
         <span style={{ fontSize: 11.5, color: 'var(--mu-text-3)' }}>Your time. Select an hour to mark yourself free or not.</span>
       </div>
-      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+      {problem && <p role="alert" className="mu-error-text">{problem}</p>}
       <QueryState query={query}>
         {(a) => {
           const byHour = new Map(a.slots.map((sl) => [Date.parse(sl.hour), sl]));

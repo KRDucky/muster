@@ -121,7 +121,7 @@ function Connect() {
       </form>
       {result && (result.kind === 'ok'
         ? <StateMessage icon={<Globe size={26} color="var(--mu-ok)" aria-hidden />} title={`${result.name} · ${result.host}`} body={`Version ${result.version} · ${REG_LABEL[result.registration]}`} action={<Button variant="primary" onClick={() => void add(result.host)}>Connect and sign in</Button>} />
-        : <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{PROBE_COPY(result)}</p>)}
+        : <p role="alert" className="mu-error-text">{PROBE_COPY(result)}</p>)}
     </div>
   );
 }

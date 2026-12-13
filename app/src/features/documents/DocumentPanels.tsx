@@ -14,7 +14,6 @@ import { services } from '@/services/container';
 import { qk, useChannel, useDocComments, useDocContent, useDocTree, useMeFor, useMyPermissions, useRevision, useRevisions, useUsers } from '@/hooks/queries';
 import { can } from '@/lib/permissions';
 import { problemOf } from '@/lib/problem';
-import { useChannelsOfType } from '@/features/calendar/calendars';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, IconButton, Row, Section, Segmented } from '@/components/ui/primitives';
 import { QueryState, StateMessage } from '@/components/ui/QueryState';
@@ -24,7 +23,6 @@ import { documentExtensions } from './editorExtensions';
 const md = new MarkdownIt({ html: false, linkify: true });
 type Mode = 'rich' | 'markdown' | 'split';
 
-const useSelectedDoc = () => useUi((s) => s.selectedDocument?.id ?? '');
 const selectDoc = (id: string, channelId: string | null = useUi.getState().selectedDocument?.channelId ?? null) => useUi.getState().set({ selectedDocument: { id, channelId } });
 /** A `doc:<id>` link names a page by its id on its own server: the page it is on says which server. */
 export const docLinkTarget = (id: string, fromDocId: string) => {
@@ -163,7 +161,7 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
             <Button disabled={!dirty || saving || tooLong || resolved?.kind === 'conflict'} onClick={() => void save()}>Save</Button>
             {node?.status !== 'published' && <Button variant="primary" disabled={saving || tooLong || resolved?.kind === 'conflict'} onClick={() => void save(true)}>Publish</Button>}
           </div>
-          {(problem || tooLong) && <p role="alert" style={{ margin: 0, padding: '6px 10px', color: 'var(--mu-err)', fontSize: 12, borderBottom: '1px solid var(--mu-line)' }}>{tooLong ? 'Too long: at most 100 000 characters' : problem}</p>}
+          {(problem || tooLong) && <p role="alert" className="mu-error-text" style={{ padding: '6px 10px', fontSize: 12, borderBottom: '1px solid var(--mu-line)' }}>{tooLong ? 'Too long: at most 100 000 characters' : problem}</p>}
           {resolved?.kind === 'conflict' && (
             <div role="alert" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', padding: '6px 10px', borderBottom: '1px solid var(--mu-line)', background: 'oklch(0.8 0.12 80 / 0.12)', fontSize: 12 }}>
               <span style={{ flex: 1 }}>Someone saved revision {resolved.serverRevision} while you were editing revision {resolved.revision}. Your changes are kept as a draft.</span>
@@ -241,7 +239,7 @@ function PageActions({ node, nodes, channelId, nestable = true }: { node: Docume
           <Button variant="primary" onClick={() => void run(() => services().documents.updateDocument(node.id, { parentId: parent || null }))}>Move page</Button>
         </div>
       )}
-      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)', fontSize: 12 }}>{problem}</p>}
+      {problem && <p role="alert" className="mu-error-text" style={{ fontSize: 12 }}>{problem}</p>}
     </div>
   );
 }
@@ -265,7 +263,7 @@ function NewPage({ nodes, channelId, onDone }: { nodes: DocumentNode[]; channelI
     <div style={{ display: 'grid', gap: 6, padding: 8, borderBottom: '1px solid var(--mu-line)', fontSize: 12 }}>
       <label style={{ display: 'grid', gap: 3 }}>Title<input className="mu-input" value={title} onChange={(e) => setTitle(e.target.value)} /></label>
       <label style={{ display: 'grid', gap: 3 }}>Under<select className="mu-input" value={nodes.some((n) => n.id === parent) ? parent : ''} onChange={(e) => setParent(e.target.value)}><option value="">Top level</option>{nodes.map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}</select></label>
-      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+      {problem && <p role="alert" className="mu-error-text">{problem}</p>}
       <div style={{ display: 'flex', gap: 6 }}><Button variant="primary" onClick={() => void create()}>Create page</Button><Button variant="ghost" onClick={onDone}>Cancel</Button></div>
     </div>
   );
@@ -287,7 +285,7 @@ function Tree({ nodes, current, channelId }: { nodes: DocumentNode[]; current: s
 }
 
 /** A documents channel: the tree beside the selected page, which editors edit and readers read. */
-export function DocumentChannelView({ channel, treeOnly = false }: { channel: Channel; treeOnly?: boolean }) {
+export function DocumentChannelView({ channel }: { channel: Channel }) {
   const query = useDocTree(channel.id);
   const selected = useUi((s) => s.selectedDocument);
   const canEdit = useCanEditDocuments(channel.communityId);
@@ -303,7 +301,7 @@ export function DocumentChannelView({ channel, treeOnly = false }: { channel: Ch
         const shown = filter ? nodes.filter((n) => n.title.toLowerCase().includes(filter.toLowerCase())).map((n) => ({ ...n, parentId: null })) : nodes;
         return (
           <div className="mu-panel" style={{ flexDirection: 'row' }}>
-            <div style={{ width: treeOnly ? '100%' : 'clamp(160px, 26%, 240px)', borderRight: treeOnly ? 0 : '1px solid var(--mu-line)', overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
+            <div style={{ width: 'clamp(160px, 26%, 240px)', borderRight: '1px solid var(--mu-line)', overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
               <div style={{ display: 'flex', gap: 4, padding: 8 }}>
                 <input className="mu-input" style={{ flex: 1, minWidth: 0 }} aria-label="Search documents" placeholder="Search" value={filter} onChange={(e) => setFilter(e.target.value)} />
                 {canEdit && <Button icon={Plus} onClick={() => setCreating(!creating)}>New page</Button>}
@@ -311,10 +309,10 @@ export function DocumentChannelView({ channel, treeOnly = false }: { channel: Ch
               {creating && <NewPage nodes={nodes} channelId={channel.id} onDone={() => setCreating(false)} />}
               <Tree nodes={shown} current={docId ?? ''} channelId={channel.id} />
             </div>
-            {!treeOnly && <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+            <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
               {!node ? <StateMessage title="No pages yet" body={canEdit ? 'Create the first page with New page.' : 'Nothing has been published here yet.'} />
                 : <DocumentPageWithSide key={node.id} node={node} nodes={nodes} channelId={channel.id} canEdit={canEdit} nestable view={sideView} onView={setSideView} />}
-            </div>}
+            </div>
           </div>
         );
       }}
@@ -334,27 +332,6 @@ export function DocumentEditorPanel({ params }: IDockviewPanelProps<ModuleParams
   return canEdit && node ? <DocumentEditor key={docId} docId={docId} node={node} /> : <DocumentReader key={docId} docId={docId} />;
 }
 
-/** Workspace panel: one documents channel, chosen from mine. */
-export function DocumentTreePanel() {
-  const channels = useChannelsOfType('documents');
-  const [picked, setPicked] = useState(() => useUi.getState().selectedDocument?.channelId ?? '');
-  const chosen = channels.find((c) => c.channel.id === picked) ?? channels[0];
-  return (
-    <div className="mu-panel">
-      <label style={{ display: 'flex', gap: 6, alignItems: 'center', padding: 8, fontSize: 12 }}>Documents channel
-        <select className="mu-input" value={chosen?.channel.id ?? ''} onChange={(e) => setPicked(e.target.value)}>
-          {channels.map((c) => <option key={c.channel.id} value={c.channel.id}>{c.channel.name} · {c.community.name}</option>)}
-        </select>
-      </label>
-      {chosen ? <DocumentChannelView key={chosen.channel.id} channel={chosen.channel} treeOnly /> : <StateMessage title="No documents channels" body="None of your communities has a documents channel yet." />}
-    </div>
-  );
-}
-
-export function DocumentOutlinePanel() {
-  const docId = useSelectedDoc();
-  return docId ? <DocumentOutline docId={docId} /> : <StateMessage title="No document selected" body="Choose a page in a documents channel." />;
-}
 function DocumentOutline({ docId }: { docId: string }) {
   const query = useDocContent(docId);
   return <div className="mu-panel mu-panel-scroll"><QueryState query={query}>{(c) => { const hs = [...c.markdown.matchAll(/^(#{1,3}) (.+)$/gm)]; return hs.length ? <nav aria-label="Table of contents">{hs.map((h, i) => <Row key={i} indent={(h[1]!.length - 1) * 14} title={h[2]} />)}</nav> : <StateMessage title="No headings" body="Add headings to build a table of contents." />; }}</QueryState></div>;
@@ -469,7 +446,7 @@ function DocumentHistory({ docId, canEdit }: { docId: string; canEdit: boolean }
   }
   return (
     <div className="mu-panel-scroll">
-      {problem && <p role="alert" style={{ margin: 8, color: 'var(--mu-err)' }}>{problem}</p>}
+      {problem && <p role="alert" className="mu-error-text" style={{ margin: 8 }}>{problem}</p>}
       <QueryState query={query}>{(revs) => (
         <ul aria-label="Revisions" style={{ listStyle: 'none', margin: 0, padding: 0 }}>
           {revs.map((r, i) => (
@@ -536,35 +513,13 @@ function DocumentComments({ docId, canEdit, anchor, onAnchor }: { docId: string;
       </div>
       <div style={{ display: 'grid', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)' }}>
         {anchor && <div style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 }}><span style={{ flex: 1, color: 'var(--mu-text-2)' }}>On “{anchor}”</span><Button variant="ghost" onClick={() => onAnchor('')}>Remove quote</Button></div>}
-        {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)', fontSize: 12 }}>{problem}</p>}
+        {problem && <p role="alert" className="mu-error-text" style={{ fontSize: 12 }}>{problem}</p>}
         <div style={{ display: 'flex', gap: 6 }}><textarea className="mu-input" style={{ flex: 1 }} rows={2} aria-label="Add a comment" placeholder="Add a comment" value={text} onChange={(e) => setText(e.target.value)} /><Button variant="primary" onClick={() => void add()}>Comment</Button></div>
       </div>
     </div>
   );
 }
 
-/** Workspace panel: the selected document's history. */
-export function DocumentRevisionsPanel() {
-  const selected = useUi((s) => s.selectedDocument);
-  const channel = useChannel(selected?.channelId ?? undefined).data;
-  const canEdit = useCanEditDocuments(channel?.communityId);
-  return selected ? <div className="mu-panel"><DocumentHistory key={selected.id} docId={selected.id} canEdit={canEdit} /></div> : <StateMessage title="No document selected" body="Choose a page in a documents channel." />;
-}
-
-/** Workspace panel: the selected document's comments. */
-export function DocumentCommentsPanel() {
-  const selected = useUi((s) => s.selectedDocument);
-  const channel = useChannel(selected?.channelId ?? undefined).data;
-  const canEdit = useCanEditDocuments(channel?.communityId);
-  const [anchor, setAnchor] = useState('');
-  return selected ? <DocumentComments key={selected.id} docId={selected.id} canEdit={canEdit} anchor={anchor} onAnchor={setAnchor} /> : <StateMessage title="No document selected" body="Choose a page in a documents channel." />;
-}
-
-export function DocumentRelatedPanel() {
-  const docId = useSelectedDoc();
-  const channelId = useUi((s) => s.selectedDocument?.channelId ?? undefined);
-  return docId ? <DocumentRelated docId={docId} channelId={channelId} /> : <StateMessage title="No document selected" body="Choose a page in a documents channel." />;
-}
 function DocumentRelated({ docId, channelId }: { docId: string; channelId: string | undefined }) {
   const content = useDocContent(docId);
   const tree = useDocTree(channelId).data ?? [];
