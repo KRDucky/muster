@@ -23,7 +23,7 @@ export const SERVER_MODULE_LABEL: Record<ServerModule, string> = {
 export const CHANNEL_MODULE: Record<ChannelType, ServerModule | null> = {
   text: 'chat', announcement: 'announcements', forum: 'forums', voice: 'voice', stream: 'streaming', welcome: 'welcome',
   rules: 'rules', calendar: 'calendar', scheduling: 'scheduling', application: 'forms', form: 'forms', poll: 'polls',
-  blog: 'blog', media: 'media', list: 'lists', documents: 'documents', dm: null, 'group-dm': null,
+  blog: 'blog', media: 'media', list: 'lists', documents: 'documents', dm: null, 'group-dm': null, net: 'voice',
 };
 
 /** Which server module a workspace panel needs. Panels not listed are always available. */

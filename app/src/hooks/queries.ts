@@ -11,6 +11,7 @@ export const qk = {
   me: (serverId?: Id) => ['me', serverId ?? 'primary'] as const,
   instances: ['instances'] as const,
   communities: ['communities'] as const,
+  communityKinds: (serverId?: Id) => ['community-kinds', serverId ?? 'none'] as const,
   directMessages: (serverId: Id) => ['direct-messages-setting', serverId] as const,
   members: (c: Id) => ['members', c] as const,
   groups: (c: Id) => ['groups', c] as const,
@@ -70,6 +71,8 @@ export const useAccountSessions = (serverId: Id) => useQuery({ queryKey: qk.sess
 export const useIndexers = () => useQuery({ queryKey: qk.indexers, queryFn: () => services().discovery.listIndexers() });
 export const useSteamState = () => useQuery({ queryKey: qk.steam, queryFn: () => services().steam.state() });
 export const useSteamFriends = (enabled: boolean) => useQuery({ queryKey: qk.steamFriends, queryFn: () => services().steam.friends(), enabled });
+export const useCommunityKinds = (serverId: Id | undefined) =>
+  useQuery({ queryKey: qk.communityKinds(serverId), queryFn: () => services().communities.listKinds(serverId!), enabled: !!serverId, retry: false });
 export const useCommunities = () => useQuery({ queryKey: qk.communities, queryFn: () => services().communities.listMyCommunities() });
 export const useGroups = (c: Id) => useQuery({ queryKey: qk.groups(c), queryFn: () => services().communities.getGroups(c) });
 export const useChannels = (c: Id) => useQuery({ queryKey: qk.channels(c), queryFn: () => services().communities.getChannels(c) });

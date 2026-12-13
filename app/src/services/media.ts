@@ -27,8 +27,6 @@ export interface ShareOptions {
 /** What the adapter actually negotiated (server limits may reduce the request). */
 export interface ShareResult { height: number; fps: number; reduced: boolean; encoder: { codec: VideoCodec; hardware: boolean } }
 
-export interface MediaDevices { inputs: { id: string; label: string }[]; outputs: { id: string; label: string }[]; cameras: { id: string; label: string }[] }
-
 export type TransmitMode = 'push-to-talk' | 'voice-activation';
 
 /** Opus profiles. All are available to everyone; the server caps the maximum, never a paywall. */
@@ -87,7 +85,6 @@ export type MediaEvent =
   | { type: 'disconnected'; reason: string };
 
 export interface MediaService {
-  listDevices(): Promise<MediaDevices>;
   listShareSources(): Promise<ShareSource[]>;
   /** Joining a room while in another switches rooms without dropping the session. */
   joinVoiceRoom(roomId: Id): Promise<void>;

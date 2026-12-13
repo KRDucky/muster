@@ -15,6 +15,7 @@ mod overrides;
 mod recruitment;
 pub(crate) use recruitment::{Published, published};
 mod roles;
+mod starter;
 
 use axum::{
     Router,
@@ -42,6 +43,7 @@ const MAX_OWNED: i64 = 10;
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/communities", get(list_mine).post(create))
+        .route("/api/v1/communities/kinds", get(starter::list))
         .route("/api/v1/communities/join", post(invites::join))
         .route("/api/v1/icons/{id}", get(icons::image))
         .route(
@@ -308,6 +310,9 @@ struct CommunityInput {
     tag: String,
     #[serde(default)]
     description: String,
+    /// A starter kind (`starter::KINDS`); create only, ignored on update.
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 /// Trims and validates, returning (name, TAG, description).
@@ -345,6 +350,7 @@ async fn create(
     Json(input): Json<CommunityInput>,
 ) -> ApiResult<(StatusCode, Json<CommunityDetail>)> {
     let user = user.person()?;
+    let kind = starter::resolve(input.kind.as_deref())?;
     let (name, tag, description) = validate(input)?;
     if state.single_community && !user.is_instance_admin {
         return Err(ApiError::new(
@@ -422,6 +428,9 @@ async fn create(
         .bind(permissions::names(granted))
         .execute(&mut *tx)
         .await?;
+    }
+    if let Some(kind) = kind {
+        starter::lay_out(&mut tx, id, kind).await?;
     }
     record(&mut tx, id, user.user_id, "community.create", None).await?;
     let membership = permissions::check(&mut tx, id, user.user_id, Need::View).await?;

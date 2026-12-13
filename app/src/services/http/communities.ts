@@ -1,4 +1,4 @@
-import type { Category, Channel, ChannelType, Community, GameGroup, Id, RecruitmentStatus, User } from '@/types/models';
+import type { Category, Channel, ChannelType, Community, CommunityKind, GameGroup, Id, RecruitmentStatus, User } from '@/types/models';
 import { CHANNEL_TYPES } from '@/types/models';
 import type { ChannelPatch, CommunityService, NewChannelInput, Page, ServerConnectionService } from '../types';
 import type { ServerApi } from './serverAccess';
@@ -45,9 +45,9 @@ export function toCommunity(origin: string, w: WireCommunity, myId: string | und
   };
 }
 
-/** Radio nets show as voice channels until voice lands; types this client doesn't know are left out. */
+/** Types this client doesn't know are left out. */
 function toChannel(origin: string, communityId: Id, w: WireChannel): Channel | null {
-  const type = w.type === 'net' ? 'voice' : w.type;
+  const type = w.type;
   if (!TYPES.has(type)) return null;
   return {
     id: tag(origin, w.id), type: type as ChannelType, name: w.name, topic: w.topic, communityId,
@@ -212,7 +212,21 @@ export function createCommunities(
       throw new ApiError('not_found', 'This channel no longer exists or you cannot see it.');
     },
 
-    async createCommunity(serverId: Id, input: { name: string; tag: string; description: string }): Promise<Community> {
+    async listKinds(serverId: Id): Promise<CommunityKind[]> {
+      const reply = await api.call<unknown>(serverId, '/communities/kinds');
+      const items = isRec(reply) && Array.isArray(reply.items) ? reply.items : [];
+      return items.flatMap((k): CommunityKind[] => {
+        if (!isRec(k) || !str(k.id) || !str(k.name) || !str(k.summary) || !Array.isArray(k.categories)) return [];
+        const categories = k.categories.flatMap((c) => {
+          if (!isRec(c) || !str(c.name) || !Array.isArray(c.channels)) return [];
+          const channels = c.channels.flatMap((ch) => (isRec(ch) && str(ch.name) && str(ch.type) && TYPES.has(ch.type) ? [{ type: ch.type as ChannelType, name: ch.name }] : []));
+          return [{ name: c.name, channels }];
+        });
+        return [{ id: k.id, name: k.name, summary: k.summary, categories }];
+      });
+    },
+
+    async createCommunity(serverId: Id, input: { name: string; tag: string; description: string; kind?: string }): Promise<Community> {
       const created = await api.call<unknown>(serverId, '/communities', { method: 'POST', body: input });
       if (!isCommunity(created)) throw new ApiError('invalid_response', 'The server sent an unexpected answer.');
       return toCommunity(serverId, created, await myId(serverId));

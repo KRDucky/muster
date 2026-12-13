@@ -1,10 +1,11 @@
 import type { AccountSession, IconTarget, Services, RealtimeEvent, ConnectionState, RegisterResult, ServerAccount, SignInResult, SteamState } from '@/services/types';
-import type { Attachment, Availability, Channel, Community, DocumentNode, Emote, FormDefinition, Message, Poll, TaskItem } from '@/types/models';
+import type { Attachment, Availability, Channel, Community, Id, DocumentNode, Emote, FormDefinition, Message, Poll, TaskItem } from '@/types/models';
 import { isCompatible, type ServerConnectionState } from '@/types/capabilities';
 import * as d from './data';
 import * as srv from './serverData';
 import { PASSWORD_MIN, passwordLength } from '@/features/servers/authForms';
 import { parseInvite } from '@/lib/inviteLink';
+import { STARTER_KINDS } from './starterKinds';
 
 /**
  * In-memory mock of the backend. Every call is async with jittered latency so
@@ -90,9 +91,20 @@ export function createMockServices(): Services {
       createCommunity: (serverId, input) => call('communities', () => {
         const c: Community = { id: nextId('k'), instanceId: serverId, name: input.name, tag: input.tag.toUpperCase(), description: input.description, memberCount: 1, onlineCount: 1, myRole: 'Owner', recruitment: 'closed', games: [], language: '', region: '', featured: false, affiliatedCommunityIds: [] };
         db.communities.push(c);
-        db.groups.push({ id: nextId('g'), communityId: c.id, name: 'Community', game: null, categories: [] });
+        const group: (typeof db.groups)[number] = { id: nextId('g'), communityId: c.id, name: 'Community', game: null, categories: [] };
+        db.groups.push(group);
+        for (const category of STARTER_KINDS.find((k) => k.id === input.kind)?.categories ?? []) {
+          const cat = { id: nextId('cat'), name: category.name, channelIds: [] as Id[] };
+          group.categories.push(cat);
+          for (const ch of category.channels) {
+            const made: Channel = { id: nextId('c'), type: ch.type, name: ch.name, topic: '', communityId: c.id, groupId: group.id, categoryId: cat.id, archived: false, unreadCount: 0, mentionCount: 0 };
+            db.channels.push(made);
+            cat.channelIds.push(made.id);
+          }
+        }
         return c;
       }),
+      listKinds: () => call('communities', () => STARTER_KINDS),
       createInvite: (communityId) => call('communities', () => {
         const c = db.communities.find((x) => x.id === communityId) ?? notFound('Community');
         const code = `mock${nextId('')}`;

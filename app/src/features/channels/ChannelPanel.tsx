@@ -49,6 +49,7 @@ export function ChannelBody({ channel, panel }: { channel: Channel; panel: IDock
     case 'media': return <MediaView key={channel.id} channel={channel} />;
     case 'list': return <TaskListView key={channel.id} channelId={channel.id} communityId={channel.communityId ?? undefined} />;
     case 'documents': return <DocumentChannelView key={channel.id} channel={channel} />;
+    case 'net': return <StateMessage title={`#${channel.name} is a radio net`} body="Nobody joins a net: from a voice channel you monitor it to hear it, and transmit on it to be heard. Net controls arrive with the voice client." />;
   }
 }
 

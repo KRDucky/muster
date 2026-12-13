@@ -24316,6 +24316,234 @@ async fn every_way_in_records_the_join() {
     h.cleanup().await;
 }
 
+/// A community can start as one of the server's kinds: its categories and
+/// channels in order, staff-only channels restricted, nothing else.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn starter_kinds_lay_out_new_communities() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 9, 81]).await;
+    let (_, owner_name) = h.account("kowner", true).await;
+    let (member, member_name) = h.account("kmember", false).await;
+    let (moderator, moderator_name) = h.account("kmod", false).await;
+    let owner = h.login(&owner_name).await;
+    let member_token = h.login(&member_name).await;
+    let moderator_token = h.login(&moderator_name).await;
+    let items = |body: &Value| -> Vec<Value> {
+        body.get("items")
+            .and_then(Value::as_array)
+            .or_else(|| body.as_array())
+            .cloned()
+            .unwrap()
+    };
+
+    let (status, _, kinds) = h
+        .call(Method::GET, "/api/v1/communities/kinds", Some(&owner), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{kinds}");
+    let kinds = items(&kinds);
+    let ids: Vec<_> = kinds.iter().map(|k| k["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["milsim", "clan", "friends", "creator", "blank"]);
+    let milsim = &kinds[0];
+    assert_eq!(milsim["name"], "Milsim unit");
+    let categories: Vec<_> = milsim["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(categories, ["Information", "Operations", "Voice"]);
+    assert_eq!(
+        milsim["categories"][2]["channels"],
+        json!([
+            { "type": "net", "name": "command net" },
+            { "type": "voice", "name": "alpha squad" },
+            { "type": "voice", "name": "bravo squad" }
+        ])
+    );
+    assert_eq!(kinds[4]["categories"], json!([]));
+
+    let create = |kind: Option<&str>| {
+        let mut body = json!({ "name": "Kind Unit", "tag": "KU" });
+        if let Some(kind) = kind {
+            body["kind"] = json!(kind);
+        }
+        h.call(
+            Method::POST,
+            "/api/v1/communities",
+            Some(&owner),
+            Some(body),
+        )
+    };
+    let (status, _, body) = create(Some("nope")).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["kind"].is_string(), "{body}");
+
+    let (status, _, created) = create(Some("milsim")).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let community = Uuid::parse_str(&id).unwrap();
+    let base = format!("/api/v1/communities/{id}");
+    let (_, _, cats) = h
+        .call(
+            Method::GET,
+            &format!("{base}/categories"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    let mut cats = items(&cats);
+    cats.sort_by_key(|c| c["position"].as_i64().unwrap());
+    let cat_names: Vec<_> = cats.iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(cat_names, ["Information", "Operations", "Voice"]);
+    let (_, _, channels) = h
+        .call(Method::GET, &format!("{base}/channels"), Some(&owner), None)
+        .await;
+    let channels = items(&channels);
+    let mut laid: Vec<(usize, i64, String, String)> = channels
+        .iter()
+        .map(|c| {
+            assert!(c["groupId"].is_null(), "{c}");
+            let cat = cats
+                .iter()
+                .position(|k| k["id"] == c["categoryId"])
+                .expect("every starter channel has a category");
+            (
+                cat,
+                c["position"].as_i64().unwrap(),
+                c["type"].as_str().unwrap().to_owned(),
+                c["name"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    laid.sort();
+    let laid: Vec<_> = laid
+        .iter()
+        .map(|(_, _, t, n)| (t.as_str(), n.as_str()))
+        .collect();
+    assert_eq!(
+        laid,
+        [
+            ("announcement", "announcements"),
+            ("rules", "rules"),
+            ("application", "applications"),
+            ("calendar", "operations"),
+            ("documents", "briefings"),
+            ("text", "general"),
+            ("net", "command net"),
+            ("voice", "alpha squad"),
+            ("voice", "bravo squad"),
+        ]
+    );
+    let channel_id = |name: &str| {
+        channels
+            .iter()
+            .find(|c| c["name"] == name)
+            .map(|c| Uuid::parse_str(c["id"].as_str().unwrap()).unwrap())
+            .unwrap()
+    };
+    let overrides = |channel: Uuid| {
+        let pool = h.pool.clone();
+        async move {
+            let mut rows: Vec<(String, Vec<String>, Vec<String>)> = sqlx::query_as(
+                "SELECT r.name, o.allow, o.deny FROM permission_overrides o
+                 JOIN community_roles r ON r.id = o.role_id WHERE o.channel_id = $1",
+            )
+            .bind(channel)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            rows.sort();
+            rows
+        }
+    };
+    let staff = |perm: &str| {
+        let p = vec![perm.to_owned()];
+        vec![
+            ("Admin".to_owned(), p.clone(), vec![]),
+            ("Moderator".to_owned(), p.clone(), vec![]),
+            ("Officer".to_owned(), p.clone(), vec![]),
+            ("everyone".to_owned(), vec![], p),
+        ]
+    };
+    assert_eq!(
+        overrides(channel_id("operations")).await,
+        staff("messages.send")
+    );
+    assert_eq!(
+        overrides(channel_id("command net")).await,
+        staff("net.transmit")
+    );
+    assert_eq!(overrides(channel_id("general")).await, vec![]);
+    let creates: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM community_audit WHERE community_id = $1 AND action = 'channel.create'",
+    )
+    .bind(community)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(creates, 0);
+
+    // A member cannot schedule operations; a moderator can.
+    for user in [member, moderator] {
+        sqlx::query("INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)")
+            .bind(community)
+            .bind(user)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO community_member_roles (community_id, user_id, role_id)
+         SELECT $1, $2, id FROM community_roles WHERE community_id = $1 AND name = 'Moderator'",
+    )
+    .bind(community)
+    .bind(moderator)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let event = json!({
+        "title": "Op Anvil", "start": "2030-01-05T18:00:00Z", "durationMinutes": 120,
+        "timeZone": "UTC"
+    });
+    let events = format!("/api/v1/channels/{}/events", channel_id("operations"));
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &events,
+            Some(&member_token),
+            Some(event.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, _, body) = h
+        .call(Method::POST, &events, Some(&moderator_token), Some(event))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // No kind: today's empty community.
+    sqlx::query("DELETE FROM communities WHERE id = $1")
+        .bind(community)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, _, created) = create(None).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let (_, _, channels) = h
+        .call(
+            Method::GET,
+            &format!(
+                "/api/v1/communities/{}/channels",
+                created["id"].as_str().unwrap()
+            ),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(items(&channels).len(), 0);
+    h.cleanup().await;
+}
+
 /// Owners and admins give the community and its groups their own icons;
 /// members see them.
 #[tokio::test]

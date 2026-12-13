@@ -1,9 +1,8 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/services/http/client';
 import { useServerConnections } from '@/stores/serverStore';
-import { useUi } from '@/stores/uiStore';
 
 const A = 'https://a.example';
 const C = 'https://c.example';
@@ -11,6 +10,7 @@ const remember = vi.fn(async (input: string) => ({ id: input, host: new URL(inpu
 const communities = {
   createCommunity: vi.fn(),
   createChannel: vi.fn(),
+  listKinds: vi.fn(),
   joinByInvite: vi.fn(),
   createInvite: vi.fn(),
 };
@@ -26,6 +26,7 @@ vi.mock('@/services/container', () => ({
 }));
 
 const { CreateCommunityDialog, JoinCommunityDialog } = await import('./CommunityDialogs');
+const { STARTER_KINDS } = await import('@/mocks/starterKinds');
 
 function show(ui: React.ReactNode) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -35,6 +36,7 @@ function show(ui: React.ReactNode) {
 describe('community dialogs', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    communities.listKinds.mockResolvedValue(STARTER_KINDS);
     useServerConnections.setState({ states: { [A]: 'authenticated', [C]: 'signed-out' }, signInFor: null });
   });
 
@@ -58,7 +60,7 @@ describe('community dialogs', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     expect(await screen.findByText('Use 1–4 letters or digits.')).toBeInTheDocument();
     expect(screen.getByLabelText('Tag')).toHaveAttribute('aria-invalid', 'true');
-    expect(communities.createCommunity).toHaveBeenCalledWith(A, { name: 'Heresy', tag: 'TOOLONG', description: '' });
+    expect(communities.createCommunity).toHaveBeenCalledWith(A, { name: 'Heresy', tag: 'TOOLONG', description: '', kind: 'milsim' });
   });
 
   it('offers to add a server it does not know before signing in there', async () => {
@@ -81,40 +83,50 @@ describe('community dialogs', () => {
   };
   const made = { id: `${A}|k9`, instanceId: A, name: 'Hangar' };
 
-  it('creates #general after the community when the box is ticked', async () => {
-    communities.createCommunity.mockResolvedValue(made);
-    communities.createChannel.mockResolvedValue({ id: `${A}|c1` });
+  const preview = () => within(screen.getByRole('list', { name: "You'll start with" }));
+  const pressed = (name: string) => screen.getByRole('button', { name: new RegExp(`^${name}`) }).getAttribute('aria-pressed');
+
+  it('offers the server\'s kinds with Milsim unit picked, and previews its channels', async () => {
     fillCreate();
-    expect((screen.getByLabelText('Start with a #general channel') as HTMLInputElement).checked).toBe(true);
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Create' })).toBeEnabled());
-    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
-    await waitFor(() => expect(communities.createChannel).toHaveBeenCalledWith(`${A}|k9`, { name: 'general', type: 'text', groupId: null, categoryId: null }));
+    await screen.findByRole('button', { name: /^Friends/ });
+    for (const name of ['Milsim unit', 'Gaming clan', 'Friends', 'Community or creator', 'Blank']) expect(screen.getByRole('button', { name: new RegExp(`^${name}`) })).toBeTruthy();
+    expect(pressed('Milsim unit')).toBe('true');
+    expect(preview().getByText('command net')).toBeTruthy();
   });
 
-  it('skips #general when the box is unticked', async () => {
+  it('previews exactly what the picked kind makes, and sends it', async () => {
     communities.createCommunity.mockResolvedValue(made);
     fillCreate();
-    fireEvent.click(screen.getByLabelText('Start with a #general channel'));
+    fireEvent.click(await screen.findByRole('button', { name: /^Friends/ }));
+    expect(pressed('Friends')).toBe('true');
+    expect(preview().getAllByRole('listitem').map((li) => li.textContent?.trim())).toEqual(['Hangout', 'general', 'media', 'hangout']);
     await waitFor(() => expect(screen.getByRole('button', { name: 'Create' })).toBeEnabled());
     fireEvent.click(screen.getByRole('button', { name: 'Create' }));
-    await waitFor(() => expect(communities.createCommunity).toHaveBeenCalled());
+    await waitFor(() => expect(communities.createCommunity).toHaveBeenCalledWith(A, { name: 'Hangar', tag: 'HG', description: '', kind: 'friends' }));
     expect(communities.createChannel).not.toHaveBeenCalled();
   });
 
-  it('still opens the community and says so if #general could not be made', async () => {
+  it('still creates when the server has no kinds to offer: Blank only, with a note', async () => {
+    communities.listKinds.mockRejectedValue(new ApiError('not_found', 'Not found', 404));
     communities.createCommunity.mockResolvedValue(made);
-    communities.createChannel.mockRejectedValue(new ApiError('conflict', 'A community can have at most 500 channels', 409));
-    const onOpenChange = vi.fn();
-    show(<CreateCommunityDialog open onOpenChange={onOpenChange} />);
-    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Hangar' } });
-    fireEvent.change(screen.getByLabelText('Tag'), { target: { value: 'HG' } });
+    fillCreate();
+    expect(await screen.findByText("Starter layouts aren't available from this server.")).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Milsim unit/ })).toBeNull();
+    expect(pressed('Blank')).toBe('true');
     await waitFor(() => expect(screen.getByRole('button', { name: 'Create' })).toBeEnabled());
     fireEvent.click(screen.getByRole('button', { name: 'Create' }));
-    expect(await screen.findByText('The community was created, but #general could not be: A community can have at most 500 channels')).toBeTruthy();
-    expect(useUi.getState().activeCommunityId).toBe(`${A}|k9`);
-    expect(onOpenChange).not.toHaveBeenCalledWith(false);
-    // Creating again would make a second community: only Close is offered now.
-    expect(screen.queryByRole('button', { name: 'Create' })).toBeNull();
-    expect(screen.getByRole('button', { name: 'Close' })).toBeEnabled();
+    await waitFor(() => expect(communities.createCommunity).toHaveBeenCalledWith(A, { name: 'Hangar', tag: 'HG', description: '', kind: 'blank' }));
+  });
+
+  it('keeps the picked kind and the fields after the server refuses', async () => {
+    communities.createCommunity.mockRejectedValue(new ApiError('validation_failed', 'Check the fields.', 400, { tag: 'Use 1–4 letters or digits.' }));
+    fillCreate();
+    fireEvent.click(await screen.findByRole('button', { name: /^Gaming clan/ }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Create' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    await screen.findByText('Use 1–4 letters or digits.');
+    expect(pressed('Gaming clan')).toBe('true');
+    expect(screen.getByLabelText('Name')).toHaveValue('Hangar');
+    expect(screen.getByLabelText('Tag')).toHaveValue('HG');
   });
 });

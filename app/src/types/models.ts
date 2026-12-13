@@ -77,9 +77,17 @@ export interface Category {
 export const CHANNEL_TYPES = [
   'text', 'announcement', 'forum', 'voice', 'stream', 'welcome', 'rules', 'calendar',
   'scheduling', 'application', 'form', 'poll', 'blog', 'media', 'list', 'documents',
-  'dm', 'group-dm',
+  'dm', 'group-dm', 'net',
 ] as const;
 export type ChannelType = (typeof CHANNEL_TYPES)[number];
+
+/** A starter layout a new community can begin with (`GET /communities/kinds`). */
+export interface CommunityKind {
+  id: string;
+  name: string;
+  summary: string;
+  categories: { name: string; channels: { type: ChannelType; name: string }[] }[];
+}
 
 export interface Channel {
   id: Id;

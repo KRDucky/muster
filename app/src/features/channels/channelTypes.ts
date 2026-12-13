@@ -1,4 +1,4 @@
-import { AudioLines, BookOpen, Calendar, CalendarCheck, CheckSquare, ClipboardList, FileText, Gavel, Hand, Hash, Image, ListChecks, Megaphone, MessagesSquare, Tv, User, Users, Vote, type LucideIcon } from 'lucide-react';
+import { AudioLines, BookOpen, Calendar, CalendarCheck, CheckSquare, ClipboardList, FileText, Gavel, Hand, Hash, Image, ListChecks, Megaphone, MessagesSquare, Radio, Tv, User, Users, Vote, type LucideIcon } from 'lucide-react';
 import type { ChannelType } from '@/types/models';
 
 /** One icon and label per channel type, used everywhere a channel is shown. */
@@ -7,6 +7,7 @@ export const CHANNEL_TYPE_META: Record<ChannelType, { icon: LucideIcon; label: s
   announcement: { icon: Megaphone, label: 'Announcements' },
   forum: { icon: MessagesSquare, label: 'Forum' },
   voice: { icon: AudioLines, label: 'Voice' },
+  net: { icon: Radio, label: 'Radio net' },
   stream: { icon: Tv, label: 'Stream' },
   welcome: { icon: Hand, label: 'Welcome' },
   rules: { icon: Gavel, label: 'Rules' },
