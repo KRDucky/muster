@@ -275,6 +275,18 @@ describe('server access', () => {
     expect(api.signedIn()).toEqual([]);
   });
 
+  it('refuses a signed-in call to a server without a session, without asking it or changing its state', async () => {
+    const { fetcher, requests } = fakeNetwork({ [ORIGIN]: standardServer(), [OTHER]: standardServer() });
+    const { servers, api } = createServerAccess({ fetcher, primaryOrigin: ORIGIN });
+    const seen: string[] = [];
+    servers.subscribe((id, state) => seen.push(`${id} ${state}`));
+    await expect(api.call(OTHER, '/communities', { method: 'POST', body: {} })).rejects.toMatchObject({ code: 'unauthorized' });
+    await expect(api.call(ORIGIN, '/communities')).rejects.toMatchObject({ code: 'unauthorized' });
+    expect(requests).toEqual([]);
+    expect(seen).toEqual([]);
+    expect(servers.state(OTHER)).toBe('disconnected');
+  });
+
   it('tells subscribers only when a server\'s state actually changes', async () => {
     const { fetcher } = fakeNetwork({ [ORIGIN]: standardServer({ 'GET /api/v1/communities': () => problem(401, 'unauthorized') }) });
     const { servers, accounts, api } = createServerAccess({ fetcher, primaryOrigin: ORIGIN });
