@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createFiles } from './files';
+import { createFiles, toAttachment } from './files';
 import { fakeApi, page } from './fakeApi.testutil';
 import { tag } from './scopedId';
 import { ApiError } from './client';
@@ -47,6 +47,11 @@ describe('live files', () => {
     expect(a.id).toBe(tag(B, 'f1'));
     expect(calls[0]?.settings.raw).toBe(file);
     expect(calls[0]?.settings.query?.get('name')).toBe('hangar shot.png');
+  });
+
+  it('shows an attachment of a kind this client does not know as a plain file', () => {
+    expect(toAttachment(A, wireFile('f1', { kind: 'audio' }))).toMatchObject({ id: tag(A, 'f1'), kind: 'file' });
+    expect(() => toAttachment(A, wireFile('f1', { kind: 7 }))).toThrow();
   });
 
   it('downloads a file from the server it belongs to, as a Blob', async () => {

@@ -10,10 +10,14 @@ import { isRec, num, str } from './guards';
 const unexpected = () => new ApiError('invalid_response', 'The server sent an unexpected answer.');
 const KINDS = new Set(['image', 'video', 'file']);
 
-/** An attachment as the server sends it, with its id tagged; `url` stays the server's path (downloads go by id). */
+/**
+ * An attachment as the server sends it, with its id tagged; `url` stays the server's path (downloads go by id).
+ * A kind this client doesn't know yet is offered as a plain file rather than failing the whole message page.
+ */
 export function toAttachment(origin: string, w: unknown): Attachment {
-  if (!isRec(w) || !str(w.id) || !str(w.name) || !num(w.sizeBytes) || !str(w.kind) || !KINDS.has(w.kind) || !str(w.url)) throw unexpected();
-  return { id: tag(origin, w.id), name: w.name, sizeBytes: w.sizeBytes, kind: w.kind as Attachment['kind'], url: w.url };
+  if (!isRec(w) || !str(w.id) || !str(w.name) || !num(w.sizeBytes) || !str(w.kind) || !str(w.url)) throw unexpected();
+  const kind = (KINDS.has(w.kind) ? w.kind : 'file') as Attachment['kind'];
+  return { id: tag(origin, w.id), name: w.name, sizeBytes: w.sizeBytes, kind, url: w.url };
 }
 
 function toMedia(origin: string, w: unknown): MediaItem {
