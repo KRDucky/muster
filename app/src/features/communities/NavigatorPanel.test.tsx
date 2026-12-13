@@ -13,8 +13,12 @@ const markRead = vi.fn(async () => undefined);
 const deleteChannel = vi.fn(async () => undefined);
 const channel = (id: string, name: string, extra: Partial<Channel> = {}) =>
   ({ id: `${S}|${id}`, communityId: COMMUNITY, name, type: 'text', unreadCount: 0, mentionCount: 0, archived: false, ...extra } as Channel);
-const channels = [channel('c1', 'general', { unreadCount: 3 }), channel('c2', 'ops')];
-const groups: GameGroup[] = [{ id: `${COMMUNITY}#community`, communityId: COMMUNITY, name: 'Community', game: null, categories: [{ id: `${S}|cat1`, name: 'Text', channelIds: channels.map((c) => c.id) }] } as unknown as GameGroup];
+const channels = [channel('c1', 'general', { unreadCount: 3 }), channel('c2', 'ops'), channel('c3', 'sc-chat', { groupId: `${S}|g1` })];
+const base = { id: `${COMMUNITY}#community`, communityId: COMMUNITY, name: 'Community', game: null, categories: [{ id: `${S}|cat1`, name: 'Text', channelIds: [`${S}|c1`, `${S}|c2`] }] } as unknown as GameGroup;
+const starCitizen = { id: `${S}|g1`, communityId: COMMUNITY, name: 'Star Citizen', game: 'Star Citizen', categories: [{ id: `${S}|cat2`, name: 'Ships', channelIds: [`${S}|c3`] }] } as unknown as GameGroup;
+let groups: GameGroup[] = [base];
+const media = { on: false };
+const narrow = (on: boolean) => { media.on = on; vi.stubGlobal('matchMedia', (q: string) => ({ get matches() { return media.on; }, media: q, addEventListener: () => undefined, removeEventListener: () => undefined })); };
 
 vi.mock('@/services/container', () => ({
   services: () => ({
@@ -34,6 +38,7 @@ vi.mock('@/features/workspaces/actions', () => ({ openChannel: (...a: unknown[])
 const { NavigatorPanel } = await import('./CommunityPanels');
 const { useUi } = await import('@/stores/uiStore');
 const { useSettings } = await import('@/stores/settingsStore');
+const { useShell } = await import('@/stores/shellStore');
 
 const show = async () => {
   render(<QueryClientProvider client={new QueryClient()}><Tooltip.Provider><NavigatorPanel {...({} as IDockviewPanelProps<ModuleParams>)} /></Tooltip.Provider></QueryClientProvider>);
@@ -46,6 +51,9 @@ const rightClick = async (name: RegExp) => {
 
 beforeEach(() => {
   role = 'Owner';
+  groups = [base];
+  narrow(false);
+  useShell.setState({ lastGroup: {} });
   markRead.mockClear(); deleteChannel.mockClear();
   useUi.getState().set({ activeCommunityId: COMMUNITY });
   useSettings.getState().set({ mutedChannels: {} });
@@ -101,5 +109,52 @@ describe('channel list rows', () => {
     expect(within(actions as HTMLElement).getByRole('button', { name: 'Mute general' })).toBeTruthy();
     expect(within(actions as HTMLElement).getByRole('button', { name: 'Channel settings for general' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: /^More/ })).toBeNull();
+  });
+});
+
+describe('game groups', () => {
+  const listed = () => screen.queryAllByRole('button', { name: /^Text / }).map((b) => b.getAttribute('aria-label') ?? b.textContent);
+  const two = () => { groups = [base, starCitizen]; };
+
+  it('with one group there is no strip and every channel is listed', async () => {
+    await show();
+    expect(screen.queryByRole('navigation', { name: 'Game groups' })).toBeNull();
+    expect(screen.queryByRole('combobox', { name: 'Game group' })).toBeNull();
+  });
+
+  it('lists only the selected group, starting at Server home', async () => {
+    two();
+    await show();
+    expect(await screen.findByRole('navigation', { name: 'Game groups' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Text sc-chat$/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Star Citizen' }));
+    expect(await screen.findByRole('button', { name: /^Text sc-chat$/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Text general$/ })).toBeNull();
+    expect(useShell.getState().lastGroup).toEqual({ [COMMUNITY]: `${S}|g1` });
+  });
+
+  it('narrow screens pick the group from a dropdown instead', async () => {
+    two();
+    narrow(true);
+    await show();
+    expect(screen.queryByRole('navigation', { name: 'Game groups' })).toBeNull();
+    fireEvent.change(screen.getByRole('combobox', { name: 'Game group' }), { target: { value: `${S}|g1` } });
+    expect(await screen.findByRole('button', { name: /^Text sc-chat$/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Text general$/ })).toBeNull();
+  });
+
+  it('the filter searches every group', async () => {
+    two();
+    await show();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Filter channels' }), { target: { value: 'sc' } });
+    expect(await screen.findByRole('button', { name: /^Text sc-chat$/ })).toBeTruthy();
+    expect(listed()).toHaveLength(1);
+  });
+
+  it('a remembered group that is gone falls back to Server home', async () => {
+    two();
+    useShell.setState({ lastGroup: { [COMMUNITY]: `${S}|gone` } });
+    await show();
+    expect(screen.getByRole('button', { name: 'Server home' }).getAttribute('aria-pressed')).toBe('true');
   });
 });
