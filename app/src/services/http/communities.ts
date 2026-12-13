@@ -44,9 +44,9 @@ export function toCommunity(origin: string, w: WireCommunity, myId: string | und
   };
 }
 
-/** Radio nets show as voice channels until voice lands; types this client doesn't know are left out. */
+/** Types this client doesn't know are left out. */
 function toChannel(origin: string, communityId: Id, w: WireChannel): Channel | null {
-  const type = w.type === 'net' ? 'voice' : w.type;
+  const type = w.type;
   if (!TYPES.has(type)) return null;
   return {
     id: tag(origin, w.id), type: type as ChannelType, name: w.name, topic: w.topic, communityId,

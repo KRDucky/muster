@@ -95,12 +95,12 @@ describe('communities from the real server', () => {
     expect(groups.every((g) => g.communityId === k1)).toBe(true);
   });
 
-  it('maps channels, drops unknown types and shows radio nets as voice for now', async () => {
+  it('maps channels, keeps radio nets as nets, and drops unknown types', async () => {
     const { communities } = setup({
       [A]: { 'GET /communities/k1/channels': page([channel('t'), channel('n', { type: 'net' }), channel('x', { type: 'hologram' })]) },
     });
     const list = await communities.getChannels(tag(A, 'k1'));
-    expect(list.map((c) => [c.id, c.type])).toEqual([[tag(A, 't'), 'text'], [tag(A, 'n'), 'voice']]);
+    expect(list.map((c) => [c.id, c.type])).toEqual([[tag(A, 't'), 'text'], [tag(A, 'n'), 'net']]);
     expect(list[0]).toMatchObject({ communityId: tag(A, 'k1'), groupId: null, categoryId: null, unreadCount: 2, mentionCount: 1, archived: false });
     expectTagged(list, A);
   });
