@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -108,6 +108,38 @@ describe('event details', () => {
     await waitFor(() => expect(screen.queryByText('Event not found')).toBeNull());
     expect(await screen.findByRole('heading', { name: /Op Anvil/ })).toBeTruthy();
     expect(useUi.getState().selectedOccurrence?.occurrence).toBe('2030-01-11T20:00:00Z');
+  });
+
+  it('starts fresh when another occurrence is selected: no open editor, no old problem', async () => {
+    calendar.listEvents.mockResolvedValue([occ(), occ({ occurrenceStart: '2030-01-18T19:00:00Z', occurrenceEnd: '2030-01-18T21:00:00Z' })]);
+    calendar.setRsvp.mockRejectedValueOnce(new Error('This event is full'));
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Join waitlist' }));
+    expect(await screen.findByText('This event is full')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit event' }));
+    expect(await screen.findByRole('dialog')).toBeTruthy();
+    act(() => select('2030-01-18T19:00:00Z'));
+    // Once the new occurrence is on screen (not while it loads).
+    expect(await screen.findByText(new RegExp(new Date('2030-01-18T19:00:00Z').toLocaleString([], { dateStyle: 'full', timeStyle: 'short' })))).toBeTruthy();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByText('This event is full')).toBeNull();
+  });
+
+  it('offers no answers once the occurrence has ended', async () => {
+    calendar.listEvents.mockResolvedValue([occ({ occurrenceStart: '2026-01-02T19:00:00Z', occurrenceEnd: '2026-01-02T21:00:00Z' })]);
+    select('2026-01-02T19:00:00Z');
+    show();
+    expect(await screen.findByText('Ended')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Going|Join waitlist/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Maybe' })).toBeNull();
+  });
+
+  it('shows my answer as soon as the server takes it', async () => {
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Join waitlist' }));
+    // The refresh after it has not come back yet.
+    calendar.listEvents.mockImplementation(() => new Promise(() => undefined));
+    expect(await screen.findByText(/Waitlisted — place 1/)).toBeTruthy();
   });
 });
 

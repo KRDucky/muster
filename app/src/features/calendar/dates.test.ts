@@ -28,6 +28,17 @@ describe('calendar dates', () => {
     expect(toZonedInput('2026-11-07T01:00:00Z', 'America/Chicago')).toBe('2026-11-06T19:00');
   });
 
+  it('moves a wall time the clocks skip forward, and takes the earlier of a repeated one', () => {
+    // 2026-03-08 02:00 CST jumps to 03:00 CDT: 02:30 does not exist, so it is 03:30 CDT.
+    expect(fromZonedInput('2026-03-08T02:30', 'America/Chicago')).toBe('2026-03-08T08:30:00.000Z');
+    expect(fromZonedInput('2026-03-08T03:30', 'America/Chicago')).toBe('2026-03-08T08:30:00.000Z');
+    // 2026-11-01 02:00 CDT falls back to 01:00 CST: 01:30 happens twice; the first (CDT) is meant.
+    expect(fromZonedInput('2026-11-01T01:30', 'America/Chicago')).toBe('2026-11-01T06:30:00.000Z');
+    // Southern hemisphere: 2026-10-04 02:00 AEST jumps to 03:00 AEDT in Sydney.
+    expect(fromZonedInput('2026-10-04T02:30', 'Australia/Sydney')).toBe('2026-10-03T16:30:00.000Z');
+    expect(fromZonedInput('2026-04-05T02:30', 'Australia/Sydney')).toBe('2026-04-04T15:30:00.000Z');
+  });
+
   it('asks for the shown range with a day to spare on each side', () => {
     const r = rangeFor('day', new Date(2026, 11, 10));
     expect(new Date(r.from).getTime()).toBe(new Date(2026, 11, 9).getTime());

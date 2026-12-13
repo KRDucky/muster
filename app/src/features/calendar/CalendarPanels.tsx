@@ -20,6 +20,8 @@ import { calendarColor, useChannelsOfType } from './calendars';
 import { EventEditorDialog } from './EventEditorDialog';
 
 type View = NonNullable<ModuleParams['calendarView']>;
+/** The most events one export request may name (API.md "Calendar"). */
+const EXPORT_MAX = 100;
 const keyOf = (e: CalendarEvent) => e.channelId ?? 'personal';
 const occKey = (e: CalendarEvent) => `${e.id}@${e.occurrenceStart}`;
 export const fmtTime = (iso: string, tz: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', ...(tz === 'local' ? {} : { timeZone: tz }) });
@@ -48,13 +50,19 @@ export function CalendarPanel({ params, api, channel }: IDockviewPanelProps<Modu
   const step = (dir: number) => { const d = new Date(cursor); if (view === 'month') { d.setDate(1); d.setMonth(d.getMonth() + dir); } else d.setDate(d.getDate() + dir * (view === 'day' ? 1 : view === 'agenda' ? AGENDA_DAYS : 7)); setCursor(d); };
   const chips = scope ? [] : [...calendars.map((c) => ({ key: c.channel.id, label: `${c.channel.name} · ${c.community.name}` })), { key: 'personal', label: 'Personal' }];
   const visible = (query.data ?? []).filter((e) => !hidden.has(keyOf(e)));
-  /** One iCalendar file per server: an export names events on one server only. */
+  /** One iCalendar file per server: an export names events on one server only, at most 100 of them. */
   const exportVisible = async () => {
     const byServer = new Map<string, string[]>();
     for (const e of visible) { const o = originOf(e.id) ?? ''; if (!byServer.has(o)) byServer.set(o, []); if (!byServer.get(o)!.includes(e.id)) byServer.get(o)!.push(e.id); }
+    const capped: string[] = [];
     try {
-      for (const [origin, ids] of byServer) downloadText(`muster-${new URL(origin).host}.ics`, await services().calendar.exportIcs(ids.slice(0, 100)), 'text/calendar');
-      setProblem(byServer.size ? null : 'No events in view to export.');
+      for (const [origin, ids] of byServer) {
+        // Mock data has ids without a server.
+        const host = origin ? new URL(origin).host : null;
+        downloadText(`muster-${host ?? 'events'}.ics`, await services().calendar.exportIcs(ids.slice(0, EXPORT_MAX)), 'text/calendar');
+        if (ids.length > EXPORT_MAX) capped.push(`Exported the first ${EXPORT_MAX} of ${ids.length} events from ${host ?? 'this calendar'}; step to a shorter view for the rest.`);
+      }
+      setProblem(byServer.size ? capped.join(' ') || null : 'No events in view to export.');
     } catch (e) { setProblem(problemOf(e)); }
   };
   return (
@@ -160,6 +168,10 @@ export function EventDetailsPanel() {
   const qc = useQueryClient();
   const [editing, setEditing] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  // Another occurrence starts fresh: no editor or refusal carried over from the last one.
+  const selectedKey = selected ? `${selected.eventId}@${selected.occurrence}` : '';
+  const [shownKey, setShownKey] = useState(selectedKey);
+  if (shownKey !== selectedKey) { setShownKey(selectedKey); setEditing(false); setProblem(null); }
   // The day around the occurrence, or (opened from a notification without one) the next 90 days.
   const range = useMemo(() => {
     const at = selected?.occurrence ? Date.parse(selected.occurrence) : Date.now();
@@ -171,7 +183,14 @@ export function EventDetailsPanel() {
     return upcoming.isPending ? null : <StateMessage title="No upcoming events" body="Choose an event in the calendar, or create one." />;
   }
   const answer = async (e: CalendarEvent, status: RsvpChoice) => {
-    try { await services().calendar.setRsvp(e.id, e.occurrenceStart, status); setProblem(null); } catch (err) { setProblem(problemOf(err)); }
+    try {
+      const mine = await services().calendar.setRsvp(e.id, e.occurrenceStart, status);
+      // My answer shows at once; counts follow with the refresh.
+      qc.setQueriesData<CalendarEvent[]>({ queryKey: qk.events }, (list) => (Array.isArray(list)
+        ? list.map((x) => (x.id === e.id && x.occurrenceStart === e.occurrenceStart ? { ...x, myRsvp: mine.myRsvp, myWaitlistPosition: mine.myWaitlistPosition } : x))
+        : list));
+      setProblem(null);
+    } catch (err) { setProblem(problemOf(err)); }
     await qc.invalidateQueries({ queryKey: qk.events });
     await qc.invalidateQueries({ queryKey: ['rsvps', e.id] });
   };
@@ -188,6 +207,7 @@ export function EventDetailsPanel() {
         if (!e) return <StateMessage title="Event not found" body="It may have been deleted or moved." />;
         const zonesShown = [...new Set(['local', e.timeZone, 'UTC'])];
         const full = e.participantLimit !== null && e.goingCount >= e.participantLimit && e.myRsvp !== 'going';
+        const ended = Date.parse(e.occurrenceEnd) <= Date.now();
         return (
           <div className="mu-panel mu-panel-scroll" style={{ padding: 14, gap: 12 }}>
             <div>
@@ -197,12 +217,12 @@ export function EventDetailsPanel() {
               <div style={{ fontSize: 12.5, color: 'var(--mu-text-2)' }}>{new Date(e.occurrenceStart).toLocaleString([], { dateStyle: 'full', timeStyle: 'short' })} · {e.durationMinutes >= 60 ? `${+(e.durationMinutes / 60).toFixed(2)} h` : `${e.durationMinutes} min`}</div>
             </div>
             {e.channelId && <>
-              <fieldset aria-label="RSVP" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, border: 0, padding: 0, margin: 0 }}>
+              {ended ? <p style={{ margin: 0, fontSize: 12.5, color: 'var(--mu-text-3)' }}>Ended</p> : <fieldset aria-label="RSVP" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, border: 0, padding: 0, margin: 0 }}>
                 <Button variant={e.myRsvp === 'going' || e.myRsvp === 'waitlisted' ? 'primary' : undefined} aria-pressed={e.myRsvp === 'going' || e.myRsvp === 'waitlisted'} onClick={() => void answer(e, 'going')}>{full && e.myRsvp !== 'waitlisted' ? 'Join waitlist' : 'Going'}</Button>
                 <Button variant={e.myRsvp === 'maybe' ? 'primary' : undefined} aria-pressed={e.myRsvp === 'maybe'} onClick={() => void answer(e, 'maybe')}>Maybe</Button>
                 <Button variant={e.myRsvp === 'declined' ? 'primary' : undefined} aria-pressed={e.myRsvp === 'declined'} onClick={() => void answer(e, 'declined')}>Can’t go</Button>
                 {e.myRsvp && <Button variant="ghost" onClick={() => void answer(e, null)}>Withdraw answer</Button>}
-              </fieldset>
+              </fieldset>}
               <div style={{ fontSize: 12 }}>
                 {e.myRsvp === 'waitlisted' && <strong style={{ color: 'var(--mu-warn)' }}>Waitlisted — place {e.myWaitlistPosition ?? '?'} · </strong>}
                 {e.goingCount}{e.participantLimit !== null && ` of ${e.participantLimit}`} going · {e.maybeCount} maybe{e.waitlistCount > 0 && ` · ${e.waitlistCount} waiting`}
@@ -300,7 +320,8 @@ function AvailabilityWeek({ channelId, communityId }: { channelId: string; commu
   const [week, setWeek] = useState(() => mondayOf(new Date()));
   const [scheduling, setScheduling] = useState<Date | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
-  const calendars = useChannelsOfType('calendar');
+  // Scheduling here makes an event in this community: its calendars only.
+  const calendars = useChannelsOfType('calendar').filter((c) => c.community.id === communityId);
   const days = Array.from({ length: 7 }, (_, i) => new Date(week.getFullYear(), week.getMonth(), week.getDate() + i));
   const from = week.toISOString();
   const to = new Date(week.getFullYear(), week.getMonth(), week.getDate() + 7).toISOString();
@@ -333,25 +354,35 @@ function AvailabilityWeek({ channelId, communityId }: { channelId: string; commu
                 {Array.from({ length: 24 }, (_, h) => [
                   <span key={`h${h}`} className="mu-mono" style={{ color: 'var(--mu-text-3)' }}>{String(h).padStart(2, '0')}:00</span>,
                   ...days.map((d) => {
+                    const cell = (at: Date, which = '') => {
+                      const hour = utcHour(at);
+                      const slot = byHour.get(hour);
+                      const count = slot?.availableCount ?? 0;
+                      const mine = slot?.mine ?? false;
+                      const alpha = 0.06 + (a.memberCount ? count / a.memberCount : 0) * 0.8;
+                      return <button key={hour} type="button" aria-pressed={mine}
+                        aria-label={`${d.toLocaleDateString([], { weekday: 'short', day: 'numeric' })} ${String(h).padStart(2, '0')}:00${which}, ${count} of ${a.memberCount} free${mine ? ', including you' : ''}`}
+                        onClick={() => void toggle(hour, !mine)}
+                        style={{ minWidth: 0, height: 20, borderRadius: 3, border: `1px solid ${mine ? 'var(--mu-text)' : 'transparent'}`, background: `oklch(var(--mu-accent-l) var(--mu-accent-c) var(--mu-h) / ${alpha.toFixed(2)})`, fontSize: 10 }}>{count || ''}</button>;
+                    };
                     const local = new Date(d.getFullYear(), d.getMonth(), d.getDate(), h);
-                    const hour = utcHour(local);
-                    const slot = byHour.get(hour);
-                    const count = slot?.availableCount ?? 0;
-                    const mine = slot?.mine ?? false;
-                    const alpha = 0.06 + (a.memberCount ? count / a.memberCount : 0) * 0.8;
-                    return <button key={`${d.getDate()}-${h}`} type="button" aria-pressed={mine}
-                      aria-label={`${d.toLocaleDateString([], { weekday: 'short', day: 'numeric' })} ${String(h).padStart(2, '0')}:00, ${count} of ${a.memberCount} free${mine ? ', including you' : ''}`}
-                      onClick={() => void toggle(hour, !mine)}
-                      style={{ height: 20, borderRadius: 3, border: `1px solid ${mine ? 'var(--mu-text)' : 'transparent'}`, background: `oklch(var(--mu-accent-l) var(--mu-accent-c) var(--mu-h) / ${alpha.toFixed(2)})`, fontSize: 10 }}>{count || ''}</button>;
+                    // A clock change: an hour the clocks skip has no cell, one they repeat has two.
+                    if (local.getHours() !== h) return <span key={`${d.getDate()}-${h}`} title="Skipped by the clock change" style={{ height: 20 }} />;
+                    const again = new Date(local.getTime() + HOUR);
+                    if (again.getHours() === h && again.getDate() === local.getDate()) {
+                      return <span key={`${d.getDate()}-${h}`} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1 }}>{cell(local, ' (first)')}{cell(again, ' (second)')}</span>;
+                    }
+                    return <Fragment key={`${d.getDate()}-${h}`}>{cell(local)}</Fragment>;
                   }),
                 ])}
               </section>
               <Section label="Suggested times">
+                {best.length > 0 && !calendars.length && <p style={{ margin: '4px 0', fontSize: 12, color: 'var(--mu-text-3)' }}>This community has no calendar channel</p>}
                 {best.length ? (
                   <ul aria-label="Suggested times" style={{ margin: 0, padding: 0, listStyle: 'none' }}>
                     {best.map((sl) => (
                       <li key={sl.hour}><Row leading={<Sparkles size={16} color="var(--mu-accent)" aria-hidden />} title={new Date(sl.hour).toLocaleString([], { weekday: 'long', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} sub={`${sl.availableCount} of ${a.memberCount} free`}
-                        trailing={<Button variant="primary" onClick={() => setScheduling(new Date(sl.hour))}>Schedule</Button>} /></li>
+                        trailing={<Button variant="primary" disabled={!calendars.length} onClick={() => setScheduling(new Date(sl.hour))}>Schedule</Button>} /></li>
                     ))}
                   </ul>
                 ) : <p style={{ margin: '4px 0', fontSize: 12, color: 'var(--mu-text-3)' }}>Nobody has marked a free hour ahead in this week yet.</p>}
@@ -361,7 +392,7 @@ function AvailabilityWeek({ channelId, communityId }: { channelId: string; commu
         }}
       </QueryState>
       <EventEditorDialog open={scheduling !== null} onOpenChange={(o) => { if (!o) setScheduling(null); }} defaultStart={scheduling ?? undefined}
-        defaultChannelId={calendars.find((c) => c.community.id === communityId)?.channel.id} />
+        defaultChannelId={calendars[0]?.channel.id} calendarIds={calendars.map((c) => c.channel.id)} />
     </>
   );
 }

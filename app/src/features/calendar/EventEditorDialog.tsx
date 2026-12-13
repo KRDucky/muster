@@ -12,8 +12,10 @@ import { COMMON_ZONES, fromZonedInput, myTimeZone, toZonedInput, validateEventIn
 import { useChannelsOfType } from './calendars';
 
 /** Create (event undefined) or edit an event series. Delete is offered when editing. */
-export function EventEditorDialog({ open, onOpenChange, event, defaultStart, defaultTimeZone, defaultChannelId, onSaved }: {
+export function EventEditorDialog({ open, onOpenChange, event, defaultStart, defaultTimeZone, defaultChannelId, calendarIds, onSaved }: {
   open: boolean; onOpenChange: (o: boolean) => void; event?: CalendarEvent; defaultStart?: Date; defaultTimeZone?: string; defaultChannelId?: string;
+  /** Offer only these calendar channels (and no personal calendar) for a new event. */
+  calendarIds?: string[];
   /** After an edit is saved, with the fields it sent. */
   onSaved?: (patch: Partial<EventInput>) => void;
 }) {
@@ -22,7 +24,7 @@ export function EventEditorDialog({ open, onOpenChange, event, defaultStart, def
       <Dialog.Portal>
         <Dialog.Overlay className="mu-overlay" />
         <Dialog.Content className="mu-dialog" style={{ width: 'min(560px, 94vw)', padding: 16, gap: 10 }} aria-describedby={undefined}>
-          {open && <EventForm event={event} defaultStart={defaultStart} defaultTimeZone={defaultTimeZone} defaultChannelId={defaultChannelId} onSaved={onSaved} onDone={() => onOpenChange(false)} />}
+          {open && <EventForm event={event} defaultStart={defaultStart} defaultTimeZone={defaultTimeZone} defaultChannelId={defaultChannelId} calendarIds={calendarIds} onSaved={onSaved} onDone={() => onOpenChange(false)} />}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
@@ -38,11 +40,13 @@ const same = (a: unknown, b: unknown) => {
 const FIELDS = ['title', 'description', 'location', 'start', 'durationMinutes', 'timeZone', 'recurrence', 'participantLimit'] as const;
 const zoneChoices = (current: string) => [...new Set([current, myTimeZone(), ...COMMON_ZONES])];
 
-function EventForm({ event, defaultStart, defaultTimeZone, defaultChannelId, onSaved, onDone }: { event?: CalendarEvent; defaultStart?: Date; defaultTimeZone?: string; defaultChannelId?: string; onSaved?: (patch: Partial<EventInput>) => void; onDone: () => void }) {
+function EventForm({ event, defaultStart, defaultTimeZone, defaultChannelId, calendarIds, onSaved, onDone }: { event?: CalendarEvent; defaultStart?: Date; defaultTimeZone?: string; defaultChannelId?: string; calendarIds?: string[]; onSaved?: (patch: Partial<EventInput>) => void; onDone: () => void }) {
   const qc = useQueryClient();
   const toast = useUi((s) => s.toast);
-  const calendars = useChannelsOfType('calendar');
-  const servers = useSignedInServers();
+  const allCalendars = useChannelsOfType('calendar');
+  const calendars = calendarIds ? allCalendars.filter((c) => calendarIds.includes(c.channel.id)) : allCalendars;
+  const signedIn = useSignedInServers();
+  const servers = calendarIds ? [] : signedIn;
   const [initial] = useState(() => {
     const tz = event?.timeZone ?? defaultTimeZone ?? myTimeZone();
     const r = event?.recurrence ?? null;

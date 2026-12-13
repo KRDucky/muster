@@ -9,7 +9,7 @@ import { Avatar, Button, IconButton, Row, Section } from '@/components/ui/primit
 import { QueryState } from '@/components/ui/QueryState';
 import { TaskListView } from '@/features/channels/ChannelViews';
 import { openChannel, openModule } from '@/features/workspaces/actions';
-import { isSnoozed } from '@/lib/notifications';
+import { isSnoozed, useSnoozeExpiry } from '@/lib/notifications';
 
 /** Overview widgets: across all my communities. */
 
@@ -26,7 +26,7 @@ export function openTarget(n: AppNotification) {
     if (channelId) open(channelId);
     else void services().documents.getDocument(documentId).then((doc) => open(doc.spaceId), () => open(null));
   } else if (n.target.channelId) openChannel(n.target.channelId);
-  else if (n.target.eventId) { useUi.getState().set({ selectedOccurrence: { eventId: n.target.eventId, occurrence: '' } }); openModule('event-details'); }
+  else if (n.target.eventId) { useUi.getState().set({ selectedOccurrence: { eventId: n.target.eventId, occurrence: n.target.occurrence ?? '' } }); openModule('event-details'); }
   else if (n.target.streamId) { useSession.getState().watch(n.target.streamId); openModule('stream-player'); }
 }
 
@@ -34,6 +34,7 @@ export function NotificationsPanel({ kinds, title = 'Notifications' }: { kinds?:
   const query = useNotifications();
   const qc = useQueryClient();
   const refresh = () => qc.invalidateQueries({ queryKey: qk.notifications });
+  useSnoozeExpiry(query.data);
   return (
     <div className="mu-panel mu-panel-scroll">
       <QueryState query={query} isEmpty={(l) => !l.filter((n) => (!kinds || kinds.includes(n.kind)) && !isSnoozed(n)).length} empty={{ title: 'All caught up', body: 'New activity across your communities lands here.' }}>
