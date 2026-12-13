@@ -7,7 +7,7 @@ import { services } from '@/services/container';
 import { qk, useAccount, useAccountSessions, useCapabilities, useDirectMessagesSetting, useServers } from '@/hooks/queries';
 import { isUsable, useServerConnections, useServerState } from '@/stores/serverStore';
 import { useUi } from '@/stores/uiStore';
-import { hasFeature } from '@/types/capabilities';
+import { hasFeature, offersFeature } from '@/types/capabilities';
 import { Button, Row, Section } from '@/components/ui/primitives';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { ConnectionStateBadge } from '@/components/ui/ServerGates';
@@ -59,7 +59,8 @@ function ServerAccount({ serverId, host }: { serverId: Id; host: string }) {
             ? <Button icon={LogOut} onClick={() => void signOut()}>Sign out</Button>
             : (state === 'signed-out' || state === 'pending-approval') && <Button variant="primary" icon={LogIn} onClick={() => useServerConnections.getState().openSignIn(serverId)}>Sign in</Button>}
         </span>} />
-      {usable && account && <DirectMessagesSetting serverId={serverId} host={host} />}
+      {/* `messages.direct` in the capability document: a server without conversations has nothing to set. */}
+      {usable && account && offersFeature(caps, 'messages.direct') && <DirectMessagesSetting serverId={serverId} host={host} />}
       {usable && account && <Sessions serverId={serverId} host={host} />}
     </Section>
   );
@@ -106,20 +107,26 @@ function Sessions({ serverId, host }: { serverId: Id; host: string }) {
   );
 }
 
-/** Who may start a conversation with me on this server; conversations that exist always open. */
+/** Who may start a conversation with me on this server; conversations that exist always open. Changes show at once. */
 export function DirectMessagesSetting({ serverId, host }: { serverId: Id; host: string }) {
   const query = useDirectMessagesSetting(serverId);
   const qc = useQueryClient();
   const [problem, setProblem] = useState<string | null>(null);
   const change = async (acceptNew: boolean) => {
     setProblem(null);
+    const key = qk.directMessages(serverId);
+    const before = qc.getQueryData<{ acceptNew: boolean }>(key);
+    await qc.cancelQueries({ queryKey: key });
+    qc.setQueryData(key, { acceptNew });
     try {
       await services().accounts.setDirectMessages(serverId, acceptNew);
     } catch (error) {
+      if (before) qc.setQueryData(key, before);
       setProblem(toProblem(error, serverId).message);
     }
-    await qc.invalidateQueries({ queryKey: qk.directMessages(serverId) });
+    await qc.invalidateQueries({ queryKey: key });
   };
+  const unread = query.isError && !query.data;
   return (
     <div style={{ padding: '4px 10px', fontSize: 12, display: 'grid', gap: 2 }}>
       <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -128,6 +135,12 @@ export function DirectMessagesSetting({ serverId, host }: { serverId: Id; host: 
         Accept new direct messages
       </label>
       <span style={{ color: 'var(--mu-text-3)' }}>Off: only people you already have a conversation with can message you here.</span>
+      {unread && (
+        <span role="alert" className="mu-error-text" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+          Couldn't read this setting: {query.error.message}
+          <Button onClick={() => void query.refetch()}>Try again</Button>
+        </span>
+      )}
       {problem && <span role="alert" className="mu-error-text">{problem}</span>}
     </div>
   );
