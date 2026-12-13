@@ -71,7 +71,7 @@ function EventForm({ event, defaultStart, defaultTimeZone, defaultChannelId, onS
     timeZone: f.tz, recurrence, participantLimit: f.limit ? Number(f.limit) : null,
   };
   const errors = validateEventInput(input);
-  const err = (k: keyof typeof errors) => (submitted && errors[k] ? <span role="alert" style={{ fontSize: 11.5, color: 'var(--mu-err)', fontWeight: 400 }}>{errors[k]}</span> : null);
+  const err = (k: keyof typeof errors) => (submitted && errors[k] ? <span role="alert" className="mu-error-text" style={{ fontSize: 11.5, fontWeight: 400 }}>{errors[k]}</span> : null);
   const done = async (msg: string) => { await qc.invalidateQueries({ queryKey: qk.events }); toast(msg); onDone(); };
   const save = async () => {
     setSubmitted(true);
@@ -120,7 +120,7 @@ function EventForm({ event, defaultStart, defaultTimeZone, defaultChannelId, onS
         <label style={label}>Participant limit<input className="mu-input" type="number" min={1} placeholder="None" aria-invalid={submitted && !!errors.participantLimit} value={f.limit} onChange={(e) => setF({ ...f, limit: e.target.value })} />{err('participantLimit')}</label>
       </div>
       <label style={label}>Description<textarea className="mu-input" style={{ height: 'auto', padding: 8 }} rows={3} maxLength={4000} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} /></label>
-      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+      {problem && <p role="alert" className="mu-error-text">{problem}</p>}
       <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
         {event && <Button variant="danger" onClick={async () => { if (window.confirm(`Delete “${event.title}” and all its occurrences?`)) { try { await services().calendar.deleteEvent(event.id); await done('Event deleted.'); } catch (e) { setProblem(problemOf(e)); } } }}>Delete</Button>}
         <span style={{ flex: 1 }} />

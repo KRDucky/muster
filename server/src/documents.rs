@@ -140,7 +140,7 @@ impl Space {
             .fetch_one(conn)
             .await?;
         if archived {
-            Err(ApiError::conflict("The channel is archived"))
+            Err(ApiError::channel_archived())
         } else {
             Ok(())
         }

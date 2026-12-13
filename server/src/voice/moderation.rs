@@ -205,7 +205,7 @@ async fn move_member(
         ));
     }
     if archived {
-        return Err(ApiError::conflict("This channel is archived"));
+        return Err(ApiError::channel_archived());
     }
     if input.channel_id == seen.channel_id {
         return Ok(Json(seen));

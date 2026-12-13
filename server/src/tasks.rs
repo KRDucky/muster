@@ -141,14 +141,20 @@ async fn check_assignee(conn: &mut PgConnection, space: &Space, assignee: Uuid) 
     }
 }
 
+/// Where a task lives: a task channel's list, or one account's personal list.
+#[derive(Clone, Copy)]
+enum TaskList {
+    Channel(Uuid),
+    Personal(Uuid),
+}
+
 /// `409` once a list or an account has 1000 tasks. Serialized per list or
 /// account by an advisory lock, after the community lock.
-async fn ensure_room(
-    conn: &mut PgConnection,
-    channel: Option<Uuid>,
-    owner: Option<Uuid>,
-) -> ApiResult<()> {
-    let key = channel.or(owner).expect("a task has a channel or an owner");
+async fn ensure_room(conn: &mut PgConnection, list: TaskList) -> ApiResult<()> {
+    let (key, channel, owner) = match list {
+        TaskList::Channel(id) => (id, Some(id), None),
+        TaskList::Personal(id) => (id, None, Some(id)),
+    };
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('tasks:' || $1::text, 0))")
         .bind(key)
         .execute(&mut *conn)
@@ -281,7 +287,7 @@ async fn create_in_channel(
     if let Some(assignee) = input.assignee_id {
         check_assignee(&mut tx, &space, assignee).await?;
     }
-    ensure_room(&mut tx, Some(id), None).await?;
+    ensure_room(&mut tx, TaskList::Channel(id)).await?;
     let task = insert(&mut tx, Some(id), None, session.user_id, &input, title).await?;
     let sent = match input.assignee_id {
         Some(assignee) if assignee != session.user_id => vec![
@@ -322,7 +328,7 @@ async fn create_personal(
         )]));
     }
     let mut tx = state.db.begin().await?;
-    ensure_room(&mut tx, None, Some(session.user_id)).await?;
+    ensure_room(&mut tx, TaskList::Personal(session.user_id)).await?;
     let task = insert(
         &mut tx,
         None,

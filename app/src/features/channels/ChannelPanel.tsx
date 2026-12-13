@@ -18,7 +18,7 @@ import { CHANNEL_TYPE_META } from './channelTypes';
 import { CHANNEL_MODULE } from '@/types/capabilities';
 import { ServerGate } from '@/components/ui/ServerGates';
 
-/** Instance › Community › Group › Category breadcrumb; segments open the switcher / navigator. */
+/** Instance › Community › Group › Category breadcrumb; segments open the navigator. */
 function Breadcrumbs({ channel }: { channel: Channel }) {
   const communities = useCommunities().data ?? [];
   const instances = useInstances().data ?? [];

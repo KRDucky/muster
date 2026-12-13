@@ -7,7 +7,7 @@
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{archived, posting_permission};
+use super::posting_permission;
 use crate::{
     AppState,
     api::{ApiError, ApiResult},
@@ -239,7 +239,7 @@ impl Access {
             .await?
             .ok_or_else(ApiError::not_found)?;
         if archived_now {
-            return Err(archived());
+            return Err(ApiError::channel_archived());
         }
         Ok(())
     }

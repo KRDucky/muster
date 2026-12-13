@@ -108,6 +108,11 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, "conflict", message)
     }
 
+    /// `409` for writing to an archived channel: one wording everywhere.
+    pub fn channel_archived() -> Self {
+        Self::conflict("This channel is archived")
+    }
+
     pub fn rate_limited() -> Self {
         Self::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -184,6 +189,14 @@ mod tests {
             .await
             .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn an_archived_channel_is_one_conflict() {
+        let (status, json) = body(ApiError::channel_archived()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json["code"], "conflict");
+        assert_eq!(json["message"], "This channel is archived");
     }
 
     #[tokio::test]

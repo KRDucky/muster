@@ -192,7 +192,7 @@ describe('each layout opens what belongs to it', () => {
       'direct-messages': 'home', friends: 'home', 'steam-friends': 'home',
       'voice-room': 'operations', 'transmit-targets': 'operations', operation: 'operations', objectives: 'operations',
       calendar: 'events', 'event-details': 'events', availability: 'events',
-      'stream-player': 'streaming', 'stream-chat': 'streaming', 'stream-browser': 'streaming', viewers: 'streaming', broadcast: 'streaming',
+      'stream-player': 'streaming', 'stream-chat': 'streaming', viewers: 'streaming', broadcast: 'streaming',
       channel: 'community', 'forum-board': 'community', administration: 'community', capabilities: 'community', connections: 'community',
     };
     for (const [m, v] of Object.entries(table)) expect([m, moduleHome(m as never)]).toEqual([m, v]);

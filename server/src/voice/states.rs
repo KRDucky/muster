@@ -134,7 +134,7 @@ async fn join(
         ));
     }
     if archived {
-        return Err(ApiError::conflict("This channel is archived"));
+        return Err(ApiError::channel_archived());
     }
     let previous = remove(&mut tx, session.user_id).await?;
     // Moving ends any whisper or broadcast: it was for where they were.

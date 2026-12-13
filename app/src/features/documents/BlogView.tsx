@@ -7,7 +7,8 @@ import { qk, useDocTree, usePosts } from '@/hooks/queries';
 import { problemOf } from '@/lib/problem';
 import { Button, Row } from '@/components/ui/primitives';
 import { QueryState, StateMessage } from '@/components/ui/QueryState';
-import { DocumentPage, titleProblem, useCanEditDocuments } from './DocumentPanels';
+import { DocumentPage } from './DocumentPanels';
+import { titleProblem, useCanEditDocuments } from './documents';
 
 /** Drafts first, then newest published first. */
 const byNewest = (a: DocumentNode, b: DocumentNode) => (a.status === b.status ? (b.publishedAt ?? b.updatedAt).localeCompare(a.publishedAt ?? a.updatedAt) : a.status === 'draft' ? -1 : 1);
@@ -73,7 +74,7 @@ function NewPost({ channelId, onCreated, onCancel }: { channelId: string; onCrea
   return (
     <div style={{ display: 'grid', gap: 6, fontSize: 12 }}>
       <label style={{ display: 'grid', gap: 3 }}>Title<input className="mu-input" value={title} onChange={(e) => setTitle(e.target.value)} /></label>
-      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+      {problem && <p role="alert" className="mu-error-text">{problem}</p>}
       <div style={{ display: 'flex', gap: 6 }}><Button variant="primary" onClick={() => void create()}>Create post</Button><Button variant="ghost" onClick={onCancel}>Cancel</Button></div>
     </div>
   );

@@ -7,7 +7,7 @@ export type Theme = 'system' | 'dark' | 'light' | 'oled' | 'contrast';
 export type Accent = 'teal' | 'amber' | 'violet' | 'lime' | 'rose';
 export type Density = 'compact' | 'comfortable' | 'spacious';
 
-export type ShortcutId = 'palette' | 'switcher' | 'mute' | 'deafen' | 'pushToTalk' | 'nextPanel' | 'previousPanel';
+export type ShortcutId = 'palette' | 'mute' | 'deafen' | 'pushToTalk' | 'nextPanel' | 'previousPanel';
 
 export const DEFAULT_TRANSMIT_TARGETS: TransmitTarget[] = [
   { id: 'tt-cmd', label: 'Command', target: { kind: 'room', roomId: 'cmd' }, hotkey: 'F13' },
@@ -45,7 +45,7 @@ export const useSettings = create<SettingsState>()(persist((set) => ({
   compactConversations: false,
   gameMode: false,
   mutedChannels: {},
-  shortcuts: { palette: 'Ctrl+K', switcher: 'Ctrl+Shift+K', mute: 'Ctrl+Shift+M', deafen: 'Ctrl+Shift+D', pushToTalk: '`', nextPanel: 'Ctrl+]', previousPanel: 'Ctrl+[' },
+  shortcuts: { palette: 'Ctrl+K', mute: 'Ctrl+Shift+M', deafen: 'Ctrl+Shift+D', pushToTalk: '`', nextPanel: 'Ctrl+]', previousPanel: 'Ctrl+[' },
   audio: {
     inputDeviceId: 'default', outputDeviceId: 'default', mode: 'push-to-talk', activationThresholdDb: -45, profile: 'high',
     processing: { noiseSuppression: true, echoCancellation: true, autoGain: false, noiseGate: false, noiseGateDb: -50, equalizer: false, compressor: false, limiter: true },

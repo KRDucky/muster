@@ -2,8 +2,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { AtSign, Bell, CalendarDays, FileText, ListTodo, MessageSquare, Radio, UserPlus, Mail, BadgeCheck, Megaphone, Phone, Play } from 'lucide-react';
 import type { AppNotification, NotificationKind } from '@/types/models';
 import { services } from '@/services/container';
-import { useHourWindow } from '@/hooks/useTimeWindow';
-import { qk, useChannels, useCommunities, useDirectChannels, useEvents, useLive, useNotifications, useRooms, useUsers } from '@/hooks/queries';
+import { qk, useLive, useNotifications, useRooms, useUsers } from '@/hooks/queries';
 import { useSession } from '@/stores/sessionStore';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, IconButton, Row, Section } from '@/components/ui/primitives';
@@ -11,7 +10,6 @@ import { QueryState } from '@/components/ui/QueryState';
 import { TaskListView } from '@/features/channels/ChannelViews';
 import { openChannel, openModule } from '@/features/workspaces/actions';
 import { isSnoozed } from '@/lib/notifications';
-import { selectOccurrence } from '@/features/calendar/CalendarPanels';
 
 /** Overview widgets: across all my communities. */
 
@@ -46,42 +44,7 @@ export function NotificationsPanel({ kinds, title = 'Notifications' }: { kinds?:
   );
 }
 
-export const ActivityPanel = () => <NotificationsPanel title="Recent activity" kinds={['document', 'announcement', 'live', 'approval']} />;
-export const InvitationsPanel = () => <NotificationsPanel title="Invitations" kinds={['community-invite', 'event-invite', 'friend-request']} />;
-export const AnnouncementsWidget = () => <NotificationsPanel title="Important" kinds={['announcement']} />;
 export const MyTasksPanel = () => <TaskListView channelId={null} />;
-
-export function UnreadPanel() {
-  const dms = useDirectChannels();
-  const communities = useCommunities().data ?? [];
-  return (
-    <div className="mu-panel mu-panel-scroll">
-      <QueryState query={dms}>{(list) => <Section label="Direct">{list.filter((c) => c.unreadCount).map((c) => <Row key={c.id} title={c.name} trailing={<span className="mu-badge">{c.unreadCount}</span>} onClick={() => openChannel(c.id)} />)}</Section>}</QueryState>
-      {communities.map((c) => <UnreadForCommunity key={c.id} communityId={c.id} name={c.name} />)}
-    </div>
-  );
-}
-function UnreadForCommunity({ communityId, name }: { communityId: string; name: string }) {
-  const channels = useChannels(communityId).data;
-  const list = (channels ?? []).filter((c) => c.unreadCount > 0);
-  if (!list.length) return null;
-  return <Section label={name}>{list.map((c) => <Row key={c.id} title={`#${c.name}`} onClick={() => openChannel(c.id)} trailing={<span className="mu-badge" data-tone={c.mentionCount ? 'accent' : undefined}>{c.mentionCount ? '@' : c.unreadCount}</span>} />)}</Section>;
-}
-
-const UPCOMING_DAYS = 14;
-/** The next two weeks of occurrences in the communities shown (and my personal events). */
-export function UpcomingEventsPanel() {
-  const range = useHourWindow(UPCOMING_DAYS);
-  const query = useEvents(range);
-  return (
-    <div className="mu-panel mu-panel-scroll">
-      <QueryState query={query} isEmpty={(evs) => !evs.length} empty={{ title: 'Nothing coming up', body: 'Events in the next two weeks appear here.' }}>{(evs) => <Section label="Next 2 weeks">{evs.map((e) => (
-        <Row key={`${e.id}@${e.occurrenceStart}`} onClick={() => selectOccurrence(e)} leading={<CalendarDays size={18} aria-hidden />} title={e.title} sub={`${new Date(e.occurrenceStart).toLocaleString([], { weekday: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}${e.communityId ? '' : ' · Personal'}`}
-          meta={e.participantLimit !== null ? `${e.goingCount}/${e.participantLimit}` : `${e.goingCount} going`} trailing={e.myRsvp ? <span className="mu-tag" style={{ color: e.myRsvp === 'going' ? 'var(--mu-ok)' : 'var(--mu-warn)' }}>{e.myRsvp}</span> : null} />
-      ))}</Section>}</QueryState>
-    </div>
-  );
-}
 
 export function ActiveVoicePanel() {
   const voiceChannels = ['fleet-comms', 'dive-squad', 'lounge', 'blk-voice'];

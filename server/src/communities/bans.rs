@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
-use super::{members::require_actionable, record};
+use super::{
+    members::{remove_member, require_actionable},
+    record,
+};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Page, PageQuery, Path, Query, key_cursor, parse_key_cursor},
@@ -140,26 +143,8 @@ pub(super) async fn create(
     .bind(&reason)
     .execute(&mut *tx)
     .await?;
-    let removed =
-        sqlx::query("DELETE FROM community_members WHERE community_id = $1 AND user_id = $2")
-            .bind(id)
-            .bind(input.user_id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-            > 0;
+    remove_member(&mut tx, state.instance_id, id, input.user_id, "banned").await?;
     record(&mut tx, id, user.user_id, "member.ban", Some(input.user_id)).await?;
-    if removed {
-        crate::webhooks::outbox::member(
-            &mut tx,
-            state.instance_id,
-            id,
-            input.user_id,
-            "member.left",
-            ("reason", "banned"),
-        )
-        .await?;
-    }
     tx.commit().await?;
     crate::voice::nudge(&state);
     Ok(StatusCode::NO_CONTENT)

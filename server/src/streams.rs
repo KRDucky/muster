@@ -196,7 +196,7 @@ async fn set_external(
         ));
     }
     if archived {
-        return Err(ApiError::conflict("This channel is archived"));
+        return Err(ApiError::channel_archived());
     }
     permissions::check_in_shared(
         &mut tx,

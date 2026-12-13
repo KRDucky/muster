@@ -12,6 +12,7 @@ use axum::extract::State;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sqlx::PgConnection;
 use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
 
@@ -309,7 +310,7 @@ struct Place {
 /// Stores a Discord category's or channel's role overwrites as Muster
 /// overrides there. Member overwrites name Discord users, who are not here.
 async fn overrides(
-    tx: &mut sqlx::PgConnection,
+    tx: &mut PgConnection,
     community: Uuid,
     place: Place,
     overwrites: &[Overwrite],
@@ -359,6 +360,41 @@ pub(super) async fn import(
     Path(id): Path<Uuid>,
     Json(input): Json<ImportInput>,
 ) -> ApiResult<Json<Imported>> {
+    let guild = read_template(&state, id, user.user_id, input).await?;
+    let plan = Plan::of(&guild);
+
+    let mut tx = state.db.begin().await?;
+    let me = permissions::check(
+        &mut tx,
+        id,
+        user.user_id,
+        Need::Permission(Permission::RolesManage),
+    )
+    .await?;
+    if !me.has(Permission::ChannelsManage) || !me.outranks(0) || !me.may_grant(&plan.needed()) {
+        return Err(ApiError::forbidden());
+    }
+    ensure_room(&mut tx, id, &plan).await?;
+    let role_ids = add_roles(&mut tx, id, &plan.roles).await?;
+    let category_ids = add_categories(&mut tx, id, &plan.categories, &role_ids).await?;
+    add_channels(&mut tx, id, &plan.channels, &category_ids, &role_ids).await?;
+    record(&mut tx, id, user.user_id, "community.import", None).await?;
+    tx.commit().await?;
+    Ok(Json(Imported {
+        categories: plan.categories.len(),
+        channels: plan.channels.len(),
+        roles: plan.roles.len(),
+    }))
+}
+
+/// The guild from a pasted template, or fetched from a template link (only
+/// for members who could import: fetching costs this server a request).
+async fn read_template(
+    state: &AppState,
+    community: Uuid,
+    user: Uuid,
+    input: ImportInput,
+) -> ApiResult<Guild> {
     let raw = match (input.url, input.template) {
         (Some(url), None) => {
             let code = template_code(&url)
@@ -368,12 +404,11 @@ pub(super) async fn import(
                     "This server does not fetch Discord templates; paste the template instead",
                 ));
             };
-            // Only members who could import fetch anything.
             let mut conn = state.db.acquire().await?;
             permissions::check(
                 &mut conn,
-                id,
-                user.user_id,
+                community,
+                user,
                 Need::Permission(Permission::RolesManage),
             )
             .await?;
@@ -390,82 +425,101 @@ pub(super) async fn import(
     };
     let template: Template = serde_json::from_value(raw)
         .map_err(|_| ApiError::validation([("template", "Not a Discord template")]))?;
-    let guild = template.serialized_source_guild;
+    Ok(template.serialized_source_guild)
+}
 
-    let mut tx = state.db.begin().await?;
-    let me = permissions::check(
-        &mut tx,
-        id,
-        user.user_id,
-        Need::Permission(Permission::RolesManage),
-    )
-    .await?;
-    if !me.has(Permission::ChannelsManage) || !me.outranks(0) {
-        return Err(ApiError::forbidden());
-    }
+/// What a template adds: its roles (highest first, without @everyone), its
+/// categories and the channels Muster has a type for.
+struct Plan<'a> {
+    roles: Vec<(&'a DiscordRole, Vec<Permission>)>,
+    categories: Vec<&'a DiscordChannel>,
+    channels: Vec<&'a DiscordChannel>,
+}
 
-    // Roles, highest first so each lands below the last; @everyone (id 0)
-    // is the default role, which keeps its own permissions.
-    let everyone = "0".to_owned();
-    let mut imported_roles: Vec<(&DiscordRole, Vec<Permission>)> = guild
-        .roles
-        .iter()
-        .filter(|role| key(&role.id).is_some_and(|k| k != everyone))
-        .map(|role| (role, convert(bits(&role.permissions))))
-        .collect();
-    // Templates list roles lowest first.
-    imported_roles.reverse();
-    let channels: Vec<&DiscordChannel> = guild
-        .channels
-        .iter()
-        .filter(|c| channel_type(c.kind).is_some())
-        .collect();
-    let categories: Vec<&DiscordChannel> = guild
-        .channels
-        .iter()
-        .filter(|c| c.kind == CATEGORY)
-        .collect();
-    let mut needed: Vec<Permission> = imported_roles
-        .iter()
-        .flat_map(|(_, granted)| granted.iter().copied())
-        .collect();
-    for channel in channels.iter().chain(&categories) {
-        for overwrite in &channel.permission_overwrites {
-            needed.extend(scoped(bits(&overwrite.allow)));
-            needed.extend(scoped(bits(&overwrite.deny)));
+/// Discord's @everyone role id: it becomes the default role, which keeps its own permissions.
+const EVERYONE: &str = "0";
+
+impl<'a> Plan<'a> {
+    fn of(guild: &'a Guild) -> Self {
+        let mut roles: Vec<(&DiscordRole, Vec<Permission>)> = guild
+            .roles
+            .iter()
+            .filter(|role| key(&role.id).is_some_and(|k| k != EVERYONE))
+            .map(|role| (role, convert(bits(&role.permissions))))
+            .collect();
+        // Templates list roles lowest first; each new role lands below the last.
+        roles.reverse();
+        Plan {
+            roles,
+            categories: guild
+                .channels
+                .iter()
+                .filter(|c| c.kind == CATEGORY)
+                .collect(),
+            channels: guild
+                .channels
+                .iter()
+                .filter(|c| channel_type(c.kind).is_some())
+                .collect(),
         }
     }
-    if !me.may_grant(&needed) {
-        return Err(ApiError::forbidden());
+
+    /// Every permission the roles grant and the overwrites allow or deny.
+    fn needed(&self) -> Vec<Permission> {
+        let mut needed: Vec<Permission> = self
+            .roles
+            .iter()
+            .flat_map(|(_, granted)| granted.iter().copied())
+            .collect();
+        for channel in self.channels.iter().chain(&self.categories) {
+            for overwrite in &channel.permission_overwrites {
+                needed.extend(scoped(bits(&overwrite.allow)));
+                needed.extend(scoped(bits(&overwrite.deny)));
+            }
+        }
+        needed
     }
-    // Adding roles checks their limit itself.
+}
+
+/// `409` when the template would pass the category or channel limit. Adding
+/// roles checks the role limit itself.
+async fn ensure_room(tx: &mut PgConnection, community: Uuid, plan: &Plan<'_>) -> ApiResult<()> {
     let (categories_now, channels_now): (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM channel_categories WHERE community_id = $1),
                 (SELECT count(*) FROM channels WHERE community_id = $1)",
     )
-    .bind(id)
+    .bind(community)
     .fetch_one(&mut *tx)
     .await?;
     let too_many = |now: i64, adding: usize, max: i64| now + adding as i64 > max;
-    if too_many(categories_now, categories.len(), MAX_CATEGORIES)
-        || too_many(channels_now, channels.len(), MAX_CHANNELS)
+    if too_many(categories_now, plan.categories.len(), MAX_CATEGORIES)
+        || too_many(channels_now, plan.channels.len(), MAX_CHANNELS)
     {
         return Err(ApiError::conflict(format!(
             "The template would take the community past {MAX_CATEGORIES} categories or {MAX_CHANNELS} channels"
         )));
     }
+    Ok(())
+}
 
+/// Creates the roles; returns Discord role ids to Muster ones, @everyone
+/// mapped to the default role.
+async fn add_roles(
+    tx: &mut PgConnection,
+    community: Uuid,
+    roles: &[(&DiscordRole, Vec<Permission>)],
+) -> ApiResult<HashMap<String, Uuid>> {
     let default_role: Uuid =
         sqlx::query_scalar("SELECT id FROM community_roles WHERE community_id = $1 AND is_default")
-            .bind(id)
+            .bind(community)
             .fetch_one(&mut *tx)
             .await?;
-    let mut role_ids: HashMap<String, Uuid> = HashMap::from([(everyone, default_role)]);
-    for (role, granted) in &imported_roles {
+    let mut role_ids: HashMap<String, Uuid> = HashMap::from([(EVERYONE.to_owned(), default_role)]);
+    for (role, granted) in roles {
         let color = (role.color != 0).then(|| format!("#{:06x}", role.color & 0x00ff_ffff));
         let created = roles::insert_checked(
-            &mut tx,
-            id,
+            &mut *tx,
+            community,
             one_line(&role.name, 40, "Role"),
             color,
             granted.clone(),
@@ -475,16 +529,25 @@ pub(super) async fn import(
             role_ids.insert(k, created);
         }
     }
+    Ok(role_ids)
+}
 
+/// Creates the categories with their overrides; returns Discord ids to Muster ones.
+async fn add_categories(
+    tx: &mut PgConnection,
+    community: Uuid,
+    categories: &[&DiscordChannel],
+    role_ids: &HashMap<String, Uuid>,
+) -> ApiResult<HashMap<String, Uuid>> {
     let mut category_ids: HashMap<String, Uuid> = HashMap::new();
-    for category in &categories {
+    for category in categories {
         let created = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO channel_categories (id, community_id, name, position)
              VALUES ($1, $2, $3, $4)",
         )
         .bind(created)
-        .bind(id)
+        .bind(community)
         .bind(one_line(&category.name, 40, "Category"))
         .bind(position(category.position))
         .execute(&mut *tx)
@@ -497,23 +560,33 @@ pub(super) async fn import(
             channel: None,
         };
         overrides(
-            &mut tx,
-            id,
+            tx,
+            community,
             place,
             &category.permission_overwrites,
-            &role_ids,
+            role_ids,
         )
         .await?;
     }
+    Ok(category_ids)
+}
 
-    for channel in &channels {
+/// Creates the channels, in their categories, with their overrides.
+async fn add_channels(
+    tx: &mut PgConnection,
+    community: Uuid,
+    channels: &[&DiscordChannel],
+    category_ids: &HashMap<String, Uuid>,
+    role_ids: &HashMap<String, Uuid>,
+) -> ApiResult<()> {
+    for channel in channels {
         let created = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO channels (id, community_id, category_id, type, name, topic, position)
              VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(created)
-        .bind(id)
+        .bind(community)
         .bind(key(&channel.parent_id).and_then(|k| category_ids.get(&k).copied()))
         .bind(channel_type(channel.kind))
         .bind(one_line(&channel.name, 80, "channel"))
@@ -526,21 +599,15 @@ pub(super) async fn import(
             channel: Some(created),
         };
         overrides(
-            &mut tx,
-            id,
+            tx,
+            community,
             place,
             &channel.permission_overwrites,
-            &role_ids,
+            role_ids,
         )
         .await?;
     }
-    record(&mut tx, id, user.user_id, "community.import", None).await?;
-    tx.commit().await?;
-    Ok(Json(Imported {
-        categories: categories.len(),
-        channels: channels.len(),
-        roles: imported_roles.len(),
-    }))
+    Ok(())
 }
 
 #[cfg(test)]

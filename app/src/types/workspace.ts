@@ -4,12 +4,12 @@ import type { Id } from './models';
 /** Every dockable panel type is registered once under a stable id. */
 export type ModuleId =
   | 'navigator' | 'channel' | 'direct-messages' | 'voice-room' | 'call' | 'members' | 'friends'
-  | 'communities' | 'activity' | 'unread' | 'upcoming-events' | 'home-overview' | 'active-voice' | 'live-now'
-  | 'invitations' | 'announcements' | 'my-tasks' | 'notifications'
-  | 'stream-player' | 'stream-chat' | 'stream-browser' | 'viewers' | 'broadcast'
+  | 'home-overview' | 'active-voice' | 'live-now'
+  | 'my-tasks'
+  | 'stream-player' | 'stream-chat' | 'viewers' | 'broadcast'
   | 'calendar' | 'availability' | 'event-details' | 'operation' | 'objectives'
   | 'forum-board'
-  | 'document-tree' | 'document-editor' | 'document-outline' | 'document-revisions' | 'document-comments' | 'document-related'
+  | 'document-editor'
   | 'administration' | 'discover' | 'connections' | 'capabilities' | 'steam-friends' | 'transmit-targets';
 
 /** Per-instance configuration stored in the layout (Dockview panel params). */
@@ -20,8 +20,6 @@ export interface ModuleParams {
   documentId?: Id;
   calendarView?: 'month' | 'week' | 'day' | 'agenda';
   communityScope?: Id | 'all';
-  threadId?: Id;
-  serverId?: Id;
 }
 
 /**

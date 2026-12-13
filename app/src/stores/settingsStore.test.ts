@@ -17,5 +17,7 @@ describe('saved settings', () => {
     const merged = mergeSettings({ shortcuts: { customize: 'Ctrl+Shift+E', palette: 'Ctrl+P' } }, useSettings.getState());
     expect(Object.keys(merged.shortcuts).sort()).toEqual(Object.keys(useSettings.getState().shortcuts).sort());
     expect(merged.shortcuts.palette).toBe('Ctrl+P');
+    // The quick switcher never had a handler: its key does nothing, so it is gone.
+    expect(Object.keys(mergeSettings({ shortcuts: { switcher: 'Ctrl+Shift+K' } }, useSettings.getState()).shortcuts)).not.toContain('switcher');
   });
 });

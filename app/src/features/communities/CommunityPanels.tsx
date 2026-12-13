@@ -1,18 +1,16 @@
 import { useState } from 'react';
-import { LayoutList, LogIn, Plus, Settings, UserPlus } from 'lucide-react';
+import { LayoutList, Settings } from 'lucide-react';
 import { ChannelRow } from './ChannelRow';
-import { CreateCommunityDialog, InviteDialog, JoinCommunityDialog } from './CommunityDialogs';
 import { CommunityMenu } from './CommunityMenu';
 import { canManageStructure, CategorySettingsDialog, ChannelSettingsDialog, GroupSettingsDialog, StructureMenu } from './StructureDialogs';
 import type { Category, Channel, GameGroup } from '@/types/models';
 import type { IDockviewPanelProps } from 'dockview-react';
 import type { ModuleParams } from '@/types/workspace';
-import { qk, useCapabilities, useChannels, useCommunities, useGroups, useInstances } from '@/hooks/queries';
-import { LeftOutNotice } from '@/components/ui/LeftOutNotice';
+import { useCapabilities, useChannels, useCommunities, useGroups } from '@/hooks/queries';
 import { isChannelAvailable } from '@/types/capabilities';
 import { ServerGate } from '@/components/ui/ServerGates';
 import { useUi } from '@/stores/uiStore';
-import { Avatar, Button, IconButton, Row, Section } from '@/components/ui/primitives';
+import { IconButton, Row } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
 import { openForumBoard } from '@/features/workspaces/actions';
 import { useNarrow } from '@/features/workspaces/narrow';
@@ -20,38 +18,6 @@ import { useShell } from '@/stores/shellStore';
 import { useSettings } from '@/stores/settingsStore';
 import { GroupPicker, GroupStrip } from './GroupStrip';
 import { selectedGroup } from './groups';
-
-/** Communities grouped by the server that hosts them. Each server has its own account and state. */
-export function CommunitiesPanel() {
-  const communities = useCommunities();
-  const instances = useInstances().data ?? [];
-  const active = useUi((s) => s.activeCommunityId);
-  const select = (id: string) => {
-    useUi.getState().set({ activeCommunityId: id });
-  };
-  const [dialog, setDialog] = useState<'create' | 'join' | 'invite' | null>(null);
-  const close = (open: boolean) => { if (!open) setDialog(null); };
-  return (
-    <div className="mu-panel mu-panel-scroll">
-      <div style={{ display: 'flex', gap: 6, padding: 8, flexWrap: 'wrap' }}>
-        <Button icon={Plus} onClick={() => setDialog('create')}>Create community</Button>
-        <Button icon={LogIn} onClick={() => setDialog('join')}>Join with invite</Button>
-        {(communities.data ?? []).some((c) => c.id === active) && <Button icon={UserPlus} onClick={() => setDialog('invite')}>Invite people</Button>}
-      </div>
-      <CreateCommunityDialog open={dialog === 'create'} onOpenChange={close} />
-      <JoinCommunityDialog open={dialog === 'join'} onOpenChange={close} />
-      {active && <InviteDialog key={active} communityId={active} open={dialog === 'invite'} onOpenChange={close} />}
-      <LeftOutNotice list="communities" queryKey={qk.communities} />
-      <QueryState query={communities}>
-        {(list) => <>{instances.filter((i) => list.some((c) => c.instanceId === i.id)).map((inst) => (
-          <Section key={inst.id} label={inst.host} note={inst.latencyMs !== null ? `${inst.latencyMs} ms` : undefined}>
-            {list.filter((c) => c.instanceId === inst.id).map((c) => <Row key={c.id} selected={c.id === active} onClick={() => select(c.id)} leading={<Avatar name={c.name} />} title={c.name} sub={[c.onlineCount !== null ? `${c.onlineCount} online` : null, `${c.memberCount.toLocaleString()} members`, c.myRole].filter(Boolean).join(' · ')} />)}
-          </Section>
-        ))}</>}
-      </QueryState>
-    </div>
-  );
-}
 
 /** Groups → categories → channels for one community. Collapsible; not a permanent sidebar. */
 export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {

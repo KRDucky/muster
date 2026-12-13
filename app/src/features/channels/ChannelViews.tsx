@@ -179,12 +179,12 @@ function ThreadView({ threadId, channel, onBack }: { threadId: string; channel: 
               );
             })}
           </div>
-          {error && thread.locked && <p role="alert" style={{ margin: 0, padding: '6px 10px', color: 'var(--mu-err)', fontSize: 12 }}>{error}</p>}
+          {error && thread.locked && <p role="alert" className="mu-error-text" style={{ padding: '6px 10px', fontSize: 12 }}>{error}</p>}
           {thread.locked ? <p role="note" style={{ margin: 0, padding: 10, borderTop: '1px solid var(--mu-line)', fontSize: 12, color: 'var(--mu-text-3)' }}>Moderators locked this thread. Replies are closed.</p> : (
             <form style={{ display: 'grid', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)' }} onSubmit={(e) => { e.preventDefault(); void send(); }}>
               {replyTo && <span style={{ fontSize: 12, color: 'var(--mu-text-2)' }}>Replying to a post · <button type="button" className="mu-chip" onClick={() => setReplyTo(null)}>cancel</button></span>}
               <textarea className="mu-input" style={{ height: 'auto', padding: 8 }} rows={3} aria-label="Write a reply" placeholder="Write a reply. Markdown supported." value={text} onChange={(e) => setText(e.target.value)} />
-              {error && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)', fontSize: 12 }}>{error}</p>}
+              {error && <p role="alert" className="mu-error-text" style={{ fontSize: 12 }}>{error}</p>}
               <div><Button variant="primary" type="submit" disabled={!text.trim()}>Post reply</Button></div>
             </form>
           )}
@@ -211,7 +211,7 @@ function NewThread({ channelId, onDone }: { channelId: string; onDone: (threadId
       <input className="mu-input" aria-label="Title" placeholder="Title" required value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} />
       <input className="mu-input" aria-label="Tags, comma separated" placeholder="Tags, comma separated" value={form.tags} onChange={(e) => setForm({ ...form, tags: e.target.value })} />
       <textarea className="mu-input" style={{ height: 'auto', padding: 8 }} rows={8} aria-label="Opening post" placeholder="Opening post. Markdown supported." value={form.body} onChange={(e) => setForm({ ...form, body: e.target.value })} />
-      {error && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{error}</p>}
+      {error && <p role="alert" className="mu-error-text">{error}</p>}
       <div style={{ display: 'flex', gap: 8 }}><Button variant="primary" type="submit">Post thread</Button><Button variant="ghost" onClick={() => onDone(null)}>Cancel</Button></div>
     </form>
   );
@@ -262,7 +262,7 @@ export function TaskListView({ channelId, communityId }: { channelId: string | n
         <select className="mu-input" aria-label="New task priority" value={draft.priority} onChange={(e) => setDraft({ ...draft, priority: e.target.value as TaskItem['priority'] })}>{PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}</select>
         <Button variant="primary" type="submit" icon={Plus}>Add task</Button>
       </form>
-      {problem && <p role="alert" style={{ margin: '6px 12px', color: 'var(--mu-err)' }}>{problem}</p>}
+      {problem && <p role="alert" className="mu-error-text" style={{ margin: '6px 12px' }}>{problem}</p>}
       <QueryState query={query} isEmpty={(t) => !t.length} empty={{ title: 'No tasks', body: channelId ? 'Add the first task above.' : 'Your personal tasks and tasks assigned to you appear here.' }}>
         {(tasks) => <>{(['Open', 'Done'] as const).map((label) => <Section key={label} label={label}>{tasks.filter((t) => t.done === (label === 'Done')).map((t) => (
           <TaskRow key={t.id} task={t} inList={!!channelId && t.channelId !== null} members={members} moderator={moderator} nameOf={nameOf} update={update} remove={() => run(() => services().collaboration.deleteTask(t.id))} />
@@ -324,7 +324,7 @@ export function PollView({ channel }: { channel: Channel }) {
     <div className="mu-panel mu-panel-scroll" style={{ padding: 12, gap: 10 }}>
       <div style={{ display: 'flex', justifyContent: 'flex-end' }}>{!creating && <Button icon={Plus} onClick={() => setCreating(true)}>New poll</Button>}</div>
       {creating && <NewPoll channelId={channel.id} onDone={() => { setCreating(false); void qc.invalidateQueries({ queryKey: qk.polls(channel.id) }); }} />}
-      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+      {problem && <p role="alert" className="mu-error-text">{problem}</p>}
       <QueryState query={query} isEmpty={(polls) => !polls.length} empty={{ title: 'No polls yet', body: 'Ask the community something with New poll.' }}>{(polls) => <>{polls.map((p) => {
         const mine = moderator || (!!me && p.authorId === me.id);
         return (
@@ -373,7 +373,7 @@ function NewPoll({ channelId, onDone }: { channelId: string; onDone: () => void 
       <label style={{ display: 'grid', gap: 4, fontSize: 12, fontWeight: 600 }}>Question<input className="mu-input" required maxLength={300} value={form.question} onChange={(e) => setForm({ ...form, question: e.target.value })} /></label>
       <label style={{ display: 'grid', gap: 4, fontSize: 12, fontWeight: 600 }}>Options, one per line<textarea className="mu-input" style={{ height: 'auto', padding: 8 }} rows={4} value={form.options} onChange={(e) => setForm({ ...form, options: e.target.value })} /></label>
       <label style={{ display: 'grid', gap: 4, fontSize: 12, fontWeight: 600 }}>Closes (optional, your time)<input className="mu-input" type="datetime-local" value={form.closes} onChange={(e) => setForm({ ...form, closes: e.target.value })} /></label>
-      {problem && <p role="alert" style={{ margin: 0, color: 'var(--mu-err)' }}>{problem}</p>}
+      {problem && <p role="alert" className="mu-error-text">{problem}</p>}
       <div style={{ display: 'flex', gap: 8 }}><Button variant="primary" type="submit">Create poll</Button><Button variant="ghost" onClick={onDone}>Cancel</Button></div>
     </form>
   );

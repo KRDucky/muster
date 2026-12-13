@@ -33,7 +33,7 @@ vi.mock('@/services/container', () => ({
   }),
   desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
 }));
-const { DocumentChannelView, DocumentOutlinePanel, DocumentRelatedPanel } = await import('./DocumentPanels');
+const { DocumentChannelView } = await import('./DocumentPanels');
 const channel = { id: D, name: 'wiki', type: 'documents', communityId: `${A}|k1` } as Channel;
 const show = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><Tooltip.Provider><DocumentChannelView channel={channel} /></Tooltip.Provider></QueryClientProvider>);
 const select = (id: string) => useUi.setState({ selectedDocument: { id: `${A}|${id}`, channelId: D } });
@@ -153,13 +153,5 @@ describe('document side card', () => {
     selectIn(within(screen.getByRole('complementary', { name: 'Comments' })).getByText('On “Comms text”'));
     comment();
     expect(screen.getByText('On “Comms text”')).toBeTruthy();
-  });
-
-  it('outline without a document says so', () => {
-    useUi.setState({ selectedDocument: null });
-    render(<QueryClientProvider client={new QueryClient()}><DocumentOutlinePanel /></QueryClientProvider>);
-    expect(screen.getByText('No document selected')).toBeTruthy();
-    render(<QueryClientProvider client={new QueryClient()}><DocumentRelatedPanel /></QueryClientProvider>);
-    expect(screen.getAllByText('No document selected')).toHaveLength(2);
   });
 });
