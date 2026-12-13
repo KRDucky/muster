@@ -11,21 +11,10 @@ import { qk, useUsers } from '@/hooks/queries';
 import { useUi } from '@/stores/uiStore';
 import { IconButton } from '@/components/ui/primitives';
 import { formatDateTime } from '@/lib/dates';
+import { useObjectUrl } from '@/lib/objectUrl';
 
 /** "2.1 MB", "340 KB", "12 B". */
 export const formatBytes = (n: number) => (n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(1)} GB` : n >= 1024 ** 2 ? `${(n / 1024 ** 2).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`);
-
-/** A local URL for a Blob, freed when the component unmounts or the Blob changes. */
-export function useObjectUrl(blob: Blob | undefined): string | undefined {
-  const [url, setUrl] = useState<string>();
-  useEffect(() => {
-    if (!blob) return undefined;
-    const made = URL.createObjectURL(blob);
-    setUrl(made);
-    return () => { URL.revokeObjectURL(made); setUrl(undefined); };
-  }, [blob]);
-  return url;
-}
 
 /** A file's bytes, fetched with the session (files are never plain links: API.md "Downloading"). */
 export const useFile = (fileId: Id, enabled = true) =>

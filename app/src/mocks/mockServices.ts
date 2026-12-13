@@ -1,4 +1,4 @@
-import type { AccountSession, Services, RealtimeEvent, ConnectionState, RegisterResult, ServerAccount, SignInResult, SteamState } from '@/services/types';
+import type { AccountSession, IconTarget, Services, RealtimeEvent, ConnectionState, RegisterResult, ServerAccount, SignInResult, SteamState } from '@/services/types';
 import type { Attachment, Availability, Channel, Community, DocumentNode, Emote, FormDefinition, Message, Poll, TaskItem } from '@/types/models';
 import { isCompatible, type ServerConnectionState } from '@/types/capabilities';
 import * as d from './data';
@@ -35,6 +35,10 @@ export function createMockServices(): Services {
   // The mock's emotes, in every community ('*'); pictures are drawn from the name.
   let emotes: Emote[] = ['o7', 'gg', 'pog', 'hullc', 'salute'].map((name) => ({ id: `emote-${name}`, communityId: '*', name, animated: false }));
   const emoteBlobs = new Map<string, Blob>();
+  const iconBlobs = new Map<string, Blob>();
+  const iconOwner = ({ communityId, groupId }: IconTarget): { iconId?: string | null } => (groupId
+    ? db.groups.find((g) => g.id === groupId && g.communityId === communityId) ?? notFound('Group')
+    : db.communities.find((c) => c.id === communityId) ?? notFound('Community'));
   const serverSubs = new Set<(id: string, st: ServerConnectionState) => void>();
   const setServerState = (id: string, st: ServerConnectionState) => { serverState[id] = st; serverSubs.forEach((f) => f(id, st)); return st; };
   const mockAccount = (serverId: string, username: string, displayName: string, twoFactor: boolean): ServerAccount => ({ serverId, userId: `u-${serverId}`, displayName, username: username.toLowerCase(), email: null, twoFactor, isInstanceAdmin: serverId === 'home' });
@@ -492,6 +496,19 @@ export function createMockServices(): Services {
       }),
       renameEmote: (id, name) => call('files', () => Object.assign(emotes.find((e) => e.id === id) ?? notFound('Emote'), { name })),
       deleteEmote: (id) => call('files', () => { emotes = emotes.filter((e) => e.id !== id); }),
+      iconImage: (id) => call('files', () => iconBlobs.get(id) ?? notFound('Icon')),
+      setIcon: (target, image) => call('files', () => {
+        const owner = iconOwner(target);
+        const id = nextId('i');
+        iconBlobs.set(id, image);
+        owner.iconId = id;
+        return id;
+      }),
+      removeIcon: (target) => call('files', () => {
+        const owner = iconOwner(target);
+        if (!owner.iconId) notFound('Icon');
+        owner.iconId = null;
+      }),
     },
     notifications: {
       list: () => call('notifications', () => db.notifications),

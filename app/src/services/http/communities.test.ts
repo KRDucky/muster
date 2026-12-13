@@ -57,6 +57,23 @@ describe('communities from the real server', () => {
     expect(onLeftOut).toHaveBeenCalledWith('communities', [B]);
   });
 
+  it('carries the community and group icons as tagged ids', async () => {
+    const { communities } = setup({
+      [A]: {
+        'GET /auth/me': me('u1'),
+        'GET /communities': page([{ ...community('k1', 'alpha'), iconId: 'i1' }, community('k2', 'bravo')]),
+        'GET /communities/k1/groups': page([{ id: 'g1', name: 'SC', game: 'Star Citizen', position: 1, iconId: 'i2' }, { id: 'g2', name: 'Arma', game: null, position: 2, iconId: null }]),
+        'GET /communities/k1/categories': page([]),
+        'GET /communities/k1/channels': page([]),
+        'GET /communities/k1/members': page([]),
+      },
+    });
+    const list = await communities.listMyCommunities();
+    expect(list.map((c) => c.iconId)).toEqual([tag(A, 'i1'), null]);
+    const groups = await communities.getGroups(tag(A, 'k1'));
+    expect(groups.map((g) => g.iconId ?? null)).toEqual([null, tag(A, 'i2'), null]);
+  });
+
   it('reports a server that was already unreachable when the list loaded', async () => {
     const { communities, onLeftOut } = setup({ [A]: { 'GET /auth/me': me('u1'), 'GET /communities': page([community('k1', 'One')]) } }, [B]);
     expect((await communities.listMyCommunities()).map((c) => c.instanceId)).toEqual([A]);

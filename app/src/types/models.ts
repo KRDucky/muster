@@ -48,6 +48,8 @@ export interface Community {
   onlineCount: number | null;
   myRole: string | null; // null when not a member
   recruitment: RecruitmentStatus;
+  /** Custom icon (fetched with the session); none = initials. */
+  iconId?: Id | null;
   games: string[];
   language: string;
   region: string;
@@ -61,6 +63,8 @@ export interface GameGroup {
   communityId: Id;
   name: string;
   game: string | null; // null = community-wide
+  /** Custom icon (fetched with the session); none = initials. */
+  iconId?: Id | null;
   categories: Category[];
 }
 

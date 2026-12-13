@@ -1,10 +1,10 @@
 import type { Attachment, Emote, MediaItem, StorageUse } from '@/types/models';
-import type { FilesService } from '../types';
+import type { FilesService, IconTarget } from '../types';
 import type { ServerApi } from './serverAccess';
 import { ApiError } from './client';
 import { notAvailable } from './notAvailable';
 import { readAllPages } from './acrossServers';
-import { tag, tagOrNull, untag } from './scopedId';
+import { sameServer, tag, tagOrNull, untag } from './scopedId';
 import { isRec, num, str } from './guards';
 
 const unexpected = () => new ApiError('invalid_response', 'The server sent an unexpected answer.');
@@ -32,6 +32,13 @@ function toStorage(w: unknown): StorageUse {
 }
 
 const DESKTOP = 'Files and emotes work in the web client for now; the desktop app gets them in a later update.';
+
+/** Where an icon lives on its server; a group must be on the community's server. */
+function iconPath({ communityId, groupId }: IconTarget): { origin: string; path: `/${string}` } {
+  const origin = groupId ? sameServer(communityId, groupId) : untag(communityId).origin;
+  const community = untag(communityId).id;
+  return { origin, path: groupId ? `/communities/${community}/groups/${untag(groupId).id}/icon` : `/communities/${community}/icon` };
+}
 
 /**
  * Files, media galleries and emotes over HTTP. Every id names its server; calls go there only.
@@ -84,6 +91,20 @@ export function createFiles(api: ServerApi, { binary = true }: { binary?: boolea
     async deleteEmote(emoteId) {
       const { origin, id } = untag(emoteId);
       await api.call(origin, `/emotes/${id}`, { method: 'DELETE' });
+    },
+    async iconImage(iconId) {
+      const { origin, id } = untag(iconId);
+      return api.call<Blob>(origin, `/icons/${id}`, { as: 'blob' });
+    },
+    async setIcon(target, image) {
+      const { origin, path } = iconPath(target);
+      const w = await api.call<unknown>(origin, path, { method: 'PUT', raw: image });
+      if (!isRec(w) || !str(w.iconId)) throw unexpected();
+      return tag(origin, w.iconId);
+    },
+    async removeIcon(target) {
+      const { origin, path } = iconPath(target);
+      await api.call(origin, path, { method: 'DELETE' });
     },
   };
   if (binary) return live;

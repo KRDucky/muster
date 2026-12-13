@@ -14,6 +14,7 @@ import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { CHANNEL_TYPE_META } from '@/features/channels/channelTypes';
 import { openChannel } from '@/features/workspaces/actions';
 import { Problem, Shell } from './CommunityDialogs';
+import { IconPicker } from './IconPicker';
 
 interface DialogProps { open: boolean; onOpenChange: (open: boolean) => void }
 
@@ -247,6 +248,7 @@ export function GroupSettingsDialog({ communityId, group, open, onOpenChange }: 
   const remove = async () => { if (await change.run(async () => { await services().communities.deleteGroup(communityId, group.id); return true; })) onOpenChange(false); };
   return (
     <Shell title={`${group.name} settings`} open={open} onOpenChange={onOpenChange}>
+      <IconPicker target={{ communityId, groupId: group.id }} name={group.name} iconId={group.iconId} />
       <form onSubmit={submit} style={{ display: 'grid', gap: 10 }}>
         <Field label="Name" required value={form.name} error={change.field('name')} onChange={(e) => setForm({ ...form, name: e.target.value })} />
         <Field label="Game" value={form.game} error={change.field('game')} onChange={(e) => setForm({ ...form, game: e.target.value })} />

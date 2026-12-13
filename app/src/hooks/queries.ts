@@ -14,6 +14,7 @@ export const qk = {
   directMessages: (serverId: Id) => ['direct-messages-setting', serverId] as const,
   members: (c: Id) => ['members', c] as const,
   groups: (c: Id) => ['groups', c] as const,
+  icon: (i: Id) => ['icon', i] as const,
   channels: (c: Id) => ['channels', c] as const,
   channel: (id: Id) => ['channel', id] as const,
   dms: ['dms'] as const,

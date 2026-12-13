@@ -12,6 +12,7 @@ import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { offersFeature } from '@/types/capabilities';
 import { originOf } from '@/services/http/scopedId';
 import { EmotesTab } from './EmotesTab';
+import { IconPicker } from '@/features/communities/IconPicker';
 
 /** Permission catalogue. TODO(backend): fetch from the server so new permissions appear without a client release. */
 const PERMISSIONS: [group: string, items: [id: string, label: string][]][] = [
@@ -20,7 +21,7 @@ const PERMISSIONS: [group: string, items: [id: string, label: string][]][] = [
   ['Voice', [['voice.priority', 'Priority speaker'], ['voice.broadcast', 'Commander broadcast'], ['voice.whisper', 'Whisper'], ['voice.move', 'Move members']]],
 ];
 
-const TABS = [['members', 'Members'], ['roles', 'Roles & permissions'], ['channels', 'Channels'], ['emotes', 'Emotes'], ['applications', 'Applications'], ['log', 'Moderation log'], ['templates', 'Templates'], ['danger', 'Ownership & deletion']] as const;
+const TABS = [['community', 'Community'], ['members', 'Members'], ['roles', 'Roles & permissions'], ['channels', 'Channels'], ['emotes', 'Emotes'], ['applications', 'Applications'], ['log', 'Moderation log'], ['templates', 'Templates'], ['danger', 'Ownership & deletion']] as const;
 
 /** One management workspace with a section rail, instead of scattered settings dialogs. */
 export function AdministrationPanel() {
@@ -28,12 +29,13 @@ export function AdministrationPanel() {
   const community = useCommunities().data?.find((c) => c.id === communityId);
   const emotesOffered = offersFeature(useCapabilities(originOf(communityId ?? undefined)).data, 'emotes');
   return (
-    <Tabs.Root defaultValue="members" orientation="vertical" className="mu-panel" style={{ flexDirection: 'row' }}>
+    <Tabs.Root defaultValue="community" orientation="vertical" className="mu-panel" style={{ flexDirection: 'row' }}>
       <Tabs.List aria-label="Administration sections" style={{ width: 200, flex: 'none', borderRight: '1px solid var(--mu-line)', background: 'var(--mu-bg-0)', padding: '8px 0', display: 'flex', flexDirection: 'column' }}>
         <div style={{ padding: '4px 12px 10px' }}><strong>{community?.name}</strong></div>
         {TABS.filter(([v]) => v !== 'emotes' || emotesOffered).map(([v, l]) => <Tabs.Trigger key={v} value={v} className="mu-row">{l}</Tabs.Trigger>)}
       </Tabs.List>
       <div className="mu-panel-scroll">
+        <Tabs.Content value="community">{community && <Section label="Icon" note="Shown in the server list. Members see it; only those who manage the community can change it."><div style={{ padding: '10px 14px' }}><IconPicker target={{ communityId: community.id }} name={community.name} iconId={community.iconId} /></div></Section>}</Tabs.Content>
         <Tabs.Content value="members"><Members communityId={communityId} /></Tabs.Content>
         <Tabs.Content value="roles"><Roles communityId={communityId} /></Tabs.Content>
         <Tabs.Content value="channels"><Channels communityId={communityId} /></Tabs.Content>
