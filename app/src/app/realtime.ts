@@ -1,5 +1,5 @@
 import type { InfiniteData, QueryClient } from '@tanstack/react-query';
-import type { Channel, Id, Message } from '@/types/models';
+import type { Channel, ForumPost, ForumThread, Id, Message } from '@/types/models';
 import type { Page } from '@/services/types';
 import { services } from '@/services/container';
 import { qk } from '@/hooks/queries';
@@ -15,6 +15,8 @@ function patchMessages(qc: QueryClient, channelId: Id, change: (items: Message[]
   qc.setQueryData<MessagePages>(qk.messages(channelId), (data) => data && { ...data, pages: data.pages.map((p, i) => ({ ...p, items: change(p.items, i === 0) })) });
   void qc.invalidateQueries({ queryKey: [...qk.messages(channelId), 'search'] });
 }
+
+type ThreadData = { thread: ForumThread; posts: ForumPost[] };
 
 /** Maps server push events onto the query cache. Production: WebSocket from the Rust backend. */
 export function bindRealtime(qc: QueryClient): () => void {
@@ -40,6 +42,28 @@ export function bindRealtime(qc: QueryClient): () => void {
     if ((qc.getQueryData<Channel[]>(qk.dms) ?? []).some((c) => c.id === channelId)) return true;
     return !qc.getQueriesData<Channel[]>({ queryKey: ['channels'] }).some(([, list]) => list?.some((c) => c.id === channelId));
   };
+  /** A forum post changed: its thread (if open), the forum's thread list and the board's summaries. */
+  const refreshForum = (channelId: Id, threadId: Id) => {
+    void qc.invalidateQueries({ queryKey: qk.thread(threadId) });
+    void qc.invalidateQueries({ queryKey: qk.threads(channelId) });
+    void qc.invalidateQueries({ queryKey: ['forumSummaries'] });
+  };
+  const isForum = (channelId: Id) => qc.getQueriesData<Channel[]>({ queryKey: ['channels'] }).some(([, list]) => list?.some((c) => c.id === channelId && c.type === 'forum'));
+  /** The loaded thread holding a post, if any: `message.deleted` does not say which thread it was in. */
+  const threadOf = (postId: Id) => qc.getQueriesData<ThreadData>({ queryKey: ['thread'] }).find(([, d]) => d?.posts.some((p) => p.id === postId))?.[1]?.thread.id;
+  /**
+   * My read reached the newest message this client holds for the channel (typically my own read of the open
+   * channel, right after `message.created` refreshed the lists): clear its counts in place rather than refetch.
+   */
+  const readToNewest = (channelId: Id, lastReadId: Id) => {
+    const newest = qc.getQueryData<MessagePages>(qk.messages(channelId))?.pages[0]?.items[0]?.id;
+    if (newest !== lastReadId) return false;
+    const clear = (list: Channel[] | undefined) => list?.map((c) => (c.id === channelId ? { ...c, unreadCount: 0, mentionCount: 0 } : c));
+    qc.setQueriesData<Channel[]>({ queryKey: ['channels'] }, clear);
+    qc.setQueryData<Channel[]>(qk.dms, clear);
+    // A list fetch still in flight may have read the count before my read landed.
+    return !qc.isFetching({ queryKey: ['channels'] });
+  };
   const offEvents = services().realtime.subscribe((e) => {
     switch (e.type) {
       case 'message.created': {
@@ -51,11 +75,9 @@ export function bindRealtime(qc: QueryClient): () => void {
         void qc.invalidateQueries({ queryKey: ['channels'] });
         if (touchesConversations(m.channelId)) void qc.invalidateQueries({ queryKey: qk.dms });
         // A forum post: its thread gains it, and the list's reply count and order change.
-        if (m.threadId) {
-          void qc.invalidateQueries({ queryKey: qk.thread(m.threadId) });
-          void qc.invalidateQueries({ queryKey: qk.threads(m.channelId) });
-          void qc.invalidateQueries({ queryKey: ['forumSummaries'] });
-        }
+        if (m.threadId) refreshForum(m.channelId, m.threadId);
+        // A gallery post: the media channel's grid gains its files.
+        if (m.attachments?.length) void qc.invalidateQueries({ queryKey: ['media', m.channelId] });
         break;
       }
       case 'forum.thread.created':
@@ -71,8 +93,10 @@ export function bindRealtime(qc: QueryClient): () => void {
         break;
       case 'message.updated':
         patchMessages(qc, e.message.channelId, (items) => items.map((x) => (x.id === e.message.id ? e.message : x)));
+        if (e.message.threadId) refreshForum(e.message.channelId, e.message.threadId);
         break;
       case 'channel.read':
+        if (readToNewest(e.channelId, e.lastReadId)) break;
         void qc.invalidateQueries({ queryKey: ['channels'] });
         if (touchesConversations(e.channelId)) void qc.invalidateQueries({ queryKey: qk.dms });
         break;
@@ -82,6 +106,15 @@ export function bindRealtime(qc: QueryClient): () => void {
       case 'message.deleted':
         // Replies stay, with replyToId cleared (API.md "Messages").
         patchMessages(qc, e.channelId, (items) => items.filter((x) => x.id !== e.messageId).map((x) => (x.replyToId === e.messageId ? { ...x, replyToId: null } : x)));
+        {
+          const threadId = threadOf(e.messageId);
+          if (threadId) refreshForum(e.channelId, threadId);
+          else if (qc.getQueryData(qk.threads(e.channelId)) || isForum(e.channelId)) {
+            void qc.invalidateQueries({ queryKey: qk.threads(e.channelId) });
+            void qc.invalidateQueries({ queryKey: ['forumSummaries'] });
+          }
+        }
+        if (qc.getQueriesData({ queryKey: ['media', e.channelId] }).length) void qc.invalidateQueries({ queryKey: ['media', e.channelId] });
         break;
       case 'voice.room.updated':
         void qc.invalidateQueries({ queryKey: qk.rooms(e.room.channelId) });

@@ -12,7 +12,12 @@ const occ = (extra: Partial<CalendarEvent> = {}): CalendarEvent => ({
   start: '2026-11-07T00:30:00Z', durationMinutes: 60, timeZone: 'America/Chicago', recurrence: null, participantLimit: null,
   occurrenceStart: '2026-11-07T00:30:00Z', occurrenceEnd: '2026-11-07T01:30:00Z', goingCount: 0, maybeCount: 0, waitlistCount: 0, myRsvp: null, myWaitlistPosition: null, ...extra,
 });
-const calendar = { listEvents: vi.fn(async (_range: { from: string; to: string }, _channelId?: string): Promise<CalendarEvent[]> => [occ()]) };
+const calendar = {
+  listEvents: vi.fn(async (_range: { from: string; to: string }, _channelId?: string): Promise<CalendarEvent[]> => [occ()]),
+  exportIcs: vi.fn(async (_ids: string[]) => 'BEGIN:VCALENDAR'),
+};
+const download = vi.fn();
+vi.mock('@/lib/download', () => ({ downloadText: (...a: unknown[]) => download(...a) }));
 vi.mock('@/services/container', () => ({
   services: () => ({
     calendar,
@@ -113,5 +118,26 @@ describe('calendar views', () => {
     show();
     fireEvent.click(screen.getByRole('button', { name: 'Next' }));
     expect(await screen.findByText('February 2027')).toBeTruthy();
+  });
+});
+
+describe('calendar export', () => {
+  it('says when a server had more events in view than one export takes', async () => {
+    calendar.listEvents.mockResolvedValue(Array.from({ length: 101 }, (_, i) => occ({ id: `${A}|e${i}` })));
+    show();
+    await screen.findAllByText(/Night op/);
+    fireEvent.click(screen.getByRole('button', { name: 'Export iCalendar (.ics)' }));
+    await waitFor(() => expect(calendar.exportIcs).toHaveBeenCalled());
+    expect((calendar.exportIcs.mock.calls[0] as unknown as [string[]])[0]).toHaveLength(100);
+    expect((await screen.findByRole('alert')).textContent).toContain('first 100 of 101 events from a.example');
+  });
+
+  it('exports events whose ids name no server (mock mode)', async () => {
+    calendar.listEvents.mockResolvedValue([occ({ id: 'e1' })]);
+    show();
+    await screen.findAllByText(/Night op/);
+    fireEvent.click(screen.getByRole('button', { name: 'Export iCalendar (.ics)' }));
+    await waitFor(() => expect(download).toHaveBeenCalledWith('muster-events.ics', 'BEGIN:VCALENDAR', 'text/calendar'));
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });

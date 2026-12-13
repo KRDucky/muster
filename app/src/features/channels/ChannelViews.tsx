@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Check, CheckSquare, LayoutList, Lock, LockOpen, Pencil, Pin, Plus, Reply, Square, Trash2, Upload } from 'lucide-react';
 import { openForumBoard } from '@/features/workspaces/actions';
@@ -27,6 +27,7 @@ const Prose = ({ markdown }: { markdown: string }) => <article className="mu-pro
 export function AnnouncementView({ channel }: { channel: Channel }) {
   const query = useMessages(channel.id);
   const qc = useQueryClient();
+  const toast = useUi((s) => s.toast);
   return (
     <div className="mu-panel mu-panel-scroll" style={{ padding: 12, gap: 10 }}>
       <QueryState query={query} isEmpty={(d) => !d.items.length} empty={{ title: 'No announcements', body: 'Officers post here; everyone acknowledges.' }}>
@@ -36,13 +37,15 @@ export function AnnouncementView({ channel }: { channel: Channel }) {
             <Prose markdown={m.body} />
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--mu-text-3)' }}>
               <span style={{ flex: 1 }}>{ack?.count ?? 0} members acknowledged</span>
-              <Button icon={Check} variant={ack?.byMe ? undefined : 'primary'} onClick={() => services().messaging.setReaction(m.id, '✅', !ack?.byMe).then(() => qc.invalidateQueries({ queryKey: qk.messages(channel.id) }))}>{ack?.byMe ? 'Acknowledged' : 'Acknowledge'}</Button>
+              <Button icon={Check} variant={ack?.byMe ? undefined : 'primary'} onClick={() => services().messaging.setReaction(m.id, '✅', !ack?.byMe).then(() => qc.invalidateQueries({ queryKey: qk.messages(channel.id) }), (e: unknown) => toast(problemOf(e)))}>{ack?.byMe ? 'Acknowledged' : 'Acknowledge'}</Button>
             </div>
           </article>); })}</>}
       </QueryState>
     </div>
   );
 }
+
+const MAX_POST_FILES = 10;
 
 /** Welcome, rules and blog channels render a document owned by the channel. */
 export function MediaView({ channel }: { channel: Channel }) {
@@ -53,15 +56,28 @@ export function MediaView({ channel }: { channel: Channel }) {
   const picker = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [viewing, setViewing] = useState<number | null>(null);
-  /** A gallery post is a message whose files are images or videos (API.md "Media channels"). */
-  const upload = async (chosen: File[]) => {
-    if (!chosen.length) return;
+  /**
+   * A gallery post is a message whose files are images or videos (API.md "Media channels"), at most 10 of them.
+   * Files that upload are posted even when others fail; the failed and left-out ones are named.
+   */
+  const upload = async (picked: File[]) => {
+    if (!picked.length) return;
+    const chosen = picked.slice(0, MAX_POST_FILES);
+    const leftOut = picked.length - chosen.length;
     setBusy(true);
     try {
-      const sent = await Promise.all(chosen.slice(0, 10).map((f) => services().files.upload(channel.id, f)));
+      const results = await Promise.allSettled(chosen.map((f) => services().files.upload(channel.id, f)));
+      const sent = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
+      const failed = results.flatMap((r, i) => (r.status === 'rejected' ? [`${chosen[i]!.name} (${problemOf(r.reason)})`] : []));
+      const notes = [
+        ...(failed.length ? [`Couldn't upload ${failed.join(', ')}.`] : []),
+        ...(leftOut ? [`${leftOut} ${leftOut === 1 ? 'file was' : 'files were'} left out: a post holds at most ${MAX_POST_FILES}.`] : []),
+      ];
+      if (notes.length) toast(notes.join(' '));
+      if (!sent.length) return;
       await services().messaging.send(channel.id, '', { attachmentIds: sent.map((a) => a.id) });
       await qc.invalidateQueries({ queryKey: ['media', channel.id] });
-    } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
+    } catch (e) { toast(problemOf(e)); } finally { setBusy(false); }
   };
   return (
     <div className="mu-panel">
@@ -90,6 +106,12 @@ export function ForumView({ channel }: { channel: Channel }) {
   const authors = useUsers([...new Set((query.data ?? []).flatMap((t) => (t.authorId ? [t.authorId] : [])))]).data ?? [];
   const nameOf = (id: string | null) => (id ? authors.find((u) => u.id === id)?.displayName ?? 'Someone' : 'Deleted account');
   // As in Guilded, a forum channel is one sub-forum of the community's board.
+  // Opening the forum reads it, as opening a text channel does; new posts while it is open are read too.
+  const latest = (query.data ?? []).reduce((max, t) => (t.lastActivityAt > max ? t.lastActivityAt : max), '');
+  useEffect(() => {
+    if (!latest || document.visibilityState === 'hidden') return;
+    void services().communities.markRead(channel.id).catch(() => undefined);
+  }, [latest, channel.id]);
   const allForums = channel.communityId ? <Button icon={LayoutList} variant="ghost" onClick={() => openForumBoard(channel.communityId!)}>All forums</Button> : null;
   if (open) return <ThreadView threadId={open} channel={channel} onBack={() => setOpen(null)} />;
   if (composing) return <NewThread channelId={channel.id} onDone={(id) => { setComposing(false); if (id) setOpen(id); }} />;
@@ -121,7 +143,13 @@ function ThreadView({ threadId, channel, onBack }: { threadId: string; channel: 
   const refreshThread = () => Promise.all([qc.invalidateQueries({ queryKey: qk.thread(threadId) }), qc.invalidateQueries({ queryKey: qk.threads(channelId) })]);
   /** A thread change in the server's words when refused (locked, archived, not allowed). */
   const change = async (patch: Parameters<ReturnType<typeof services>['collaboration']['updateThread']>[1]) => {
-    try { await services().collaboration.updateThread(threadId, patch); setError(null); setEditing(null); await refreshThread(); }
+    try {
+      await services().collaboration.updateThread(threadId, patch);
+      setError(null);
+      // Pinning or locking leaves a title edit in progress open.
+      if (patch.title !== undefined || patch.tags !== undefined) setEditing(null);
+      await refreshThread();
+    }
     catch (e) { setError((e as Error).message); }
   };
   const remove = async () => {
@@ -140,8 +168,10 @@ function ThreadView({ threadId, channel, onBack }: { threadId: string; channel: 
       await Promise.all([qc.invalidateQueries({ queryKey: qk.thread(threadId) }), qc.invalidateQueries({ queryKey: qk.threads(channelId) })]);
     } catch (e) { setError((e as Error).message); }
   };
+  const mayReply = (locked: boolean) => !locked || moderator;
   return (
     <div className="mu-panel">
+      {query.isError && <div style={{ padding: '6px 10px', borderBottom: '1px solid var(--mu-line)' }}><Button icon={ArrowLeft} variant="ghost" onClick={onBack}>Threads</Button></div>}
       <QueryState query={query}>
         {({ thread, posts }) => <>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '6px 10px', borderBottom: '1px solid var(--mu-line)' }}>
@@ -173,15 +203,16 @@ function ThreadView({ threadId, channel, onBack }: { threadId: string; channel: 
                     {parent && <div style={{ fontSize: 11.5, color: 'var(--mu-text-3)', margin: '2px 0' }}>Replying to {authors.find((u) => u.id === parent.authorId)?.displayName ?? 'a post'}</div>}
                     <div className="mu-prose" dangerouslySetInnerHTML={{ __html: renderMessage(p.body, p.markup, opts) }} />
                     <AttachmentList attachments={p.attachments ?? []} from={p} />
-                    {!thread.locked && <Button icon={Reply} variant="ghost" onClick={() => setReplyTo(p.id)}>Reply</Button>}
+                    {mayReply(thread.locked) && <Button icon={Reply} variant="ghost" onClick={() => setReplyTo(p.id)}>Reply</Button>}
                   </div>
                 </article>
               );
             })}
           </div>
-          {error && thread.locked && <p role="alert" className="mu-error-text" style={{ padding: '6px 10px', fontSize: 12 }}>{error}</p>}
-          {thread.locked ? <p role="note" style={{ margin: 0, padding: 10, borderTop: '1px solid var(--mu-line)', fontSize: 12, color: 'var(--mu-text-3)' }}>Moderators locked this thread. Replies are closed.</p> : (
+          {error && !mayReply(thread.locked) && <p role="alert" className="mu-error-text" style={{ padding: '6px 10px', fontSize: 12 }}>{error}</p>}
+          {!mayReply(thread.locked) ? <p role="note" style={{ margin: 0, padding: 10, borderTop: '1px solid var(--mu-line)', fontSize: 12, color: 'var(--mu-text-3)' }}>Moderators locked this thread. Replies are closed.</p> : (
             <form style={{ display: 'grid', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)' }} onSubmit={(e) => { e.preventDefault(); void send(); }}>
+              {thread.locked && <span role="note" style={{ fontSize: 12, color: 'var(--mu-text-3)', display: 'inline-flex', gap: 4, alignItems: 'center' }}><Lock size={12} aria-hidden />Locked: only moderators can reply.</span>}
               {replyTo && <span style={{ fontSize: 12, color: 'var(--mu-text-2)' }}>Replying to a post · <button type="button" className="mu-chip" onClick={() => setReplyTo(null)}>cancel</button></span>}
               <textarea className="mu-input" style={{ height: 'auto', padding: 8 }} rows={3} aria-label="Write a reply" placeholder="Write a reply. Markdown supported." value={text} onChange={(e) => setText(e.target.value)} />
               {error && <p role="alert" className="mu-error-text" style={{ fontSize: 12 }}>{error}</p>}

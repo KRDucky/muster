@@ -17,7 +17,7 @@ const byNewest = (a: DocumentNode, b: DocumentNode) => (a.status === b.status ? 
 export function BlogView({ channel }: { channel: Channel }) {
   const canEdit = useCanEditDocuments(channel.communityId);
   // Readers ask for published posts; editors' list (the channel's documents) also holds their drafts.
-  const published = usePosts(channel.id);
+  const published = usePosts(channel.id, { enabled: !canEdit });
   const all = useDocTree(canEdit ? channel.id : undefined);
   const query = canEdit ? all : published;
   const [open, setOpen] = useState<string | null>(null);

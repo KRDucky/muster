@@ -23,7 +23,7 @@ const sum = (c: Channel, extra: Partial<ForumSummary> = {}): ForumSummary =>
 let perms: string[] = [];
 const communities = {
   getGroups: vi.fn(async () => groups), getChannels: vi.fn(async () => channels), getMyPermissions: vi.fn(async () => perms),
-  listMyCommunities: async () => [{ id: K, name: 'Wing', instanceId: A, myRole: 'Owner' }],
+  listMyCommunities: vi.fn(async (): Promise<unknown[]> => [{ id: K, name: 'Wing', instanceId: A, myRole: 'Owner' }]),
   updateChannel: vi.fn(async (_c: string, _id: string, _p: unknown) => ({})), moveCategory: vi.fn(async (_c: string, _id: string, _p: number) => undefined), createCategory: vi.fn(), createChannel: vi.fn(),
 };
 const people: User[] = [{ id: `${A}|u1`, handle: 'alice', instanceHost: 'a.example', displayName: 'Alice', presence: 'online', activity: null }];
@@ -215,5 +215,12 @@ describe('managing the board', () => {
     channels = channels.map((c) => (c.id === fleet.id ? { ...c, archived: true } : c));
     show();
     expect((await screen.findByRole('article', { name: 'fleet-ops' })).textContent).toContain('Archived');
+  });
+
+  it('keeps New section and New sub-forum off until the community has loaded', async () => {
+    communities.listMyCommunities.mockImplementationOnce(() => new Promise(() => undefined));
+    await manage();
+    expect((screen.getByRole('button', { name: 'New section in Squads' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'New sub-forum in Strategy' }) as HTMLButtonElement).disabled).toBe(true);
   });
 });

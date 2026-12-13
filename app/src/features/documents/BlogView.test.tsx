@@ -87,4 +87,17 @@ describe('blog', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Unpublish' }));
     await waitFor(() => expect(documents.updateDocument).toHaveBeenCalledWith(`${A}|Op report`, { status: 'draft' }));
   });
+
+  it('does not keep fetching published posts for editors, who see the whole tree', async () => {
+    perms = ['documents.edit'];
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      show();
+      await screen.findByRole('button', { name: 'New post' });
+      const before = documents.listPosts.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(documents.listPosts.mock.calls.length).toBe(before);
+      expect(documents.listTree.mock.calls.length).toBeGreaterThan(1);
+    } finally { vi.useRealTimers(); }
+  });
 });

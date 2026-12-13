@@ -110,7 +110,7 @@ export function ForumBoard({ communityId }: { communityId: Id }) {
                   <section key={area.id} aria-labelledby={`${area.id}-h`} style={{ padding: '8px 12px' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                       <h2 id={`${area.id}-h`} style={{ fontSize: 15, margin: '8px 0', flex: 1 }}>{area.name}</h2>
-                      {editing && <Button icon={FolderPlus} variant="ghost" aria-label={`New section in ${area.name}`} onClick={() => setDialog({ kind: 'section', groupId: area.id })}>New section</Button>}
+                      {editing && <Button icon={FolderPlus} variant="ghost" aria-label={`New section in ${area.name}`} disabled={!community} onClick={() => setDialog({ kind: 'section', groupId: area.id })}>New section</Button>}
                     </div>
                     {area.sections.map((section) => {
                       const loose = isLoose(section.id);
@@ -127,7 +127,7 @@ export function ForumBoard({ communityId }: { communityId: Id }) {
                             {!loose && moveButtons(section.name, shownSections[at - 1]?.id, shownSections[at + 1]?.id,
                               (target) => reorder(categories.map((c) => c.id), section.id, target, () => true, (id, position) => services().communities.moveCategory(communityId, id, position)))}
                             {category && <IconButton icon={Settings2} label={`Edit ${section.name}`} onClick={() => setDialog({ kind: 'edit-section', category })} />}
-                            <IconButton icon={Plus} label={`New sub-forum in ${section.name}`} onClick={() => setDialog({ kind: 'forum', groupId: area.id, categoryId: loose ? undefined : section.id })} />
+                            <IconButton icon={Plus} label={`New sub-forum in ${section.name}`} disabled={!community} onClick={() => setDialog({ kind: 'forum', groupId: area.id, categoryId: loose ? undefined : section.id })} />
                           </>}
                         </div>
                         {!section.forums.length && <div style={{ fontSize: 12, color: 'var(--mu-text-3)', padding: '2px 10px 6px' }}>No forums in this section yet</div>}

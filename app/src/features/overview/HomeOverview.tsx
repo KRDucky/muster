@@ -10,7 +10,7 @@ import { LeftOutNotice } from '@/components/ui/LeftOutNotice';
 import { StateMessage } from '@/components/ui/QueryState';
 import { openChannel, openModule } from '@/features/workspaces/actions';
 import { selectOccurrence } from '@/features/calendar/CalendarPanels';
-import { isSnoozed } from '@/lib/notifications';
+import { isSnoozed, useSnoozeExpiry } from '@/lib/notifications';
 import { KIND_ICON, openTarget } from './OverviewPanels';
 
 const UPCOMING_DAYS = 14;
@@ -35,6 +35,7 @@ export function HomeOverviewPanel() {
   const channelLists = useQueries({ queries: communities.map((c) => ({ queryKey: qk.channels(c.id), queryFn: () => services().communities.getChannels(c.id) })) });
   const events = useEvents(range);
   const notes = useNotifications();
+  useSnoozeExpiry(notes.data);
   const tasks = useTasks(null);
   // Best effort: a server that can't list streams leaves the section out (not a failure of the overview).
   const live = useLive().data ?? [];

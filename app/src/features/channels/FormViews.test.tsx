@@ -98,3 +98,59 @@ describe('forms', () => {
     await waitFor(() => expect(collaboration.submitForm).toHaveBeenCalledWith(channel.id, { name: 'Alice' }));
   });
 });
+
+describe('form builder', () => {
+  const edit = async () => {
+    role = 'Owner';
+    show();
+    fireEvent.click(await screen.findByRole('tab', { name: 'Edit form' }));
+  };
+
+  it('never gives a new field the id of a field the form had', async () => {
+    await edit();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove field 1' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add field' }));
+    fireEvent.change(screen.getByLabelText('Field 2 label'), { target: { value: 'Name' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save form' }));
+    await waitFor(() => expect(collaboration.saveForm).toHaveBeenCalled());
+    const saved = (collaboration.saveForm.mock.calls[0] as unknown as [string, { fields: { id: string }[] }])[1];
+    expect(saved.fields.map((f) => f.id)).toEqual(['game', 'name-2']);
+  });
+
+  it("keeps a field's minimum length when the form is edited", async () => {
+    collaboration.getForm.mockResolvedValue(form({ fields: [{ id: 'why', label: 'Why us?', kind: 'textarea', required: true, minLength: 20 }] }));
+    await edit();
+    fireEvent.click(screen.getByRole('button', { name: 'Save form' }));
+    await waitFor(() => expect(collaboration.saveForm).toHaveBeenCalledWith(channel.id, expect.objectContaining({
+      fields: [{ id: 'why', label: 'Why us?', kind: 'textarea', required: true, minLength: 20 }],
+    })));
+  });
+
+  it('names refused fields by their number', async () => {
+    collaboration.saveForm.mockRejectedValueOnce(new ApiError('validation_failed', 'The form needs another look.', 400, { 'fields[1].options': 'Give at least two choices' }));
+    await edit();
+    fireEvent.click(screen.getByRole('button', { name: 'Save form' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('Field 2: Give at least two choices');
+    expect(alert.textContent).not.toContain('fields[');
+  });
+
+  it('keeps each field row when another is removed', async () => {
+    await edit();
+    const second = screen.getByLabelText('Field 2 label');
+    fireEvent.click(screen.getByRole('button', { name: 'Remove field 1' }));
+    expect(second.isConnected).toBe(true);
+    expect(screen.getByLabelText('Field 1 label')).toBe(second);
+  });
+
+  it('refreshes the response count when responses load or one is decided', async () => {
+    role = 'Owner';
+    show();
+    fireEvent.click(await screen.findByRole('tab', { name: /Responses/ }));
+    const row = await screen.findByRole('article', { name: /Bob/ });
+    await waitFor(() => expect(collaboration.getForm.mock.calls.length).toBeGreaterThanOrEqual(2));
+    const before = collaboration.getForm.mock.calls.length;
+    fireEvent.click(within(row).getByRole('button', { name: 'Approve' }));
+    await waitFor(() => expect(collaboration.getForm.mock.calls.length).toBeGreaterThan(before));
+  });
+});

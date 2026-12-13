@@ -98,11 +98,17 @@ function AnswerForm({ form: f }: { form: FormDefinition }) {
   );
 }
 
-interface DraftField { id: string | null; label: string; kind: FormField['kind']; required: boolean; help: string; choices: string }
+/** `key` is a client-only row key: rows keep their state when another is removed. */
+interface DraftField { key: number; id: string | null; label: string; kind: FormField['kind']; required: boolean; help: string; choices: string; minLength?: number }
 
-/** A field id the server accepts (`[a-z0-9_-]{1,40}`, unique in the form), from its label. */
-function fieldIds(fields: DraftField[]): string[] {
-  const used = new Set(fields.flatMap((f) => (f.id ? [f.id] : [])));
+let nextDraftKey = 0;
+
+/**
+ * A field id the server accepts (`[a-z0-9_-]{1,40}`, unique in the form), from its label. Ids the form already had
+ * (`taken`) are never given to a new field: answers given to a removed field would show up under it.
+ */
+function fieldIds(fields: DraftField[], taken: string[] = []): string[] {
+  const used = new Set([...taken, ...fields.flatMap((f) => (f.id ? [f.id] : []))]);
   return fields.map((f, i) => {
     if (f.id) return f.id;
     const base = f.label.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 36) || `field-${i + 1}`;
@@ -113,26 +119,33 @@ function fieldIds(fields: DraftField[]): string[] {
   });
 }
 
+/** A server field path in the builder's words: `fields[0].label` is "Field 1", `title` is "Form title". */
+function fieldName(path: string): string {
+  const at = /^fields\[(\d+)\]/.exec(path);
+  if (at) return `Field ${Number(at[1]) + 1}`;
+  return path === 'title' ? 'Form title' : path === 'description' ? 'Description' : path === 'fields' ? 'Fields' : path;
+}
+
 /** Creates or replaces the channel's form. Responses already given keep the fields they answered. */
 function FormBuilder({ channel, form, onDone }: { channel: Channel; form: FormDefinition | null; onDone: () => void }) {
   const qc = useQueryClient();
   const [title, setTitle] = useState(form?.title ?? '');
   const [description, setDescription] = useState(form?.description ?? '');
-  const [fields, setFields] = useState<DraftField[]>(() => (form?.fields ?? []).map((f) => ({ id: f.id, label: f.label, kind: f.kind, required: f.required, help: f.help ?? '', choices: (f.options ?? []).join('\n') })));
+  const [fields, setFields] = useState<DraftField[]>(() => (form?.fields ?? []).map((f) => ({ key: nextDraftKey++, id: f.id, label: f.label, kind: f.kind, required: f.required, help: f.help ?? '', choices: (f.options ?? []).join('\n'), ...(f.minLength !== undefined ? { minLength: f.minLength } : {}) })));
   const [problem, setProblem] = useState<string | null>(null);
   const change = (i: number, patch: Partial<DraftField>) => setFields((fs) => fs.map((f, j) => (j === i ? { ...f, ...patch } : f)));
   const save = async () => {
-    const ids = fieldIds(fields);
+    const ids = fieldIds(fields, form?.fields.map((f) => f.id));
     const out: FormField[] = fields.map((f, i) => {
       const options = f.choices.split('\n').map((c) => c.trim()).filter(Boolean);
-      return { id: ids[i]!, label: f.label.trim(), kind: f.kind, required: f.required, ...(f.help.trim() ? { help: f.help.trim() } : {}), ...(f.kind === 'choice' ? { options } : {}) };
+      return { id: ids[i]!, label: f.label.trim(), kind: f.kind, required: f.required, ...(f.help.trim() ? { help: f.help.trim() } : {}), ...(f.kind === 'choice' ? { options } : {}), ...(f.minLength !== undefined && f.kind !== 'choice' ? { minLength: f.minLength } : {}) };
     });
     try {
       await services().collaboration.saveForm(channel.id, { title: title.trim(), description: description.trim(), fields: out });
       await qc.invalidateQueries({ queryKey: qk.form(channel.id) });
       onDone();
     } catch (e) {
-      const named = e instanceof ApiError && e.fields ? Object.entries(e.fields).map(([k, v]) => `${k}: ${v}`) : [];
+      const named = e instanceof ApiError && e.fields ? Object.entries(e.fields).map(([k, v]) => `${fieldName(k)}: ${v}`) : [];
       setProblem([(e as Error).message, ...named].join(' '));
     }
   };
@@ -143,7 +156,7 @@ function FormBuilder({ channel, form, onDone }: { channel: Channel; form: FormDe
       {fields.map((f, i) => {
         const n = i + 1;
         return (
-          <fieldset key={i} style={{ display: 'grid', gap: 8, border: '1px solid var(--mu-line)', borderRadius: 5, padding: 10 }}>
+          <fieldset key={f.key} style={{ display: 'grid', gap: 8, border: '1px solid var(--mu-line)', borderRadius: 5, padding: 10 }}>
             <legend style={{ fontSize: 12, fontWeight: 600 }}>Field {n}</legend>
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
               <input className="mu-input" style={{ flex: 1 }} aria-label={`Field ${n} label`} placeholder="Question" maxLength={200} value={f.label} onChange={(e) => change(i, { label: e.target.value })} />
@@ -158,7 +171,7 @@ function FormBuilder({ channel, form, onDone }: { channel: Channel; form: FormDe
           </fieldset>
         );
       })}
-      <div><Button icon={Plus} disabled={fields.length >= 20} onClick={() => setFields((fs) => [...fs, { id: null, label: '', kind: 'text', required: false, help: '', choices: '' }])}>Add field</Button></div>
+      <div><Button icon={Plus} disabled={fields.length >= 20} onClick={() => setFields((fs) => [...fs, { key: nextDraftKey++, id: null, label: '', kind: 'text', required: false, help: '', choices: '' }])}>Add field</Button></div>
       {problem && <p role="alert" className="mu-error-text">{problem}</p>}
       <div style={{ display: 'flex', gap: 8 }}><Button variant="primary" type="submit">Save form</Button><Button variant="ghost" onClick={onDone}>Cancel</Button></div>
     </form>
@@ -169,12 +182,17 @@ function FormBuilder({ channel, form, onDone }: { channel: Channel; form: FormDe
 function FormResponses({ form }: { form: FormDefinition }) {
   const qc = useQueryClient();
   const key = ['form-responses', form.channelId] as const;
-  const query = useQuery({ queryKey: key, queryFn: () => services().collaboration.listResponses(form.channelId) });
+  // The count on the Responses tab comes with the form: refresh it with the list.
+  const query = useQuery({ queryKey: key, queryFn: async () => {
+    const list = await services().collaboration.listResponses(form.channelId);
+    void qc.invalidateQueries({ queryKey: qk.form(form.channelId) });
+    return list;
+  } });
   const users = useUsers([...new Set((query.data ?? []).map((r) => r.userId))]).data ?? [];
   const [problem, setProblem] = useState<string | null>(null);
   const decide = async (id: string, d: 'approve' | 'deny') => {
     try { await services().collaboration.decideResponse(id, d); setProblem(null); } catch (e) { setProblem((e as Error).message); }
-    await qc.invalidateQueries({ queryKey: key });
+    await Promise.all([qc.invalidateQueries({ queryKey: key }), qc.invalidateQueries({ queryKey: qk.form(form.channelId) })]);
   };
   return (
     <div style={{ display: 'grid', gap: 10, maxWidth: 720 }}>

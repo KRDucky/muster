@@ -62,6 +62,7 @@ export function dayOffsets(e: Pick<CalendarEvent, 'occurrenceStart' | 'durationM
   return { top: minutes / 1440, height: Math.max(15, end - minutes) / 1440 };
 }
 
+const DAY_MS = 864e5;
 /** Offset of `tz` from UTC at an instant, in ms. */
 const offsetAt = (ms: number, tz: string) => { const p = parts(ms, tz); return Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s) - Math.floor(ms / 1000) * 1000; };
 
@@ -70,10 +71,12 @@ export function fromZonedInput(value: string, tz: string): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value);
   if (!m) return '';
   const wall = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]));
-  // Guess with the offset at the wall time, then correct once for a daylight-saving change in between.
-  let ms = wall - offsetAt(wall, tz);
-  ms = wall - offsetAt(ms, tz);
-  return new Date(ms).toISOString();
+  // One rule at a clock change: a wall time the clocks repeat is the earlier instant (the offset before the
+  // change); one they skip moves forward by the gap (02:30 on a spring-forward night is 03:30).
+  const before = offsetAt(wall - DAY_MS, tz);
+  const after = offsetAt(wall + DAY_MS, tz);
+  const fits = [before, after].map((o) => wall - o).filter((ms) => offsetAt(ms, tz) === wall - ms);
+  return new Date(fits.length ? Math.min(...fits) : wall - before).toISOString();
 }
 
 /** A `datetime-local` value for an instant, as the wall clock in `tz` shows it. */

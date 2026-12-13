@@ -230,14 +230,17 @@ export interface DocumentComment { id: Id; authorId: Id | null; anchor: string; 
 export interface ChannelPage { channelId: Id; markdown: string; revision: number; updatedAt: IsoDateTime | null; acceptedRevision?: number | null }
 export interface RulesAcceptance { userId: Id; revision: number; acceptedAt: IsoDateTime }
 
-/** `authorId` is `null` once the author's account is deleted. */
-/** One forum channel on a community's forum board (Guilded style: groups and categories are its areas and sections). */
+/**
+ * One forum channel on a community's forum board (Guilded style: groups and categories are its areas and sections).
+ * `latestThread.authorId` is `null` once the author's account is deleted.
+ */
 export interface ForumSummary {
   channelId: Id; archived: boolean; threadCount: number; postCount: number; lastActivityAt: IsoDateTime | null;
   latestThread: { id: Id; title: string; authorId: Id | null; lastActivityAt: IsoDateTime } | null;
 }
+/** `authorId` is `null` once the author's account is deleted. */
 export interface ForumThread { id: Id; channelId: Id; title: string; tags: string[]; authorId: Id | null; replyCount: number; lastActivityAt: IsoDateTime; pinned: boolean; locked: boolean }
-/** First post of a thread is the opening post. */
+/** First post of a thread is the opening post. `authorId` is `null` once the author's account is deleted. */
 export interface ForumPost { id: Id; threadId: Id; authorId: Id | null; body: string; markup: MessageMarkup; createdAt: IsoDateTime; editedAt: IsoDateTime | null; replyToId: Id | null; attachments?: Attachment[] }
 /** `channelId` null = a personal task; `due` a calendar day `YYYY-MM-DD`; `creatorId` null once that account is gone. */
 export interface TaskItem { id: Id; channelId: Id | null; creatorId: Id | null; title: string; assigneeId: Id | null; due: string | null; priority: 'high' | 'medium' | 'low'; done: boolean }
