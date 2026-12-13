@@ -11,4 +11,14 @@ describe('mock communities', () => {
     expect(await communities.joinByInvite(link)).toMatchObject({ id: made.id });
     await expect(communities.joinByInvite('https://x.example/invite/nope1')).rejects.toThrow('unknown, used up, expired or revoked');
   });
+
+  it('lays out a starter kind and lists the kinds like the server', async () => {
+    const { communities } = createMockServices();
+    const [server] = await communities.listInstances();
+    const kinds = await communities.listKinds(server!.id);
+    expect(kinds.map((k) => k.id)).toEqual(['milsim', 'clan', 'friends', 'creator', 'blank']);
+    const made = await communities.createCommunity(server!.id, { name: 'Pals', tag: 'pl', description: '', kind: 'friends' });
+    const channels = await communities.getChannels(made.id);
+    expect(channels.map((c) => [c.type, c.name])).toEqual([['text', 'general'], ['media', 'media'], ['voice', 'hangout']]);
+  });
 });

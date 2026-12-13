@@ -153,6 +153,28 @@ describe('communities from the real server', () => {
     expect(calls.find((c) => c.method === 'POST')).toMatchObject({ path: '/communities', body: { name: 'New', tag: 'nw', description: '' } });
   });
 
+  it('sends the starter kind when creating', async () => {
+    const { communities, calls } = setup({ [A]: { 'GET /auth/me': me('u1'), 'POST /communities': community('k6', 'Unit', 'u1') } });
+    await communities.createCommunity(A, { name: 'Unit', tag: 'u', description: '', kind: 'milsim' });
+    expect(calls.find((c) => c.method === 'POST')).toMatchObject({ body: { name: 'Unit', tag: 'u', description: '', kind: 'milsim' } });
+  });
+
+  it('lists the server\'s starter kinds, dropping channel types this client does not know', async () => {
+    const { communities } = setup({ [A]: { 'GET /communities/kinds': { items: [
+      { id: 'friends', name: 'Friends', summary: 'Chat, voice, media', categories: [
+        { name: 'Hangout', channels: [{ type: 'text', name: 'general' }, { type: 'hologram', name: 'odd' }, { type: 'net', name: 'command net' }] },
+      ] },
+      { id: 'blank', name: 'Blank', summary: 'Start empty', categories: [] },
+      { name: 'no id' },
+    ] } } });
+    expect(await communities.listKinds(A)).toEqual([
+      { id: 'friends', name: 'Friends', summary: 'Chat, voice, media', categories: [
+        { name: 'Hangout', channels: [{ type: 'text', name: 'general' }, { type: 'net', name: 'command net' }] },
+      ] },
+      { id: 'blank', name: 'Blank', summary: 'Start empty', categories: [] },
+    ]);
+  });
+
   it('makes an invite link on the community\'s own server', async () => {
     const { communities, calls } = setup({ [A]: { 'POST /communities/k1/invites': { id: 'i1', code: 'AbC123', maxUses: 5, expiresAt: null } } });
     expect(await communities.createInvite(tag(A, 'k1'), { maxUses: 5, expiresInHours: 24 })).toEqual({ code: 'AbC123', link: `${A}/invite/AbC123` });

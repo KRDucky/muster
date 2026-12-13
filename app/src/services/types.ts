@@ -1,5 +1,5 @@
 import type {
-  AppNotification, Attachment, Availability, Emote, FormDefinition, FormField, FormResponse, CalendarEvent, EventInput, Category, Channel, ChannelType, Community, DocumentComment, DocumentContent,
+  AppNotification, Attachment, Availability, Emote, FormDefinition, FormField, FormResponse, CalendarEvent, EventInput, Category, Channel, ChannelType, Community, CommunityKind, DocumentComment, DocumentContent,
   ChannelPage, DocumentNode, DocumentRevision, DocumentRevisionContent, DocumentStatus, RulesAcceptance, ForumPost, ForumSummary, ForumThread, GameGroup, Id, Instance, LiveStream, MemberApplication, Message, MessageMarkup,
   MediaItem, ModerationLogEntry, MyRsvp, Poll, StorageUse, Role, RsvpChoice, RsvpLists, TaskItem, User, VoiceRoom,
 } from '@/types/models';
@@ -38,7 +38,9 @@ export interface CommunityService {
   getMyPermissions(communityId: Id): Promise<string[]>;
   markRead(channelId: Id): Promise<void>;
   /** A new community on `serverId`, owned by me there. */
-  createCommunity(serverId: Id, input: { name: string; tag: string; description: string }): Promise<Community>;
+  createCommunity(serverId: Id, input: { name: string; tag: string; description: string; kind?: string }): Promise<Community>;
+  /** The starter kinds a server can lay a new community out as. */
+  listKinds(serverId: Id): Promise<CommunityKind[]>;
   /** An invite to share: the code, and the link that names its server. */
   createInvite(communityId: Id, input: { maxUses: number; expiresInHours: number }): Promise<{ link: string; code: string }>;
   /** What an invite is for, read before signing in (`GET /invites/{code}`); `invite_invalid` if unknown. */
