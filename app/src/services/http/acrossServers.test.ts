@@ -38,9 +38,19 @@ describe('reading every page', () => {
     expect(load.mock.calls.map(([c]) => c)).toEqual([null, 'c2']);
   });
 
-  it('stops at the page bound', async () => {
+  it('stops at the page bound, and says the list was cut short', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const load = vi.fn(async () => ({ items: [0], nextCursor: 'again' }));
     expect(await readAllPages(load, 3)).toEqual([0, 0, 0]);
     expect(load).toHaveBeenCalledTimes(3);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('3 pages'));
+    warn.mockRestore();
+  });
+
+  it('says nothing when the list ends within the bound', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await readAllPages(async () => ({ items: [0], nextCursor: null }), 1);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 });
