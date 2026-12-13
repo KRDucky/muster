@@ -112,7 +112,8 @@ export const useEvents = (range: { from: string; to: string }, channelId?: Id) =
 export const useAvailability = (channelId: Id, from: string, to: string) => useQuery({ queryKey: qk.availability(channelId, from), queryFn: () => services().calendar.getAvailability(channelId, from, to), enabled: !!channelId, refetchInterval: 60_000 });
 /** A documents or blog channel's tree. Documents send no realtime events, so lists and pages refresh each minute. */
 export const useDocTree = (channelId?: Id) => useQuery({ queryKey: qk.docTree(channelId), queryFn: () => services().documents.listTree(channelId!), enabled: !!channelId, refetchInterval: 60_000 });
-export const usePosts = (channelId: Id) => useQuery({ queryKey: qk.posts(channelId), queryFn: () => services().documents.listPosts(channelId), refetchInterval: 60_000 });
+/** A blog's published posts. `enabled: false` for editors, who read the whole tree instead. */
+export const usePosts = (channelId: Id, { enabled = true }: { enabled?: boolean } = {}) => useQuery({ queryKey: qk.posts(channelId), queryFn: () => services().documents.listPosts(channelId), refetchInterval: 60_000, enabled });
 export const useRevision = (id: Id, revision: number | null) => useQuery({ queryKey: [...qk.revisions(id), revision], queryFn: () => services().documents.getRevision(id, revision!), enabled: revision !== null });
 export const useChannelPage = (channelId: Id) => useQuery({ queryKey: qk.page(channelId), queryFn: () => services().pages.getPage(channelId), refetchInterval: 60_000 });
 /** My effective permissions in a community (`['*']` as its owner). */
