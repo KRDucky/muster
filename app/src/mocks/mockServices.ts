@@ -476,6 +476,7 @@ export function createMockServices(): Services {
     administration: {
       listRoles: (cid) => call('admin', () => db.roles.filter((r) => r.communityId === cid).sort((a, b) => a.position - b.position)),
       saveRole: (role) => call('admin', () => { const i = db.roles.findIndex((r) => r.id === role.id); if (i >= 0) db.roles[i] = role; else db.roles.push(role); return role; }),
+      deleteRole: (cid, id) => call('admin', () => { db.roles = db.roles.filter((r) => !(r.communityId === cid && r.id === id)); }),
       reorderRoles: (_c, ids) => call('admin', () => { ids.forEach((id, position) => { const r = db.roles.find((x) => x.id === id); if (r) r.position = position; }); }),
       listApplications: (cid) => call('admin', () => db.applications.filter((a) => a.communityId === cid)),
       decideApplication: (id, decision) => call('admin', () => { const a = db.applications.find((x) => x.id === id) ?? notFound('Application'); a.status = decision; }),

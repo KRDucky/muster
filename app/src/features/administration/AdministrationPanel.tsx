@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import * as Tabs from '@radix-ui/react-tabs';
 import { useQueryClient } from '@tanstack/react-query';
-import { ArrowDown, ArrowUp, Copy } from 'lucide-react';
+import { ArrowDown, ArrowUp, Copy, Trash2 } from 'lucide-react';
 import type { Role } from '@/types/models';
 import { services } from '@/services/container';
 import { qk, useApplications, useCapabilities, useChannels, useCommunities, useModLog, useRoles, useUsers } from '@/hooks/queries';
@@ -11,6 +11,7 @@ import { QueryState } from '@/components/ui/QueryState';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { offersFeature } from '@/types/capabilities';
 import { originOf } from '@/services/http/scopedId';
+import { problemOf } from '@/lib/problem';
 import { EmotesTab } from './EmotesTab';
 import { IconPicker } from '@/features/communities/IconPicker';
 
@@ -70,21 +71,30 @@ function Roles({ communityId }: { communityId: string }) {
   const query = useRoles(communityId);
   const qc = useQueryClient();
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [refusal, setRefusal] = useState<string | null>(null);
   const refresh = () => qc.invalidateQueries({ queryKey: qk.roles(communityId) });
   const save = async (r: Role) => { await services().administration.saveRole(r); await refresh(); };
   const move = async (roles: Role[], i: number, d: number) => { const a = roles.map((r) => r.id); const j = i + d; if (j < 0 || j >= a.length) return; [a[i], a[j]] = [a[j]!, a[i]!]; await services().administration.reorderRoles(communityId, a); await refresh(); };
+  const remove = async (r: Role) => {
+    setRefusal(null);
+    try { await services().administration.deleteRole(communityId, r.id); setSelectedId(null); } catch (e) { setRefusal(problemOf(e)); }
+    await refresh();
+  };
   return (
     <QueryState query={query}>{(roles) => { const role = roles.find((r) => r.id === selectedId) ?? roles[0]; return (
       <div style={{ display: 'flex' }}>
         <div style={{ width: 240, borderRight: '1px solid var(--mu-line)' }}>
           <p style={{ margin: 0, padding: '8px 12px', fontSize: 11.5, color: 'var(--mu-text-3)' }}>Higher roles override lower ones.</p>
-          {roles.map((r, i) => <Row key={r.id} selected={r.id === role?.id} onClick={() => setSelectedId(r.id)} leading={<span style={{ width: 10, height: 10, borderRadius: '50%', background: r.color }} />} title={r.name} sub={r.groupId ? 'Game-specific' : undefined} trailing={<><IconButton icon={ArrowUp} label={`Move ${r.name} up`} onClick={() => void move(roles, i, -1)} /><IconButton icon={ArrowDown} label={`Move ${r.name} down`} onClick={() => void move(roles, i, 1)} /></>} />)}
+          {roles.map((r, i) => <Row key={r.id} selected={r.id === role?.id} onClick={() => { setSelectedId(r.id); setRefusal(null); }} leading={<span style={{ width: 10, height: 10, borderRadius: '50%', background: r.color }} />} title={r.name} sub={r.groupId ? 'Game-specific' : undefined} trailing={<><IconButton icon={ArrowUp} label={`Move ${r.name} up`} onClick={() => void move(roles, i, -1)} /><IconButton icon={ArrowDown} label={`Move ${r.name} down`} onClick={() => void move(roles, i, 1)} /></>} />)}
         </div>
         {role && <div style={{ flex: 1, padding: '10px 14px' }}>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
             <input className="mu-input" aria-label="Role name" defaultValue={role.name} key={role.id} onBlur={(e) => void save({ ...role, name: e.target.value })} />
             <Button icon={Copy} onClick={() => void save({ ...role, id: crypto.randomUUID(), name: `${role.name} (copy)`, memberCount: 0, position: roles.length })}>Clone role</Button>
+            <ConfirmDialog trigger={<Button icon={Trash2} variant="danger">Delete role</Button>} title={`Delete ${role.name}?`}
+              body="Its members lose it and the permissions it gives. This is recorded in the moderation log." confirmLabel={`Delete ${role.name}`} onConfirm={() => remove(role)} />
           </div>
+          {refusal && <p className="mu-error-text" role="alert">{refusal}</p>}
           {PERMISSIONS.map(([g, items]) => <Section key={g} label={g}>{items.map(([id, label]) => { const has = role.permissions.includes('*') || role.permissions.includes(id); return (
             <label key={id} className="mu-row" style={{ cursor: 'pointer' }}><span style={{ flex: 1 }}>{label}</span><input type="checkbox" checked={has} disabled={role.permissions.includes('*')} onChange={() => void save({ ...role, permissions: has ? role.permissions.filter((p) => p !== id) : [...role.permissions, id] })} /></label>
           ); })}</Section>)}
@@ -129,7 +139,7 @@ function Templates({ communityId }: { communityId: string }) {
     <div style={{ padding: 14, display: 'grid', gap: 10, maxWidth: 640 }}>
       <h3 style={{ margin: 0 }}>Import a Discord server template</h3>
       <p style={{ margin: 0, color: 'var(--mu-text-2)' }}>Categories, channels and roles are converted. Messages and members are not imported.</p>
-      <div style={{ display: 'flex', gap: 6 }}><input className="mu-input mu-mono" style={{ flex: 1 }} aria-label="Template link" placeholder="https://discord.new/…" value={url} onChange={(e) => setUrl(e.target.value)} /><Button variant="primary" onClick={async () => { try { const r = await services().administration.importDiscordTemplate(communityId, url); await qc.invalidateQueries({ queryKey: qk.groups(communityId) }); await qc.invalidateQueries({ queryKey: qk.channels(communityId) }); setResult(`Imported ${r.categories} categories, ${r.channels} channels and ${r.roles} roles.`); } catch (e) { setResult((e as Error).message); } }}>Import</Button></div>
+      <div style={{ display: 'flex', gap: 6 }}><input className="mu-input mu-mono" style={{ flex: 1 }} aria-label="Template link" placeholder="https://discord.new/…" value={url} onChange={(e) => setUrl(e.target.value)} /><Button variant="primary" onClick={async () => { try { const r = await services().administration.importDiscordTemplate(communityId, url); await qc.invalidateQueries({ queryKey: qk.groups(communityId) }); await qc.invalidateQueries({ queryKey: qk.channels(communityId) }); setResult(`Imported ${r.categories} categories, ${r.channels} channels and ${r.roles} roles.`); } catch (e) { setResult(problemOf(e)); } }}>Import</Button></div>
       {result && <output style={{ margin: 0 }}>{result}</output>}
     </div>
   );

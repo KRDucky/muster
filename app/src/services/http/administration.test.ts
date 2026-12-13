@@ -52,4 +52,22 @@ describe('administration (live part)', () => {
     await admin.decideApplication(listed!.id, 'denied');
     expect(calls.at(-1)).toMatchObject({ path: '/communities/k1/applications/a1/deny' });
   });
+
+  it("lists a community's roles with server-tagged ids", async () => {
+    const { api } = fakeApi({ [A]: { 'GET /communities/k1/roles': { items: [
+      { id: 'r2', groupId: 'g1', name: 'Pilot', color: '#3366ff', position: 1, permissions: ['voice.whisper'], isDefault: false, memberCount: 4 },
+      { id: 'r1', groupId: null, name: 'Everyone', color: null, position: 0, permissions: ['channels.view'], isDefault: true, memberCount: 9 },
+    ], nextCursor: null } } });
+    const roles = await createAdministration(api, { updateChannel: vi.fn() }).listRoles(k1);
+    expect(roles).toEqual([
+      { id: tag(A, 'r2'), communityId: k1, groupId: tag(A, 'g1'), name: 'Pilot', color: '#3366ff', position: 1, permissions: ['voice.whisper'], memberCount: 4 },
+      { id: tag(A, 'r1'), communityId: k1, groupId: null, name: 'Everyone', color: 'var(--mu-text-2)', position: 0, permissions: ['channels.view'], memberCount: 9 },
+    ]);
+  });
+
+  it("deletes a role through the community's roles route", async () => {
+    const { api, calls } = fakeApi({ [A]: { 'DELETE /communities/k1/roles/r2': null } });
+    await createAdministration(api, { updateChannel: vi.fn() }).deleteRole(k1, tag(A, 'r2'));
+    expect(calls[0]).toMatchObject({ origin: A, method: 'DELETE', path: '/communities/k1/roles/r2' });
+  });
 });
