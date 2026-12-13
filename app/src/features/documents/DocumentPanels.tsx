@@ -1,4 +1,4 @@
-import { useRef, useState, type MouseEvent, type RefObject } from 'react';
+import { useEffect, useRef, useState, type MouseEvent, type RefObject } from 'react';
 import type { IDockviewPanelProps } from 'dockview-react';
 import { Plus } from 'lucide-react';
 import type { Channel, DocumentNode } from '@/types/models';
@@ -7,7 +7,7 @@ import { useChannel, useDocComments, useDocTree } from '@/hooks/queries';
 import { useUi } from '@/stores/uiStore';
 import { Button } from '@/components/ui/primitives';
 import { QueryState, StateMessage } from '@/components/ui/QueryState';
-import { useCanEditDocuments } from './documents';
+import { selectDoc, useCanEditDocuments } from './documents';
 import { DocumentEditor, DocumentReader } from './DocumentEditor';
 import { NewPage, PageActions, Tree } from './DocumentTree';
 import { DocumentComments, DocumentHistory, DocumentOutline, DocumentRelated } from './DocumentSideCards';
@@ -21,6 +21,10 @@ export function DocumentChannelView({ channel }: { channel: Channel }) {
   const [filter, setFilter] = useState('');
   // The side card belongs to the channel, not the page: following a link keeps it open.
   const [sideView, setSideView] = useState<SideView | null>(null);
+  // The page shown when nothing in this channel is selected becomes the selection, so the editor panel and links agree.
+  // A selected page of this channel not in the tree yet (just made, refetch pending) is left alone.
+  const fallback = query.data && selected?.channelId !== channel.id && !query.data.some((n) => n.id === selected?.id) ? query.data[0]?.id : undefined;
+  useEffect(() => { if (fallback) selectDoc(fallback, channel.id); }, [fallback, channel.id]);
   return (
     <QueryState query={query}>
       {(nodes) => {
@@ -80,6 +84,12 @@ function useSelectionQuote(page: RefObject<HTMLElement | null>, setAnchor: (quot
   return {
     onMouseDown: (e: MouseEvent) => {
       e.preventDefault();
+      // The Markdown source is a textarea: its selection is not the document's.
+      const field = document.activeElement;
+      if (field instanceof HTMLTextAreaElement && page.current?.contains(field)) {
+        quote.current = field.value.slice(field.selectionStart, field.selectionEnd);
+        return;
+      }
       const sel = window.getSelection();
       quote.current = sel && page.current?.contains(sel.anchorNode) ? sel.toString() : '';
     },

@@ -29,4 +29,14 @@ describe('unsaved document guard', () => {
     useDocumentDrafts.getState().clearDraft('sop-hlz');
     expect(hasUnsavedDocuments()).toBe(false);
   });
+  it('keeps drafts for the same page id on two servers apart', () => {
+    const s = useDocumentDrafts.getState();
+    s.setDraft('https://a.example|x', 'from A', 1);
+    s.setDraft('https://b.example|x', 'from B', 7);
+    const { drafts } = useDocumentDrafts.getState();
+    expect(drafts['https://a.example|x']).toMatchObject({ markdown: 'from A', baseRevision: 1 });
+    expect(drafts['https://b.example|x']).toMatchObject({ markdown: 'from B', baseRevision: 7 });
+    s.clearDraft('https://a.example|x');
+    expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual(['https://b.example|x']);
+  });
 });

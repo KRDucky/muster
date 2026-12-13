@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { EditorContent, useEditor, type Editor } from '@tiptap/react';
 import DOMPurify from 'dompurify';
@@ -17,6 +17,7 @@ import { documentExtensions } from './editorExtensions';
 import { docLinkTarget, md, selectDoc } from './documents';
 
 type Mode = 'rich' | 'markdown' | 'split';
+const UNCHANGED = 'Nothing changed, so there is no new revision to note.';
 
 /**
  * Rich text (Tiptap) ⇄ Markdown source ⇄ split live preview. BBCode can be imported.
@@ -38,6 +39,7 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   const baseRevision = useRef<number | null>(null);
   const appliedServerRevision = useRef<number | null>(null);
   const dirty = !!draft;
+  const noteId = useId();
 
   const onLocalEdit = (markdown: string) => {
     setSource(markdown);
@@ -69,7 +71,7 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
 
   const save = async (publish = false) => {
     if (!query.data || savePending.current || resolved?.kind === 'conflict' || tooLong) return;
-    if ([...note].length > 200) { setProblem('Note: at most 200 characters'); return; }
+    if ([...note.trim()].length > 200) { setProblem('Note: at most 200 characters'); return; }
     savePending.current = true;
     setSaving(true);
     const submittedDraft = useDocumentDrafts.getState().drafts[docId];
@@ -84,6 +86,8 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
         if (currentDraft === submittedDraft) clearDraft(docId);
         else if (currentDraft) setDraft(docId, currentDraft.markdown, saved.revision);
         qc.setQueryData(qk.doc(docId), saved);
+        // The new revision is listed even if publishing it fails below.
+        await qc.invalidateQueries({ queryKey: qk.revisions(docId) });
       }
       setProblem(null);
       if (publish) {
@@ -92,7 +96,6 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
         await qc.invalidateQueries({ queryKey: ['posts'] });
         toast('Published.');
       }
-      await qc.invalidateQueries({ queryKey: qk.revisions(docId) });
     } catch (error) {
       // A refused save keeps the draft; a newer revision on the server raises the conflict banner.
       await qc.invalidateQueries({ queryKey: qk.doc(docId) });
@@ -102,7 +105,7 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
       setSaving(false);
     }
   };
-  const keepDraft = () => { if (!query.data) return; baseRevision.current = query.data.revision; setDraft(docId, source, query.data.revision); };
+  const keepDraft = () => { if (!query.data) return; setProblem(null); baseRevision.current = query.data.revision; setDraft(docId, source, query.data.revision); };
   const discardDraft = () => {
     clearDraft(docId);
     if (query.data && editor) { baseRevision.current = query.data.revision; editor.commands.setContent(query.data.markdown, { contentType: 'markdown', emitUpdate: false }); setSource(query.data.markdown); }
@@ -138,7 +141,10 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
             <span style={{ flex: 1 }} />
             <span className="mu-tag" style={{ color: node?.status === 'draft' || dirty ? 'var(--mu-warn)' : 'var(--mu-ok)' }}>{dirty ? 'Unsaved changes' : node?.status === 'draft' ? 'Draft' : 'Published'}</span>
             {dirty && <Button variant="ghost" onClick={() => { if (window.confirm('Discard your unsaved changes to this document?')) discardDraft(); }}>Discard</Button>}
-            <input className="mu-input" style={{ width: 170 }} aria-label="Note for this revision" placeholder="Note (optional)" value={note} onChange={(e) => setNote(e.target.value)} />
+            {/* Publishing unchanged text makes no revision, so there is nothing to note. */}
+            <input className="mu-input" style={{ width: 170 }} aria-label="Note for this revision" placeholder={dirty ? 'Note (optional)' : 'Nothing changed'} value={dirty ? note : ''} disabled={!dirty}
+              aria-describedby={dirty ? undefined : `${noteId}-unchanged`} title={dirty ? undefined : UNCHANGED} onChange={(e) => setNote(e.target.value)} />
+            {!dirty && <span id={`${noteId}-unchanged`} hidden>{UNCHANGED}</span>}
             <Button disabled={!dirty || saving || tooLong || resolved?.kind === 'conflict'} onClick={() => void save()}>Save</Button>
             {node?.status !== 'published' && <Button variant="primary" disabled={saving || tooLong || resolved?.kind === 'conflict'} onClick={() => void save(true)}>Publish</Button>}
           </div>

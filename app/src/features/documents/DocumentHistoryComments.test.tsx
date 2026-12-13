@@ -127,4 +127,12 @@ describe('document comments', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Comment' }));
     await waitFor(() => expect(documents.addComment).toHaveBeenCalledWith(DOC, 'Comms Use the radio nets', 'Hm'));
   });
+
+  it('counts a comment without its surrounding spaces', async () => {
+    show();
+    await tab('Comments');
+    fireEvent.change(await screen.findByLabelText('Add a comment'), { target: { value: `  ${'c'.repeat(2000)}  ` } });
+    fireEvent.click(screen.getByRole('button', { name: 'Comment' }));
+    await waitFor(() => expect(documents.addComment).toHaveBeenCalledWith(DOC, '', 'c'.repeat(2000)));
+  });
 });
