@@ -193,6 +193,8 @@ export function createCommunities(
     getChannels: async (communityId: Id) => (await channelsOf(communityId)).channels,
 
     listDirectChannels: () => {
+      // Each server lists its conversations newest first, but sends no time to merge them by:
+      // servers follow one another until the API carries a last-activity time.
       const down = api.unreachable();
       return acrossServers(api.signedIn(), directOn, (failed) => onLeftOut('dms', [...down, ...failed]));
     },

@@ -35,14 +35,14 @@ const MAX_IDS = 100;
 const newestFirst = (a: AppNotification, b: AppNotification) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0);
 
 export function createNotifications(api: ServerApi, onLeftOut: (list: string, origins: string[]) => void): NotificationService {
-  const read = (origin: string, cursor: string | null) => {
+  const readPage = (origin: string, cursor: string | null) => {
     const query = new URLSearchParams({ limit: '100' });
     if (cursor) query.set('cursor', cursor);
     return api.call<Page<unknown>>(origin, '/notifications', { query });
   };
   const on = (all: boolean) => async (origin: string): Promise<AppNotification[]> => {
     // The bell and overview need the newest page only; the full list reads on.
-    const items = all ? await readAllPages<unknown>((cursor) => read(origin, cursor)) : (await read(origin, null)).items;
+    const items = all ? await readAllPages<unknown>((cursor) => readPage(origin, cursor)) : (await readPage(origin, null)).items;
     return items.map((w) => toNotification(origin, w)).filter((n): n is AppNotification => n !== null);
   };
   return {
