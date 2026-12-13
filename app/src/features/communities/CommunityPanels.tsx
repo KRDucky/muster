@@ -1,9 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { LayoutList, Settings } from 'lucide-react';
 import { ChannelRow } from './ChannelRow';
 import { CommunityMenu } from './CommunityMenu';
 import { canManageStructure, CategorySettingsDialog, ChannelSettingsDialog, GroupSettingsDialog, StructureMenu } from './StructureDialogs';
-import type { Category, Channel, GameGroup } from '@/types/models';
+import type { Category, Channel, GameGroup, Id } from '@/types/models';
 import type { IDockviewPanelProps } from 'dockview-react';
 import type { ModuleParams } from '@/types/workspace';
 import { useCapabilities, useChannels, useCommunities, useGroups } from '@/hooks/queries';
@@ -17,7 +17,7 @@ import { useNarrow } from '@/features/workspaces/narrow';
 import { useShell } from '@/stores/shellStore';
 import { useSettings } from '@/stores/settingsStore';
 import { GroupPicker, GroupStrip } from './GroupStrip';
-import { selectedGroup } from './groups';
+import { groupLabel, selectedGroup } from './groups';
 
 /** Groups → categories → channels for one community. Collapsible; not a permanent sidebar. */
 export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
@@ -37,7 +37,19 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
   const muted = useSettings((s) => s.mutedChannels);
   const all = groups.data ?? [];
   // One group at a time (Guilded's strip); the base group only, until a game group exists.
-  const selected = selectedGroup(all, useShell((s) => s.lastGroup[active]));
+  const remembered = useShell((s) => s.lastGroup[active]);
+  const selected = selectedGroup(all, remembered);
+  // A remembered group the list lacks may be new (a channel in it was just opened): ask once more, then forget it.
+  const askedAgain = useRef<Id | null>(null);
+  const { data: listed, isSuccess: loaded, isFetching: asking, refetch, dataUpdatedAt: answeredAt } = groups;
+  useEffect(() => {
+    if (!loaded || asking || !remembered) return;
+    if (listed?.some((g) => g.id === remembered)) { askedAgain.current = null; return; }
+    if (askedAgain.current === remembered) { useShell.getState().forgetGroup(active); return; }
+    askedAgain.current = remembered;
+    void refetch();
+    // answeredAt: a second answer equal to the first still counts as asked.
+  }, [listed, loaded, asking, refetch, answeredAt, remembered, active]);
   const select = (id: string) => useShell.getState().rememberGroup(active, id);
   const strip = all.length > 1;
   const settingsFor = (g: GameGroup) => owner && !g.id.endsWith('#community')
@@ -63,7 +75,7 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
             const heading = q || settingsFor(g);
             return (
               <div key={g.id}>
-                {heading && <Row title={g.name} sub={g.game ? `Game group · ${g.game}` : 'Community-wide'} trailing={settingsFor(g)} />}
+                {heading && <Row title={groupLabel(g, gs.indexOf(g))} sub={gs.indexOf(g) === 0 ? 'Community-wide' : g.game ? `Game group · ${g.game}` : 'Game group'} trailing={settingsFor(g)} />}
                 {g.categories.map((cat) => (
                   <div key={cat.id}>
                     <div className="mu-section-label mu-category" style={{ paddingLeft: 30 }}><span style={{ flex: 1 }}>{cat.name}</span>{owner && !cat.id.endsWith('#uncategorized') && <span className="mu-row-actions"><IconButton icon={Settings} label={`Category settings for ${cat.name}`} onClick={() => setEditing({ category: cat })} /></span>}</div>

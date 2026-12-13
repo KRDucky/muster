@@ -11,6 +11,7 @@ const COMMUNITY = `${S}|k1`;
 let role: Community['myRole'] = 'Owner';
 const markRead = vi.fn(async () => undefined);
 const deleteChannel = vi.fn(async () => undefined);
+const getGroups = vi.fn(async () => groups);
 const channel = (id: string, name: string, extra: Partial<Channel> = {}) =>
   ({ id: `${S}|${id}`, communityId: COMMUNITY, name, type: 'text', unreadCount: 0, mentionCount: 0, archived: false, ...extra } as Channel);
 const channels = [channel('c1', 'general', { unreadCount: 3 }), channel('c2', 'ops'), channel('c3', 'sc-chat', { groupId: `${S}|g1` })];
@@ -25,7 +26,7 @@ vi.mock('@/services/container', () => ({
     communities: {
       listMyCommunities: async () => [{ id: COMMUNITY, instanceId: S, name: 'Weekend Wing', myRole: role } as Community],
       listInstances: async () => [{ id: S, host: 'a.example', latencyMs: null }],
-      getGroups: async () => groups,
+      getGroups: () => getGroups(),
       getChannels: async () => channels,
       markRead, deleteChannel,
     },
@@ -54,7 +55,7 @@ beforeEach(() => {
   groups = [base];
   narrow(false);
   useShell.setState({ lastGroup: {} });
-  markRead.mockClear(); deleteChannel.mockClear();
+  markRead.mockClear(); deleteChannel.mockClear(); getGroups.mockClear();
   useUi.getState().set({ activeCommunityId: COMMUNITY });
   useSettings.getState().set({ mutedChannels: {} });
 });
@@ -156,5 +157,30 @@ describe('game groups', () => {
     useShell.setState({ lastGroup: { [COMMUNITY]: `${S}|gone` } });
     await show();
     expect(screen.getByRole('button', { name: /^Server home/ }).getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('a remembered group still gone after asking again is forgotten', async () => {
+    two();
+    useShell.setState({ lastGroup: { [COMMUNITY]: `${S}|gone` } });
+    await show();
+    await waitFor(() => expect(useShell.getState().lastGroup).toEqual({}));
+    expect(getGroups).toHaveBeenCalledTimes(2);
+  });
+
+  it("an opened channel's group the list does not have yet is fetched, then shown", async () => {
+    two();
+    getGroups.mockResolvedValueOnce([base]);
+    useShell.setState({ lastGroup: { [COMMUNITY]: `${S}|g1` } });
+    render(<QueryClientProvider client={new QueryClient()}><Tooltip.Provider><NavigatorPanel {...({} as IDockviewPanelProps<ModuleParams>)} /></Tooltip.Provider></QueryClientProvider>);
+    expect(await screen.findByRole('button', { name: /^Text sc-chat$/ })).toBeTruthy();
+    expect(useShell.getState().lastGroup).toEqual({ [COMMUNITY]: `${S}|g1` });
+  });
+
+  it('searching names the base group Server home, as the strip does', async () => {
+    two();
+    await show();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Filter channels' }), { target: { value: 'e' } });
+    expect(await screen.findByText('Server home')).toBeTruthy();
+    expect(screen.queryByText('Community')).toBeNull();
   });
 });
