@@ -16,7 +16,7 @@ const documents = {
   listTree: vi.fn(async () => [node]),
 };
 vi.mock('@/services/container', () => ({ services: () => ({ documents }), desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }) }));
-const { DocumentEditor } = await import('./DocumentPanels');
+const { DocumentEditor } = await import('./DocumentEditor');
 const show = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><Tooltip.Provider><DocumentEditor docId={DOC} node={node} /></Tooltip.Provider></QueryClientProvider>);
 const type = async (text: string) => {
   fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));

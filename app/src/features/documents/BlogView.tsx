@@ -7,7 +7,8 @@ import { qk, useDocTree, usePosts } from '@/hooks/queries';
 import { problemOf } from '@/lib/problem';
 import { Button, Row } from '@/components/ui/primitives';
 import { QueryState, StateMessage } from '@/components/ui/QueryState';
-import { DocumentPage, titleProblem, useCanEditDocuments } from './DocumentPanels';
+import { DocumentPage } from './DocumentPanels';
+import { titleProblem, useCanEditDocuments } from './documents';
 
 /** Drafts first, then newest published first. */
 const byNewest = (a: DocumentNode, b: DocumentNode) => (a.status === b.status ? (b.publishedAt ?? b.updatedAt).localeCompare(a.publishedAt ?? a.updatedAt) : a.status === 'draft' ? -1 : 1);
