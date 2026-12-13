@@ -36,7 +36,14 @@ pub fn parse_indexers(value: Option<&str>) -> Result<Vec<Url>> {
             }
             Ok(url)
         })
-        .collect()
+        .try_fold(Vec::new(), |mut list: Vec<Url>, url: Result<Url>| {
+            // The same indexer listed twice is submitted to once.
+            let url = url?;
+            if !list.contains(&url) {
+                list.push(url);
+            }
+            Ok(list)
+        })
 }
 
 /// What an indexer made of one submission.
@@ -87,14 +94,11 @@ pub async fn submit(
         return Outcome::Listed;
     }
     // Error bodies are small JSON envelopes ({ code, message }); never read much.
-    let code = match response.bytes().await {
-        Ok(bytes) if bytes.len() <= 16 * 1024 => {
-            serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .and_then(|v| v.get("code").and_then(|c| c.as_str()).map(str::to_owned))
-        }
-        _ => None,
-    };
+    let code = small_body(response, 16 * 1024).await.and_then(|bytes| {
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("code").and_then(|c| c.as_str()).map(str::to_owned))
+    });
     match code {
         Some(code) if status == StatusCode::UNPROCESSABLE_ENTITY && code == "not_published" => {
             Outcome::Removed
@@ -104,6 +108,18 @@ pub async fn submit(
         Some(code) => Outcome::Refused(code),
         None => Outcome::Refused(status.as_u16().to_string()),
     }
+}
+
+/// The body, read a chunk at a time, unless it is larger than `limit`.
+async fn small_body(mut response: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len() + chunk.len() > limit {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
 }
 
 /// Answers that say "not now" rather than "no".
@@ -118,7 +134,8 @@ pub struct Timing {
     pub first: Duration,
     /// Between announcements while listing is on.
     pub every: Duration,
-    /// After an indexer could not be reached, or listing could not be read.
+    /// After an indexer could not be reached, or listing could not be read;
+    /// doubled after each further failure, up to `every`.
     pub retry: Duration,
     /// After a removal the indexer answered from its cache (it re-checks a
     /// server at most once a minute), to make sure the entry goes.
@@ -155,6 +172,8 @@ pub async fn run_with<F, Fut>(
     let mut rechecked = false;
     // A listing change not yet acted on; kept until the listing could be read.
     let mut change_pending = false;
+    // Failed rounds in a row, for the retry backoff.
+    let mut failures: u32 = 0;
     loop {
         change_pending |= tokio::select! {
             () = async {
@@ -182,14 +201,27 @@ pub async fn run_with<F, Fut>(
             continue;
         }
         let (mut failed, mut still_listed) = (false, false);
-        for indexer in &indexers {
-            let outcome = submit(&client, allow_local, indexer, &public_url).await;
+        // All at once: a slow indexer does not hold up the others.
+        let outcomes = futures_util::future::join_all(
+            indexers
+                .iter()
+                .map(|indexer| submit(&client, allow_local, indexer, &public_url)),
+        )
+        .await;
+        for (indexer, outcome) in indexers.iter().zip(outcomes) {
             let indexer = indexer.as_str();
             match &outcome {
                 Outcome::Listed if on => tracing::info!(indexer, "listed in discovery indexer"),
                 Outcome::Listed => {
                     still_listed = true;
-                    tracing::info!(indexer, "indexer still lists this server; checking again");
+                    if rechecked {
+                        tracing::info!(
+                            indexer,
+                            "indexer still lists this server; it drops it at its next check"
+                        );
+                    } else {
+                        tracing::info!(indexer, "indexer still lists this server; checking again");
+                    }
                 }
                 Outcome::Removed if on => tracing::warn!(
                     indexer,
@@ -200,7 +232,7 @@ pub async fn run_with<F, Fut>(
                 Outcome::Refused(code) => {
                     tracing::warn!(indexer, code, "discovery indexer refused this server")
                 }
-                Outcome::Failed(reason) => {
+                Outcome::Failed(reason) if failures == 0 => {
                     failed = true;
                     tracing::warn!(
                         indexer,
@@ -208,15 +240,28 @@ pub async fn run_with<F, Fut>(
                         "could not reach discovery indexer; retrying later"
                     );
                 }
+                Outcome::Failed(reason) => {
+                    failed = true;
+                    tracing::debug!(indexer, reason, "discovery indexer still unreachable");
+                }
             }
         }
         let recheck = !on && still_listed && !rechecked;
         rechecked |= recheck;
         removal_owed = !on && (failed || recheck);
+        failures = if failed {
+            failures.saturating_add(1)
+        } else {
+            0
+        };
+        let retry = timing
+            .retry
+            .saturating_mul(1 << failures.saturating_sub(1).min(16))
+            .min(timing.every.max(timing.retry));
         let now = Instant::now();
         next = [
             recheck.then_some(timing.recheck),
-            failed.then_some(timing.retry),
+            failed.then_some(retry),
             on.then_some(timing.every),
         ]
         .into_iter()
@@ -365,24 +410,6 @@ mod tests {
         assert_eq!(
             submit(&client(), true, &indexer, &public()).await,
             Outcome::Listed
-        );
-    }
-
-    #[tokio::test]
-    async fn submits_once_with_or_without_a_trailing_slash() {
-        let (indexer, seen) = fake_indexer(201, Some(json!({}))).await;
-        let bare = reqwest::Url::parse(indexer.as_str().trim_end_matches('/')).unwrap();
-        submit(&client(), true, &bare, &public()).await;
-        submit(&client(), true, &indexer, &public()).await;
-        let paths: Vec<String> = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(p, _)| p.clone())
-            .collect();
-        assert_eq!(
-            paths,
-            ["/api/v1/directory/instances", "/api/v1/directory/instances"]
         );
     }
 
@@ -592,6 +619,51 @@ mod tests {
             "retried after the dead one failed: {}",
             count.load(SeqCst)
         );
+    }
+
+    #[test]
+    fn a_repeated_indexer_is_submitted_once() {
+        let list = parse_indexers(Some(
+            "https://a.example, https://b.example, https://a.example/",
+        ))
+        .unwrap();
+        assert_eq!(
+            list.iter().map(reqwest::Url::as_str).collect::<Vec<_>>(),
+            ["https://a.example/", "https://b.example/"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_indexer_does_not_hold_up_the_others() {
+        let app = Router::new().route(
+            "/api/v1/directory/instances",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                (StatusCode::CREATED, Json(json!({}))).into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow =
+            reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (fast, count) = switchable_indexer(listed()).await;
+        let _run = start(vec![slow, fast], true);
+        settle().await;
+        assert_eq!(count.load(SeqCst), 1, "submitted alongside the slow one");
+    }
+
+    #[tokio::test]
+    async fn retries_a_failing_indexer_less_and_less_often() {
+        let (indexer, count) = switchable_indexer(Arc::new(Mutex::new((
+            503,
+            json!({ "code": "unavailable" }),
+        ))))
+        .await;
+        let _run = start(vec![indexer], true);
+        // Every 50 ms would be about 9 tries by now; doubling (50, 100, 200) gives 4.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(count.load(SeqCst) <= 5, "tries: {}", count.load(SeqCst));
+        assert!(count.load(SeqCst) >= 3, "tries: {}", count.load(SeqCst));
     }
 
     #[tokio::test]

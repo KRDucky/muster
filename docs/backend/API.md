@@ -588,7 +588,8 @@ becomes its owner; anyone else gets `403 forbidden`. Once the server has a
 community, including a suspended one or one in its deletion grace period,
 creating another is `409 community_exists`; after the old one is deleted, an
 administrator can create a new one. Servers that already held several keep
-them. (An account owns at most 10.) `tag` is 1–4 letters or digits, stored uppercase. 
+them. (An account owns at most 10.) `tag` is 1–4 letters or digits, stored uppercase.
+
 **Starter kinds** (design 2026-12-12). Create may also take `"kind"`:
 `milsim`, `clan`, `friends`, `creator` or `blank`. A kind makes its
 categories and channels in the same transaction as the community, with no

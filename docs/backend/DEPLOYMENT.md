@@ -36,8 +36,9 @@ proxy's address.
    administrator gives a `discord.new` link. Set
    `MUSTER_DISCORD_TEMPLATES=off` to stop the server contacting Discord;
    administrators can still paste a template's JSON.
-9. **Requests to addresses others choose** (Discord templates and outgoing
-   webhooks) reach only `https://` addresses on the public internet: private,
+9. **Requests to addresses others choose** (Discord templates, outgoing
+   webhooks and the discovery indexers in `MUSTER_DISCOVERY_INDEXERS`, see
+   "Listing in a discovery indexer") reach only `https://` addresses on the public internet: private,
    loopback and other reserved addresses are refused, and redirects are not
    followed. `MUSTER_OUTBOUND_ALLOW_LOCAL=true` lifts this for development,
    for example to try a template mirror or webhook receiver on your own
