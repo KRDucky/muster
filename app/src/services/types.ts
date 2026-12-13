@@ -140,6 +140,8 @@ export interface DocumentService {
   listTree(channelId: Id): Promise<DocumentNode[]>;
   /** A blog's published posts, newest first. */
   listPosts(channelId: Id): Promise<DocumentNode[]>;
+  /** One document; its `spaceId` is the channel it lives in. */
+  getDocument(docId: Id): Promise<DocumentNode>;
   createDocument(channelId: Id, input: { title: string; parentId?: Id | null; markdown?: string }): Promise<DocumentNode>;
   /** `parentId: null` moves it to the top level. */
   updateDocument(docId: Id, patch: { title?: string; parentId?: Id | null; status?: DocumentStatus }): Promise<DocumentNode>;
@@ -325,6 +327,8 @@ export interface AdministrationService {
   listRoles(communityId: Id): Promise<Role[]>;
   saveRole(role: Role): Promise<Role>;
   reorderRoles(communityId: Id, orderedIds: Id[]): Promise<void>;
+  /** Members lose the role. The server refuses the default role and roles at or above your own. */
+  deleteRole(communityId: Id, roleId: Id): Promise<void>;
   listApplications(communityId: Id): Promise<MemberApplication[]>;
   /** Approves or denies; the server answers with nothing, so the list is fetched again to see it. */
   decideApplication(id: Id, decision: 'approved' | 'denied'): Promise<void>;

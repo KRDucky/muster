@@ -154,4 +154,35 @@ describe('document side card', () => {
     comment();
     expect(screen.getByText('On “Comms text”')).toBeTruthy();
   });
+
+  it('makes the page it falls back to the selection', async () => {
+    useUi.setState({ selectedDocument: null });
+    show();
+    expect(await screen.findByRole('heading', { name: 'Handbook text' })).toBeTruthy();
+    await waitFor(() => expect(useUi.getState().selectedDocument).toEqual({ id: `${A}|Handbook`, channelId: D }));
+  });
+
+  it('comment on selection quotes the text selected in the Markdown source', async () => {
+    perms = ['documents.edit'];
+    documents.getContent.mockImplementation(async (id: string) => ({ id, markdown: 'Use the radio nets.', revision: 2 }));
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));
+    const source = await screen.findByLabelText('Markdown source') as HTMLTextAreaElement;
+    await waitFor(() => expect(source.value).toBe('Use the radio nets.'));
+    source.focus();
+    source.setSelectionRange(8, 18);
+    const b = screen.getByRole('button', { name: 'Comment on selection' });
+    fireEvent.mouseDown(b);
+    fireEvent.click(b);
+    expect(await screen.findByText('On “radio nets”')).toBeTruthy();
+  });
+
+  it('counts a title without its surrounding spaces', async () => {
+    perms = ['documents.edit'];
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'New page' }));
+    fireEvent.change(screen.getByLabelText(/^Title/), { target: { value: `  ${'t'.repeat(120)}  ` } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create page' }));
+    await waitFor(() => expect(documents.createDocument).toHaveBeenCalled());
+  });
 });

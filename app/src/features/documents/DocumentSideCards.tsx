@@ -54,7 +54,7 @@ export function DocumentHistory({ docId, canEdit }: { docId: string; canEdit: bo
   );
 }
 
-const bodyProblem = (body: string) => (!body.trim() ? 'Write something first' : [...body].length > 2000 ? 'At most 2000 characters' : null);
+const bodyProblem = (body: string) => (!body.trim() ? 'Write something first' : [...body.trim()].length > 2000 ? 'At most 2000 characters' : null);
 
 /** Comments on a page, oldest first. Authors edit and delete theirs; editors delete any. */
 export function DocumentComments({ docId, canEdit, anchor, onAnchor }: { docId: string; canEdit: boolean; anchor: string; onAnchor: (a: string) => void }) {

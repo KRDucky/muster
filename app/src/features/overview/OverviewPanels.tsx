@@ -1,6 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { AtSign, Bell, CalendarDays, FileText, ListTodo, MessageSquare, Radio, UserPlus, Mail, BadgeCheck, Megaphone, Phone, Play } from 'lucide-react';
-import type { AppNotification, NotificationKind } from '@/types/models';
+import type { AppNotification, Id, NotificationKind } from '@/types/models';
 import { services } from '@/services/container';
 import { qk, useLive, useNotifications, useRooms, useUsers } from '@/hooks/queries';
 import { useSession } from '@/stores/sessionStore';
@@ -16,9 +16,15 @@ import { isSnoozed } from '@/lib/notifications';
 export const KIND_ICON: Record<NotificationKind, typeof Bell> = { mention: AtSign, dm: MessageSquare, event: CalendarDays, 'event-invite': CalendarDays, approval: BadgeCheck, announcement: Megaphone, live: Radio, document: FileText, task: ListTodo, 'friend-request': UserPlus, 'community-invite': Mail };
 
 export function openTarget(n: AppNotification) {
-  if (n.target.documentId) {
-    useUi.getState().set({ selectedDocument: { id: n.target.documentId, channelId: n.target.channelId ?? null } });
-    if (n.target.channelId) openChannel(n.target.channelId); else openModule('document-editor');
+  const { documentId, channelId } = n.target;
+  if (documentId) {
+    const open = (channel: Id | null) => {
+      useUi.getState().set({ selectedDocument: { id: documentId, channelId: channel } });
+      if (channel) openChannel(channel); else openModule('document-editor');
+    };
+    // Without its channel the page would open read-only: ask the server which channel it is in.
+    if (channelId) open(channelId);
+    else void services().documents.getDocument(documentId).then((doc) => open(doc.spaceId), () => open(null));
   } else if (n.target.channelId) openChannel(n.target.channelId);
   else if (n.target.eventId) { useUi.getState().set({ selectedOccurrence: { eventId: n.target.eventId, occurrence: '' } }); openModule('event-details'); }
   else if (n.target.streamId) { useSession.getState().watch(n.target.streamId); openModule('stream-player'); }

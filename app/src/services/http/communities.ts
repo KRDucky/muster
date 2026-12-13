@@ -59,10 +59,12 @@ function toChannel(origin: string, communityId: Id, w: WireChannel): Channel | n
 /** Categories in one group, then that group's channels with no category under "Channels". */
 function categoriesOf(origin: string, groupId: Id, wireGroup: string | null, categories: WireCategory[], channels: WireChannel[]): Category[] {
   const mine = channels.filter((c) => c.groupId === wireGroup).sort(byPosition);
-  const result: Category[] = categories.filter((c) => c.groupId === wireGroup).sort(byPosition).map((c) => ({
+  const own = categories.filter((c) => c.groupId === wireGroup).sort(byPosition);
+  const result: Category[] = own.map((c) => ({
     id: tag(origin, c.id), name: c.name, channelIds: mine.filter((ch) => ch.categoryId === c.id).map((ch) => tag(origin, ch.id)),
   }));
-  const known = new Set(categories.map((c) => c.id));
+  // Only this group's categories: a channel filed under another group's category shows loose here instead of vanishing.
+  const known = new Set(own.map((c) => c.id));
   const loose = mine.filter((ch) => ch.categoryId === null || !known.has(ch.categoryId));
   if (loose.length) result.push({ id: `${groupId}#uncategorized`, name: 'Channels', channelIds: loose.map((ch) => tag(origin, ch.id)) });
   return result;

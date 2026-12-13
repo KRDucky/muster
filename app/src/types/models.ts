@@ -257,7 +257,8 @@ export interface AppNotification {
   target: { channelId?: Id; messageId?: Id; eventId?: Id; occurrence?: string; taskId?: Id; streamId?: Id; documentId?: Id };
 }
 
-export interface Role { id: Id; communityId: Id; name: string; color: string; position: number; memberCount: number; groupId: Id | null; permissions: string[] }
+/** `isDefault`: the role every member holds; it cannot be deleted. */
+export interface Role { id: Id; communityId: Id; name: string; color: string; position: number; memberCount: number; groupId: Id | null; permissions: string[]; isDefault?: boolean }
 export interface MemberApplication { id: Id; communityId: Id; applicantName: string; game: string; timezone: string; submittedAt: IsoDateTime; status: 'pending' | 'approved' | 'denied'; answers: { question: string; answer: string }[] }
 export interface ModerationLogEntry { id: Id; at: IsoDateTime; moderatorId: Id; action: string; target: string; reason: string }
 

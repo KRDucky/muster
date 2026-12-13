@@ -18,6 +18,9 @@ export function IconPicker({ target, name, iconId, onChanged }: { target: IconTa
   const [problem, setProblem] = useState<string | null>(null);
   /** The icon now: callers may hold a snapshot taken before this picker changed it. */
   const [current, setCurrent] = useState(iconId ?? null);
+  // …and follows the caller when its icon changes (another device, a refetch).
+  const [given, setGiven] = useState(iconId ?? null);
+  if ((iconId ?? null) !== given) { setGiven(iconId ?? null); setCurrent(iconId ?? null); }
   const run = async (work: () => Promise<Id | null>) => {
     setBusy(true); setProblem(null);
     try {
@@ -36,7 +39,7 @@ export function IconPicker({ target, name, iconId, onChanged }: { target: IconTa
         {current && <Button variant="ghost" onClick={remove} disabled={busy}>Remove icon</Button>}
         <input ref={input} type="file" accept={ACCEPT} aria-label="Upload icon" hidden onChange={(e) => { chosen(e.target.files?.[0]); e.target.value = ''; }} />
       </div>
-      <span style={{ fontSize: 11.5, color: 'var(--mu-text-3)' }}>PNG, JPEG, GIF or WebP, up to 256 KB. Square images look best.</span>
+      <span style={{ fontSize: 11.5, color: 'var(--mu-text-3)' }}>PNG, JPEG, GIF or WebP, up to 256 KB (less if the server's upload limit is lower). Square images look best.</span>
       {problem && <Problem>{problem}</Problem>}
     </div>
   );

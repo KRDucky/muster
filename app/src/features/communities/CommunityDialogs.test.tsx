@@ -25,7 +25,7 @@ vi.mock('@/services/container', () => ({
   }),
 }));
 
-const { CreateCommunityDialog, JoinCommunityDialog } = await import('./CommunityDialogs');
+const { CreateCommunityDialog, JoinCommunityDialog, InviteDialog } = await import('./CommunityDialogs');
 const { STARTER_KINDS } = await import('@/mocks/starterKinds');
 
 function show(ui: React.ReactNode) {
@@ -128,5 +128,30 @@ describe('community dialogs', () => {
     expect(pressed('Gaming clan')).toBe('true');
     expect(screen.getByLabelText('Name')).toHaveValue('Hangar');
     expect(screen.getByLabelText('Tag')).toHaveValue('HG');
+  });
+
+  it('starts blank again after a community is made, though it stays mounted', async () => {
+    communities.createCommunity.mockResolvedValue({ id: `${A}|k9`, name: 'Hangar' });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const ui = (open: boolean) => <QueryClientProvider client={client}><CreateCommunityDialog open={open} onOpenChange={vi.fn()} /></QueryClientProvider>;
+    const { rerender } = render(ui(true));
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Hangar' } });
+    fireEvent.change(screen.getByLabelText('Tag'), { target: { value: 'HG' } });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Create' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    await waitFor(() => expect(communities.createCommunity).toHaveBeenCalled());
+    rerender(ui(false));
+    rerender(ui(true));
+    await waitFor(() => expect(screen.getByLabelText('Name')).toHaveValue(''));
+    expect(screen.getByLabelText('Tag')).toHaveValue('');
+  });
+
+  it('shows invite field errors under their fields', async () => {
+    communities.createInvite.mockRejectedValue(new ApiError('validation_failed', 'Check the fields.', 400, { maxUses: 'Use 1 to 1000.', expiresInHours: 'Use 1 to 720 hours.' }));
+    show(<InviteDialog communityId={`${A}|k1`} open onOpenChange={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Create invite link' }));
+    await screen.findByText('Use 1 to 1000.');
+    expect(screen.getByLabelText('Uses')).toHaveAccessibleDescription(/Use 1 to 1000\./);
+    expect(screen.getByLabelText('Expires after (hours)')).toHaveAccessibleDescription(/Use 1 to 720 hours\./);
   });
 });

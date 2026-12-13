@@ -1,10 +1,12 @@
 import { useState, type FormEvent, type ReactNode } from 'react';
+import * as Menu from '@radix-ui/react-dropdown-menu';
 import { useQueryClient } from '@tanstack/react-query';
 import { Plus } from 'lucide-react';
 import type { Category, Channel, ChannelType, Community, GameGroup, Id } from '@/types/models';
 import { CHANNEL_TYPES } from '@/types/models';
 import { isChannelAvailable, type ServerCapabilities } from '@/types/capabilities';
 import { services } from '@/services/container';
+import { ApiError } from '@/services/http/client';
 import { toProblem } from '@/services/http/serverAccess';
 import type { ApiProblem } from '@/services/types';
 import { qk } from '@/hooks/queries';
@@ -92,7 +94,9 @@ const CategorySelect = ({ group, value, onChange }: { group: GameGroup | undefin
 export function NewChannelDialog({ community, groups, caps, open, onOpenChange, initial }: DialogProps & { community: Community; groups: GameGroup[]; caps: ServerCapabilities | undefined; initial?: { type?: ChannelType; groupId?: Id; categoryId?: Id } }) {
   const [name, setName] = useState('');
   const [type, setType] = useState<ChannelType>(initial?.type ?? 'text');
-  const [place, setPlace] = useState<Id>(initial?.groupId ?? groups[0]?.id ?? '');
+  const [chosen, setPlace] = useState<Id>(initial?.groupId ?? '');
+  // Opened before the groups arrived: the first group, once there is one.
+  const place = chosen || groups[0]?.id || '';
   const [category, setCategory] = useState<Id | ''>(initial?.categoryId ?? '');
   const change = useChange(community.id, ['name', 'categoryId']);
   const submit = async (e: FormEvent) => {
@@ -124,7 +128,9 @@ export function NewChannelDialog({ community, groups, caps, open, onOpenChange, 
 
 export function NewCategoryDialog({ community, groups, open, onOpenChange, initialGroupId }: DialogProps & { community: Community; groups: GameGroup[]; initialGroupId?: Id }) {
   const [name, setName] = useState('');
-  const [place, setPlace] = useState<Id>(initialGroupId ?? groups[0]?.id ?? '');
+  const [chosen, setPlace] = useState<Id>(initialGroupId ?? '');
+  // Opened before the groups arrived: the first group, once there is one.
+  const place = chosen || groups[0]?.id || '';
   const change = useChange(community.id, ['name']);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -193,7 +199,9 @@ export function ImportTemplateDialog({ community, open, onOpenChange }: DialogPr
 
 export function ChannelSettingsDialog({ communityId, channel, groups, open, onOpenChange }: DialogProps & { communityId: Id; channel: Channel; groups: GameGroup[] }) {
   const group = groups.find((g) => g.id === (channel.groupId ?? `${communityId}#community`));
-  const [form, setForm] = useState({ name: channel.name, topic: channel.topic, category: channel.categoryId ?? '' });
+  // A category this group no longer has (moved or deleted elsewhere) counts as none, so the channel can be saved.
+  const known = channel.categoryId && realCategories(group).some((c) => c.id === channel.categoryId) ? channel.categoryId : '';
+  const [form, setForm] = useState({ name: channel.name, topic: channel.topic, category: known });
   const change = useChange(communityId, ['name', 'topic', 'categoryId']);
   const qc = useQueryClient();
   const done = async () => { await qc.invalidateQueries({ queryKey: qk.channel(channel.id) }); onOpenChange(false); };
@@ -251,7 +259,19 @@ export function GroupSettingsDialog({ communityId, group, open, onOpenChange }: 
     e.preventDefault();
     if (await change.run(async () => { await services().communities.updateGroup(communityId, group.id, { name: form.name, game: form.game.trim() || null }); return true; })) onOpenChange(false);
   };
-  const remove = async () => { if (await change.run(async () => { await services().communities.deleteGroup(communityId, group.id); return true; })) onOpenChange(false); };
+  const remove = async () => {
+    const deleted = await change.run(async () => {
+      try {
+        await services().communities.deleteGroup(communityId, group.id);
+      } catch (error) {
+        // The server's only refusal here is the group's roles, which are deleted under Administration.
+        if (error instanceof ApiError && error.status === 409) throw new ApiError(error.code, 'This group still has roles: delete its roles in Administration › Roles, then delete the group.', 409);
+        throw error;
+      }
+      return true;
+    });
+    if (deleted) onOpenChange(false);
+  };
   return (
     <Shell title={`${group.name} settings`} open={open} onOpenChange={onOpenChange}>
       <IconPicker target={{ communityId, groupId: group.id }} name={group.name} iconId={group.iconId} />
@@ -272,22 +292,22 @@ type Adding = 'channel' | 'category' | 'group' | 'import' | null;
 
 /** The navigator's "+": add channels, categories and game groups, or import a Discord template. Owner only. */
 export function StructureMenu({ community, groups, caps }: { community: Community | undefined; groups: GameGroup[]; caps: ServerCapabilities | undefined }) {
-  const [expanded, setExpanded] = useState(false);
   const [adding, setAdding] = useState<Adding>(null);
   if (!community || !canManageStructure(community)) return null;
-  const pick = (what: Adding) => { setAdding(what); setExpanded(false); };
   const close = (open: boolean) => { if (!open) setAdding(null); };
   return (
     <>
-      <IconButton icon={Plus} label="Add to community" aria-expanded={expanded} onClick={() => setExpanded(!expanded)} />
-      {expanded && (
-        <div role="group" aria-label="Add to community" style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-          <Button onClick={() => pick('channel')}>New channel</Button>
-          <Button onClick={() => pick('category')}>New category</Button>
-          <Button onClick={() => pick('group')}>New game group</Button>
-          <Button onClick={() => pick('import')}>Import Discord template</Button>
-        </div>
-      )}
+      <Menu.Root>
+        <Menu.Trigger asChild><IconButton icon={Plus} label="Add to community" /></Menu.Trigger>
+        <Menu.Portal>
+          <Menu.Content className="mu-menu" aria-label="Things to add" sideOffset={4} align="end" style={{ minWidth: 200, padding: 4 }}>
+            <Menu.Item className="mu-row" onSelect={() => setAdding('channel')}>New channel</Menu.Item>
+            <Menu.Item className="mu-row" onSelect={() => setAdding('category')}>New category</Menu.Item>
+            <Menu.Item className="mu-row" onSelect={() => setAdding('group')}>New game group</Menu.Item>
+            <Menu.Item className="mu-row" onSelect={() => setAdding('import')}>Import Discord template</Menu.Item>
+          </Menu.Content>
+        </Menu.Portal>
+      </Menu.Root>
       {adding === 'channel' && <NewChannelDialog community={community} groups={groups} caps={caps} open onOpenChange={close} />}
       {adding === 'category' && <NewCategoryDialog community={community} groups={groups} open onOpenChange={close} />}
       {adding === 'group' && <NewGroupDialog community={community} open onOpenChange={close} />}

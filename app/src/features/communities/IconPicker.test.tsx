@@ -42,4 +42,18 @@ describe('IconPicker', () => {
     fireEvent.change(screen.getByLabelText('Upload icon'), { target: { files: [png()] } });
     expect(await screen.findByRole('alert')).toHaveTextContent('Icons must be PNG, JPEG, GIF or WebP images');
   });
+
+  it('follows a new icon from its caller', () => {
+    const client = new QueryClient();
+    const ui = (iconId: string | null) => <QueryClientProvider client={client}><IconPicker target={target} name="Arma" iconId={iconId} /></QueryClientProvider>;
+    const { rerender } = render(ui(null));
+    expect(screen.queryByRole('button', { name: 'Remove icon' })).toBeNull();
+    rerender(ui('a|i2'));
+    expect(screen.getByRole('button', { name: 'Remove icon' })).toBeTruthy();
+  });
+
+  it("says the server's upload limit may lower the size cap", () => {
+    wrap(<IconPicker target={target} name="Arma" iconId={null} />);
+    expect(screen.getByText(/up to 256 KB \(less if the server's upload limit is lower\)/)).toBeTruthy();
+  });
 });

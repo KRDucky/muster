@@ -18,7 +18,7 @@ export const docLinkTarget = (id: string, fromDocId: string) => {
 export function titleProblem(title: string): string | null {
   if (!title.trim()) return 'A title is required';
   if (/[\r\n]/.test(title)) return 'One line only';
-  if ([...title].length > 120) return 'At most 120 characters';
+  if ([...title.trim()].length > 120) return 'At most 120 characters';
   return null;
 }
 

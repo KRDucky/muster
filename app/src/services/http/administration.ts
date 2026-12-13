@@ -1,4 +1,4 @@
-import type { Id, MemberApplication } from '@/types/models';
+import type { Id, MemberApplication, Role } from '@/types/models';
 import type { AdministrationService, CommunityService } from '../types';
 import type { ServerApi } from './serverAccess';
 import { ApiError } from './client';
@@ -28,7 +28,25 @@ function toApplication(origin: string, w: unknown): MemberApplication {
   };
 }
 
-/** What has landed of community administration: Discord import, channel archiving, and applications. */
+/** A role as the server sends it (API.md "Roles"). */
+function toRole(origin: string, communityId: Id, w: unknown): Role {
+  const r = w as Record<string, unknown> | null;
+  if (!r || !str(r.id) || !str(r.name) || !num(r.position)) throw new ApiError('invalid_response', 'The server sent an unexpected answer.');
+  return {
+    id: tag(origin, r.id),
+    communityId,
+    groupId: str(r.groupId) ? tag(origin, r.groupId) : null,
+    name: r.name,
+    // A role without a colour shows in the muted text colour.
+    color: str(r.color) ? r.color : 'var(--mu-text-2)',
+    position: r.position,
+    permissions: strs(r.permissions),
+    memberCount: num(r.memberCount) ? r.memberCount : 0,
+    isDefault: r.isDefault === true,
+  };
+}
+
+/** What has landed of community administration: Discord import, channel archiving, applications, and listing and deleting roles. */
 export function createAdministration(api: ServerApi, communities: Pick<CommunityService, 'updateChannel'>) {
   return {
     async listApplications(communityId: Id): Promise<MemberApplication[]> {
@@ -50,6 +68,19 @@ export function createAdministration(api: ServerApi, communities: Pick<Community
       const r = result as Record<string, unknown> | null;
       if (!r || !num(r.categories) || !num(r.channels) || !num(r.roles)) throw new ApiError('invalid_response', 'The server sent an unexpected answer.');
       return { categories: r.categories, channels: r.channels, roles: r.roles };
+    },
+    async listRoles(communityId: Id): Promise<Role[]> {
+      const { origin, id } = untag(communityId);
+      const result = await api.call<unknown>(origin, `/communities/${id}/roles`);
+      const items = (result as { items?: unknown } | null)?.items;
+      if (!Array.isArray(items)) throw new ApiError('invalid_response', 'The server sent an unexpected answer.');
+      return items.map((w) => toRole(origin, communityId, w));
+    },
+    async deleteRole(communityId: Id, roleId: Id) {
+      const { origin, id } = untag(communityId);
+      const role = untag(roleId);
+      if (role.origin !== origin) throw new ApiError('invalid_id', 'That role is not from this community.');
+      await api.call<unknown>(origin, `/communities/${id}/roles/${role.id}`, { method: 'DELETE' });
     },
     async archiveChannel(communityId: Id, channelId: Id, archived: boolean) {
       await communities.updateChannel(communityId, channelId, { archived });

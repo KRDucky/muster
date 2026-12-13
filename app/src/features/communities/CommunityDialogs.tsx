@@ -107,6 +107,12 @@ export function CreateCommunityDialog({ open, onOpenChange }: DialogProps) {
     }
   };
   const field = (name: keyof typeof form) => problem?.fields?.[name] ?? null;
+  // The dialog stays mounted between uses: each opening starts blank.
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (!open) { setForm({ name: '', tag: '', description: '' }); setPicked(null); setProblem(null); setServer(undefined); }
+  }
   return (
     <Shell title="Create a community" open={open} onOpenChange={onOpenChange} width={640}>
       <form onSubmit={submit} style={{ display: 'grid', gap: 10 }}>
@@ -183,11 +189,15 @@ export function JoinCommunityDialog({ open, onOpenChange }: DialogProps) {
 export function InviteDialog({ communityId, open, onOpenChange }: DialogProps & { communityId: Id }) {
   const [settings, setSettings] = useState({ maxUses: 10, expiresInHours: 168 });
   const [invite, setInvite] = useState<{ link: string } | null>(null);
-  const [problem, setProblem] = useState<string | null>(null);
+  const [problem, setProblem] = useState<ApiProblem | null>(null);
   const make = async () => {
     setProblem(null);
-    try { setInvite(await services().communities.createInvite(communityId, settings)); } catch (error) { setProblem(toProblem(error).message); }
+    try { setInvite(await services().communities.createInvite(communityId, settings)); } catch (error) { setProblem(toProblem(error, communityId.split('|')[0])); }
   };
+  const field = (name: 'maxUses' | 'expiresInHours') => problem?.fields?.[name] ?? null;
+  // Reasons for fields this form doesn't have still reach the user.
+  const other = Object.entries(problem?.fields ?? {}).filter(([k]) => k !== 'maxUses' && k !== 'expiresInHours').map(([, t]) => t);
+  const general = problem && (!problem.fields ? problem.message : other.join(' '));
   return (
     <Shell title="Invite people" open={open} onOpenChange={(o) => { if (!o) setInvite(null); onOpenChange(o); }}>
       {invite ? (
@@ -197,9 +207,9 @@ export function InviteDialog({ communityId, open, onOpenChange }: DialogProps & 
         </div>
       ) : (
         <div style={{ display: 'grid', gap: 10 }}>
-          <Field label="Uses" type="number" min={1} max={1000} value={settings.maxUses} onChange={(e) => setSettings({ ...settings, maxUses: Number(e.target.value) })} />
-          <Field label="Expires after (hours)" type="number" min={1} max={720} value={settings.expiresInHours} onChange={(e) => setSettings({ ...settings, expiresInHours: Number(e.target.value) })} />
-          {problem && <Problem>{problem}</Problem>}
+          <Field label="Uses" type="number" min={1} max={1000} value={settings.maxUses} error={field('maxUses')} onChange={(e) => setSettings({ ...settings, maxUses: Number(e.target.value) })} />
+          <Field label="Expires after (hours)" type="number" min={1} max={720} value={settings.expiresInHours} error={field('expiresInHours')} onChange={(e) => setSettings({ ...settings, expiresInHours: Number(e.target.value) })} />
+          {general && <Problem>{general}</Problem>}
           <Button variant="primary" onClick={() => void make()}>Create invite link</Button>
         </div>
       )}

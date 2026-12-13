@@ -14,10 +14,11 @@ const documents = {
   save: vi.fn(async (_id: string, markdown: string) => ({ id: DOC, markdown, revision: 3 })),
   publish: vi.fn(async () => ({ ...node, status: 'published' as const })),
   listTree: vi.fn(async () => [node]),
+  listRevisions: vi.fn(async () => []),
 };
 vi.mock('@/services/container', () => ({ services: () => ({ documents }), desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }) }));
 const { DocumentEditor } = await import('./DocumentEditor');
-const show = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><Tooltip.Provider><DocumentEditor docId={DOC} node={node} /></Tooltip.Provider></QueryClientProvider>);
+const show = (client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) => render(<QueryClientProvider client={client}><Tooltip.Provider><DocumentEditor docId={DOC} node={node} /></Tooltip.Provider></QueryClientProvider>);
 const type = async (text: string) => {
   fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));
   const source = await screen.findByLabelText('Markdown source');
@@ -70,5 +71,44 @@ describe('document editor', () => {
     await type('x'.repeat(100_001));
     expect(screen.getByText('Too long: at most 100 000 characters')).toBeTruthy();
     expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('refreshes the revisions after a save even when publishing then fails', async () => {
+    documents.publish.mockRejectedValueOnce(new ApiError('forbidden', 'You may not publish here', 403));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidate = vi.spyOn(client, 'invalidateQueries');
+    show(client);
+    await type('Ready');
+    fireEvent.click(screen.getByRole('button', { name: 'Publish' }));
+    expect(await screen.findByText('You may not publish here')).toBeTruthy();
+    expect(invalidate.mock.calls.some(([f]) => JSON.stringify(f?.queryKey) === JSON.stringify(['revisions', DOC]))).toBe(true);
+  });
+
+  it('offers no revision note when nothing changed since the last save', async () => {
+    show();
+    const noteField = await screen.findByLabelText('Note for this revision');
+    await waitFor(() => expect(noteField).toBeDisabled());
+    expect(noteField).toHaveAccessibleDescription('Nothing changed, so there is no new revision to note.');
+    await type('Changed');
+    expect(screen.getByLabelText('Note for this revision')).toBeEnabled();
+  });
+
+  it('clears the error line once I keep my draft', async () => {
+    documents.save.mockRejectedValueOnce(new ApiError('revision_conflict', 'Someone saved a newer revision', 409));
+    show();
+    await type('Mine');
+    documents.getContent.mockResolvedValue({ id: DOC, markdown: 'Theirs', revision: 3 });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(await screen.findByText('Someone saved a newer revision')).toBeTruthy();
+    fireEvent.click(await screen.findByRole('button', { name: 'Keep my draft' }));
+    expect(screen.queryByText('Someone saved a newer revision')).toBeNull();
+  });
+
+  it('counts a note without its surrounding spaces', async () => {
+    show();
+    await type('New text');
+    fireEvent.change(screen.getByLabelText('Note for this revision'), { target: { value: `  ${'n'.repeat(200)}  ` } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(documents.save).toHaveBeenCalledWith(DOC, 'New text', 2, 'n'.repeat(200)));
   });
 });
