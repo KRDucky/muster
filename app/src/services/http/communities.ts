@@ -11,8 +11,8 @@ import { inviteLink, parseInvite } from '@/lib/inviteLink';
 import { isRec, num, str, strOrNull } from './guards';
 
 /** API.md "Communities": what the server sends, checked before use. */
-interface WireCommunity { id: string; name: string; tag: string; description: string; ownerId: string; recruitment: string; memberCount: number }
-interface WireGroup { id: string; name: string; game: string | null; position: number }
+interface WireCommunity { id: string; name: string; tag: string; description: string; ownerId: string; recruitment: string; memberCount: number; iconId?: string | null }
+interface WireGroup { id: string; name: string; game: string | null; position: number; iconId?: string | null }
 interface WireCategory { id: string; groupId: string | null; name: string; position: number }
 interface WireChannel {
   id: string; groupId: string | null; categoryId: string | null; type: string; name: string; topic: string;
@@ -40,6 +40,7 @@ export function toCommunity(origin: string, w: WireCommunity, myId: string | und
     id: tag(origin, w.id), instanceId: origin, name: w.name, tag: w.tag, description: w.description,
     memberCount: w.memberCount, onlineCount: null, myRole: w.ownerId === myId ? 'Owner' : 'Member',
     recruitment: (RECRUITMENT.has(w.recruitment) ? w.recruitment : 'closed') as RecruitmentStatus,
+    iconId: tagOrNull(origin, typeof w.iconId === 'string' ? w.iconId : null),
     games: [], language: '', region: '', featured: false, affiliatedCommunityIds: [],
   };
 }
@@ -162,7 +163,7 @@ export function createCommunities(
         { id: wide, communityId, name: 'Community', game: null, categories: categoriesOf(origin, wide, null, categories, wire) },
         ...groups.sort(byPosition).map((g) => {
           const gid = tag(origin, g.id);
-          return { id: gid, communityId, name: g.name, game: g.game, categories: categoriesOf(origin, gid, g.id, categories, wire) };
+          return { id: gid, communityId, name: g.name, game: g.game, iconId: tagOrNull(origin, typeof g.iconId === 'string' ? g.iconId : null), categories: categoriesOf(origin, gid, g.id, categories, wire) };
         }),
       ];
     },

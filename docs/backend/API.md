@@ -799,6 +799,19 @@ the channel for a channel. Deleting a category keeps its channels; deleting a
 group deletes its categories and channels and is refused (`409`) while it
 still has roles. Limits: 50 groups, 200 categories, 500 channels.
 
+**Icons.** A community and each of its groups may have a custom icon:
+`PUT …/icon` or `PUT …/groups/{groupId}/icon` with the image as the request
+body (PNG, JPEG, GIF or WebP, detected from the bytes; at most 256 KiB, and
+within the server's upload limit) answers `200 { "iconId" }`, replacing any
+icon there was. `DELETE` the same path removes it (`204`; `404` if there is
+none). The community icon needs `community.manage`; a group icon needs
+`channels.manage` in the group. Communities and groups carry `iconId` (or
+`null`); members fetch the image with their session at
+`GET /api/v1/icons/{iconId}`. Icons count against the community's storage. A
+bad image is a `400` keyed `body`. Audit: `community.icon.update`,
+`community.icon.remove`, `group.icon.update`, `group.icon.remove` (target: the
+group).
+
 **Importing a Discord template** (Backend 09; Weft decision "Backend 09:
 Discord import, deletion grace period, nicknames"). `POST …/import/discord`
 with `{ "url": "https://discord.new/<code>" }` (or a
@@ -2283,6 +2296,9 @@ was created with: editing the message does not change it.
 | `GET …/applications`; `POST …/applications/{applicationId}/approve`, `…/deny` | member (+ `applications.review`) | Backend 03 |
 | `GET`, `POST …/groups`; `PUT`, `DELETE …/groups/{groupId}`; `GET`, `PUT …/groups/{groupId}/overrides` | member (+ `channels.manage`) | Backend 03 |
 | `GET`, `POST …/categories`; `PUT`, `DELETE …/categories/{categoryId}` | member (+ `channels.manage`) | Backend 03 |
+| `PUT`, `DELETE …/icon` | `community.manage` | Icons |
+| `PUT`, `DELETE …/groups/{groupId}/icon` | `channels.manage` in the group | Icons |
+| `GET /api/v1/icons/{id}` | member | Icons |
 | `GET …/forums` | member (forums they can view) | Forum board |
 | `GET`, `POST …/channels`; `GET`, `PUT`, `DELETE …/channels/{channelId}`; `GET`, `PUT …/channels/{channelId}/overrides` | member who can view (+ `channels.manage`) | Backend 03 |
 | `GET`, `PUT …/categories/{categoryId}/overrides` | `channels.manage` there | Backend 09 |

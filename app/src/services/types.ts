@@ -82,6 +82,9 @@ export interface MessagingService {
   typing(channelId: Id): Promise<void>;
 }
 
+/** Whose icon: the community's, or one of its game groups'. */
+export interface IconTarget { communityId: Id; groupId?: Id }
+
 /** Files, media galleries and custom emotes (API.md "Files and attachments", "Emotes"). Files need the session, so they are fetched, not linked. */
 export interface FilesService {
   /** Uploads a file to a channel, to be sent with a message within a day. */
@@ -95,6 +98,11 @@ export interface FilesService {
   addEmote(communityId: Id, name: string, image: File): Promise<Emote>;
   renameEmote(emoteId: Id, name: string): Promise<Emote>;
   deleteEmote(emoteId: Id): Promise<void>;
+  /** A community's or game group's custom icon (API.md "Icons"). */
+  iconImage(iconId: Id): Promise<Blob>;
+  /** Sets the icon, replacing any; resolves to its id. */
+  setIcon(target: IconTarget, image: File): Promise<Id>;
+  removeIcon(target: IconTarget): Promise<void>;
 }
 
 export interface VoiceDirectoryService {

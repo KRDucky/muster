@@ -24543,3 +24543,177 @@ async fn starter_kinds_lay_out_new_communities() {
     assert_eq!(items(&channels).len(), 0);
     h.cleanup().await;
 }
+
+/// Owners and admins give the community and its groups their own icons;
+/// members see them.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn community_and_group_icons() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 9, 82]).await;
+    let (_, owner_name) = h.account("iowner", false).await;
+    let (member, member_name) = h.account("imember", false).await;
+    let owner = h.login(&owner_name).await;
+    let member_token = h.login(&member_name).await;
+    let id = community(&h, &owner, "Icon Wing").await;
+    let base = format!("/api/v1/communities/{id}");
+    let community_id = Uuid::parse_str(&id).unwrap();
+    sqlx::query("INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)")
+        .bind(community_id)
+        .bind(member)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, _, group) = h
+        .call(
+            Method::POST,
+            &format!("{base}/groups"),
+            Some(&owner),
+            Some(json!({ "name": "Arma 3", "game": "Arma 3" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    let group_id = group["id"].as_str().unwrap().to_owned();
+    let png: Vec<u8> = [b"\x89PNG\r\n\x1a\n".as_slice(), &[7; 100]].concat();
+    let put = |token: &str, path: String, bytes: Vec<u8>| {
+        let request = Request::builder()
+            .method(Method::PUT)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "image/png")
+            .header(header::CONTENT_LENGTH, bytes.len())
+            .body(Body::from(bytes))
+            .unwrap();
+        let h = &h;
+        async move {
+            let (status, _, body) = h.send(request).await;
+            (status, body)
+        }
+    };
+    let icon_rows = |group: Option<Uuid>| {
+        let pool = h.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM icons WHERE community_id = $1 AND group_id IS NOT DISTINCT FROM $2",
+            )
+            .bind(community_id)
+            .bind(group)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    let (status, _) = put(&member_token, format!("{base}/icon"), png.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, first) = put(&owner, format!("{base}/icon"), png.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let first_id = first["iconId"].as_str().unwrap().to_owned();
+    let (_, _, shown) = h.call(Method::GET, &base, Some(&member_token), None).await;
+    assert_eq!(shown["iconId"], first_id.as_str());
+    let request = Request::builder()
+        .uri(format!("/api/v1/icons/{first_id}"))
+        .header(header::AUTHORIZATION, format!("Bearer {member_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = h.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+
+    // Replacing keeps one icon and queues the old one's bytes for deletion.
+    let (status, second) = put(&owner, format!("{base}/icon"), png.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_ne!(second["iconId"], first_id.as_str());
+    assert_eq!(icon_rows(None).await, 1);
+    let queued: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM file_deletions WHERE id = $1)")
+            .bind(Uuid::parse_str(&first_id).unwrap())
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert!(queued);
+    let (status, body) = put(
+        &owner,
+        format!("{base}/icon"),
+        b"not an image at all".to_vec(),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["body"].is_string(), "{body}");
+
+    // A group's icon, gone with the group.
+    let (status, icon) = put(
+        &owner,
+        format!("{base}/groups/{group_id}/icon"),
+        png.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{icon}");
+    let (_, _, groups) = h
+        .call(Method::GET, &format!("{base}/groups"), Some(&owner), None)
+        .await;
+    let listed = groups["items"]
+        .as_array()
+        .or_else(|| groups.as_array())
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == group_id.as_str())
+        .cloned()
+        .unwrap();
+    assert_eq!(listed["iconId"], icon["iconId"]);
+    let group_uuid = Uuid::parse_str(&group_id).unwrap();
+    assert_eq!(icon_rows(Some(group_uuid)).await, 1);
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/groups/{group_id}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(icon_rows(Some(group_uuid)).await, 0);
+
+    // Removing frees space, so it works even when the community is over its quota.
+    let quota: i64 = sqlx::query_scalar("SELECT community_storage_bytes FROM instance_settings")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE instance_settings SET community_storage_bytes = 1")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, _, body) = h
+        .call(Method::DELETE, &format!("{base}/icon"), Some(&owner), None)
+        .await;
+    sqlx::query("UPDATE instance_settings SET community_storage_bytes = $1")
+        .bind(quota)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (_, _, shown) = h.call(Method::GET, &base, Some(&owner), None).await;
+    assert!(shown["iconId"].is_null(), "{shown}");
+    let (status, _, _) = h
+        .call(Method::DELETE, &format!("{base}/icon"), Some(&owner), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM community_audit WHERE community_id = $1 AND action LIKE '%icon%'",
+    )
+    .bind(community_id)
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    for action in [
+        "community.icon.update",
+        "community.icon.remove",
+        "group.icon.update",
+    ] {
+        assert!(
+            actions.iter().any(|a| a == action),
+            "{action} in {actions:?}"
+        );
+    }
+    h.cleanup().await;
+}

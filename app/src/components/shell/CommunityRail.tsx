@@ -6,7 +6,8 @@ import { useCapabilities, useCommunities } from '@/hooks/queries';
 import { useDefaultServer } from '@/components/ui/ServerPicker';
 import { useShell } from '@/stores/shellStore';
 import { useUi } from '@/stores/uiStore';
-import { Avatar, Button } from '@/components/ui/primitives';
+import { Button } from '@/components/ui/primitives';
+import { CommunityIcon } from '@/components/ui/CommunityIcon';
 import { CreateCommunityDialog, JoinCommunityDialog } from '@/features/communities/CommunityDialogs';
 import { openModule } from '@/features/workspaces/actions';
 import { useNarrow } from '@/features/workspaces/narrow';
@@ -49,7 +50,7 @@ export function CommunityRail() {
         <Popover.Content className="mu-menu" sideOffset={4} align="start" style={{ width: 260, padding: 4 }}>
           <Popover.Close asChild><button type="button" className="mu-row" aria-pressed={home} onClick={() => useShell.getState().goHome()}><House size={16} aria-hidden />Home</button></Popover.Close>
           {failed && retry}
-          {communities.map((c) => <Popover.Close asChild key={c.id}><button type="button" className="mu-row" aria-pressed={!home && c.id === active} onClick={() => selectCommunity(c.id)}><Avatar name={c.name} size={20} />{c.name}</button></Popover.Close>)}
+          {communities.map((c) => <Popover.Close asChild key={c.id}><button type="button" className="mu-row" aria-pressed={!home && c.id === active} onClick={() => selectCommunity(c.id)}><CommunityIcon name={c.name} iconId={c.iconId} size={20} />{c.name}</button></Popover.Close>)}
           <AddActions onPick={setDialog} />
         </Popover.Content>
       </Popover.Portal>
@@ -61,7 +62,7 @@ export function CommunityRail() {
       {failed && retry}
       {communities.map((c) => (
         <button key={c.id} type="button" className="mu-rail-item" aria-label={c.name} title={c.name} aria-pressed={!home && c.id === active} onClick={() => selectCommunity(c.id)}>
-          <Avatar name={c.name} size={40} />
+          <CommunityIcon name={c.name} iconId={c.iconId} size={40} />
         </button>
       ))}
       <Popover.Root>

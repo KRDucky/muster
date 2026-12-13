@@ -9,6 +9,21 @@ const wireFile = (id: string, extra: object = {}) => ({ id, name: `${id}.png`, s
 const wireEmote = (id: string, name: string) => ({ id, communityId: 'k1', name, url: `/api/v1/emotes/${id}`, animated: false, createdAt: '2026-12-11T10:00:00Z' });
 
 describe('live files', () => {
+  it('sets, fetches and removes community and group icons on their own server', async () => {
+    const blob = new Blob(['x']);
+    const { api, calls } = fakeApi({ [A]: { 'PUT /communities/k1/icon': { iconId: 'i1' }, 'PUT /communities/k1/groups/g1/icon': { iconId: 'i2' }, 'DELETE /communities/k1/icon': null, 'DELETE /communities/k1/groups/g1/icon': null, 'GET /icons/i1': blob } });
+    const files = createFiles(api);
+    const image = new File([new Uint8Array([1])], 'crest.png', { type: 'image/png' });
+    expect(await files.setIcon({ communityId: tag(A, 'k1') }, image)).toBe(tag(A, 'i1'));
+    expect(calls[0]?.settings).toMatchObject({ method: 'PUT', raw: image });
+    expect(await files.setIcon({ communityId: tag(A, 'k1'), groupId: tag(A, 'g1') }, image)).toBe(tag(A, 'i2'));
+    await files.removeIcon({ communityId: tag(A, 'k1') });
+    await files.removeIcon({ communityId: tag(A, 'k1'), groupId: tag(A, 'g1') });
+    expect(calls.map((c) => c.settings.method ?? 'GET')).toEqual(['PUT', 'PUT', 'DELETE', 'DELETE']);
+    expect(await files.iconImage(tag(A, 'i1'))).toBe(blob);
+    expect(calls[4]?.settings.as).toBe('blob');
+  });
+
   it('uploads the raw file to its channel by display name and tags the answer', async () => {
     const { api, calls } = fakeApi({ [B]: { 'POST /channels/c1/files': wireFile('f1') } });
     const file = new File([new Uint8Array([1])], 'hangar shot.png', { type: 'image/png' });

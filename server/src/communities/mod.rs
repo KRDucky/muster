@@ -7,6 +7,7 @@ pub(crate) mod bans;
 mod channels;
 pub mod discord;
 mod groups;
+mod icons;
 pub(crate) mod invites;
 pub(crate) mod levels;
 pub(crate) mod members;
@@ -44,6 +45,15 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/communities", get(list_mine).post(create))
         .route("/api/v1/communities/kinds", get(starter::list))
         .route("/api/v1/communities/join", post(invites::join))
+        .route("/api/v1/icons/{id}", get(icons::image))
+        .route(
+            "/api/v1/communities/{id}/icon",
+            put(icons::set_community).delete(icons::remove_community),
+        )
+        .route(
+            "/api/v1/communities/{id}/groups/{group_id}/icon",
+            put(icons::set_group).delete(icons::remove_group),
+        )
         .route("/api/v1/invites/{code}", get(invites::preview))
         .route("/api/v1/communities/discover", get(recruitment::discover))
         .route(
@@ -234,7 +244,8 @@ macro_rules! community_columns {
          c.application_questions, c.created_at,
          c.deleting_at + interval '7 days' AS deletes_at,
          lower(c.name) AS sort_key,
-         (SELECT count(*) FROM community_members cm WHERE cm.community_id = c.id) AS member_count"
+         (SELECT count(*) FROM community_members cm WHERE cm.community_id = c.id) AS member_count,
+         (SELECT i.id FROM icons i WHERE i.community_id = c.id AND i.group_id IS NULL) AS icon_id"
     };
 }
 
@@ -257,6 +268,8 @@ pub(crate) struct Community {
     /// While the owner's deletion is pending: when it will be purged.
     #[serde(with = "time::serde::rfc3339::option")]
     deletes_at: Option<OffsetDateTime>,
+    /// The community's custom icon, served at `/api/v1/icons/{iconId}`.
+    icon_id: Option<Uuid>,
     #[serde(skip)]
     sort_key: String,
 }
