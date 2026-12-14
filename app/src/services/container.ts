@@ -9,6 +9,7 @@ import { createTauriBridge, isTauri } from './desktop/tauriBridge';
 import { createMockServices } from '@/mocks/mockServices';
 import { createMockMediaService } from '@/mocks/mockMedia';
 import { useLeftOut } from '@/stores/leftOutStore';
+import { useUi } from '@/stores/uiStore';
 
 /** Single composition root for service and desktop adapters. */
 export interface AppContainer { services: Services; media: MediaService; desktop: DesktopBridge }
@@ -38,12 +39,21 @@ function primaryOrigin(native: boolean): string | undefined {
   return import.meta.env.VITE_MUSTER_SERVER || window.location.origin;
 }
 
+type Listen = (event: string, handler: () => void) => Promise<() => void>;
+
+/** The desktop shell emits this when the system browser would not open a link. */
+export function watchLinkFailures(listen: Listen, toast: (text: string) => void = (t) => useUi.getState().toast(t)) {
+  return listen('desktop-link-open-failed', () => toast("Couldn't open the link in your browser."));
+}
+
 export async function initContainer(): Promise<AppContainer> {
   if (container) return container;
   const native = isTauri();
   const invoke = native ? (await import('@tauri-apps/api/core')).invoke : undefined;
   // Desktop sockets go through the Rust loop, like its HTTP.
-  const openLink = invoke ? tauriLink((command, args) => invoke(command, args), (await import('@tauri-apps/api/event')).listen) : undefined;
+  const listen = native ? (await import('@tauri-apps/api/event')).listen : undefined;
+  const openLink = invoke && listen ? tauriLink((command, args) => invoke(command, args), listen) : undefined;
+  if (listen) void watchLinkFailures(listen);
   const desktop = native ? await createTauriBridge() : browserBridge;
   const services = servicesForMode(
     import.meta.env.VITE_API_MODE,

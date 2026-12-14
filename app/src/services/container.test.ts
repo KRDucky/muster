@@ -52,3 +52,14 @@ describe('desktop HTTP transport', () => {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
+
+describe('desktop link opens', () => {
+  it('reveals bug: a link the system browser could not open shows nothing', async () => {
+    const { watchLinkFailures } = await import('./container');
+    const handlers: Record<string, () => void> = {};
+    const toast = vi.fn();
+    await watchLinkFailures(async (event, handler) => { handlers[event] = handler as () => void; return () => {}; }, toast);
+    handlers['desktop-link-open-failed']?.();
+    expect(toast).toHaveBeenCalledWith("Couldn't open the link in your browser.");
+  });
+});
