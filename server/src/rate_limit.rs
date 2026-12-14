@@ -15,6 +15,10 @@ use std::{
 /// addresses.
 const MAX_KEYS: usize = 100_000;
 
+/// When the table is full, expired keys are swept at most this often, so a
+/// flood of new keys costs one full scan per gap rather than one per request.
+const FULL_SWEEP_GAP: Duration = Duration::from_secs(1);
+
 /// Fixed-window counter per key. Each key's window starts at its first
 /// event, so a key's count never resets partway through a burst because
 /// some other key's window ended.
@@ -38,10 +42,16 @@ impl<K: Hash + Eq> FixedWindow<K> {
         }
     }
 
-    /// Drops keys whose window ended, at most once per window (or when the
-    /// table is full), so memory stays proportional to recent keys.
-    fn sweep(&mut self, force: bool) {
-        if force || self.swept.elapsed() >= self.window {
+    /// Drops keys whose window ended, at most once per window (or, when the
+    /// table is full, once per `FULL_SWEEP_GAP`), so memory stays
+    /// proportional to recent keys.
+    fn sweep(&mut self, full: bool) {
+        let every = if full {
+            self.window.min(FULL_SWEEP_GAP)
+        } else {
+            self.window
+        };
+        if self.swept.elapsed() >= every {
             let window = self.window;
             self.counts
                 .retain(|_, (started, _)| started.elapsed() < window);
@@ -182,12 +192,11 @@ mod tests {
     /// in that same window, so the key is free again when it ends.
     #[test]
     fn a_refund_to_zero_keeps_the_window() {
-        let mut limiter = FixedWindow::new(1, Duration::from_millis(100));
+        let mut limiter = FixedWindow::new(1, WINDOW);
         let window = limiter.take(1).unwrap();
         limiter.refund(&1, window);
-        std::thread::sleep(Duration::from_millis(60));
         assert_eq!(limiter.take(1), Some(window), "counted in the same window");
-        std::thread::sleep(Duration::from_millis(60));
+        limiter.counts.get_mut(&1).unwrap().0 -= WINDOW;
         assert!(limiter.hit(1), "free again once that window ended");
     }
 
@@ -252,6 +261,9 @@ mod tests {
         for (started, _) in limiter.counts.values_mut() {
             *started -= WINDOW;
         }
+        // A flood of new keys must not scan the full table on every miss.
+        assert!(!limiter.hit(MAX_KEYS), "no second full scan within the gap");
+        limiter.swept -= FULL_SWEEP_GAP;
         assert!(limiter.hit(MAX_KEYS), "ended windows make room");
         assert_eq!(limiter.counts.len(), 1);
     }
