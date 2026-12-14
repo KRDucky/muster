@@ -223,6 +223,7 @@ pub(super) async fn remove(
     .bind(group_id)
     .fetch_all(&mut *tx)
     .await?;
+    let mut checked = Vec::with_capacity(places.len());
     for (place, is_category) in places {
         let scope = if is_category {
             Scope::Category(place)
@@ -237,6 +238,30 @@ pub(super) async fn remove(
             Need::Permission(Permission::ChannelsManage),
         )
         .await?;
+        checked.push(place);
+    }
+    // Delete only what was checked; anything attached since stops the delete
+    // rather than going with the group unchecked.
+    for statement in [
+        "DELETE FROM channels WHERE community_id = $1 AND id = ANY($2)",
+        "DELETE FROM channel_categories WHERE community_id = $1 AND id = ANY($2)",
+    ] {
+        sqlx::query(statement)
+            .bind(id)
+            .bind(&checked)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let changed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM channels WHERE community_id = $1 AND group_id = $2)
+             OR EXISTS (SELECT 1 FROM channel_categories WHERE community_id = $1 AND group_id = $2)",
+    )
+    .bind(id)
+    .bind(group_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if changed {
+        return Err(ApiError::conflict("The group changed; try again"));
     }
     sqlx::query("DELETE FROM community_groups WHERE community_id = $1 AND id = $2")
         .bind(id)

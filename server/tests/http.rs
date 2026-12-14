@@ -16355,6 +16355,87 @@ async fn category_overrides_bind_channel_managers() {
     h.cleanup().await;
 }
 
+/// Deleting a group deletes only the categories and channels it checked: one
+/// attached to the group meanwhile (here by a trigger, standing in for a
+/// writer that skips the community lock) makes it refuse, deleting nothing.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn group_delete_refuses_places_it_did_not_check() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 205]).await;
+    let (_, owner) = h.account("gdel_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Group Race").await;
+    let base = format!("/api/v1/communities/{id}");
+    let made = |path: String, body: Value| {
+        let (h, owner) = (&h, owner.clone());
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&owner), Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            Uuid::parse_str(body["id"].as_str().unwrap()).unwrap()
+        }
+    };
+    let group = made(format!("{base}/groups"), json!({ "name": "Racing" })).await;
+    made(
+        format!("{base}/channels"),
+        json!({ "type": "text", "name": "group-race-bait", "groupId": group }),
+    )
+    .await;
+    // When the bait is deleted, a channel nobody checked joins the group.
+    for statement in [
+        "DROP TRIGGER IF EXISTS muster_test_sneak ON channels",
+        "CREATE OR REPLACE FUNCTION muster_test_sneak() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO channels (id, community_id, group_id, type, name)
+             VALUES (gen_random_uuid(), OLD.community_id, OLD.group_id, 'text', 'sneak');
+             RETURN OLD;
+         END $$",
+        "CREATE TRIGGER muster_test_sneak BEFORE DELETE ON channels FOR EACH ROW
+         WHEN (OLD.name = 'group-race-bait') EXECUTE FUNCTION muster_test_sneak()",
+    ] {
+        sqlx::query(statement).execute(&h.pool).await.unwrap();
+    }
+    let (status, _, body) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/groups/{group}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    for statement in [
+        "DROP TRIGGER muster_test_sneak ON channels",
+        "DROP FUNCTION muster_test_sneak()",
+    ] {
+        sqlx::query(statement).execute(&h.pool).await.unwrap();
+    }
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let left: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM community_groups WHERE id = $1),
+                (SELECT count(*) FROM channels WHERE group_id = $1)",
+    )
+    .bind(group)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        left,
+        (1, 1),
+        "the group and its bait survive, the sneak is rolled back"
+    );
+    // Without interference it deletes as before.
+    let (status, _, body) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/groups/{group}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    h.cleanup().await;
+}
+
 /// Reads that only need membership take the community's shared lock, so
 /// they do not queue behind a message being sent (which holds it shared).
 #[tokio::test]

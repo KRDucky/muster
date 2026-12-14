@@ -809,7 +809,8 @@ category's overrides (see Overrides; `403` otherwise), since its channels
 gain or lose them. Deleting a category keeps its channels; deleting a group
 deletes its categories and channels, so it needs `channels.manage` in each
 of them (`404` for one the caller cannot see), and is refused (`409`) while
-it still has roles. Limits: 50 groups, 200 categories, 500 channels.
+it still has roles, or if a category or channel joined it meanwhile.
+Limits: 50 groups, 200 categories, 500 channels.
 
 **Icons.** A community and each of its groups may have a custom icon:
 `PUT …/icon` or `PUT …/groups/{groupId}/icon` with the image as the request
