@@ -4,11 +4,13 @@ import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Channel, ChannelPage } from '@/types/models';
 import { ApiError } from '@/services/http/client';
-import { useDocumentDrafts } from '@/stores/documentDraftStore';
+import { draftKey, useDocumentDrafts } from '@/stores/documentDraftStore';
 
 const A = 'https://a.example';
 const R = `${A}|r1`;
 const BOB = `${A}|u2`;
+const ME = `${A}|u1`;
+let me = ME;
 let perms: string[] = [];
 const rules = (extra: Partial<ChannelPage> = {}): ChannelPage => ({ channelId: R, markdown: '# Rules\n\n1. Be kind', revision: 3, updatedAt: '2026-12-10T00:00:00Z', acceptedRevision: null, ...extra });
 const pages = {
@@ -21,7 +23,7 @@ vi.mock('@/services/container', () => ({
   services: () => ({
     pages,
     communities: { getMyPermissions: async () => perms },
-    identity: { getUsers: async () => [{ id: BOB, displayName: 'Bob' }] },
+    identity: { me: async () => ({ id: me }), getUsers: async () => [{ id: BOB, displayName: 'Bob' }] },
   }),
   desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
 }));
@@ -32,7 +34,7 @@ const tree = (id: string, type: 'rules' | 'welcome' = 'rules') => <QueryClientPr
 let client = new QueryClient();
 const show = (type: 'rules' | 'welcome' = 'rules') => render(tree(R, type));
 
-beforeEach(() => { vi.clearAllMocks(); perms = []; pages.getPage.mockResolvedValue(rules()); client = new QueryClient({ defaultOptions: { queries: { retry: false } } }); useDocumentDrafts.setState({ drafts: {} }); vi.spyOn(window, 'confirm').mockReturnValue(false); });
+beforeEach(() => { vi.clearAllMocks(); me = ME; perms = []; pages.getPage.mockResolvedValue(rules()); client = new QueryClient({ defaultOptions: { queries: { retry: false } } }); useDocumentDrafts.setState({ drafts: {} }); vi.spyOn(window, 'confirm').mockReturnValue(false); });
 
 describe('welcome and rules pages', () => {
   it("shows the server's page, and says when it was never written", async () => {
@@ -98,10 +100,19 @@ describe('welcome and rules pages', () => {
     expect(box.value).toBe('# Rules\n\n1. Be kind');
     expect(useDocumentDrafts.getState().drafts).toEqual({});
     fireEvent.change(box, { target: { value: 'New rules' } });
-    expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([`page:${R}`]);
+    expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([draftKey(ME, `page:${R}`)]);
     fireEvent.change(box, { target: { value: '# Rules\n\n1. Be kind' } });
     expect(useDocumentDrafts.getState().drafts).toEqual({});
     expect(screen.getByLabelText('Page text')).toBeTruthy();
+  });
+
+  it("does not open another account's unsaved page edit", async () => {
+    perms = ['channels.manage'];
+    useDocumentDrafts.getState().setDraft(draftKey(ME, `page:${R}`), "Alice's rules", 3, 'old');
+    me = BOB;
+    show();
+    expect(await screen.findByRole('button', { name: 'Edit page' })).toBeTruthy();
+    expect(screen.queryByLabelText('Page text')).toBeNull();
   });
 
   it('keeps an unsaved page edit across a remount, and asks before Cancel drops it', async () => {

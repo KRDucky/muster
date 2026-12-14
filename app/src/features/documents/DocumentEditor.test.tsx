@@ -4,10 +4,14 @@ import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DocumentNode } from '@/types/models';
 import { ApiError } from '@/services/http/client';
-import { hasUnsavedDocuments, useDocumentDrafts } from '@/stores/documentDraftStore';
+import { draftKey, hasUnsavedDocuments, useDocumentDrafts } from '@/stores/documentDraftStore';
 
 const A = 'https://a.example';
 const DOC = `${A}|p1`;
+const ME = `${A}|u1`;
+let me = ME;
+const MINE = () => draftKey(ME, DOC);
+const mine = (owner: string) => owner === ME;
 const node: DocumentNode = { id: DOC, spaceId: `${A}|d1`, parentId: null, title: 'Comms', status: 'draft', revision: 2, updatedAt: '2026-12-10T00:00:00Z', publishedAt: null };
 const documents = {
   getContent: vi.fn(async () => ({ id: DOC, markdown: 'Old text', revision: 2 })),
@@ -16,7 +20,7 @@ const documents = {
   listTree: vi.fn(async () => [node]),
   listRevisions: vi.fn(async () => []),
 };
-vi.mock('@/services/container', () => ({ services: () => ({ documents }), desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }) }));
+vi.mock('@/services/container', () => ({ services: () => ({ documents, identity: { me: async () => ({ id: me }) } }), desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }) }));
 const { DocumentEditor } = await import('./DocumentEditor');
 const show = (client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) => render(<QueryClientProvider client={client}><Tooltip.Provider><DocumentEditor docId={DOC} node={node} /></Tooltip.Provider></QueryClientProvider>);
 const type = async (text: string) => {
@@ -26,7 +30,7 @@ const type = async (text: string) => {
   fireEvent.change(source, { target: { value: text } });
 };
 
-beforeEach(() => { vi.clearAllMocks(); useDocumentDrafts.setState({ drafts: {} }); documents.getContent.mockResolvedValue({ id: DOC, markdown: 'Old text', revision: 2 }); });
+beforeEach(() => { vi.clearAllMocks(); me = ME; useDocumentDrafts.setState({ drafts: {} }); documents.getContent.mockResolvedValue({ id: DOC, markdown: 'Old text', revision: 2 }); });
 
 describe('document editor', () => {
   it('saves on the revision it started from, with a note, and clears the draft', async () => {
@@ -35,15 +39,32 @@ describe('document editor', () => {
     fireEvent.change(screen.getByLabelText('Note for this revision'), { target: { value: 'Fixed nets' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(documents.save).toHaveBeenCalledWith(DOC, 'New text', 2, 'Fixed nets'));
-    await waitFor(() => expect(useDocumentDrafts.getState().drafts[DOC]).toBeUndefined());
+    await waitFor(() => expect(useDocumentDrafts.getState().drafts[MINE()]).toBeUndefined());
   });
 
   it('does not hold the window open once my text is back to the saved text', async () => {
     show();
     await type('New text');
-    expect(hasUnsavedDocuments()).toBe(true);
+    expect(hasUnsavedDocuments(mine)).toBe(true);
     fireEvent.change(screen.getByLabelText('Markdown source'), { target: { value: 'Old text' } });
-    expect(hasUnsavedDocuments()).toBe(false);
+    expect(hasUnsavedDocuments(mine)).toBe(false);
+  });
+
+  it('brings back my draft after I sign out and in again', async () => {
+    useDocumentDrafts.getState().setDraft(MINE(), 'My unsaved text', 2, 'Old text');
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('My unsaved text'));
+  });
+
+  it("never shows, saves or counts another account's draft", async () => {
+    useDocumentDrafts.getState().setDraft(MINE(), "Alice's unsaved text", 2, 'Old text');
+    me = `${A}|u2`;
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Old text'));
+    expect(screen.queryByText('Unsaved changes')).toBeNull();
+    expect(hasUnsavedDocuments((owner) => owner === me)).toBe(false);
   });
 
   it('refuses a note over 200 characters before sending', async () => {
@@ -62,7 +83,7 @@ describe('document editor', () => {
     documents.getContent.mockResolvedValue({ id: DOC, markdown: 'Theirs', revision: 3 });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect(await screen.findByText(/Someone saved revision 3 while you were editing revision 2/)).toBeTruthy();
-    expect(useDocumentDrafts.getState().drafts[DOC]?.markdown).toBe('Mine');
+    expect(useDocumentDrafts.getState().drafts[MINE()]?.markdown).toBe('Mine');
     expect(screen.getByRole('button', { name: 'Keep my draft' })).toBeTruthy();
   });
 

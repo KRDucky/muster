@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { hasUnsavedDocuments, resolveDocumentSource, useDocumentDrafts } from './documentDraftStore';
+import { draftKey, hasUnsavedDocuments, resolveDocumentSource, useDocumentDrafts } from './documentDraftStore';
+
+const anyone = () => true;
 
 const server = { markdown: '# Comms', revision: 14 };
 const draft = (markdown: string, baseRevision: number) => ({ markdown, baseRevision, updatedAt: '' });
@@ -21,13 +23,13 @@ describe('unsaved document guard', () => {
   });
   it('tracks unsaved documents until saved or discarded', () => {
     const s = useDocumentDrafts.getState();
-    s.setDraft('comms', 'x', 14);
-    s.setDraft('sop-hlz', 'y', 3);
-    expect(hasUnsavedDocuments()).toBe(true);
-    s.clearDraft('comms');
-    expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual(['sop-hlz']);
-    useDocumentDrafts.getState().clearDraft('sop-hlz');
-    expect(hasUnsavedDocuments()).toBe(false);
+    s.setDraft(draftKey('u1', 'comms'), 'x', 14);
+    s.setDraft(draftKey('u1', 'sop-hlz'), 'y', 3);
+    expect(hasUnsavedDocuments(anyone)).toBe(true);
+    s.clearDraft(draftKey('u1', 'comms'));
+    expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([draftKey('u1', 'sop-hlz')]);
+    useDocumentDrafts.getState().clearDraft(draftKey('u1', 'sop-hlz'));
+    expect(hasUnsavedDocuments(anyone)).toBe(false);
   });
   it('keeps drafts for the same page id on two servers apart', () => {
     const s = useDocumentDrafts.getState();
@@ -40,17 +42,26 @@ describe('unsaved document guard', () => {
     expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual(['https://b.example|x']);
   });
   it('does not hold the window open for a draft that matches the text it started from', () => {
-    useDocumentDrafts.getState().setDraft('https://a.example|d1', '# Same', 3, '# Same');
-    expect(hasUnsavedDocuments()).toBe(false);
-    useDocumentDrafts.getState().setDraft('https://a.example|d1', '# Changed', 3, '# Same');
-    expect(hasUnsavedDocuments()).toBe(true);
+    useDocumentDrafts.getState().setDraft(draftKey('https://a.example|u1', 'https://a.example|d1'), '# Same', 3, '# Same');
+    expect(hasUnsavedDocuments(anyone)).toBe(false);
+    useDocumentDrafts.getState().setDraft(draftKey('https://a.example|u1', 'https://a.example|d1'), '# Changed', 3, '# Same');
+    expect(hasUnsavedDocuments(anyone)).toBe(true);
   });
-  it("drops a server's drafts, page drafts included, and keeps the others", () => {
+  it('keeps each account its own drafts: another account never counts them', () => {
+    const alice = 'https://a.example|u1';
+    const bob = 'https://a.example|u2';
+    useDocumentDrafts.getState().setDraft(draftKey(alice, 'https://a.example|d1'), 'hers', 3, 'old');
+    useDocumentDrafts.getState().setDraft(draftKey(bob, 'https://a.example|d1'), 'his', 3, 'old');
+    expect(useDocumentDrafts.getState().drafts[draftKey(alice, 'https://a.example|d1')]?.markdown).toBe('hers');
+    expect(hasUnsavedDocuments((owner) => owner === 'https://a.example|u9')).toBe(false);
+    expect(hasUnsavedDocuments((owner) => owner === bob)).toBe(true);
+  });
+  it("drops a deleted page's drafts for every account, and only that page's", () => {
     const s = useDocumentDrafts.getState();
-    s.setDraft('https://a.example|d1', 'a', 1);
-    s.setDraft('page:https://a.example|r1', 'a', 1);
-    s.setDraft('https://b.example|d1', 'b', 1);
-    s.dropServer('https://a.example');
-    expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual(['https://b.example|d1']);
+    s.setDraft(draftKey('https://a.example|u1', 'https://a.example|d1'), 'a', 1);
+    s.setDraft(draftKey('https://a.example|u2', 'https://a.example|d1'), 'b', 1);
+    s.setDraft(draftKey('https://a.example|u1', 'https://a.example|d10'), 'c', 1);
+    s.dropDoc('https://a.example|d1');
+    expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([draftKey('https://a.example|u1', 'https://a.example|d10')]);
   });
 });

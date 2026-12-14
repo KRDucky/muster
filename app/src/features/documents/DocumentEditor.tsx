@@ -7,12 +7,12 @@ import presetHTML5 from '@bbob/preset-html5';
 import { Bold, Code2, Heading1, Heading2, ImagePlus, Italic, Link2, List, Quote, Table2, Video as YoutubeIcon } from 'lucide-react';
 import type { DocumentNode } from '@/types/models';
 import { services } from '@/services/container';
-import { qk, useDocContent } from '@/hooks/queries';
+import { qk, useDocContent, useMeFor } from '@/hooks/queries';
 import { problemOf } from '@/lib/problem';
 import { useUi } from '@/stores/uiStore';
 import { Button, IconButton, Segmented } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
-import { resolveDocumentSource, useDocumentDrafts } from '@/stores/documentDraftStore';
+import { draftKey, resolveDocumentSource, useDocumentDrafts } from '@/stores/documentDraftStore';
 import { documentExtensions } from './editorExtensions';
 import { docLinkTarget, md, selectDoc } from './documents';
 
@@ -28,7 +28,12 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   const query = useDocContent(docId);
   const qc = useQueryClient();
   const toast = useUi((s) => s.toast);
-  const draft = useDocumentDrafts((s) => s.drafts[docId]);
+  // My drafts only: another account's on this device is never shown, saved or counted. None until I am known.
+  const me = useMeFor(docId).data?.id;
+  const key = me ? draftKey(me, docId) : null;
+  const keyRef = useRef(key);
+  keyRef.current = key;
+  const draft = useDocumentDrafts((s) => (key ? s.drafts[key] : undefined));
   const { setDraft, clearDraft } = useDocumentDrafts.getState();
   const [mode, setMode] = useState<Mode>('rich');
   const [source, setSource] = useState('');
@@ -43,10 +48,10 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
 
   const onLocalEdit = (markdown: string) => {
     setSource(markdown);
-    if (baseRevision.current === null) return;
+    if (baseRevision.current === null || !keyRef.current) return;
     // The server text of the revision the draft builds on, so a draft changed back to it holds nothing unsaved.
     const server = qc.getQueryData<{ markdown: string; revision: number }>(qk.doc(docId));
-    setDraft(docId, markdown, baseRevision.current, server?.revision === baseRevision.current ? server.markdown : undefined);
+    setDraft(keyRef.current, markdown, baseRevision.current, server?.revision === baseRevision.current ? server.markdown : undefined);
   };
 
   const editor = useEditor({
@@ -63,31 +68,31 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
 
   // Apply server content once per server revision. Refetches of the same revision never touch the editor.
   useEffect(() => {
-    if (!query.data || !editor || !resolved || appliedServerRevision.current === query.data.revision) return;
+    if (!query.data || !editor || !resolved || !key || appliedServerRevision.current === query.data.revision) return;
     const first = appliedServerRevision.current === null;
     appliedServerRevision.current = query.data.revision;
     if (resolved.kind === 'conflict' && !first) return; // keep what the user is editing; banner asks what to do
     baseRevision.current = resolved.revision;
     editor.commands.setContent(resolved.markdown, { contentType: 'markdown', emitUpdate: false });
     setSource(resolved.markdown);
-  }, [query.data, editor, resolved]);
+  }, [query.data, editor, resolved, key]);
 
   const save = async (publish = false) => {
-    if (!query.data || savePending.current || resolved?.kind === 'conflict' || tooLong) return;
+    if (!query.data || !key || savePending.current || resolved?.kind === 'conflict' || tooLong) return;
     if ([...note.trim()].length > 200) { setProblem('Note: at most 200 characters'); return; }
     savePending.current = true;
     setSaving(true);
-    const submittedDraft = useDocumentDrafts.getState().drafts[docId];
+    const submittedDraft = useDocumentDrafts.getState().drafts[key];
     try {
       // Publishing unchanged text saves nothing: a save always makes a revision.
       if (dirty || !publish) {
         const saved = await services().documents.save(docId, source, baseRevision.current ?? query.data.revision, note.trim() || undefined);
         setNote('');
-        const currentDraft = useDocumentDrafts.getState().drafts[docId];
+        const currentDraft = useDocumentDrafts.getState().drafts[key];
         baseRevision.current = saved.revision;
         appliedServerRevision.current = saved.revision;
-        if (currentDraft === submittedDraft) clearDraft(docId);
-        else if (currentDraft) setDraft(docId, currentDraft.markdown, saved.revision);
+        if (currentDraft === submittedDraft) clearDraft(key);
+        else if (currentDraft) setDraft(key, currentDraft.markdown, saved.revision, saved.markdown);
         qc.setQueryData(qk.doc(docId), saved);
         // The new revision is listed even if publishing it fails below.
         await qc.invalidateQueries({ queryKey: qk.revisions(docId) });
@@ -108,9 +113,9 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
       setSaving(false);
     }
   };
-  const keepDraft = () => { if (!query.data) return; setProblem(null); baseRevision.current = query.data.revision; setDraft(docId, source, query.data.revision); };
+  const keepDraft = () => { if (!query.data || !key) return; setProblem(null); baseRevision.current = query.data.revision; setDraft(key, source, query.data.revision, query.data.markdown); };
   const discardDraft = () => {
-    clearDraft(docId);
+    if (key) clearDraft(key);
     if (query.data && editor) { baseRevision.current = query.data.revision; editor.commands.setContent(query.data.markdown, { contentType: 'markdown', emitUpdate: false }); setSource(query.data.markdown); }
   };
   const importBbcode = () => { const text = window.prompt('Paste BBCode'); if (text && editor) editor.commands.insertContent(sanitize(bbobHTML(text, presetHTML5()))); };

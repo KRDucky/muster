@@ -5,12 +5,12 @@ import { sanitize } from '@/lib/sanitize';
 import { Check } from 'lucide-react';
 import type { Channel } from '@/types/models';
 import { services } from '@/services/container';
-import { qk, useChannelPage, useMyPermissions, useUsers } from '@/hooks/queries';
+import { qk, useChannelPage, useMeFor, useMyPermissions, useUsers } from '@/hooks/queries';
 import { can } from '@/lib/permissions';
 import { problemOf } from '@/lib/problem';
 import { ApiError } from '@/services/http/client';
 import { Button, Row, Section } from '@/components/ui/primitives';
-import { useDocumentDrafts } from '@/stores/documentDraftStore';
+import { draftKey, useDocumentDrafts } from '@/stores/documentDraftStore';
 import { QueryState, StateMessage } from '@/components/ui/QueryState';
 
 const md = new MarkdownIt({ html: false, linkify: true });
@@ -27,16 +27,19 @@ function ChannelPage({ channel }: { channel: Channel }) {
   const canManage = can(useMyPermissions(channel.communityId).data, 'channels.manage');
   const qc = useQueryClient();
   // An unsaved edit lives in the persisted draft store, like a document's: a reload or closed panel keeps it.
-  const draftKey = `page:${channel.id}`;
-  const draft = useDocumentDrafts((st) => st.drafts[draftKey]);
+  // Mine only: another account's edit on this device is never shown or saved. None until I am known.
+  const me = useMeFor(channel.id).data?.id;
+  const key = me ? draftKey(me, `page:${channel.id}`) : null;
+  const draft = useDocumentDrafts((st) => (key ? st.drafts[key] : undefined));
   // Open without a draft until the text differs from the page: opening the editor alone leaves nothing unsaved.
   const [open, setOpen] = useState(false);
   const editing = draft ? { text: draft.markdown, base: draft.baseRevision } : open && query.data ? { text: query.data.markdown, base: query.data.revision } : null;
   const setEditing = (e: { text: string; base: number } | null) => {
     const { setDraft, clearDraft } = useDocumentDrafts.getState();
     setOpen(!!e);
-    if (e && !(e.text === query.data?.markdown && e.base === query.data.revision)) setDraft(draftKey, e.text, e.base, query.data?.markdown);
-    else clearDraft(draftKey);
+    if (!key) return;
+    if (e && !(e.text === query.data?.markdown && e.base === query.data.revision)) setDraft(key, e.text, e.base, query.data?.markdown);
+    else clearDraft(key);
   };
   const [theirs, setTheirs] = useState<string | null>(null);
   const [showTheirs, setShowTheirs] = useState(false);

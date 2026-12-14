@@ -6,7 +6,9 @@ import { bridgeStorage } from './storage';
 /**
  * Unsaved document edits, persisted through the desktop bridge so switching documents,
  * closing a panel, changing workspace or restarting never loses work. A draft is cleared
- * only by a successful save or an explicit discard.
+ * only by a successful save or an explicit discard (or its page being deleted).
+ * Each belongs to the account that wrote it (`draftKey`): signing out keeps it for that account's
+ * return, and another account on this device never sees, saves or counts it.
  */
 export interface DocumentDraft {
   markdown: string; baseRevision: number; updatedAt: string;
@@ -14,19 +16,24 @@ export interface DocumentDraft {
   base?: string;
 }
 
+/** A draft's key: the author (my user id on the document's server) and the document or page. */
+export const draftKey = (owner: Id, docId: Id) => `${owner}>${docId}`;
+const ownerOf = (key: string) => (key.includes('>') ? key.slice(0, key.indexOf('>')) : undefined);
+
 export interface DocumentDraftState {
-  drafts: Record<Id, DocumentDraft>;
-  setDraft(docId: Id, markdown: string, baseRevision: number, base?: string): void;
-  clearDraft(docId: Id): void;
-  /** Signing out of a server drops its drafts: the next account there must not see them. */
-  dropServer(origin: string): void;
+  /** By `draftKey`. */
+  drafts: Record<string, DocumentDraft>;
+  setDraft(key: string, markdown: string, baseRevision: number, base?: string): void;
+  clearDraft(key: string): void;
+  /** A deleted page's drafts, every account's: they can never be saved now. */
+  dropDoc(docId: Id): void;
 }
 
 export const useDocumentDrafts = create<DocumentDraftState>()(persist((set, get) => ({
   drafts: {},
-  setDraft: (docId, markdown, baseRevision, base) => set({ drafts: { ...get().drafts, [docId]: { markdown, baseRevision, updatedAt: new Date().toISOString(), base } } }),
-  clearDraft: (docId) => { const rest = { ...get().drafts }; delete rest[docId]; set({ drafts: rest }); },
-  dropServer: (origin) => set({ drafts: Object.fromEntries(Object.entries(get().drafts).filter(([id]) => !id.replace(/^page:/, '').startsWith(`${origin}|`))) }),
+  setDraft: (key, markdown, baseRevision, base) => set({ drafts: { ...get().drafts, [key]: { markdown, baseRevision, updatedAt: new Date().toISOString(), base } } }),
+  clearDraft: (key) => { const rest = { ...get().drafts }; delete rest[key]; set({ drafts: rest }); },
+  dropDoc: (docId) => set({ drafts: Object.fromEntries(Object.entries(get().drafts).filter(([key]) => !key.endsWith(`>${docId}`))) }),
 }), { name: 'muster.documentDrafts.v1', version: 1, storage: createJSONStorage(() => bridgeStorage) }));
 
 export type DocumentSource =
@@ -42,4 +49,6 @@ export function resolveDocumentSource(server: { markdown: string; revision: numb
   return { kind: 'conflict', markdown: draft.markdown, revision: draft.baseRevision, serverRevision: server.revision };
 }
 
-export const hasUnsavedDocuments = () => Object.values(useDocumentDrafts.getState().drafts).some((d) => d.markdown !== d.base);
+/** Unsaved work of the accounts signed in now (`isMine(owner)`); a draft equal to its base holds none. */
+export const hasUnsavedDocuments = (isMine: (owner: Id) => boolean) =>
+  Object.entries(useDocumentDrafts.getState().drafts).some(([key, d]) => { const owner = ownerOf(key); return d.markdown !== d.base && (owner === undefined ? false : isMine(owner)); });

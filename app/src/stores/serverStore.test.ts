@@ -49,11 +49,10 @@ describe('per-server connection and authentication states', () => {
     expect(isUsable('pending-approval')).toBe(false);
     expect(isUsable('reconnecting')).toBe(true);
   });
-  it("signing out drops that server's unsaved drafts, so the next account never sees them", async () => {
+  it('signing out keeps my unsaved drafts: only a save or a discard clears them', async () => {
     useDocumentDrafts.setState({ drafts: {} });
-    useDocumentDrafts.getState().setDraft('opsnet|d1', 'mine', 1);
-    useDocumentDrafts.getState().setDraft('milsim|d1', 'other', 1);
+    useDocumentDrafts.getState().setDraft('opsnet|u1>opsnet|d1', 'mine', 1);
     await useServerConnections.getState().signOut('opsnet');
-    expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual(['milsim|d1']);
+    expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual(['opsnet|u1>opsnet|d1']);
   });
 });

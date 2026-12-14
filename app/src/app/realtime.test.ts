@@ -10,10 +10,12 @@ vi.mock('@/services/container', () => ({
     servers: { subscribe: (cb: (serverId: string, state?: string) => void) => { serverChanged = cb; return () => undefined; } },
     realtime: { subscribe: (listener: (e: RealtimeEvent) => void) => { push = listener; return () => undefined; } },
   }),
+  desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
 }));
 
 const { bindRealtime } = await import('./realtime');
 const { useTyping } = await import('@/stores/typingStore');
+const { draftKey, useDocumentDrafts } = await import('@/stores/documentDraftStore');
 const message = (channelId: string, authorId: string | null) => ({
   id: 'm9', channelId, authorId, body: 'hi', markup: 'markdown' as const, createdAt: '2026-12-11T10:00:00Z', editedAt: null,
   replyToId: null, threadReplyCount: 0, pinned: false, reactions: [], attachments: [], embeds: [],
@@ -75,6 +77,16 @@ describe('bindRealtime', () => {
     bindRealtime(qc);
     serverChanged(A, 'signed-out');
     expect(qc.getQueryCache().findAll().filter((q) => q.state.data !== undefined).map((q) => q.queryKey)).toEqual([qk.me(B)]);
+  });
+
+  // Guard, not a regression test: nothing here touches drafts, and it must stay that way.
+  it("keeps the account's unsaved drafts when its session ends (expiry or sign-out)", () => {
+    const key = draftKey('https://a.example|u1', 'https://a.example|d1');
+    useDocumentDrafts.setState({ drafts: {} });
+    useDocumentDrafts.getState().setDraft(key, 'mine', 1);
+    bindRealtime(new QueryClient());
+    serverChanged('https://a.example', 'signed-out');
+    expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([key]);
   });
 
   it('keeps the cache when a server is only unreachable, incompatible or disconnected: the account did not change', () => {

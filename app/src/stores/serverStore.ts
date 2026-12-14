@@ -2,7 +2,6 @@ import { create } from 'zustand';
 import type { Id } from '@/types/models';
 import type { ServerConnectionState } from '@/types/capabilities';
 import { services } from '@/services/container';
-import { useDocumentDrafts } from './documentDraftStore';
 
 /**
  * Per-server connection state. Every server is a separate connection with its own account;
@@ -27,7 +26,7 @@ export const useServerConnections = create<ServerConnectionsState>()((set) => ({
   signInInvite: null,
   connect: (id) => services().servers.connect(id),
   disconnect: (id) => services().servers.disconnect(id),
-  signOut: (id) => { useDocumentDrafts.getState().dropServer(id); return services().accounts.signOut(id); },
+  signOut: (id) => services().accounts.signOut(id),
   openSignIn: (signInFor) => set({ signInFor, signInInvite: null }),
   openInvite: (signInFor, signInInvite) => set({ signInFor, signInInvite }),
 }));
