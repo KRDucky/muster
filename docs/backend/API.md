@@ -19,7 +19,7 @@ implements them, through a recorded Weft decision.
   "apiVersions": ["v1"],
   "features": ["auth.keys", "auth.password", "auth.password.change", "auth.register", "auth.sessions", "auth.steam", "auth.totp", "admin.address-bans", "admin.addresses", "admin.web", "availability", "blogs", "calendar", "communities", "documents", "emotes", "files", "forms", "import.discord", "levels", "messages", "messages.direct", "messages.reactions", "messages.search", "messages.typing", "messages.unread", "forums", "media", "notifications", "pages", "polls", "tasks", "webhooks.incoming", "webhooks.outgoing", "bots", "automations"],
   "instance": { "name": "Muster", "description": "", "accentColor": null },
-  "registration": "closed",
+  "registration": "invite",
   "signIn": { "steam": false, "keys": true },
   "singleCommunity": true,
   "hasCommunity": false
@@ -364,10 +364,13 @@ The instance's policy is advertised as `registration` in `/api/capabilities`:
 
 | Policy | Without an invite | With a server invite | With a community invite |
 | --- | --- | --- | --- |
-| `closed` (default) | `403 registration_closed`; administrators create accounts | same | same |
-| `invite` | `validation_failed` on `inviteCode` | active | active and a member |
+| `invite` (default) | `validation_failed` on `inviteCode` | active | active and a member |
 | `application` | pending, with `message` shown to administrators | active | active and a member |
 | `open` | active | active | active and a member |
+
+There is no `closed` policy: a server is one community's home and its invites are how
+people join, so a valid invite always gets in. Setting `closed` is `400 invalid_request`;
+servers that were closed became `invite`. To stop newcomers, stop making invites or revoke them.
 
 - `inviteCode` is looked up as a server invite first, then as a community
   invite. A community invite is the approval: the account is active and
@@ -546,7 +549,7 @@ never reveal their cause; it is logged server-side.
 | 403 | `banned` | The account is banned from the community it tried to join. |
 | 409 | `community_deleting` | The owner deleted the community and its grace period is running; members may only view it and leave, and the owner may restore it. |
 | 403 | `community_suspended` | An instance administrator suspended the community; members may only view it and leave. |
-| 403 | `registration_closed` | The instance does not accept self-service registration. |
+| 403 | `registration_closed` | Only from servers before 2026-12-13, which had a `closed` policy. An invite now always lets someone register. |
 | 403 | `account_pending` | Correct password, but the account awaits administrator approval. Only returned after the password is verified. |
 | 403 | `host_blocked` | Indexer only: the operator does not list this host. |
 | 403 | `admin_protected` | The target is an administrator; suspending, disabling or resetting them through the admin API is refused. |

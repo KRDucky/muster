@@ -58,12 +58,14 @@ username and password (signing in to the web client does not carry over).
 
 ## 4. Letting testers in
 
-Registration starts **closed**. On `/admin` → Registration, pick one:
+Registration starts **invite only**: nobody gets in without an invite, and an invite always
+lets someone in. A community invite link (made in the web client) also makes them a member of
+your community. On `/admin` → Registration you can change it:
 
-- **Invite only**: create an invite there and send testers the code. They enter it when they
-  create their account.
-- **Open**: anyone who finds the address can make an account. Fine for a short test; close it
-  again afterwards.
+- **Invite only**: send testers a community invite link, or create a server invite on `/admin`
+  and send the code. They enter it when they create their account.
+- **Open**: anyone who finds the address can make an account. Fine for a short test; switch back
+  to invite only afterwards.
 - **Application**: people ask to join and an administrator approves them.
 
 ## 5. Testers

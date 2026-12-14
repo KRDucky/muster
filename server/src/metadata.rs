@@ -5,8 +5,8 @@
 
 use std::collections::HashSet;
 
-/// Accepted `registration` values in a manifest, matching
-/// `registration::Policy` on the wire.
+/// Accepted `registration` values in a manifest: `registration::Policy` on
+/// the wire, plus `closed`, which servers before 2026-12-13 may still publish.
 pub const REGISTRATION_POLICIES: [&str; 4] = ["closed", "invite", "application", "open"];
 
 fn has_control_chars(value: &str, allow_newlines: bool) -> bool {

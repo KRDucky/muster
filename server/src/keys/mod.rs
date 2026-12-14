@@ -329,9 +329,6 @@ async fn register(
     Json(input): Json<KeyRegister>,
 ) -> ApiResult<(StatusCode, Json<KeyRegistered>)> {
     let proven = input.signed.verify(&origin(&state)?)?;
-    if registration::policy(&state.db).await? == registration::Policy::Closed {
-        return Err(registration::registration_closed());
-    }
     if !allow_registration(client) {
         return Err(ApiError::rate_limited());
     }

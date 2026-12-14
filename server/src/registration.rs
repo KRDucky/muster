@@ -3,10 +3,13 @@
 //!
 //! | Policy        | Without an invite              | With a valid invite |
 //! | ------------- | ------------------------------ | ------------------- |
-//! | `closed`      | refused (admins create accounts) | refused           |
 //! | `invite`      | refused                        | active account      |
 //! | `application` | `pending` account, admin approves | active account   |
 //! | `open`        | active account                 | active account      |
+//!
+//! There is no closed policy: a server is one community's home and its
+//! invites are how people join, so an invite always gets in. Invite only
+//! is the default.
 
 use axum::{
     Router,
@@ -35,7 +38,6 @@ pub enum Policy {
     Open,
     Invite,
     Application,
-    Closed,
 }
 
 impl Policy {
@@ -44,7 +46,6 @@ impl Policy {
             Self::Open => "open",
             Self::Invite => "invite",
             Self::Application => "application",
-            Self::Closed => "closed",
         }
     }
 }
@@ -139,22 +140,11 @@ pub(crate) struct Registered {
     pub(crate) joined_community_id: Option<Uuid>,
 }
 
-pub(crate) fn registration_closed() -> ApiError {
-    ApiError::new(
-        StatusCode::FORBIDDEN,
-        "registration_closed",
-        "This server does not accept new registrations",
-    )
-}
-
 async fn register(
     State(state): State<AppState>,
     ClientIp(client): ClientIp,
     Json(input): Json<Register>,
 ) -> ApiResult<(StatusCode, Json<Registered>)> {
-    if policy(&state.db).await? == Policy::Closed {
-        return Err(registration_closed());
-    }
     if !allow_registration(client) {
         return Err(ApiError::rate_limited());
     }
@@ -247,7 +237,6 @@ pub(crate) async fn create_account(
             .fetch_one(&mut **tx)
             .await?;
     let invite = match (policy, account.invite_code) {
-        (Policy::Closed, _) => return Err(registration_closed()),
         (Policy::Invite, None) => {
             return Err(ApiError::validation([(
                 "inviteCode",
@@ -487,12 +476,7 @@ mod tests {
 
     #[test]
     fn wire_names_match_published_metadata_rules() {
-        for policy in [
-            Policy::Open,
-            Policy::Invite,
-            Policy::Application,
-            Policy::Closed,
-        ] {
+        for policy in [Policy::Open, Policy::Invite, Policy::Application] {
             let wire = serde_json::to_value(policy).unwrap();
             assert!(crate::metadata::REGISTRATION_POLICIES.contains(&wire.as_str().unwrap()));
         }
