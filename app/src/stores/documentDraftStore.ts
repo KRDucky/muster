@@ -34,7 +34,13 @@ export interface DocumentDraftState {
 export const useDocumentDrafts = create<DocumentDraftState>()(persist((set, get) => ({
   drafts: {},
   setDraft: (key, markdown, baseRevision, base) => set({ drafts: { ...get().drafts, [key]: { markdown, baseRevision, updatedAt: new Date().toISOString(), base } } }),
-  clearDraft: (key) => { const rest = { ...get().drafts }; delete rest[key]; set({ drafts: rest }); },
+  clearDraft: (key) => {
+    const { [key]: _done, ...rest } = get().drafts;
+    // An older draft from before owners, kept aside while I had my own, is offered next instead of lost.
+    const docId = ownerOf(key) === undefined ? undefined : key.slice(key.indexOf('>') + 1);
+    const { [docId ?? '']: waiting, ...others } = rest;
+    set({ drafts: docId && waiting ? { ...others, [key]: waiting } : rest });
+  },
   dropDoc: (docId) => set({ drafts: Object.fromEntries(Object.entries(get().drafts).filter(([key]) => key !== docId && !key.endsWith(`>${docId}`))) }),
   adopt: (owner, docId) => {
     const { [docId]: old, ...rest } = get().drafts;
@@ -55,6 +61,15 @@ export function resolveDocumentSource(server: { markdown: string; revision: numb
   return { kind: 'conflict', markdown: draft.markdown, revision: draft.baseRevision, serverRevision: server.revision };
 }
 
-/** Unsaved work of the accounts signed in now (`isMine(owner)`); a draft equal to its base holds none. */
-export const hasUnsavedDocuments = (isMine: (owner: Id) => boolean) =>
-  Object.entries(useDocumentDrafts.getState().drafts).some(([key, d]) => { const owner = ownerOf(key); return d.markdown !== d.base && (owner === undefined ? false : isMine(owner)); });
+/**
+ * Whether closing would lose work: a draft that differs from its base and is mine (`signedInAs(owner)` is who is
+ * signed in on that draft's server), has no owner (from before owners), or whose server account is unknown now.
+ * Only another account's drafts are left out.
+ */
+export const hasUnsavedDocuments = (signedInAs: (owner: Id) => Id | undefined) =>
+  Object.entries(useDocumentDrafts.getState().drafts).some(([key, d]) => {
+    if (d.markdown === d.base) return false;
+    const owner = ownerOf(key);
+    const current = owner === undefined ? undefined : signedInAs(owner);
+    return owner === undefined || current === undefined || current === owner;
+  });

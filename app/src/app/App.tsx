@@ -33,11 +33,11 @@ export function App() {
   usePrimarySignInPrompt(import.meta.env.VITE_API_MODE === 'http');
   useActiveCommunityFallback();
   // Drafts are persisted, but the bridge write is async: warn before the window closes with unsaved documents.
-  // Only the drafts of the accounts signed in now count: another account's are not this person's work.
+  // Another account's drafts are not this person's work; a draft whose account is unknown now still counts.
   const qc = useQueryClient();
   useEffect(() => {
-    const mine = (owner: string) => qc.getQueryData<User>(qk.me(originOf(owner)))?.id === owner;
-    const g = (e: BeforeUnloadEvent) => { if (hasUnsavedDocuments(mine)) e.preventDefault(); };
+    const signedInAs = (owner: string) => qc.getQueryData<User>(qk.me(originOf(owner)))?.id;
+    const g = (e: BeforeUnloadEvent) => { if (hasUnsavedDocuments(signedInAs)) e.preventDefault(); };
     window.addEventListener('beforeunload', g);
     return () => window.removeEventListener('beforeunload', g);
   }, [qc]);

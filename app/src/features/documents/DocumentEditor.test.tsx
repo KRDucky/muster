@@ -13,7 +13,7 @@ const DOC = `${A}|p1`;
 const ME = `${A}|u1`;
 let me = ME;
 const MINE = () => draftKey(ME, DOC);
-const mine = (owner: string) => owner === ME;
+const mine = () => ME;
 const node: DocumentNode = { id: DOC, spaceId: `${A}|d1`, parentId: null, title: 'Comms', status: 'draft', revision: 2, updatedAt: '2026-12-10T00:00:00Z', publishedAt: null };
 const documents = {
   getContent: vi.fn(async () => ({ id: DOC, markdown: 'Old text', revision: 2 })),
@@ -66,7 +66,7 @@ describe('document editor', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));
     await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Old text'));
     expect(screen.queryByText('Unsaved changes')).toBeNull();
-    expect(hasUnsavedDocuments((owner) => owner === me)).toBe(false);
+    expect(hasUnsavedDocuments(() => me)).toBe(false);
   });
 
   it("shows the new account's text when the account changes with the document open", async () => {
