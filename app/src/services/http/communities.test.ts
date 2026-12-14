@@ -151,6 +151,42 @@ describe('communities from the real server', () => {
     await expect(communities.getChannel(tag(A, 'nope'))).rejects.toMatchObject({ code: 'not_found' });
   });
 
+  it('reads a community\'s channels once when its groups and channels load together', async () => {
+    const { communities, calls } = setup({ [A]: {
+      'GET /communities/k1/groups': page([]), 'GET /communities/k1/categories': page([]),
+      'GET /communities/k1/channels': page([channel('c1')]), 'GET /communities/k1/members': page([]),
+    } });
+    const k1 = tag(A, 'k1');
+    const [groups, channels] = await Promise.all([communities.getGroups(k1), communities.getChannels(k1)]);
+    expect(groups[0]!.categories[0]!.channelIds).toEqual([tag(A, 'c1')]);
+    expect(channels.map((c) => c.id)).toEqual([tag(A, 'c1')]);
+    expect(calls.filter((c) => c.path === '/communities/k1/channels')).toHaveLength(1);
+    // Only requests in flight are shared: a later read asks again.
+    await communities.getChannels(k1);
+    expect(calls.filter((c) => c.path === '/communities/k1/channels')).toHaveLength(2);
+  });
+
+  it('looks up several unseen channels on one server with one conversation list', async () => {
+    const { communities, calls } = setup({ [A]: {
+      'GET /auth/me': me('u1'), 'GET /communities': page([community('k1', 'One')]),
+      'GET /communities/k1/channels': page([channel('c1'), channel('c2')]), 'GET /direct-channels': page([]),
+    } });
+    await Promise.all([communities.getChannel(tag(A, 'c1')), communities.getChannel(tag(A, 'c2'))]);
+    expect(calls.filter((c) => c.path === '/direct-channels')).toHaveLength(1);
+  });
+
+  it('forgets a channel once its community\'s list no longer has it (deleted by someone else)', async () => {
+    let listed = [channel('c1'), channel('c2')];
+    const { communities } = setup({ [A]: {
+      'GET /auth/me': me('u1'), 'GET /communities': page([community('k1', 'One')]), 'GET /direct-channels': page([]),
+      'GET /communities/k1/channels': () => page(listed),
+    } });
+    await communities.getChannels(tag(A, 'k1'));
+    listed = [channel('c2')];
+    await communities.getChannels(tag(A, 'k1'));
+    await expect(communities.getChannel(tag(A, 'c1'))).rejects.toMatchObject({ code: 'not_found' });
+  });
+
   it('fills the user directory from the members list', async () => {
     const { communities, identity } = setup({
       [A]: {
@@ -327,6 +363,27 @@ describe('structure', () => {
     ]);
   });
 
+  it('forgets deleted channels, and a deleted group\'s channels', async () => {
+    let listed = [channel('c1'), channel('c2', { groupId: 'g1' }), channel('c3')];
+    const { communities, calls } = setup({ [A]: {
+      'GET /auth/me': me('u1'), 'GET /communities': page([community('k1', 'One')]), 'GET /direct-channels': page([]),
+      'GET /communities/k1/channels': () => page(listed),
+      'DELETE /communities/k1/channels/c1': null, 'DELETE /communities/k1/groups/g1': null,
+    } });
+    await communities.getChannels(k1);
+    await communities.deleteChannel(k1, tag(A, 'c1'));
+    await communities.deleteGroup(k1, tag(A, 'g1'));
+    listed = [channel('c3')];
+    const before = calls.length;
+    await expect(communities.getChannel(tag(A, 'c1'))).rejects.toMatchObject({ code: 'not_found' });
+    await expect(communities.getChannel(tag(A, 'c2'))).rejects.toMatchObject({ code: 'not_found' });
+    expect(calls.length).toBeGreaterThan(before);
+    // Channels elsewhere stay known.
+    const asked = calls.length;
+    expect((await communities.getChannel(tag(A, 'c3'))).id).toBe(tag(A, 'c3'));
+    expect(calls.length).toBe(asked);
+  });
+
   it('creates a category last in its group', async () => {
     const { communities, calls } = setup({ [A]: {
       'GET /communities/k1/categories': page([{ id: 'x', groupId: null, name: 'X', position: 4 }, { id: 'y', groupId: 'g1', name: 'Y', position: 8 }]),
@@ -405,6 +462,27 @@ describe('direct messages and members', () => {
     expect((await identity.getUsers([tag(A, 'u2')]))[0]?.displayName).toBe('Bob');
   });
 
+  it('learns the other participant\'s name from the list without making it their handle, and picks up renames', async () => {
+    let name = 'Bob';
+    const { communities, identity } = setup({ [A]: {
+      'GET /auth/me': me('u1'), 'GET /direct-channels': () => page([dm('d2', 'u2', name)]),
+      'GET /communities/k1/members': page([{ userId: 'u2', username: 'bob', displayName: 'Bob' }]),
+    } });
+    await communities.listDirectChannels();
+    expect((await identity.getUsers([tag(A, 'u2')]))[0]).toMatchObject({ displayName: 'Bob', handle: '' });
+    await communities.listMembers(tag(A, 'k1'));
+    name = 'Robert';
+    await communities.listDirectChannels();
+    expect((await identity.getUsers([tag(A, 'u2')]))[0]).toMatchObject({ displayName: 'Robert', handle: 'bob' });
+  });
+
+  it('labels nobody when it cannot tell which participant I am', async () => {
+    const { communities, identity } = setup({ [A]: { 'GET /auth/me': new Error('down'), 'GET /direct-channels': page([dm('d2', 'u2', 'Bob')]) } });
+    expect((await communities.listDirectChannels()).map((c) => c.name)).toEqual(['Bob']);
+    // Without my id, u1 (me) could have been labelled "Bob".
+    expect((await identity.getUsers([tag(A, 'u1'), tag(A, 'u2')])).map((u) => u.displayName)).toEqual(['Unknown member', 'Unknown member']);
+  });
+
   it('reports a server whose DM list failed', async () => {
     const { communities, onLeftOut } = setup({ [A]: { 'GET /auth/me': me('u1'), 'GET /direct-channels': page([]) }, [B]: null });
     expect(await communities.listDirectChannels()).toEqual([]);
@@ -434,6 +512,15 @@ describe('direct messages and members', () => {
     const members = await communities.listMembers(tag(A, 'k1'));
     expect(members).toEqual([expect.objectContaining({ id: tag(A, 'u2'), handle: 'bob', displayName: 'Bob' })]);
     expect((await identity.getUsers([tag(A, 'u2')]))[0]?.handle).toBe('bob');
+  });
+
+  it('keeps what it knows of presence when the members list is read again', async () => {
+    const { communities, identity } = setup({ [A]: {
+      'GET /auth/me': me('u2'), 'GET /communities/k1/members': page([{ userId: 'u2', username: 'u2', displayName: 'U2' }, { userId: 'u3', username: 'cy', displayName: 'Cy' }]),
+    } });
+    await identity.me(A);
+    const members = await communities.listMembers(tag(A, 'k1'));
+    expect(members.map((m) => m.presence)).toEqual(['online', 'offline']);
   });
 
   it('reads my permissions in a community; the owner holds every one', async () => {

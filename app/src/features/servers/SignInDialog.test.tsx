@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useServerConnections } from '@/stores/serverStore';
@@ -72,5 +72,19 @@ describe('sign-in from an invite', () => {
     expect(await screen.findByRole('heading', { name: 'Sign in to join Weekend Wing' })).toBeInTheDocument();
     expect(screen.getByText('Accounts on a.example are created by the administrator.')).toBeInTheDocument();
     expect(screen.queryByLabelText('Display name')).toBeNull();
+  });
+
+  it('registers once, however fast the form is sent twice', async () => {
+    accounts.register.mockReturnValue(new Promise(() => {}));
+    useServerConnections.getState().openInvite(A, { code: CODE, communityName: 'Weekend Wing' });
+    show();
+    await screen.findByRole('heading', { name: "You're invited to Weekend Wing" });
+    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'newbie' } });
+    fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'Newbie' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'a long enough password' } });
+    const form = screen.getByRole('button', { name: 'Create account' }).closest('form')!;
+    act(() => { fireEvent.submit(form); fireEvent.submit(form); });
+    await waitFor(() => expect(accounts.register).toHaveBeenCalled());
+    expect(accounts.register).toHaveBeenCalledTimes(1);
   });
 });

@@ -70,7 +70,7 @@ export function createMessaging(api: ServerApi): MessagingService {
       const replyToId = opts.replyToId ? sameServer(origin, opts.replyToId) : undefined;
       const attachmentIds = opts.attachmentIds?.map((a) => sameServer(origin, a));
       const sent = await api.call(origin, `/channels/${id}/messages`, {
-        method: 'POST', idempotencyKey: crypto.randomUUID(),
+        method: 'POST', idempotencyKey: opts.idempotencyKey ?? crypto.randomUUID(),
         body: { body, markup: opts.markup ?? 'markdown', ...(replyToId ? { replyToId } : {}), ...(attachmentIds?.length ? { attachmentIds } : {}) },
       });
       return toMessage(origin, sent);

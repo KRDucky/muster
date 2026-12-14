@@ -22,6 +22,13 @@ describe('server-tagged ids', () => {
     }
   });
 
+  it('refuses id parts that would change the path they go into', () => {
+    for (const part of ['a/b', 'a#b', 'a?b', 'a\\b', '.', '..']) {
+      expect(() => untag(tag(A, part)), part).toThrow(expect.objectContaining({ code: 'invalid_id' }));
+    }
+    expect(untag(tag(A, 'a.b-c_d')).id).toBe('a.b-c_d');
+  });
+
   it('reads the server of tagged ids only', () => {
     expect(originOf(tag(A, '1'))).toBe(A);
     expect(originOf('plain')).toBeUndefined();

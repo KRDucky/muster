@@ -17,7 +17,10 @@ export async function acrossServers<T>(
   return results.flatMap((r) => (r.status === 'fulfilled' ? r.value : []));
 }
 
-/** Every page of a paginated list, up to `maxPages`, so one server can't make the client fetch without end. */
+/**
+ * Every page of a paginated list, up to `maxPages`, so one server can't make the client fetch without end.
+ * A list cut short at the bound is logged, so a missing item can be traced to it.
+ */
 export async function readAllPages<T>(load: (cursor: string | null) => Promise<Page<T>>, maxPages = 20): Promise<T[]> {
   const items: T[] = [];
   let cursor: string | null = null;
@@ -26,8 +29,9 @@ export async function readAllPages<T>(load: (cursor: string | null) => Promise<P
     // oxlint-disable-next-line no-await-in-loop
     const page: Page<T> = await load(cursor);
     items.push(...page.items);
-    if (!page.nextCursor) break;
+    if (!page.nextCursor) return items;
     cursor = page.nextCursor;
   }
+  console.warn(`List cut short at ${maxPages} pages (${items.length} items); the server has more.`);
   return items;
 }

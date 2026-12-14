@@ -11,4 +11,16 @@ describe('typing indicators', () => {
     stopped('c', 'u');
     expect(useTyping.getState().typingIn('c', 20_001)).toEqual([]);
   });
+
+  it('forgets indicators once they expire, and channels left with none', () => {
+    useTyping.setState({ byChannel: {} });
+    const { started, prune } = useTyping.getState();
+    started('c', 'u', 0);
+    started('c', 'v', 5_000);
+    started('d', 'w', 0);
+    prune(10_000);
+    expect(useTyping.getState().byChannel).toEqual({ c: { v: 5_000 } });
+    prune(15_000);
+    expect(useTyping.getState().byChannel).toEqual({});
+  });
 });

@@ -35,6 +35,12 @@ describe('notifications panel', () => {
     expect(notifications.list).toHaveBeenCalledTimes(1);
   });
 
+  it('reads the whole list, not only the newest page the bell reads', async () => {
+    show();
+    await screen.findByText('All caught up');
+    expect(notifications.list).toHaveBeenCalledWith({ all: true });
+  });
+
   describe('a document notification without a channel', () => {
     beforeEach(() => { vi.clearAllMocks(); useUi.setState({ selectedDocument: null }); });
 

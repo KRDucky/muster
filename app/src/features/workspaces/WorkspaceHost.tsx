@@ -6,7 +6,7 @@ import 'dockview-react/dist/styles/dockview.css';
 /** Floating cards: the gap between groups (px) matches `--mu-card-gap`. */
 const CARDS: DockviewTheme = { name: 'muster', className: 'dockview-theme-muster', gap: 8 };
 import { useChannels } from '@/hooks/queries';
-import { useShell } from '@/stores/shellStore';
+import { useShell, useShellHydrated } from '@/stores/shellStore';
 import { useUi } from '@/stores/uiStore';
 import { dockviewComponents } from './registry';
 import { applyPreset } from './layout';
@@ -33,12 +33,17 @@ function NarrowPanelPicker({ api }: { api: DockviewApi }) {
 /** Cards, not tab groups: no tab strip, and nothing can be dropped on them. */
 const lockGroup = (g: DockviewGroupPanel) => { g.model.header.hidden = true; g.locked = 'no-drop-target'; };
 
+/** The workspace, once the saved shell has loaded: building from defaults first would rebuild on every reload. */
+export function WorkspaceHost() {
+  return useShellHydrated() ? <Workspace /> : <div className="mu-workspace" aria-busy="true" />;
+}
+
 /**
  * Hosts Dockview for the active view. Nobody arranges it: the view (a preset or Home) is built from
  * the active community's channels whenever the view, the community or its channel list changes,
  * with drag-and-drop off and every group's tab strip hidden. Layouts are not saved.
  */
-export function WorkspaceHost() {
+function Workspace() {
   const apiRef = useRef<DockviewApi | null>(null);
   const builtKeyRef = useRef<string | null>(null);
   const view = useShell((s) => s.view);

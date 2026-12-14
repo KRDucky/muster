@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -36,6 +36,15 @@ describe('members panel', () => {
     expect(screen.getByText('Alice')).toBeTruthy();
     await waitFor(() => expect(screen.getByRole('button', { name: 'Message Bob' })).toBeTruthy());
     expect(screen.queryByRole('button', { name: 'Message Alice' })).toBeNull();
+  });
+
+  it("drops a refusal when the panel moves to another community", async () => {
+    communities.openDirect.mockRejectedValue(new ApiError('no_shared_community', 'No.', 403));
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Message Bob' }));
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    act(() => useUi.setState({ activeCommunityId: `${A}|k2` }));
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('Message opens the conversation and selects it in Direct messages', async () => {

@@ -24,4 +24,13 @@ describe('QueryState errors', () => {
     expect(screen.getByText('Nothing to show here')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /try again/i })).not.toBeInTheDocument();
   });
+
+  it('keeps what loaded when a later read fails, and says so beside it', () => {
+    const query = { ...failed(new ApiError('network', 'Could not reach a.example.')), data: 'older pages' } as unknown as UseQueryResult<string>;
+    render(<QueryState query={query}>{(d) => <p>{d}</p>}</QueryState>);
+    expect(screen.getByText('older pages')).toBeInTheDocument();
+    expect(screen.getByRole('alert').textContent).toContain('Could not reach a.example.');
+    expect(screen.getByRole('button', { name: /try again/i })).toBeInTheDocument();
+    expect(screen.queryByText('Could not load this')).not.toBeInTheDocument();
+  });
 });

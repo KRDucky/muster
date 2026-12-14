@@ -1,5 +1,5 @@
-import { keepPreviousData, useInfiniteQuery, useQuery } from '@tanstack/react-query';
-import type { Id, Message } from '@/types/models';
+import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import type { Channel, Id, Message } from '@/types/models';
 import { services } from '@/services/container';
 import { originOf } from '@/services/http/scopedId';
 
@@ -75,7 +75,22 @@ export const useCommunityKinds = (serverId: Id | undefined) =>
   useQuery({ queryKey: qk.communityKinds(serverId), queryFn: () => services().communities.listKinds(serverId!), enabled: !!serverId, retry: false });
 export const useCommunities = () => useQuery({ queryKey: qk.communities, queryFn: () => services().communities.listMyCommunities() });
 export const useGroups = (c: Id) => useQuery({ queryKey: qk.groups(c), queryFn: () => services().communities.getGroups(c) });
-export const useChannels = (c: Id) => useQuery({ queryKey: qk.channels(c), queryFn: () => services().communities.getChannels(c) });
+/**
+ * Single channels of community `c` that its fresh list no longer has were deleted (by me or anyone):
+ * closed ones are dropped, open ones asked again so their panel says the channel is gone.
+ */
+function forgetGone(qc: QueryClient, c: Id, list: Channel[]) {
+  const kept = new Set(list.map((ch) => ch.id));
+  for (const [key, data] of qc.getQueriesData<Channel>({ queryKey: ['channel'] })) {
+    if (!data || data.communityId !== c || kept.has(data.id)) continue;
+    qc.removeQueries({ queryKey: key, exact: true, type: 'inactive' });
+    void qc.invalidateQueries({ queryKey: key, exact: true });
+  }
+}
+export function useChannels(c: Id) {
+  const qc = useQueryClient();
+  return useQuery({ queryKey: qk.channels(c), queryFn: async () => { const list = await services().communities.getChannels(c); forgetGone(qc, c, list); return list; } });
+}
 export const useChannel = (id: Id | undefined) => useQuery({ queryKey: qk.channel(id ?? ''), queryFn: () => services().communities.getChannel(id!), enabled: !!id });
 export const useMembers = (c: Id) => useQuery({ queryKey: qk.members(c), queryFn: () => services().communities.listMembers(c), enabled: !!c });
 export const useDirectChannels = () => useQuery({ queryKey: qk.dms, queryFn: () => services().communities.listDirectChannels() });
@@ -128,7 +143,8 @@ export const useThread = (id: Id) => useQuery({ queryKey: qk.thread(id), queryFn
 export const useTasks = (ch: Id | null) => useQuery({ queryKey: qk.tasks(ch), queryFn: () => services().collaboration.listTasks(ch), refetchInterval: 30_000 });
 export const usePolls = (ch: Id) => useQuery({ queryKey: qk.polls(ch), queryFn: () => services().collaboration.listPolls(ch), refetchInterval: 30_000 });
 export const useForm = (ch: Id) => useQuery({ queryKey: qk.form(ch), queryFn: () => services().collaboration.getForm(ch) });
-export const useNotifications = () => useQuery({ queryKey: qk.notifications, queryFn: () => services().notifications.list() });
+/** The newest notifications per server (the bell, the overview); `all` reads every page (the full list). */
+export const useNotifications = (all = false) => useQuery({ queryKey: [...qk.notifications, all ? 'all' : 'newest'], queryFn: () => services().notifications.list(all ? { all } : undefined) });
 export const useRoles = (c: Id) => useQuery({ queryKey: qk.roles(c), queryFn: () => services().administration.listRoles(c) });
 export const useApplications = (c: Id) => useQuery({ queryKey: qk.applications(c), queryFn: () => services().administration.listApplications(c) });
 export const useModLog = (c: Id) => useQuery({ queryKey: qk.modLog(c), queryFn: () => services().administration.moderationLog(c) });

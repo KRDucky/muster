@@ -31,7 +31,7 @@ export function openTarget(n: AppNotification) {
 }
 
 export function NotificationsPanel({ kinds, title = 'Notifications' }: { kinds?: NotificationKind[]; title?: string }) {
-  const query = useNotifications();
+  const query = useNotifications(true);
   const qc = useQueryClient();
   const refresh = () => qc.invalidateQueries({ queryKey: qk.notifications });
   useSnoozeExpiry(query.data);

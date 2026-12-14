@@ -258,7 +258,7 @@ export function createMockServices(): Services {
         else if (r && r.byMe !== on) { r.count += on ? 1 : -1; r.byMe = on; m.reactions = m.reactions.filter((x) => x.count > 0); }
       })),
       setPinned: (id, pinned) => call('messaging', () => patchMessage(id, (m) => { m.pinned = pinned; })),
-      search: (cid, q) => call('messaging', () => db.messages.filter((m) => m.channelId === cid && m.body.toLowerCase().includes(q.toLowerCase()))),
+      search: (cid, q) => call('messaging', () => db.messages.filter((m) => m.channelId === cid && m.body.toLowerCase().includes(q.toLowerCase())).reverse()),
       typing: () => call('messaging', () => undefined),
     },
     voiceDirectory: {

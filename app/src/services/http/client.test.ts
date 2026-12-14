@@ -136,3 +136,15 @@ describe('HTTP discovery service', () => {
     await expect(discovery.probe('example.com')).resolves.toMatchObject({ kind: 'incompatible' });
   });
 });
+
+describe('HTTP services without binary transport (desktop)', () => {
+  it('does not offer files or emotes, so attach and the emote picker stay hidden', async () => {
+    const doc = { ...capabilities, features: ['communities', 'files', 'emotes', 'messages'] };
+    const fetcher = vi.fn<typeof fetch>(async () => Response.json(doc));
+    const origin = 'https://desk.example';
+    const desktop = createHttpServices(fetcher, { primaryOrigin: origin, binary: false });
+    expect((await desktop.servers.capabilities(origin)).features).toEqual(['communities', 'messages']);
+    const web = createHttpServices(fetcher, { primaryOrigin: origin });
+    expect((await web.servers.capabilities(origin)).features).toEqual(['communities', 'files', 'emotes', 'messages']);
+  });
+});

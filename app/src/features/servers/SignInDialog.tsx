@@ -6,6 +6,7 @@ import type { Id } from '@/types/models';
 import type { ApiProblem, SignInResult } from '@/services/types';
 import { services } from '@/services/container';
 import { qk, useCapabilities, useServers } from '@/hooks/queries';
+import { useBusy } from '@/hooks/useBusy';
 import { useServerConnections, useServerState } from '@/stores/serverStore';
 import { useUi } from '@/stores/uiStore';
 import { Button } from '@/components/ui/primitives';
@@ -66,7 +67,7 @@ function SignInFlow({ serverId, host, invite, onDone }: { serverId: Id; host: st
   const [form, setForm] = useState({ username: '', password: '', code: '', displayName: '', email: '', invite: invite?.code ?? '', message: '' });
   const [recovery, setRecovery] = useState(false);
   const [problem, setProblem] = useState<ApiProblem | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = useBusy();
   const [cooldownUntil, setCooldownUntil] = useState(0);
   const wait = useCooldown(cooldownUntil);
   const errorRef = useRef<HTMLParagraphElement>(null);
@@ -120,28 +121,23 @@ function SignInFlow({ serverId, host, invite, onDone }: { serverId: Id; host: st
         : step === 'register' ? usernameOk && !passwordIssue && !!displayName && displayName.length <= DISPLAY_NAME_MAX && inviteOk && (!needsInvite || !!form.invite.trim())
           : false);
 
-  const submit = async () => {
+  const submit = () => run(async () => {
     if (!canSubmit) return;
-    setBusy(true);
     setProblem(null);
-    try {
-      const a = services().accounts;
-      const credentials = { username: form.username.trim(), password: form.password };
-      if (step === 'sign-in') await handle(await a.signIn(serverId, credentials));
-      else if (step === 'two-factor' && code) await handle(await a.signIn(serverId, { ...credentials, twoFactorCode: code }));
-      else if (step === 'register') {
-        const r = await a.register(serverId, {
-          ...credentials, displayName,
-          ...(form.email.trim() ? { email: form.email.trim() } : {}),
-          ...(form.invite.trim() ? { inviteCode: form.invite.trim() } : {}),
-          ...(registration === 'application' && form.message.trim() ? { message: form.message.trim() } : {}),
-        });
-        await handle(r.kind === 'pending' ? { kind: 'pending' } : r);
-      }
-    } finally {
-      setBusy(false);
+    const a = services().accounts;
+    const credentials = { username: form.username.trim(), password: form.password };
+    if (step === 'sign-in') await handle(await a.signIn(serverId, credentials));
+    else if (step === 'two-factor' && code) await handle(await a.signIn(serverId, { ...credentials, twoFactorCode: code }));
+    else if (step === 'register') {
+      const r = await a.register(serverId, {
+        ...credentials, displayName,
+        ...(form.email.trim() ? { email: form.email.trim() } : {}),
+        ...(form.invite.trim() ? { inviteCode: form.invite.trim() } : {}),
+        ...(registration === 'application' && form.message.trim() ? { message: form.message.trim() } : {}),
+      });
+      await handle(r.kind === 'pending' ? { kind: 'pending' } : r);
     }
-  };
+  });
 
   const name = caps?.instance?.name || host;
   const accent = safeAccent(caps?.instance?.accentColor);

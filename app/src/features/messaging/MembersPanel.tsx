@@ -25,11 +25,13 @@ export function MembersPanel() {
   const serverId = community?.instanceId;
   const query = useMembers(active);
   const me = useMe(serverId).data;
-  const [problem, setProblem] = useState<string | null>(null);
+  // A refusal belongs to the community it happened in: another community doesn't show it.
+  const [refused, setRefused] = useState<{ community: string; text: string } | null>(null);
+  const problem = refused?.community === active ? refused.text : null;
   const qc = useQueryClient();
   const message = async (u: User) => {
     if (!serverId) return;
-    setProblem(null);
+    setRefused(null);
     try {
       const channel = await services().communities.openDirect(serverId, u.id);
       // A conversation started just now is not in the loaded list yet.
@@ -37,7 +39,7 @@ export function MembersPanel() {
       openConversation(channel.id);
     } catch (error) {
       const p = toProblem(error, serverId);
-      setProblem(refusal(p.code, p.status, u.displayName, p.message));
+      setRefused({ community: active, text: refusal(p.code, p.status, u.displayName, p.message) });
     }
   };
   return (

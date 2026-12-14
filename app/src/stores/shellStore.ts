@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 import type { Id } from '@/types/models';
@@ -83,3 +84,18 @@ export const useShell = create<ShellState>()(persist((set, get) => ({
 
 // Every community picked is remembered for the next start (none, once none is active).
 useUi.subscribe((s, prev) => { if (s.activeCommunityId !== prev.activeCommunityId) useShell.setState({ lastCommunity: s.activeCommunityId || null }); });
+
+/**
+ * True once the saved shell (view, last channels) has loaded. The workspace waits for it, so a
+ * reload doesn't build the default view first and then rebuild the saved one. Stays true after.
+ */
+export function useShellHydrated(): boolean {
+  const [done, setDone] = useState(() => useShell.persist.hasHydrated());
+  useEffect(() => {
+    if (done) return undefined;
+    const off = useShell.persist.onFinishHydration(() => setDone(true));
+    if (useShell.persist.hasHydrated()) setDone(true);
+    return off;
+  }, [done]);
+  return done;
+}

@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { AlertTriangle } from 'lucide-react';
+import { useBusy } from '@/hooks/useBusy';
 import { Button } from './primitives';
 
 /** Explicit confirmation for destructive operations. `requireText` forces typing a name. */
@@ -13,8 +14,21 @@ export function ConfirmDialog({ trigger, title, body, confirmLabel, requireText,
   const open = shown ?? own;
   const setOpen = (o: boolean) => { setOwn(o); onOpenChange?.(o); };
   const [typed, setTyped] = useState('');
+  // The action runs once at a time, even for a second click before the busy render.
+  const { busy, run } = useBusy();
+  const [failed, setFailed] = useState<string | null>(null);
+  const confirm = () => run(async () => {
+    setFailed(null);
+    try {
+      await onConfirm();
+      setOpen(false);
+    } catch (error) {
+      // Said here, and the dialog stays open to try again.
+      setFailed(error instanceof Error ? error.message : 'That did not work. Try again.');
+    }
+  });
   return (
-    <Dialog.Root open={open} onOpenChange={(o) => { setOpen(o); setTyped(''); }}>
+    <Dialog.Root open={open} onOpenChange={(o) => { setOpen(o); setTyped(''); setFailed(null); }}>
       {trigger && <Dialog.Trigger asChild>{trigger}</Dialog.Trigger>}
       <Dialog.Portal>
         <Dialog.Overlay className="mu-overlay" />
@@ -22,9 +36,10 @@ export function ConfirmDialog({ trigger, title, body, confirmLabel, requireText,
           <Dialog.Title style={{ margin: 0, fontSize: 15, display: 'flex', gap: 8, alignItems: 'center' }}>{destructive && <AlertTriangle size={18} color="var(--mu-err)" aria-hidden />}{title}</Dialog.Title>
           <Dialog.Description style={{ margin: 0, color: 'var(--mu-text-2)' }}>{body}</Dialog.Description>
           {requireText && <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>Type <b className="mu-mono">{requireText}</b> to confirm<input className="mu-input" value={typed} onChange={(e) => setTyped(e.target.value)} /></label>}
+          {failed && <p role="alert" className="mu-error-text" style={{ margin: 0, fontSize: 12 }}>{failed}</p>}
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
             <Dialog.Close asChild><Button>Cancel</Button></Dialog.Close>
-            <Button variant={destructive ? 'danger' : 'primary'} disabled={!!requireText && typed !== requireText} onClick={async () => { await onConfirm(); setOpen(false); }}>{confirmLabel}</Button>
+            <Button variant={destructive ? 'danger' : 'primary'} disabled={busy || (!!requireText && typed !== requireText)} aria-busy={busy || undefined} onClick={() => void confirm()}>{confirmLabel}</Button>
           </div>
         </Dialog.Content>
       </Dialog.Portal>

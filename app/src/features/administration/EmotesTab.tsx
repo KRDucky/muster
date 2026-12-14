@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Pencil, Trash2 } from 'lucide-react';
 import type { Emote, Id } from '@/types/models';
 import { services } from '@/services/container';
+import { useBusy } from '@/hooks/useBusy';
 import { emoteKeys, useEmoteImages, useEmotes } from '@/features/messaging/emotes';
 import { formatBytes } from '@/features/messaging/Attachments';
 import { Button, IconButton, Row, Section } from '@/components/ui/primitives';
@@ -18,19 +19,18 @@ export function EmotesTab({ communityId }: { communityId: Id }) {
   const [image, setImage] = useState<File | null>(null);
   const [renaming, setRenaming] = useState<{ emote: Emote; name: string } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, run: once } = useBusy();
   const [picker, setPicker] = useState(0);
 
   /** Runs a change; a refusal (taken name, too big, storage full, not allowed) shows in the server's words. */
-  const run = async (change: () => Promise<unknown>) => {
-    setBusy(true);
+  const run = async (change: () => Promise<unknown>) => (await once(async () => {
     try {
       await change();
       setProblem(null);
       await Promise.all([qc.invalidateQueries({ queryKey: emoteKeys.list(communityId) }), qc.invalidateQueries({ queryKey: ['storage', communityId] })]);
       return true;
-    } catch (e) { setProblem((e as Error).message); return false; } finally { setBusy(false); }
-  };
+    } catch (e) { setProblem((e as Error).message); return false; }
+  })) ?? false;
   const add = async () => {
     if (!image) return;
     if (await run(() => services().files.addEmote(communityId, name.trim(), image))) { setName(''); setImage(null); setPicker((n) => n + 1); }

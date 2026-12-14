@@ -7,6 +7,7 @@ import { services } from '@/services/container';
 import { toProblem } from '@/services/http/serverAccess';
 import type { ApiProblem } from '@/services/types';
 import { qk, useCommunityKinds, useServers } from '@/hooks/queries';
+import { useBusy } from '@/hooks/useBusy';
 import { CHANNEL_TYPE_META } from '@/features/channels/channelTypes';
 import { parseInvite } from '@/lib/inviteLink';
 import { useServerConnections } from '@/stores/serverStore';
@@ -85,26 +86,25 @@ export function CreateCommunityDialog({ open, onOpenChange }: DialogProps) {
   const [form, setForm] = useState({ name: '', tag: '', description: '' });
   const [picked, setPicked] = useState<string | null>(null);
   const [problem, setProblem] = useState<ApiProblem | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = useBusy();
   const show = useOpenCommunity();
   const target = server ?? fallback;
   const kindsQuery = useCommunityKinds(target);
   const kinds = kindsQuery.isError ? [BLANK] : (kindsQuery.data ?? []);
   const kind = picked && kinds.some((k) => k.id === picked) ? picked : (kinds.find((k) => k.id === 'milsim') ?? kinds[0] ?? BLANK).id;
-  const submit = async (e: FormEvent) => {
+  const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!target || busy) return;
-    setBusy(true);
-    setProblem(null);
-    try {
-      const community = await services().communities.createCommunity(target, { ...form, kind });
-      await show(community);
-      onOpenChange(false);
-    } catch (error) {
-      setProblem(toProblem(error, target));
-    } finally {
-      setBusy(false);
-    }
+    if (!target) return;
+    void run(async () => {
+      setProblem(null);
+      try {
+        const community = await services().communities.createCommunity(target, { ...form, kind });
+        await show(community);
+        onOpenChange(false);
+      } catch (error) {
+        setProblem(toProblem(error, target));
+      }
+    });
   };
   const field = (name: keyof typeof form) => problem?.fields?.[name] ?? null;
   // The dialog stays mounted between uses: each opening starts blank.
@@ -141,7 +141,7 @@ export function JoinCommunityDialog({ open, onOpenChange }: DialogProps) {
   const [server, setServer] = useState<Id | undefined>();
   const [input, setInput] = useState('');
   const [problem, setProblem] = useState<ApiProblem | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = useBusy();
   const show = useOpenCommunity();
   const parsed = parseInvite(input);
   const linkServer = parsed && 'origin' in parsed ? parsed.origin : undefined;
@@ -154,18 +154,17 @@ export function JoinCommunityDialog({ open, onOpenChange }: DialogProps) {
     await qc.invalidateQueries({ queryKey: qk.servers });
     useServerConnections.getState().openSignIn(added.id);
   };
-  const submit = async (e: FormEvent) => {
+  const submit = (e: FormEvent) => {
     e.preventDefault();
-    setBusy(true);
-    setProblem(null);
-    try {
-      await show(await services().communities.joinByInvite(input, linkServer ? undefined : target));
-      onOpenChange(false);
-    } catch (error) {
-      setProblem(toProblem(error, linkServer ?? target));
-    } finally {
-      setBusy(false);
-    }
+    void run(async () => {
+      setProblem(null);
+      try {
+        await show(await services().communities.joinByInvite(input, linkServer ? undefined : target));
+        onOpenChange(false);
+      } catch (error) {
+        setProblem(toProblem(error, linkServer ?? target));
+      }
+    });
   };
   return (
     <Shell title="Join with an invite" open={open} onOpenChange={onOpenChange}>
@@ -190,10 +189,11 @@ export function InviteDialog({ communityId, open, onOpenChange }: DialogProps & 
   const [settings, setSettings] = useState({ maxUses: 10, expiresInHours: 168 });
   const [invite, setInvite] = useState<{ link: string } | null>(null);
   const [problem, setProblem] = useState<ApiProblem | null>(null);
-  const make = async () => {
+  const { busy, run } = useBusy();
+  const make = () => run(async () => {
     setProblem(null);
     try { setInvite(await services().communities.createInvite(communityId, settings)); } catch (error) { setProblem(toProblem(error, communityId.split('|')[0])); }
-  };
+  });
   const field = (name: 'maxUses' | 'expiresInHours') => problem?.fields?.[name] ?? null;
   // Reasons for fields this form doesn't have still reach the user.
   const other = Object.entries(problem?.fields ?? {}).filter(([k]) => k !== 'maxUses' && k !== 'expiresInHours').map(([, t]) => t);
@@ -210,7 +210,7 @@ export function InviteDialog({ communityId, open, onOpenChange }: DialogProps & 
           <Field label="Uses" type="number" min={1} max={1000} value={settings.maxUses} error={field('maxUses')} onChange={(e) => setSettings({ ...settings, maxUses: Number(e.target.value) })} />
           <Field label="Expires after (hours)" type="number" min={1} max={720} value={settings.expiresInHours} error={field('expiresInHours')} onChange={(e) => setSettings({ ...settings, expiresInHours: Number(e.target.value) })} />
           {general && <Problem>{general}</Problem>}
-          <Button variant="primary" onClick={() => void make()}>Create invite link</Button>
+          <Button variant="primary" disabled={busy} onClick={() => void make()}>{busy ? 'Creating…' : 'Create invite link'}</Button>
         </div>
       )}
     </Shell>

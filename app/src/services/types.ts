@@ -71,7 +71,8 @@ export interface MessagingService {
   /** Newest first; `cursor` is the previous page's `nextCursor`, for older messages. */
   listMessages(channelId: Id, cursor?: string): Promise<Page<Message>>;
   /** `attachmentIds`: files uploaded to this channel with `files.upload` (at most 10); the body may then be empty. */
-  send(channelId: Id, body: string, opts?: { replyToId?: Id; markup?: Message['markup']; attachmentIds?: Id[] }): Promise<Message>;
+  /** `idempotencyKey`: the same for every try of one message, so a resend after a lost answer is not posted twice. */
+  send(channelId: Id, body: string, opts?: { replyToId?: Id; markup?: Message['markup']; attachmentIds?: Id[]; idempotencyKey?: string }): Promise<Message>;
   edit(messageId: Id, body: string): Promise<Message>;
   remove(messageId: Id): Promise<void>;
   /** Adds (`on`) or removes my reaction; never a blind toggle, so a retry cannot undo itself. */
@@ -342,7 +343,8 @@ export interface AdministrationService {
 }
 
 export interface NotificationService {
-  list(): Promise<AppNotification[]>;
+  /** The newest page per server; `all` reads every page (the full list). */
+  list(options?: { all?: boolean }): Promise<AppNotification[]>;
   markRead(ids: Id[], read: boolean): Promise<void>;
   snooze(id: Id, until: string): Promise<void>;
 }
