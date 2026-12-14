@@ -54,13 +54,15 @@ Anti-goals: actors that await each other (deadlock); behaviour changes hidden in
 - Requests are an enum; each carries a `oneshot` for its answer. The actor awaits mediasoup and the DB while
   handling a request: that only delays this community.
 - A pass request while a pass runs, or is queued, is merged into one follow-up pass (replaces `Passes`).
-- A panicking request ends the actor; the registry entry is dropped and the next request starts a fresh actor,
-  which rebuilds from the DB and a full pass. Callers waiting on a dropped `oneshot` get an error answer.
+- A panicking request is caught: its caller gets an error, and the actor keeps its room and goes on (as the
+  `tokio::Mutex` does today, which a panic does not poison). A caller that gives up does not cancel its request:
+  the actor finishes it, so no request is left half done.
 
 **Shared, kept small:**
 - mediasoup workers, and a short lock to choose a worker for a new router (load counts).
-- The id index (`owners`: transport, producer and consumer id → community) used to send id-only requests
-  (`connect`, `produce`, `close_transport`, `close_producer`, `set_layers`) to the right actor. Updated by actors.
+- The id index, used to send id-only requests to the right actor: transport id → (community, member) for
+  `connect`, `produce` and `close_transport`, and member → communities for `close_producer` and `set_layers`
+  (which look in that member's rooms only). Updated by actors; each actor checks ownership again itself.
 - Unchanged: realtime `Hub`, `Calls` (private calls, no mediasoup), HLS `Broadcasts`, the 15 s `rooms::run`
   timer (it fans out a reconcile request to each actor).
 
