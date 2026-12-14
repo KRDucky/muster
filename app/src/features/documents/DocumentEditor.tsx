@@ -51,6 +51,8 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   // Text changed back to what it started from holds nothing to save.
   const dirty = !!draft && draft.markdown !== draft.base;
   const noteId = useId();
+  // A note belongs to one document's changes: another document (or account) starts without one.
+  useEffect(() => setNote(''), [key]);
 
   const onLocalEdit = (markdown: string) => {
     setSource(markdown);
@@ -132,6 +134,7 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   const discardDraft = () => {
     if (savePending.current) return;
     if (key) clearDraft(key);
+    setNote('');
     if (query.data && editor) { baseRevision.current = query.data.revision; editor.commands.setContent(query.data.markdown, { contentType: 'markdown', emitUpdate: false }); setSource(query.data.markdown); }
   };
   // Only into an editor holding my text: before that nothing inserted could be kept.

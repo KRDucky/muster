@@ -182,6 +182,27 @@ describe('document editor', () => {
     expect(useDocumentDrafts.getState().drafts[MINE()]).toMatchObject({ markdown: "Alice's text", baseRevision: 2 });
   });
 
+  it('forgets the revision note when I discard my changes or switch documents', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const OTHER = `${A}|p2`;
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const at = (docId: string) => <QueryClientProvider client={client}><Tooltip.Provider><DocumentEditor docId={docId} node={{ ...node, id: docId }} /></Tooltip.Provider></QueryClientProvider>;
+    const view = render(at(DOC));
+    await type('New text');
+    const note = () => screen.getByLabelText('Note for this revision') as HTMLInputElement;
+    fireEvent.change(note(), { target: { value: 'Old note' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+    fireEvent.change(screen.getByLabelText('Markdown source'), { target: { value: 'Again' } });
+    expect(note().value).toBe('');
+    fireEvent.change(note(), { target: { value: 'Note for p1' } });
+    documents.getContent.mockImplementation(async (id: string) => ({ id, markdown: 'Old text', revision: 2 }));
+    useDocumentDrafts.getState().setDraft(draftKey(ME, OTHER), 'Other draft', 2, 'Old text');
+    view.rerender(at(OTHER));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Other draft'));
+    expect(note().value).toBe('');
+    vi.mocked(window.confirm).mockRestore();
+  });
+
   it('refuses a note over 200 characters before sending', async () => {
     show();
     await type('New text');
