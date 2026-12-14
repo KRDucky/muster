@@ -76,7 +76,11 @@ async fn main() -> Result<()> {
         );
         state = state.with_local_outbound()?;
     }
-    // The media workers start last, so a failed setup never starts them.
+    let listener = tokio::net::TcpListener::bind(config.bind)
+        .await
+        .context("Failed to bind HTTP listener")?;
+    // The media workers start last, so a failed setup (the bind included)
+    // never starts them.
     let media = match config.media.clone() {
         Some(settings) => Some(Arc::new(
             muster_server::media::Media::start(settings).await?,
@@ -92,10 +96,6 @@ async fn main() -> Result<()> {
     ));
     tokio::spawn(muster_server::voice::run(state.clone()));
     let app = muster_server::app(state);
-
-    let listener = tokio::net::TcpListener::bind(config.bind)
-        .await
-        .context("Failed to bind HTTP listener")?;
 
     tracing::info!(
         address = %config.bind,

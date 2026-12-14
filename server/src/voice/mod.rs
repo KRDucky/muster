@@ -91,75 +91,89 @@ impl Passes {
 
 impl Passes {
     /// Asks for a pass over `community`; unless passes run there already,
-    /// starts a task that runs `pass` until no more is asked for. Each pass
-    /// is a task of its own, so one that panics is logged and the next
-    /// still runs; however the task ends, the community is left idle, but
-    /// never while a pass of it still runs.
+    /// starts them (`run`).
     fn start<P, F>(&self, community: uuid::Uuid, pass: P) -> Option<tokio::task::JoinHandle<()>>
     where
-        P: Fn() -> F + Send + 'static,
+        P: Fn() -> F + Send + Sync + 'static,
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        if !self.ask(community) {
-            return None;
-        }
-        let passes = self.clone();
+        self.ask(community)
+            .then(|| self.clone().run(community, Arc::new(pass)))
+    }
+
+    /// Runs `pass` over `community` (marked running) in a task of its own
+    /// until no more is asked for. Each pass is a task of its own, so one
+    /// that panics is logged and the next still runs. Cancelled, the task
+    /// aborts its pass and, once that has stopped, runs on if more was
+    /// asked for meanwhile, else leaves the community idle: never two
+    /// passes at once, and no request lost.
+    fn run<P, F>(self, community: uuid::Uuid, pass: Arc<P>) -> tokio::task::JoinHandle<()>
+    where
+        P: Fn() -> F + Send + Sync + 'static,
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
         let mut running = Running {
-            idle: Idle(Some((self.clone(), community))),
+            passes: self.clone(),
+            community,
             pass: None,
+            restart: Some(Box::new({
+                let (passes, pass) = (self.clone(), pass.clone());
+                move || {
+                    passes.run(community, pass);
+                }
+            })),
         };
-        Some(tokio::spawn(async move {
+        tokio::spawn(async move {
             loop {
                 let current = running.pass.insert(tokio::spawn(pass()));
                 if let Err(error) = current.await {
                     tracing::error!(%community, %error, "voice routing pass panicked");
                 }
                 running.pass.take();
-                if !passes.again(community) {
-                    // `again` left the community idle: a newer task's
-                    // mark must stay.
-                    running.idle.0.take();
+                if !self.again(community) {
+                    // `again` left the community idle.
+                    running.restart.take();
                     break;
                 }
             }
-        }))
-    }
-}
-
-/// Leaves a community idle when dropped, unless emptied first.
-struct Idle(Option<(Passes, uuid::Uuid)>);
-
-impl Drop for Idle {
-    fn drop(&mut self) {
-        if let Some((passes, community)) = self.0.take() {
-            passes.0.lock().expect("passes lock").remove(&community);
-        }
+        })
     }
 }
 
 /// Owned by a task running passes, with the pass it awaits. Dropped
-/// before it finished (cancelled, or the runtime shut down), it aborts
-/// that pass and leaves the community idle once the pass has stopped, so
-/// no new pass starts beside it.
+/// before it finished (cancelled, or the runtime shut down), it settles
+/// the community once that pass has stopped (`Passes::run`).
 struct Running {
-    idle: Idle,
+    passes: Passes,
+    community: uuid::Uuid,
     pass: Option<tokio::task::JoinHandle<()>>,
+    /// Runs the community's passes on; `None` once the task finished.
+    restart: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let idle = Idle(self.idle.0.take());
-        let Some(pass) = self.pass.take() else {
+        let Some(restart) = self.restart.take() else {
             return;
         };
-        pass.abort();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            // Dropped with the task too, should the runtime be ending.
-            runtime.spawn(async move {
-                let _ = pass.await;
-                drop(idle);
-            });
+        let (passes, community) = (self.passes.clone(), self.community);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // No runtime left: nothing runs any more.
+            passes.0.lock().expect("passes lock").remove(&community);
+            return;
+        };
+        let pass = self.pass.take();
+        if let Some(pass) = &pass {
+            pass.abort();
         }
+        runtime.spawn(async move {
+            if let Some(pass) = pass {
+                let _ = pass.await;
+            }
+            if passes.again(community) {
+                restart();
+            }
+        });
     }
 }
 
@@ -240,10 +254,9 @@ mod tests {
         assert!(passes.ask(one), "idle again");
     }
 
-    /// Passes cancelled mid-pass leave the community idle, so a later
-    /// request still gets its pass, but only once the cancelled pass has
-    /// stopped: one busy with work an abort cannot interrupt keeps the
-    /// community busy until it is done.
+    /// Passes cancelled mid-pass still answer a request made meanwhile, but
+    /// only once the cancelled pass has stopped: one busy with work an
+    /// abort cannot interrupt keeps the community busy until it is done.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancelled_passes_leave_the_community_idle() {
         use std::sync::{
@@ -284,18 +297,15 @@ mod tests {
         started.notified().await;
         runner.abort();
         let _ = runner.await;
-        // A later request runs, and never beside the cancelled pass.
-        let mut again = None;
-        for _ in 0..200 {
-            again = passes.start(one, pass.clone());
-            if again.is_some() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let again = again.expect("a later request runs");
-        started.notified().await;
+        // A request while the cancelled pass stops is queued, not lost: it
+        // runs once that pass has stopped, never beside it.
+        assert!(
+            passes.start(one, pass.clone()).is_none(),
+            "busy while the cancelled pass stops"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .expect("the queued request ran");
         assert_eq!(most.load(Ordering::SeqCst), 1, "two passes ran at once");
-        again.abort();
     }
 }

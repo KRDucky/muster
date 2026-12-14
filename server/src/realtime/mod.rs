@@ -403,8 +403,20 @@ async fn run(state: AppState, mut socket: WebSocket) {
     let own = presence::preference(&state.db, user)
         .await
         .unwrap_or_default();
+    // The session is checked again now the socket is in the hub, where a
+    // revocation from here on finds it (`spawn_listener`): one made while
+    // it authenticated, waited to join, or read the presence is caught
+    // here, before anything is sent.
+    let current = matches!(
+        resolve_session(&state.db, &token).await,
+        Ok(Some(again)) if again.session_id == principal.session_id
+    );
     let ready = json!({ "type": "ready", "userId": user, "presence": own });
-    if socket
+    if !current {
+        let _ = socket
+            .send(closing(close::UNAUTHORIZED, "Session ended"))
+            .await;
+    } else if socket
         .send(Message::Text(ready.to_string().into()))
         .await
         .is_ok()

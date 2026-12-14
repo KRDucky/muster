@@ -6159,6 +6159,58 @@ async fn signed_in_socket(address: SocketAddr, token: &str) -> (Socket, Value) {
     (ws, ready)
 }
 
+/// A session revoked while its socket waits to join (a media close holds
+/// the user's return) is refused with `4001` and gets nothing else.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn realtime_revoked_while_waiting_gets_nothing() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 120]).await;
+    let (user, name) = h.account("rt_wait", false).await;
+    let token = h.login(&name).await;
+    let address = serve_app(&h).await;
+    let (first, _) = signed_in_socket(address, &token).await;
+    drop(first);
+    // Gone: hold their return, as closing their media does.
+    let mut held = None;
+    for _ in 0..100 {
+        held = h.state.hold_return(user);
+        if held.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let held = held.expect("gone");
+    let mut ws = socket(address).await;
+    send_text(
+        &mut ws,
+        json!({ "type": "auth", "token": token }).to_string(),
+    )
+    .await;
+    // Authenticated, now waiting to join; then the session is revoked.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    muster_server::auth::revoke_session(&h.pool, &token)
+        .await
+        .unwrap();
+    drop(held);
+    let frame = loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .expect("a frame within five seconds");
+        match frame {
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            other => break other,
+        }
+    };
+    match frame {
+        Some(Ok(Message::Close(Some(close)))) => assert_eq!(u16::from(close.code), 4001),
+        other => panic!("expected a 4001 close and nothing before it, got {other:?}"),
+    }
+    h.cleanup().await;
+}
+
 fn presence_event(user: &Uuid, presence: &str) -> Value {
     json!({ "type": "presence.changed", "userId": user, "presence": presence })
 }

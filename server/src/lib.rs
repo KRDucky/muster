@@ -212,6 +212,13 @@ impl AppState {
         self.voice.as_deref().map(|server| &*server.media)
     }
 
+    /// While `user` has no socket, holds their return as closing their
+    /// media does (`realtime::Hub::hold_if_gone`). Exposed for tests.
+    #[doc(hidden)]
+    pub fn hold_return(&self, user: Uuid) -> Option<impl Sized + '_> {
+        self.realtime.hold_if_gone(user, self.realtime.epoch(user))
+    }
+
     /// Turns the one-community rule off, for tests that need several
     /// communities. Production always keeps it on.
     #[doc(hidden)]
