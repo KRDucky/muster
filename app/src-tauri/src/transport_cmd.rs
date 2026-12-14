@@ -8,8 +8,9 @@ use std::time::Duration;
 use base64::Engine;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use muster_transport::{
-    check_http_request, check_websocket_url, redact, reject_message, validate_request_id,
-    validate_secret_value, CancelTable, CheckedRequest, TransportReject, MAX_FRAME_BYTES,
+    check_http_request, check_websocket_url, reconnect_wait, redact, reject_message,
+    validate_request_id, validate_secret_value, CancelTable, CheckedRequest, TransportReject,
+    MAX_FRAME_BYTES, MAX_RECONNECT_BACKOFF, MIN_RECONNECT_BACKOFF,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -18,8 +19,6 @@ use tokio_tungstenite::tungstenite::Message;
 
 /// One socket per server; at most this many distinct servers connect at once.
 const MAX_SOCKETS: usize = 16;
-const MIN_RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
-const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Maps a transport validation error to a fixed, user-safe message.
 fn public(reject: TransportReject) -> String {
@@ -205,7 +204,11 @@ impl SocketEvents for AppHandle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PumpOutcome {
     ExplicitClose,
-    UnexpectedDrop,
+    /// `ready` is whether this connection had authenticated, so the caller
+    /// can start the backoff over.
+    UnexpectedDrop {
+        ready: bool,
+    },
 }
 
 #[tauri::command]
@@ -338,13 +341,14 @@ async fn run_socket_loop<E>(
                 events.emit_state(id, "disconnected");
                 break;
             }
-            PumpOutcome::UnexpectedDrop => {
+            PumpOutcome::UnexpectedDrop { ready } => {
                 events.emit_state(id, "reconnecting");
-                if wait_for_reconnect(commands, backoff).await {
+                let wait = reconnect_wait(backoff, ready);
+                if wait_for_reconnect(commands, wait).await {
                     events.emit_state(id, "disconnected");
                     break;
                 }
-                backoff = (backoff * 2).min(MAX_RECONNECT_BACKOFF);
+                backoff = (wait * 2).min(MAX_RECONNECT_BACKOFF);
             }
         }
     }
@@ -387,7 +391,7 @@ where
         Ok((stream, _)) => stream,
         Err(_) => {
             events.emit_close(id, 1006, "");
-            return PumpOutcome::UnexpectedDrop;
+            return PumpOutcome::UnexpectedDrop { ready: false };
         }
     };
     let (write, read) = stream.split();
@@ -412,7 +416,7 @@ where
     let auth_frame = auth_frame(token);
     if write.send(Message::Text(auth_frame.into())).await.is_err() {
         events.emit_close(id, 1006, "");
-        return PumpOutcome::UnexpectedDrop;
+        return PumpOutcome::UnexpectedDrop { ready: false };
     }
     let mut authenticated = false;
     loop {
@@ -429,7 +433,9 @@ where
                     Some(Ok(Message::Binary(bytes))) => {
                         if bytes.len() > MAX_FRAME_BYTES {
                             events.emit_close(id, 1009, "frame too large");
-                            return PumpOutcome::UnexpectedDrop;
+                            return PumpOutcome::UnexpectedDrop {
+                ready: authenticated,
+            };
                         }
                         let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
                         events.emit_binary(id, &encoded);
@@ -437,7 +443,9 @@ where
                     Some(Ok(Message::Ping(payload))) => {
                         if write.send(Message::Pong(payload)).await.is_err() {
                             events.emit_close(id, 1006, "");
-                            return PumpOutcome::UnexpectedDrop;
+                            return PumpOutcome::UnexpectedDrop {
+                ready: authenticated,
+            };
                         }
                     }
                     Some(Ok(Message::Close(frame))) => {
@@ -445,12 +453,16 @@ where
                             .map(|frame| (u16::from(frame.code), frame.reason.to_string()))
                             .unwrap_or((1000, String::new()));
                         events.emit_close(id, code, &reason);
-                        return PumpOutcome::UnexpectedDrop;
+                        return PumpOutcome::UnexpectedDrop {
+                ready: authenticated,
+            };
                     }
                     Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
                     Some(Err(_)) | None => {
                         events.emit_close(id, 1006, "");
-                        return PumpOutcome::UnexpectedDrop;
+                        return PumpOutcome::UnexpectedDrop {
+                ready: authenticated,
+            };
                     }
                 }
             }
@@ -459,7 +471,9 @@ where
                     Some(SocketCommand::Send(text)) => {
                         if write.send(Message::Text(text.into())).await.is_err() {
                             events.emit_close(id, 1006, "");
-                            return PumpOutcome::UnexpectedDrop;
+                            return PumpOutcome::UnexpectedDrop {
+                ready: authenticated,
+            };
                         }
                     }
                     Some(SocketCommand::Close) | None => {
@@ -743,6 +757,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reveals_bug_drop_after_ready_is_reported_for_backoff_reset() {
+        let events = EventLog::default();
+        let sink = RecordingSink::ok();
+        let stream = ScriptedStream::with_frames(vec![
+            Ok(Message::Text(
+                "{\"type\":\"ready\",\"userId\":\"u1\"}".into(),
+            )),
+            Err(mock_error()),
+        ]);
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut rx = rx;
+
+        let handle = tokio::spawn(async move {
+            pump_split(&events, "server-1", "secret-token", &mut rx, sink, stream).await
+        });
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("pump task timed out")
+            .expect("pump task panicked");
+        assert_eq!(outcome, PumpOutcome::UnexpectedDrop { ready: true });
+    }
+
+    #[tokio::test]
     async fn pong_write_failure_emits_close() {
         let events = EventLog::default();
         let events_out = events.clone();
@@ -759,7 +797,7 @@ mod tests {
             .await
             .expect("pump task timed out")
             .expect("pump task panicked");
-        assert_eq!(outcome, PumpOutcome::UnexpectedDrop);
+        assert_eq!(outcome, PumpOutcome::UnexpectedDrop { ready: false });
         assert_eq!(
             events_out.closes(),
             vec![("server-1".to_owned(), 1006, String::new())]
@@ -785,7 +823,7 @@ mod tests {
             .await
             .expect("pump task timed out")
             .expect("pump task panicked");
-        assert_eq!(outcome, PumpOutcome::UnexpectedDrop);
+        assert_eq!(outcome, PumpOutcome::UnexpectedDrop { ready: false });
         assert_eq!(
             events_out.closes(),
             vec![("server-1".to_owned(), 1006, String::new())]

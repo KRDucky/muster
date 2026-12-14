@@ -2,11 +2,15 @@
 //! The Tauri crate applies these before it touches the network or the keychain.
 //! Error text from here is fixed. It never echoes a URL, a header, or a secret.
 
+use std::time::Duration;
+
 use url::Url;
 
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_SECRET_BYTES: usize = 8 * 1024;
+pub const MIN_RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
+pub const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(30);
 
 const MAX_HEADER_NAME: usize = 64;
 const MAX_HEADER_VALUE: usize = 8 * 1024;
@@ -201,11 +205,65 @@ fn valid_header_value(value: &str) -> bool {
             .all(|byte| byte == b'\t' || (0x20..=0x7e).contains(&byte))
 }
 
+/// Stream players the CSP allows as frames (tauri.conf.json frame-src). macOS and
+/// Linux ask the navigation check about iframe loads too, so they must pass.
+const EMBED_HOSTS: &[&str] = &[
+    "player.twitch.tv",
+    "www.youtube-nocookie.com",
+    "player.kick.com",
+];
+
+/// Whether the app's webview may load `url`: the bundled app, the dev server
+/// (`dev_url`, debug builds only), its own blob downloads, and the stream players.
+/// Anything else is refused: the window has no address bar, so a foreign page
+/// would pass for the app.
+pub fn is_app_navigation(url: &str, dev_url: Option<&str>) -> bool {
+    if matches!(url, "about:blank" | "about:srcdoc") {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let target = match parsed.scheme() {
+        "blob" => match Url::parse(parsed.path()) {
+            Ok(inner) => inner,
+            Err(_) => return false,
+        },
+        _ => parsed,
+    };
+    let host = target.host_str();
+    match target.scheme() {
+        "tauri" => host == Some("localhost") && target.port().is_none(),
+        "http" | "https" if host == Some("tauri.localhost") => target.port().is_none(),
+        "https" if host.is_some_and(|host| EMBED_HOSTS.contains(&host)) => target.port().is_none(),
+        "http" | "https" => dev_url
+            .and_then(|dev| Url::parse(dev).ok())
+            .is_some_and(|dev| dev.origin() == target.origin()),
+        _ => false,
+    }
+}
+
+/// The wait before reconnecting after a drop: the minimum again when that
+/// connection had reached `ready`, otherwise the current (growing) backoff.
+pub fn reconnect_wait(backoff: Duration, reached_ready: bool) -> Duration {
+    if reached_ready {
+        MIN_RECONNECT_BACKOFF
+    } else {
+        backoff
+    }
+}
+
 /// In-flight HTTP calls keyed by client id. Each call gets a token. Cleanup
 /// removes only that token, so a retry that reused the id keeps its own slot.
 pub struct CancelTable<T> {
     next: u64,
     slots: std::collections::HashMap<String, (u64, T)>,
+}
+
+impl<T> Default for CancelTable<T> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<T> CancelTable<T> {
@@ -367,5 +425,56 @@ mod tests {
         let second = table.begin("same-id", "retry").expect("retry");
         assert_eq!(table.finish("same-id", first), None);
         assert_eq!(table.finish("same-id", second), Some("retry"));
+    }
+
+    #[test]
+    fn reveals_bug_app_webview_follows_links_off_the_app() {
+        let dev = Some("http://localhost:1420/");
+        for url in [
+            "tauri://localhost/",
+            "tauri://localhost/index.html?x=1",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/settings",
+            "http://localhost:1420/",
+            "blob:http://tauri.localhost/6f1c2e9a",
+            "about:blank",
+            "https://player.twitch.tv/?channel=x",
+            "https://www.youtube-nocookie.com/embed/abc",
+        ] {
+            assert!(is_app_navigation(url, dev), "should allow {url}");
+        }
+        for url in [
+            "https://evil.example/login",
+            "http://tauri.localhost.evil.example/",
+            "http://tauri.localhost:8080/",
+            "http://tauri.localhost@evil.example/",
+            "tauri://localhost@evil.example/",
+            "blob:blob:http://tauri.localhost/6f1c2e9a",
+            "tauri://localhost.evil.example/",
+            "http://localhost:1421/",
+            "blob:https://evil.example/6f1c2e9a",
+            "http://player.twitch.tv/",
+            "javascript:alert(1)",
+            "data:text/html,<h1>sign in</h1>",
+            "file:///etc/passwd",
+            "not a url",
+        ] {
+            assert!(!is_app_navigation(url, dev), "should refuse {url}");
+        }
+        // A release build has no dev server.
+        assert!(!is_app_navigation("http://localhost:1420/", None));
+    }
+
+    #[test]
+    fn reveals_bug_reconnect_backoff_resets_after_a_ready_connection() {
+        // After many failed attempts the backoff sits at the cap.
+        assert_eq!(
+            reconnect_wait(MAX_RECONNECT_BACKOFF, true),
+            MIN_RECONNECT_BACKOFF
+        );
+        assert_eq!(
+            reconnect_wait(MAX_RECONNECT_BACKOFF, false),
+            MAX_RECONNECT_BACKOFF
+        );
     }
 }

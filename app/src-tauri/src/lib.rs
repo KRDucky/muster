@@ -6,14 +6,24 @@ mod secrets;
 mod transport_cmd;
 mod tray;
 
+use tauri::Manager;
+
+/// Keeps every webview on the app: a clicked link to another site is refused
+/// rather than loaded into a window that has no address bar.
+fn navigation_guard() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri::plugin::Builder::new("navigation-guard")
+        .on_navigation(|webview, url| {
+            let dev_url = webview.config().build.dev_url.as_ref();
+            let dev_url = dev_url.filter(|_| tauri::is_dev()).map(|url| url.as_str());
+            muster_transport::is_app_navigation(url.as_str(), dev_url)
+        })
+        .build()
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_window_state::Builder::default().build())
-        .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .plugin(tauri_plugin_store::Builder::new().build())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
+        .plugin(navigation_guard())
         .manage(transport_cmd::TransportState::new())
         .invoke_handler(tauri::generate_handler![
             secrets::secret_get,
