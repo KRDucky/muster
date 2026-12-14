@@ -5,7 +5,7 @@
 - **One implementation per panel.** Workspaces are data (`presets.ts`); they never get their own components. The Ops workspace's three voice panels are three instances of `voice-room` with different params.
 - **Sessions outlive panels.** Voice, calls, shares, picture-in-picture and the watched stream live in `stores/sessionStore.ts`. Panels read the store and call its actions. Closing, moving, floating or popping out a panel unmounts UI only.
 - **UI never touches transport.** Panels → `hooks/queries.ts` → `services/types.ts` contracts → implementation chosen in `services/container.ts`. Mock data is lint-blocked from UI imports.
-- **Native behaviour behind one bridge.** `services/desktop/DesktopBridge.ts` covers window controls, detached windows, notifications, global shortcuts, tray, storage, secrets and OS theme. Browser and Tauri implementations exist; UI code never checks `isTauri()` itself.
+- **Native behaviour behind one bridge.** `services/desktop/DesktopBridge.ts` covers window controls, notifications, global shortcuts, tray, storage, secrets and OS theme. Browser and Tauri implementations exist; UI code never checks `isTauri()` itself.
 
 ## Data flow
 
@@ -31,8 +31,6 @@ media.subscribe()    ──► sessionStore (speaking, quality)
 | Persistence | `stores/workspaceStore.ts` + `serialization.ts` | Versioned `WorkspaceDocument` (format `muster.workspace`, version 1) with layout, base preset, lock, community assignment. Import validates and migrates; ids are never trusted from imports. |
 | Library | `features/workspaces/ModuleLibrary.tsx` | Searchable catalogue from the registry. |
 | Menu | `features/workspaces/WorkspaceMenu.tsx` | Switch, save as, duplicate, rename, assign to community, lock, reset, export, import, share, delete. |
-
-Detach: Tauri opens a `WebviewWindow` with `?detached=<panelId>` (rendering only that panel is TODO, see FEATURES). In the browser it falls back to Dockview popout, then to a floating group.
 
 ## Component inventory
 

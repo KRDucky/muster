@@ -34,7 +34,7 @@
 | External stream embeds | Twitch iframe URL in fixtures | Per-provider embed URL builders, `parent=` domain for Twitch, provider status webhooks |
 | OBS ingest | Fixed URLs and fake key | Backend-issued keys, relay ingest (e.g. Owncast/MediaMTX) |
 | Notifications | List only | Desktop notifications via bridge, game-mode suppression rules |
-| Detached native windows | Tauri window opens, but the detached route does not render a single panel yet | `?detached=` route + cross-window state sync (Tauri events) |
+| Detached native windows | Not built: the desktop app has only its main window | `?detached=` route + cross-window state sync (Tauri events) |
 | Global PTT | Browser fallback works only when focused | `tauri-plugin-global-shortcut` |
 | Secure credentials | sessionStorage | OS keychain via Stronghold/keyring |
 | Onboarding | In the HTML prototype only | Port the 7-step flow into `features/onboarding` |

@@ -3,10 +3,8 @@ import { browserBridge } from './browserBridge';
 
 /**
  * Tauri v2 implementation. Loaded lazily so the browser build never imports Tauri.
- * Required plugins (src-tauri/Cargo.toml): tauri-plugin-window-state, tauri-plugin-global-shortcut,
- * tauri-plugin-notification, tauri-plugin-store, tauri-plugin-stronghold (or keyring crate).
- * Items marked TODO need the corresponding plugin wired on the Rust side; they currently
- * fall back to the browser bridge so the app keeps working.
+ * Window controls and secrets are native. Items marked TODO need their plugin added and wired
+ * on the Rust side (src-tauri/Cargo.toml); until then they fall back to the browser bridge.
  */
 export async function createTauriBridge(): Promise<DesktopBridge> {
   const { getCurrentWindow } = await import('@tauri-apps/api/window');
