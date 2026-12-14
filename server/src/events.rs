@@ -237,6 +237,12 @@ impl Fields {
                 "At most 200 characters on one line, without control characters",
             ));
         }
+        // Far-off dates make listing and export expand occurrences for
+        // centuries.
+        let in_range = |at: OffsetDateTime| (1900..2200).contains(&at.year());
+        if !in_range(self.start) {
+            problems.push(("start", "Between 1900 and 2200"));
+        }
         if !(1..=MAX_DURATION_MINUTES).contains(&self.duration_minutes) {
             problems.push(("durationMinutes", "1 to 10080 minutes"));
         }
@@ -255,6 +261,8 @@ impl Fields {
             }
             if rule.until.is_some_and(|until| until < self.start) {
                 problems.push(("recurrence.until", "Not before the start"));
+            } else if rule.until.is_some_and(|until| !in_range(until)) {
+                problems.push(("recurrence.until", "Between 1900 and 2200"));
             }
             if !(1..=MAX_COUNT).contains(&rule.count.unwrap_or(1)) {
                 problems.push(("recurrence.count", "1 to 1000"));

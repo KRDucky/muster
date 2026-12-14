@@ -11227,6 +11227,30 @@ async fn calendar_events() {
     ] {
         assert!(body["fields"][field].is_string(), "{field}: {body}");
     }
+    // Dates stay between 1900 and 2200.
+    for (start, until) in [
+        ("0002-01-01T00:00:00Z", "2026-12-01T00:00:00Z"),
+        ("9989-01-01T00:00:00Z", "9999-12-01T00:00:00Z"),
+        ("2199-12-31T00:00:00Z", "2200-01-02T00:00:00Z"),
+    ] {
+        let (status, body) = call(
+            Method::POST,
+            events_in(&ops),
+            &host,
+            Some(json!({
+                "title": "Far", "start": start, "durationMinutes": 60, "timeZone": "UTC",
+                "recurrence": { "frequency": "daily", "until": until }
+            })),
+        )
+        .await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+        let field = if start.starts_with("2199") {
+            "recurrence.until"
+        } else {
+            "start"
+        };
+        assert!(body["fields"][field].is_string(), "{start}: {body}");
+    }
 
     // Weekly at 19:00 Chicago time, before and after daylight saving ends.
     let (status, page) = list(
