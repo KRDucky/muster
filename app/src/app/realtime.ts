@@ -26,13 +26,19 @@ export function bindRealtime(qc: QueryClient): () => void {
     // memory or on screen. Open panels are reset (they show the server's state, not the old data); the rest is
     // dropped. Unreachable, incompatible or disconnected servers keep theirs: the account did not change.
     if (state === 'signed-out' || state === 'pending-approval') {
-      const fromServer = { predicate: (q: Query) => { const key = JSON.stringify(q.queryKey); return key.includes(`${serverId}|`) || key.includes(JSON.stringify(serverId)); } };
+      // A key part is the server or one of its tagged ids; text that only mentions one (a search) is not.
+      const names = (part: unknown): boolean => (typeof part === 'string' ? part === serverId || part.startsWith(`${serverId}|`)
+        : Array.isArray(part) ? part.some(names) : typeof part === 'object' && part !== null && Object.values(part).some(names));
+      const fromServer = { predicate: (q: Query) => names(q.queryKey) };
       void qc.resetQueries(fromServer).catch(() => undefined);
       qc.removeQueries({ ...fromServer, type: 'inactive' });
       // Lists merged across servers (and "me" on the primary server) hold that account's part too.
       const merged = { predicate: (q: Query) => { const [head, ...rest] = q.queryKey; return (head === 'events' && rest[2] === 'all') || ['me,primary', 'tasks,mine', 'docTree,all', 'live,all'].includes(q.queryKey.join()); } };
       void qc.resetQueries(merged).catch(() => undefined);
       qc.removeQueries({ ...merged, type: 'inactive' });
+      // Conversations and notifications lose that server's items now; the refetch below brings the rest up to date.
+      const others = (list: unknown) => (Array.isArray(list) ? list.filter((item: { id?: unknown }) => !names(item.id)) : list);
+      for (const queryKey of [qk.dms, qk.notifications]) qc.setQueriesData({ queryKey }, others);
     }
     void qc.invalidateQueries({ queryKey: qk.account(serverId) });
     void qc.invalidateQueries({ queryKey: qk.sessions(serverId) });

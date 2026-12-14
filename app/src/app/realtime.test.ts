@@ -63,6 +63,31 @@ describe('bindRealtime', () => {
     expect(qc.getQueryCache().findAll().map((q) => q.queryKey)).toEqual([qk.messages('https://b.example|c1')]);
   });
 
+  it("keeps another server's answer whose key only mentions the signed-out server inside its text", () => {
+    const qc = new QueryClient();
+    const A = 'https://a.example';
+    const B = 'https://b.example';
+    // A search on B for text that happens to hold A's tagged id: B's answer, not A's.
+    const onB = [...qk.messages(`${B}|c1`), 'search', `see ${A}|u1`];
+    qc.setQueryData(onB, []);
+    qc.setQueryData(qk.messages(`${A}|c1`), { pages: [], pageParams: [] });
+    bindRealtime(qc);
+    serverChanged(A, 'signed-out');
+    expect(qc.getQueryCache().findAll().map((q) => q.queryKey)).toEqual([onB]);
+  });
+
+  it("takes the signed-out server's conversations and notifications off the merged lists at once", () => {
+    const qc = new QueryClient();
+    const A = 'https://a.example';
+    const B = 'https://b.example';
+    qc.setQueryData(qk.dms, [{ id: `${A}|d1` }, { id: `${B}|d2` }]);
+    qc.setQueryData([...qk.notifications, 'newest'], [{ id: `${A}|n1` }, { id: `${B}|n2` }]);
+    bindRealtime(qc);
+    serverChanged(A, 'signed-out');
+    expect(qc.getQueryData(qk.dms)).toEqual([{ id: `${B}|d2` }]);
+    expect(qc.getQueryData([...qk.notifications, 'newest'])).toEqual([{ id: `${B}|n2` }]);
+  });
+
   it("drops alice's identity, settings and her part of the merged lists when she signs out", () => {
     const qc = new QueryClient();
     const A = 'https://a.example';
