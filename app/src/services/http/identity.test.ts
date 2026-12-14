@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ServerApi } from './serverAccess';
 import { createIdentity } from './identity';
 import { tag } from './scopedId';
+import type { RealtimeEvent } from '../types';
 
 const A = 'https://a.example';
 const B = 'https://b.example:8443';
@@ -59,5 +60,14 @@ describe('identity per server', () => {
   it('refuses ids that belong to no server instead of inventing people', async () => {
     const { api } = fakeApi([A], {});
     await expect(createIdentity(api).getUsers(['rook', tag(A, 'u2')])).rejects.toMatchObject({ code: 'invalid_id' });
+  });
+
+  it('keeps the presence a realtime event reports', async () => {
+    const { api } = fakeApi([A], {});
+    let push: (e: RealtimeEvent) => void = () => undefined;
+    const identity = createIdentity(api, { subscribe: (l) => { push = l; return () => undefined; }, state: () => 'online' });
+    identity.directory.put(A, { id: 'u2', username: 'ash', displayName: 'Ash' });
+    push({ type: 'presence.changed', userId: tag(A, 'u2'), presence: 'idle' });
+    expect((await identity.getUsers([tag(A, 'u2')]))[0]?.presence).toBe('idle');
   });
 });

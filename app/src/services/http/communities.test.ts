@@ -523,6 +523,15 @@ describe('direct messages and members', () => {
     expect(members.map((m) => m.presence)).toEqual(['online', 'offline']);
   });
 
+  it("seeds members' presence from the community's presence list", async () => {
+    const { communities } = setup({ [A]: {
+      'GET /communities/k1/members': page([{ userId: 'u2', username: 'bob', displayName: 'Bob' }, { userId: 'u3', username: 'cy', displayName: 'Cy' }]),
+      'GET /communities/k1/presence': { items: [{ userId: 'u2', presence: 'dnd' }] },
+    } });
+    const members = await communities.listMembers(tag(A, 'k1'));
+    expect(members.map((m) => m.presence)).toEqual(['dnd', 'offline']);
+  });
+
   it('reads my permissions in a community; the owner holds every one', async () => {
     const { communities } = setup({ [A]: {
       'GET /communities/k1': { ...community('k1', 'Wing'), isOwner: false, permissions: ['channels.view', 'documents.edit'] },

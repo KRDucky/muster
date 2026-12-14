@@ -1,5 +1,5 @@
 import type { InfiniteData, Query, QueryClient } from '@tanstack/react-query';
-import type { Channel, ForumPost, ForumThread, Id, Message } from '@/types/models';
+import type { Channel, ForumPost, ForumThread, Id, Message, User } from '@/types/models';
 import type { Page } from '@/services/types';
 import { services } from '@/services/container';
 import { qk } from '@/hooks/queries';
@@ -137,6 +137,8 @@ export function bindRealtime(qc: QueryClient): () => void {
         void qc.invalidateQueries({ queryKey: qk.notifications });
         break;
       case 'presence.changed':
+        // Member lists are patched in place (refetching them costs two requests); user lookups read the directory.
+        qc.setQueriesData<User[]>({ queryKey: ['members'] }, (list) => list?.map((u) => (u.id === e.userId ? { ...u, presence: e.presence } : u)));
         void qc.invalidateQueries({ queryKey: ['users'] });
         break;
       case 'connection.state':

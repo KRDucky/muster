@@ -205,6 +205,17 @@ describe('bindRealtime', () => {
     expect(keys()).toEqual(expect.arrayContaining([JSON.stringify(qk.thread('t3')), JSON.stringify(qk.threads('f1')), JSON.stringify(['forumSummaries'])]));
   });
 
+  it("shows a member's new presence in the loaded member lists without refetching them", () => {
+    const qc = new QueryClient();
+    const user = (id: string) => ({ id, handle: id, instanceHost: 'a.example', displayName: id, presence: 'offline', activity: null });
+    qc.setQueryData(qk.members('k1'), [user('u1'), user('u2')]);
+    const spy = vi.spyOn(qc, 'invalidateQueries');
+    bindRealtime(qc);
+    push({ type: 'presence.changed', userId: 'u2', presence: 'online' });
+    expect(qc.getQueryData<{ presence: string }[]>(qk.members('k1'))?.map((u) => u.presence)).toEqual(['offline', 'online']);
+    expect(spy.mock.calls.map(([f]) => f?.queryKey?.[0])).not.toContain('members');
+  });
+
   it('refreshes the gallery when a message with files arrives', () => {
     const qc = new QueryClient();
     const spy = vi.spyOn(qc, 'invalidateQueries');

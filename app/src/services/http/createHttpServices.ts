@@ -41,7 +41,8 @@ export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceO
   const mocks = createMockServices();
   const pending = Object.fromEntries(Object.entries(mocks).map(([name, service]) => [name, notAvailable(service)])) as Services;
   const access = createServerAccess({ ...accessOptions, fetcher });
-  const identity = createIdentity(access.api);
+  const realtime = createRealtime(access.servers, access.session, openLink);
+  const identity = createIdentity(access.api, realtime);
   const communities = liveCommunities(mocks.communities, createCommunities(access.api, identity.directory, access.servers, onLeftOut));
   // Without binary transport, files and emotes are refused: don't offer them, so attach and the emote picker stay hidden.
   const servers: Services['servers'] = binary ? access.servers : {
@@ -69,7 +70,7 @@ export function createHttpServices(fetcher?: typeof fetch, options: HttpServiceO
     },
     servers,
     accounts: access.accounts,
-    realtime: createRealtime(access.servers, access.session, openLink),
+    realtime,
     discovery: {
       ...createIndexerAccess({ fetcher, storage: accessOptions.storage }),
       async probe(input) {

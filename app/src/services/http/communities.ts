@@ -208,8 +208,13 @@ export function createCommunities(
 
     async listMembers(communityId: Id): Promise<User[]> {
       const { origin, id } = untag(communityId);
-      const members = await all(origin, `/communities/${id}/members`, isMember);
-      return members.map((m) => directory.put(origin, { id: m.userId, username: m.username, displayName: m.displayName }));
+      // Who is not offline (API.md "Presence"); events keep it current. Without it, what was known stays.
+      const [members, present] = await Promise.all([
+        all(origin, `/communities/${id}/members`, isMember),
+        api.call<{ items?: { userId: string; presence: User['presence'] }[] }>(origin, `/communities/${id}/presence`).then((r) => r.items, () => undefined),
+      ]);
+      const presence = present && new Map(present.map((p) => [p.userId, p.presence]));
+      return members.map((m) => directory.put(origin, { id: m.userId, username: m.username, displayName: m.displayName }, presence && (presence.get(m.userId) ?? 'offline')));
     },
 
     async getMyPermissions(communityId: Id): Promise<string[]> {

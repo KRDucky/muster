@@ -1,5 +1,5 @@
 import type { Id, User } from '@/types/models';
-import type { IdentityService } from '../types';
+import type { IdentityService, RealtimeService } from '../types';
 import type { ServerApi } from './serverAccess';
 import { ApiError } from './client';
 import { notAvailable } from './notAvailable';
@@ -24,7 +24,7 @@ function unknown(id: Id): User {
  * Who people are, per server (design 2026-12-11 §3–4). The API has no lookup of users by id,
  * so names come from what the client has already seen; anyone else is "Unknown member".
  */
-export function createIdentity(api: ServerApi): IdentityService & { directory: UserDirectory } {
+export function createIdentity(api: ServerApi, realtime?: RealtimeService): IdentityService & { directory: UserDirectory } {
   const users = new Map<Id, User>();
   const directory: UserDirectory = {
     put(origin, wire, presence) {
@@ -39,6 +39,10 @@ export function createIdentity(api: ServerApi): IdentityService & { directory: U
     },
     get: (id) => users.get(id),
   };
+  realtime?.subscribe((e) => {
+    const known = e.type === 'presence.changed' ? users.get(e.userId) : undefined;
+    if (known && e.type === 'presence.changed') users.set(known.id, { ...known, presence: e.presence });
+  });
 
   return {
     ...notAvailable({ setPresence: async (_p: User['presence']) => {} }),
