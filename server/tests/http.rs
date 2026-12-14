@@ -21460,8 +21460,14 @@ async fn voice_measure_routing() {
         let back = wait_for(in_command.clone(), t1).await;
         release.push((back - t1).as_secs_f64() * 1000.0);
         tokio::time::sleep(hold).await;
+        // Alpha is cut before the channel resumes (`back`), however long
+        // the release took: nothing for the last half of the hold since.
         let last = in_alpha.lock().unwrap().last().copied().unwrap();
-        assert!(last < t1 + hold / 2, "Alpha still hears after release");
+        assert!(
+            first_after(&in_alpha, Instant::now() - hold / 2).is_none(),
+            "Alpha still hears after release ({} ms after the channel resumed)",
+            last.saturating_duration_since(back).as_millis()
+        );
         cut.push(last.saturating_duration_since(t1).as_secs_f64() * 1000.0);
     }
     sender.abort();
