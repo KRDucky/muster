@@ -47,6 +47,7 @@ function useDebounced<T>(value: T, ms: number): T {
 
 /** At most one "I am typing" call per this long (API.md "Typing"). */
 const TYPING_EVERY_MS = 3_000;
+const MARK_READ_EVERY_MS = 1_000;
 
 /** "Bob is typing…", "Ana and Bob are typing…", "Several people are typing…". */
 function typingLine(names: string[]): string | null {
@@ -112,15 +113,28 @@ export function ChatView({ channel }: { channel: Channel }) {
   const newestId = query.data?.items.at(-1)?.id;
   // A failure is said once per channel: every new message would otherwise repeat it.
   const readFailed = useRef<string | null>(null);
+  // At most one read per second while a busy channel scrolls; a trailing one marks the last message.
+  const lastRead = useRef(0);
+  const trailingRead = useRef<{ timer: ReturnType<typeof setTimeout>; send: () => void } | null>(null);
+  // Leaving the channel sends a read still waiting, so the last message seen is marked.
+  useEffect(() => () => { if (trailingRead.current) { clearTimeout(trailingRead.current.timer); trailingRead.current.send(); } }, []);
   useEffect(() => {
     if (!newestId) return undefined;
-    const markRead = () => {
-      if (document.visibilityState === 'hidden') return;
+    const send = () => {
+      trailingRead.current = null;
+      lastRead.current = Date.now();
       services().communities.markRead(channel.id).then(() => { readFailed.current = null; }, (error: unknown) => {
         if (readFailed.current === channel.id) return;
         readFailed.current = channel.id;
         useUi.getState().toast(`Couldn't mark #${channel.name} as read: ${error instanceof Error ? error.message : 'try again later'}`);
       });
+    };
+    const markRead = () => {
+      if (document.visibilityState === 'hidden') return;
+      const wait = lastRead.current + MARK_READ_EVERY_MS - Date.now();
+      if (trailingRead.current) clearTimeout(trailingRead.current.timer);
+      if (wait <= 0) send();
+      else trailingRead.current = { timer: setTimeout(send, wait), send };
     };
     markRead();
     document.addEventListener('visibilitychange', markRead);

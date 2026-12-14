@@ -49,8 +49,10 @@ export function bindRealtime(qc: QueryClient): () => void {
    */
   const touchesConversations = (channelId: string) => {
     if ((qc.getQueryData<Channel[]>(qk.dms) ?? []).some((c) => c.id === channelId)) return true;
-    return !qc.getQueriesData<Channel[]>({ queryKey: ['channels'] }).some(([, list]) => list?.some((c) => c.id === channelId));
+    return listsHolding(channelId).length === 0;
   };
+  /** The loaded community channel lists that hold a channel (normally one). */
+  const listsHolding = (channelId: Id) => qc.getQueriesData<Channel[]>({ queryKey: ['channels'] }).filter(([, list]) => list?.some((c) => c.id === channelId)).map(([key]) => key);
   /** A forum post changed: its thread (if open), the forum's thread list and the board's summaries. */
   const refreshForum = (channelId: Id, threadId: Id) => {
     void qc.invalidateQueries({ queryKey: qk.thread(threadId) });
@@ -81,7 +83,8 @@ export function bindRealtime(qc: QueryClient): () => void {
         if (m.authorId) useTyping.getState().stopped(m.channelId, m.authorId);
         // Newest first: it goes at the top of the first page, once.
         patchMessages(qc, m.channelId, (items, first) => (first && !items.some((x) => x.id === m.id) ? [m, ...items] : items));
-        void qc.invalidateQueries({ queryKey: ['channels'] });
+        // Only that channel's community list: a busy channel must not re-read every community's list.
+        for (const key of listsHolding(m.channelId)) void qc.invalidateQueries({ queryKey: key, exact: true });
         if (touchesConversations(m.channelId)) void qc.invalidateQueries({ queryKey: qk.dms });
         // A forum post: its thread gains it, and the list's reply count and order change.
         if (m.threadId) refreshForum(m.channelId, m.threadId);

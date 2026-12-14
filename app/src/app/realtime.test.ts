@@ -70,15 +70,19 @@ describe('bindRealtime', () => {
     for (const key of [qk.communities, ['groups'], ['channels'], ['channel']]) expect(keys).toContainEqual(key);
   });
 
-  it('refreshes unread counts when a message arrives or a channel is read', () => {
+  it('refreshes unread counts when a message arrives (only its community\'s list) or a channel is read', () => {
     const qc = new QueryClient();
+    const text = (id: string, communityId: string) => ({ id, type: 'text', name: id, topic: '', communityId, groupId: null, categoryId: null, archived: false, unreadCount: 0, mentionCount: 0 });
+    qc.setQueryData(qk.channels('k1'), [text('c1', 'k1')]);
+    qc.setQueryData(qk.channels('k2'), [text('c9', 'k2')]);
     const spy = vi.spyOn(qc, 'invalidateQueries');
     bindRealtime(qc);
     push({ type: 'message.created', message: message('c1', 'u1') });
+    const keys = () => spy.mock.calls.map(([filters]) => JSON.stringify(filters?.queryKey));
+    expect(keys()).toContain(JSON.stringify([...qk.messages('c1'), 'search']));
+    expect(keys().filter((k) => k.startsWith('["channels"'))).toEqual([JSON.stringify(qk.channels('k1'))]);
     push({ type: 'channel.read', channelId: 'c2', lastReadId: 'm1' });
-    const keys = spy.mock.calls.map(([filters]) => filters?.queryKey);
-    expect(keys).toContainEqual([...qk.messages('c1'), 'search']);
-    expect(keys.filter((k) => JSON.stringify(k) === '["channels"]')).toHaveLength(2);
+    expect(keys()).toContain('["channels"]');
   });
 
   const dmKeys = (spy: { mock: { calls: unknown[][] } }) =>

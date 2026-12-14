@@ -193,8 +193,36 @@ describe('chat', () => {
     messaging.listMessages.mockResolvedValue(page([msg('m2'), msg('m1')]));
     await act(() => client.invalidateQueries());
     await screen.findByText('body m2');
-    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2), { timeout: 2000 }); // the second read waits out the 1 s throttle
     expect(markRead).toHaveBeenLastCalledWith(CH);
+  });
+
+  it('marks a busy channel read at most once a second, and still marks the last message', async () => {
+    const client = show();
+    await screen.findByText('body m1');
+    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
+    for (const id of ['m2', 'm3', 'm4']) {
+      messaging.listMessages.mockResolvedValue(page([msg(id), msg('m1')]));
+      await act(() => client.invalidateQueries());
+      await screen.findByText(`body ${id}`);
+    }
+    expect(markRead).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2), { timeout: 2000 });
+    await new Promise((r) => setTimeout(r, 1100));
+    expect(markRead).toHaveBeenCalledTimes(2);
+  });
+
+  it('sends a waiting read when I leave the channel', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(<QueryClientProvider client={client}><Tooltip.Provider><ChatView channel={channel} /></Tooltip.Provider></QueryClientProvider>);
+    await screen.findByText('body m1');
+    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
+    messaging.listMessages.mockResolvedValue(page([msg('m2'), msg('m1')]));
+    await act(() => client.invalidateQueries());
+    await screen.findByText('body m2');
+    expect(markRead).toHaveBeenCalledTimes(1);
+    view.unmount();
+    expect(markRead).toHaveBeenCalledTimes(2);
   });
 
   it('marks the channel read again when the tab comes back into view', async () => {
@@ -207,7 +235,7 @@ describe('chat', () => {
     expect(markRead).toHaveBeenCalledTimes(1);
     state.mockReturnValue('visible');
     act(() => { document.dispatchEvent(new Event('visibilitychange')); });
-    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2), { timeout: 2000 }); // the second read waits out the 1 s throttle
     state.mockRestore();
   });
 
@@ -218,7 +246,7 @@ describe('chat', () => {
     messaging.listMessages.mockResolvedValue(page([msg('m2'), msg('m1')]));
     await act(() => client.invalidateQueries());
     await screen.findByText('body m2');
-    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2), { timeout: 2000 }); // the second read waits out the 1 s throttle
     expect(useUi.getState().toasts).toHaveLength(1);
     markRead.mockResolvedValue(undefined);
   });
