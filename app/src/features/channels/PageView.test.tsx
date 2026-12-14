@@ -90,6 +90,20 @@ describe('welcome and rules pages', () => {
     expect(screen.queryByLabelText('Page text')).toBeNull();
   });
 
+  it('keeps no draft until the text changes, and none once it is changed back', async () => {
+    perms = ['channels.manage'];
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit page' }));
+    const box = screen.getByLabelText('Page text') as HTMLTextAreaElement;
+    expect(box.value).toBe('# Rules\n\n1. Be kind');
+    expect(useDocumentDrafts.getState().drafts).toEqual({});
+    fireEvent.change(box, { target: { value: 'New rules' } });
+    expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([`page:${R}`]);
+    fireEvent.change(box, { target: { value: '# Rules\n\n1. Be kind' } });
+    expect(useDocumentDrafts.getState().drafts).toEqual({});
+    expect(screen.getByLabelText('Page text')).toBeTruthy();
+  });
+
   it('keeps an unsaved page edit across a remount, and asks before Cancel drops it', async () => {
     perms = ['channels.manage'];
     const view = show();

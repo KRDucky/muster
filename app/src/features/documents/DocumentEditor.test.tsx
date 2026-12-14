@@ -4,7 +4,7 @@ import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DocumentNode } from '@/types/models';
 import { ApiError } from '@/services/http/client';
-import { useDocumentDrafts } from '@/stores/documentDraftStore';
+import { hasUnsavedDocuments, useDocumentDrafts } from '@/stores/documentDraftStore';
 
 const A = 'https://a.example';
 const DOC = `${A}|p1`;
@@ -36,6 +36,14 @@ describe('document editor', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(documents.save).toHaveBeenCalledWith(DOC, 'New text', 2, 'Fixed nets'));
     await waitFor(() => expect(useDocumentDrafts.getState().drafts[DOC]).toBeUndefined());
+  });
+
+  it('does not hold the window open once my text is back to the saved text', async () => {
+    show();
+    await type('New text');
+    expect(hasUnsavedDocuments()).toBe(true);
+    fireEvent.change(screen.getByLabelText('Markdown source'), { target: { value: 'Old text' } });
+    expect(hasUnsavedDocuments()).toBe(false);
   });
 
   it('refuses a note over 200 characters before sending', async () => {

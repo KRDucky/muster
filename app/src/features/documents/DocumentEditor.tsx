@@ -43,7 +43,10 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
 
   const onLocalEdit = (markdown: string) => {
     setSource(markdown);
-    if (baseRevision.current !== null) setDraft(docId, markdown, baseRevision.current);
+    if (baseRevision.current === null) return;
+    // The server text of the revision the draft builds on, so a draft changed back to it holds nothing unsaved.
+    const server = qc.getQueryData<{ markdown: string; revision: number }>(qk.doc(docId));
+    setDraft(docId, markdown, baseRevision.current, server?.revision === baseRevision.current ? server.markdown : undefined);
   };
 
   const editor = useEditor({

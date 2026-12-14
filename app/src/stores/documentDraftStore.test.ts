@@ -39,4 +39,18 @@ describe('unsaved document guard', () => {
     s.clearDraft('https://a.example|x');
     expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual(['https://b.example|x']);
   });
+  it('does not hold the window open for a draft that matches the text it started from', () => {
+    useDocumentDrafts.getState().setDraft('https://a.example|d1', '# Same', 3, '# Same');
+    expect(hasUnsavedDocuments()).toBe(false);
+    useDocumentDrafts.getState().setDraft('https://a.example|d1', '# Changed', 3, '# Same');
+    expect(hasUnsavedDocuments()).toBe(true);
+  });
+  it("drops a server's drafts, page drafts included, and keeps the others", () => {
+    const s = useDocumentDrafts.getState();
+    s.setDraft('https://a.example|d1', 'a', 1);
+    s.setDraft('page:https://a.example|r1', 'a', 1);
+    s.setDraft('https://b.example|d1', 'b', 1);
+    s.dropServer('https://a.example');
+    expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual(['https://b.example|d1']);
+  });
 });

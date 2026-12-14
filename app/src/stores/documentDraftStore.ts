@@ -8,18 +8,25 @@ import { bridgeStorage } from './storage';
  * closing a panel, changing workspace or restarting never loses work. A draft is cleared
  * only by a successful save or an explicit discard.
  */
-export interface DocumentDraft { markdown: string; baseRevision: number; updatedAt: string }
+export interface DocumentDraft {
+  markdown: string; baseRevision: number; updatedAt: string;
+  /** The server text the draft started from, when known: a draft equal to it holds nothing unsaved. */
+  base?: string;
+}
 
 export interface DocumentDraftState {
   drafts: Record<Id, DocumentDraft>;
-  setDraft(docId: Id, markdown: string, baseRevision: number): void;
+  setDraft(docId: Id, markdown: string, baseRevision: number, base?: string): void;
   clearDraft(docId: Id): void;
+  /** Signing out of a server drops its drafts: the next account there must not see them. */
+  dropServer(origin: string): void;
 }
 
 export const useDocumentDrafts = create<DocumentDraftState>()(persist((set, get) => ({
   drafts: {},
-  setDraft: (docId, markdown, baseRevision) => set({ drafts: { ...get().drafts, [docId]: { markdown, baseRevision, updatedAt: new Date().toISOString() } } }),
+  setDraft: (docId, markdown, baseRevision, base) => set({ drafts: { ...get().drafts, [docId]: { markdown, baseRevision, updatedAt: new Date().toISOString(), base } } }),
   clearDraft: (docId) => { const rest = { ...get().drafts }; delete rest[docId]; set({ drafts: rest }); },
+  dropServer: (origin) => set({ drafts: Object.fromEntries(Object.entries(get().drafts).filter(([id]) => !id.replace(/^page:/, '').startsWith(`${origin}|`))) }),
 }), { name: 'muster.documentDrafts.v1', version: 1, storage: createJSONStorage(() => bridgeStorage) }));
 
 export type DocumentSource =
@@ -35,4 +42,4 @@ export function resolveDocumentSource(server: { markdown: string; revision: numb
   return { kind: 'conflict', markdown: draft.markdown, revision: draft.baseRevision, serverRevision: server.revision };
 }
 
-export const hasUnsavedDocuments = () => Object.keys(useDocumentDrafts.getState().drafts).length > 0;
+export const hasUnsavedDocuments = () => Object.values(useDocumentDrafts.getState().drafts).some((d) => d.markdown !== d.base);

@@ -29,8 +29,15 @@ function ChannelPage({ channel }: { channel: Channel }) {
   // An unsaved edit lives in the persisted draft store, like a document's: a reload or closed panel keeps it.
   const draftKey = `page:${channel.id}`;
   const draft = useDocumentDrafts((st) => st.drafts[draftKey]);
-  const editing = draft ? { text: draft.markdown, base: draft.baseRevision } : null;
-  const setEditing = (e: { text: string; base: number } | null) => { if (e) useDocumentDrafts.getState().setDraft(draftKey, e.text, e.base); else useDocumentDrafts.getState().clearDraft(draftKey); };
+  // Open without a draft until the text differs from the page: opening the editor alone leaves nothing unsaved.
+  const [open, setOpen] = useState(false);
+  const editing = draft ? { text: draft.markdown, base: draft.baseRevision } : open && query.data ? { text: query.data.markdown, base: query.data.revision } : null;
+  const setEditing = (e: { text: string; base: number } | null) => {
+    const { setDraft, clearDraft } = useDocumentDrafts.getState();
+    setOpen(!!e);
+    if (e && !(e.text === query.data?.markdown && e.base === query.data.revision)) setDraft(draftKey, e.text, e.base, query.data?.markdown);
+    else clearDraft(draftKey);
+  };
   const [theirs, setTheirs] = useState<string | null>(null);
   const [showTheirs, setShowTheirs] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
