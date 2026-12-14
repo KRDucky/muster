@@ -5,6 +5,7 @@ import type { Attachment, Channel, Message } from '@/types/models';
 import { services } from '@/services/container';
 import { qk, searchText, useCapabilities, useMeFor, useMessageSearch, useMessages, useUsers } from '@/hooks/queries';
 import { originOf } from '@/services/http/scopedId';
+import { isUsable } from '@/stores/serverStore';
 import { offersFeature } from '@/types/capabilities';
 import { useTyping } from '@/stores/typingStore';
 import { ApiError } from '@/services/http/client';
@@ -116,12 +117,20 @@ export function ChatView({ channel }: { channel: Channel }) {
   // At most one read per second while a busy channel scrolls; a trailing one marks the last message.
   const lastRead = useRef(0);
   const trailingRead = useRef<{ timer: ReturnType<typeof setTimeout>; send: () => void } | null>(null);
-  // Leaving the channel sends a read still waiting, so the last message seen is marked.
-  useEffect(() => () => { if (trailingRead.current) { clearTimeout(trailingRead.current.timer); trailingRead.current.send(); } }, []);
+  // Leaving the channel sends a read still waiting, so the last message seen is marked; not when its server
+  // signed me out (the gate closing unmounts the chat), which would only fail.
+  useEffect(() => () => {
+    if (!trailingRead.current) return;
+    clearTimeout(trailingRead.current.timer);
+    const origin = originOf(channel.id);
+    if (!origin || isUsable(services().servers.state(origin))) trailingRead.current.send();
+  }, [channel.id]);
   useEffect(() => {
     if (!newestId) return undefined;
     const send = () => {
       trailingRead.current = null;
+      // The server marks its newest message: never while hidden, when it may be one I have not seen.
+      if (document.visibilityState === 'hidden') return;
       lastRead.current = Date.now();
       services().communities.markRead(channel.id).then(() => { readFailed.current = null; }, (error: unknown) => {
         if (readFailed.current === channel.id) return;

@@ -14,6 +14,7 @@ const messaging = {
   search: vi.fn(async () => [] as Message[]), typing: vi.fn(async () => undefined),
 };
 const markRead = vi.fn(async () => undefined);
+let serverState = 'authenticated';
 const upload = vi.fn();
 const people: User[] = [
   { id: 'https://a.example|u1', handle: 'alice', instanceHost: 'a.example', displayName: 'Alice', presence: 'online', activity: null },
@@ -23,6 +24,7 @@ vi.mock('@/services/container', () => ({
   services: () => ({
     messaging,
     communities: { markRead },
+    servers: { state: () => serverState },
     files: { upload },
     identity: { me: async () => people[0], getUsers: async (ids: string[]) => people.filter((u) => ids.includes(u.id)) },
   }),
@@ -46,6 +48,7 @@ function show() {
 describe('chat', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    serverState = 'authenticated';
     useUi.setState({ toasts: [] });
     useTyping.setState({ byChannel: {} });
     messaging.listMessages.mockResolvedValue(page([msg('m1')]));
@@ -223,6 +226,36 @@ describe('chat', () => {
     expect(markRead).toHaveBeenCalledTimes(1);
     view.unmount();
     expect(markRead).toHaveBeenCalledTimes(2);
+  });
+
+  it('sends no waiting read when I leave because I signed out', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(<QueryClientProvider client={client}><Tooltip.Provider><ChatView channel={channel} /></Tooltip.Provider></QueryClientProvider>);
+    await screen.findByText('body m1');
+    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
+    messaging.listMessages.mockResolvedValue(page([msg('m2'), msg('m1')]));
+    await act(() => client.invalidateQueries());
+    await screen.findByText('body m2');
+    serverState = 'signed-out';
+    view.unmount();
+    expect(markRead).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not mark messages read that arrived while the tab went hidden, until it is seen again', async () => {
+    const client = show();
+    await screen.findByText('body m1');
+    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
+    messaging.listMessages.mockResolvedValue(page([msg('m2'), msg('m1')]));
+    await act(() => client.invalidateQueries());
+    await screen.findByText('body m2');
+    const state = vi.spyOn(document, 'visibilityState', 'get');
+    state.mockReturnValue('hidden');
+    await new Promise((r) => setTimeout(r, 1200));
+    expect(markRead).toHaveBeenCalledTimes(1);
+    state.mockReturnValue('visible');
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
+    state.mockRestore();
   });
 
   it('marks the channel read again when the tab comes back into view', async () => {
