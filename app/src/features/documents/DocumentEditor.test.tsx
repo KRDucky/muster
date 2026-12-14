@@ -122,6 +122,27 @@ describe('document editor', () => {
     expect(screen.queryByText("There's an unsaved draft of this page from before the update.")).toBeNull();
   });
 
+  it("a save that finishes after I switch documents leaves the open document's revision and note alone", async () => {
+    const OTHER = `${A}|p2`;
+    documents.getContent.mockImplementation(async (id: string) => (id === OTHER ? { id: OTHER, markdown: 'Their text', revision: 5 } : { id: DOC, markdown: 'Old text', revision: 2 }));
+    let finish: (v: { id: string; markdown: string; revision: number }) => void = () => undefined;
+    documents.save.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const at = (docId: string) => <QueryClientProvider client={client}><Tooltip.Provider><DocumentEditor docId={docId} node={{ ...node, id: docId }} /></Tooltip.Provider></QueryClientProvider>;
+    const view = render(at(DOC));
+    await type('New text');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    view.rerender(at(OTHER));
+    const source = () => screen.getByLabelText('Markdown source') as HTMLTextAreaElement;
+    await waitFor(() => expect(source().value).toBe('Their text'));
+    fireEvent.change(source(), { target: { value: 'Other text' } });
+    fireEvent.change(screen.getByLabelText('Note for this revision'), { target: { value: 'My note' } });
+    await act(async () => { finish({ id: DOC, markdown: 'New text', revision: 9 }); });
+    expect(source().value).toBe('Other text');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(documents.save).toHaveBeenLastCalledWith(OTHER, 'Other text', 5, 'My note'));
+  });
+
   it('refuses a note over 200 characters before sending', async () => {
     show();
     await type('New text');
