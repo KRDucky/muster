@@ -43,7 +43,8 @@ beforeEach(() => { vi.clearAllMocks(); perms = []; select('Comms'); vi.spyOn(win
 describe('documents channel', () => {
   it('shows a reader the page and the tree, with nothing to edit', async () => {
     show();
-    expect(await screen.findByRole('heading', { name: 'Comms text' })).toBeTruthy();
+    // The first render here is cold and waits on four queries (me, permissions, tree, page): 1 s flakes under load.
+    expect(await screen.findByRole('heading', { name: 'Comms text' }, { timeout: 5000 })).toBeTruthy();
     const nav = screen.getByRole('navigation', { name: 'Documents' });
     expect(within(nav).getByText('Orphan')).toBeTruthy();
     for (const name of ['New page', 'Save', 'Publish', 'Rename', 'Move', 'Delete']) expect(screen.queryByRole('button', { name })).toBeNull();
