@@ -10049,6 +10049,127 @@ async fn community_emotes() {
     h.cleanup().await;
 }
 
+/// Each stored revision is a full copy, so saving and restoring are
+/// limited per account; what stores nothing does not count.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn document_revisions_are_limited() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 2, 203]).await;
+    let (_, owner) = h.account("dl_owner", false).await;
+    let (_, reader) = h.account("dl_reader", false).await;
+    let owner = h.login(&owner).await;
+    let reader = h.login(&reader).await;
+    let unit = community(&h, &owner, "Limited Docs").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&reader),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, wiki) = h
+        .call(
+            Method::POST,
+            &format!("{base}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "documents", "name": "wiki" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{wiki}");
+    let (status, _, made) = h
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/channels/{}/documents",
+                wiki["id"].as_str().unwrap()
+            ),
+            Some(&owner),
+            Some(json!({ "title": "Orders", "markdown": "v0" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let document = format!("/api/v1/documents/{}", made["id"].as_str().unwrap());
+    // Published, so the reader sees it and is refused as a non-editor.
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("{document}/publish"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let save = |token: &str, markdown: String, base: i64| {
+        let (h, token, path) = (&h, token.to_owned(), format!("{document}/content"));
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::PUT,
+                    &path,
+                    Some(&token),
+                    Some(json!({ "markdown": markdown, "baseRevision": base })),
+                )
+                .await;
+            (status, body)
+        }
+    };
+    let restore = |revision: i64| {
+        let (h, owner, path) = (
+            &h,
+            owner.clone(),
+            format!("{document}/revisions/{revision}/restore"),
+        );
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&owner), None).await;
+            (status, body)
+        }
+    };
+    // Unchanged saves and restores, stale saves and refused saves store
+    // nothing and use up nothing.
+    for _ in 0..40 {
+        let (status, body) = save(&owner, "v0".into(), 1).await;
+        assert_eq!(body["revision"], 1, "{status} {body}");
+        let (status, body) = restore(1).await;
+        assert_eq!(body["revision"], 1, "{status} {body}");
+        let (status, body) = save(&owner, "stale".into(), 0).await;
+        assert_error(status, &body, StatusCode::CONFLICT, "revision_conflict");
+        let (status, body) = save(&reader, "mine".into(), 1).await;
+        assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    }
+    // Stored revisions, by saving or restoring, are limited.
+    let mut revision = 1;
+    let (status, body) = loop {
+        let (status, body) = if revision % 2 == 0 {
+            restore(1).await
+        } else {
+            save(&owner, format!("v{revision}"), revision).await
+        };
+        if status != StatusCode::OK || revision == 100 {
+            break (status, body);
+        }
+        revision += 1;
+        assert_eq!(body["revision"], revision, "{body}");
+    };
+    assert_error(status, &body, StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    assert_eq!(revision, 31, "30 revisions a minute");
+    // Revision 2 is not the current text, so restoring it would store one.
+    let (status, body) = restore(2).await;
+    assert_error(status, &body, StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    h.cleanup().await;
+}
+
 #[tokio::test]
 #[ignore = "requires a dedicated PostgreSQL test database"]
 async fn channel_documents() {
@@ -10280,24 +10401,16 @@ async fn channel_documents() {
     )
     .await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
-    // Saving what is already there stores nothing, and saves are limited.
-    let mut saves = 0;
-    let (status, body) = loop {
-        let (status, body) = call(
-            Method::PUT,
-            content.clone(),
-            &editor,
-            Some(json!({ "markdown": "# Hello", "baseRevision": 2 })),
-        )
-        .await;
-        if status != StatusCode::OK || saves == 100 {
-            break (status, body);
-        }
-        assert_eq!(body["revision"], 2, "{body}");
-        saves += 1;
-    };
-    assert_error(status, &body, StatusCode::TOO_MANY_REQUESTS, "rate_limited");
-    assert!(saves >= 10, "{saves}");
+    // Saving what is already there stores nothing.
+    let (status, body) = call(
+        Method::PUT,
+        content.clone(),
+        &editor,
+        Some(json!({ "markdown": "# Hello", "baseRevision": 2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revision"], 2, "{body}");
 
     // History: newest first, in pages; restoring adds a revision.
     let revisions = format!("{}/revisions", doc(&handbook["id"]));
@@ -10592,11 +10705,10 @@ async fn channel_documents() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    // The owner: the editor used up their saves above.
     let (status, body) = call(
         Method::PUT,
         content.clone(),
-        &owner,
+        &editor,
         Some(json!({ "markdown": "x", "baseRevision": 3 })),
     )
     .await;

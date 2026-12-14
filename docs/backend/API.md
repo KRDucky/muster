@@ -1878,13 +1878,16 @@ unarchived. Other channel types answer `409`.
   → the new content. `baseRevision` must be the current revision, or the
   save is refused with `409 revision_conflict`, so no edit is lost: fetch,
   merge and save again. `note` is at most 200 characters. Saving the
-  current text stores no revision and returns the content as it is. Each
-  account may save 30 times a minute (`429 rate_limited`).
+  current text stores no revision and returns the content as it is.
+- Each account may store 30 revisions a minute, by saving or restoring
+  (`429 rate_limited`). Only stored revisions count: saving or restoring
+  the current text, `409` conflicts and refused requests do not.
 - `GET /api/v1/documents/{id}/revisions?cursor&limit`: newest first,
   `{ revision, authorId, createdAt, note }`.
   `GET …/revisions/{revision}` adds its `markdown`.
 - `POST …/revisions/{revision}/restore`: saves that revision's text as a new
   revision (noted "Restored revision N"); history is never rewritten.
+  Restoring the current text stores nothing and returns the content.
 - `GET`, `POST /api/v1/documents/{id}/comments` `{ anchor?, body }`: oldest
   first; `anchor` (at most 200 characters) marks where in the text it
   refers to, as the client chooses; `body` 1–2000 characters. 20 comments

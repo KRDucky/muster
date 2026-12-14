@@ -48,7 +48,7 @@ const MAX_DOCUMENTS: i64 = 1000;
 /// Comments one account may post per `COMMENT_WINDOW`.
 const COMMENT_LIMIT: u32 = 20;
 const COMMENT_WINDOW: Duration = Duration::from_secs(60);
-/// Saves one account may make per `SAVE_WINDOW`; each stores a full copy.
+/// Revisions (saves and restores) one account may store per `SAVE_WINDOW`.
 const SAVE_LIMIT: u32 = 30;
 const SAVE_WINDOW: Duration = Duration::from_secs(60);
 
@@ -654,7 +654,9 @@ fn revision_conflict(current: i32) -> ApiError {
     )
 }
 
-/// Sets the document's text as a new revision, under the document lock.
+/// Sets the document's text as a new revision, under the document lock;
+/// `None` if it is the text already there. Each stored revision is a full
+/// copy, so `author` may store `SAVE_LIMIT` per `SAVE_WINDOW` (`429`).
 async fn new_revision(
     conn: &mut PgConnection,
     id: Uuid,
@@ -662,7 +664,18 @@ async fn new_revision(
     markdown: &str,
     author: Uuid,
     note: &str,
-) -> ApiResult<Content> {
+) -> ApiResult<Option<Content>> {
+    let unchanged: bool = sqlx::query_scalar("SELECT markdown = $2 FROM documents WHERE id = $1")
+        .bind(id)
+        .bind(markdown)
+        .fetch_one(&mut *conn)
+        .await?;
+    if unchanged {
+        return Ok(None);
+    }
+    if !allow_save(author) {
+        return Err(ApiError::rate_limited());
+    }
     let revision = current + 1;
     sqlx::query(
         "UPDATE documents SET markdown = $2, revision = $3, updated_at = now() WHERE id = $1",
@@ -673,13 +686,12 @@ async fn new_revision(
     .execute(&mut *conn)
     .await?;
     record_revision(conn, id, revision, markdown, author, note).await?;
-    load_content(conn, id).await
+    load_content(conn, id).await.map(Some)
 }
 
 /// `PUT /api/v1/documents/{id}/content` `{ markdown, baseRevision, note? }`:
 /// editors. `409 revision_conflict` unless `baseRevision` is the current
-/// revision. Saving the current text stores no revision; `429` past 30
-/// saves a minute.
+/// revision. Saving the current text stores no revision.
 async fn save(
     State(state): State<AppState>,
     session: Authenticated,
@@ -696,9 +708,6 @@ async fn save(
     if !problems.is_empty() {
         return Err(ApiError::validation(problems));
     }
-    if !allow_save(session.user_id) {
-        return Err(ApiError::rate_limited());
-    }
     let mut tx = state.db.begin().await?;
     let space = open_document(&mut tx, id, session.user_id, Need::Active, Hold::Edit).await?;
     space.ensure_editor()?;
@@ -707,15 +716,7 @@ async fn save(
     if input.base_revision != current {
         return Err(revision_conflict(current));
     }
-    let unchanged: bool = sqlx::query_scalar("SELECT markdown = $2 FROM documents WHERE id = $1")
-        .bind(id)
-        .bind(&input.markdown)
-        .fetch_one(&mut *tx)
-        .await?;
-    if unchanged {
-        return Ok(Json(load_content(&mut tx, id).await?));
-    }
-    let content = new_revision(
+    let Some(content) = new_revision(
         &mut tx,
         id,
         current,
@@ -723,7 +724,10 @@ async fn save(
         session.user_id,
         &input.note,
     )
-    .await?;
+    .await?
+    else {
+        return Ok(Json(load_content(&mut tx, id).await?));
+    };
     communities::levels::award_activity(&mut tx, space.membership.community_id, session.user_id)
         .await?;
     tx.commit().await?;
@@ -810,7 +814,7 @@ async fn revision(
 
 /// `POST /api/v1/documents/{id}/revisions/{revision}/restore`: editors.
 /// Saves that revision's text as a new revision; history is never
-/// rewritten.
+/// rewritten. Restoring the current text stores nothing.
 async fn restore(
     State(state): State<AppState>,
     session: Authenticated,
@@ -830,7 +834,11 @@ async fn restore(
     .await?
     .ok_or_else(ApiError::not_found)?;
     let note = format!("Restored revision {revision}");
-    let content = new_revision(&mut tx, id, current, &markdown, session.user_id, &note).await?;
+    let Some(content) =
+        new_revision(&mut tx, id, current, &markdown, session.user_id, &note).await?
+    else {
+        return Ok(Json(load_content(&mut tx, id).await?));
+    };
     tx.commit().await?;
     Ok(Json(content))
 }
