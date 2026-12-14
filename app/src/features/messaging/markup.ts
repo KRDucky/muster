@@ -53,7 +53,7 @@ function decorate(html: string, { meHandle, emotes }: { meHandle: string; emotes
       if (i % 2 === 0) return document.createTextNode(part);
       if (part.startsWith('@')) {
         const mention = Object.assign(document.createElement('span'), { className: 'mu-mention', textContent: part });
-        mention.dataset.me = String(part.slice(1).toLowerCase() === meHandle);
+        mention.dataset.me = String(part.slice(1).toLowerCase() === meHandle.toLowerCase());
         return mention;
       }
       const src = emotes.get(part.slice(1, -1));
