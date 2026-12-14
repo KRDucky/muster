@@ -87,7 +87,7 @@ describe('document editor', () => {
     expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).readOnly).toBe(true);
   });
 
-  it('saving my draft keeps a draft from before the update, then offers it with no conflict; Open it loads it as mine', async () => {
+  it('saving my draft keeps a draft from before the update, then offers it with no conflict; Open it loads it as mine on its own revision', async () => {
     const old = { markdown: 'Old work', baseRevision: 1, updatedAt: '' };
     useDocumentDrafts.setState({ drafts: { [DOC]: old } });
     useDocumentDrafts.getState().setDraft(MINE(), 'New text', 2, 'Old text');
@@ -102,8 +102,10 @@ describe('document editor', () => {
     expect(screen.queryByText(/Someone saved revision/)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Open it' }));
     await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Old work'));
-    expect(useDocumentDrafts.getState().drafts).toEqual({ [MINE()]: expect.objectContaining({ markdown: 'Old work', baseRevision: 3 }) });
-    expect(screen.queryByText(/Someone saved revision/)).toBeNull();
+    expect(useDocumentDrafts.getState().drafts).toEqual({ [MINE()]: expect.objectContaining({ markdown: 'Old work', baseRevision: 1 }) });
+    // Written against revision 1: the later revisions are not overwritten unseen; I choose in the conflict banner.
+    expect(await screen.findByText(/Someone saved revision 3 while you were editing revision 1/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByText("There's an unsaved draft of this page from before the update.")).toBeNull();
   });
 

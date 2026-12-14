@@ -130,11 +130,11 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
     if (key) clearDraft(key);
     if (query.data && editor) { baseRevision.current = query.data.revision; editor.commands.setContent(query.data.markdown, { contentType: 'markdown', emitUpdate: false }); setSource(query.data.markdown); }
   };
-  /** The old draft becomes mine on the current revision, so the next save is an ordinary save of its text. */
+  /** The old draft becomes mine on the revision it was written against: a document changed since then is a conflict. */
   const openOldDraft = () => {
-    if (!oldDraft || !key || !query.data || !editor) return;
-    baseRevision.current = query.data.revision;
-    setDraft(key, oldDraft.markdown, query.data.revision, query.data.markdown);
+    if (!oldDraft || !key || !editor) return;
+    baseRevision.current = oldDraft.baseRevision;
+    setDraft(key, oldDraft.markdown, oldDraft.baseRevision, oldDraft.base);
     clearDraft(docId);
     editor.commands.setContent(oldDraft.markdown, { contentType: 'markdown', emitUpdate: false });
     setSource(oldDraft.markdown);

@@ -35,10 +35,10 @@ function ChannelPage({ channel }: { channel: Channel }) {
   // An edit from before drafts had owners (keyed by the page alone): offered while I have none of my own.
   const oldKey = `page:${channel.id}`;
   const oldDraft = useDocumentDrafts((st) => (key && !draft ? st.drafts[oldKey] : undefined));
-  /** The old edit becomes mine on the current revision, so the next save is an ordinary save of its text. */
+  /** The old edit becomes mine on the revision it was written against: a page changed since then is a conflict on save. */
   const openOldDraft = () => {
-    if (!oldDraft || !key || !query.data) return;
-    useDocumentDrafts.getState().setDraft(key, oldDraft.markdown, query.data.revision, query.data.markdown);
+    if (!oldDraft || !key) return;
+    useDocumentDrafts.getState().setDraft(key, oldDraft.markdown, oldDraft.baseRevision, oldDraft.base);
     useDocumentDrafts.getState().clearDraft(oldKey);
     setOpen(true);
   };

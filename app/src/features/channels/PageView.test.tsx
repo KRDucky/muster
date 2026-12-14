@@ -134,7 +134,7 @@ describe('welcome and rules pages', () => {
     await waitFor(() => expect(screen.queryByLabelText('Page text')).toBeNull());
   });
 
-  it('offers a page edit from before the update; Open it edits it as mine on the current revision', async () => {
+  it('offers a page edit from before the update; Open it edits it as mine on the revision it was written against', async () => {
     perms = ['channels.manage'];
     useDocumentDrafts.setState({ drafts: { [`page:${R}`]: { markdown: 'Old rules work', baseRevision: 1, updatedAt: '' } } });
     show();
@@ -142,8 +142,11 @@ describe('welcome and rules pages', () => {
     expect(screen.queryByLabelText('Page text')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Open it' }));
     expect(((await screen.findByLabelText('Page text')) as HTMLTextAreaElement).value).toBe('Old rules work');
-    expect(useDocumentDrafts.getState().drafts).toEqual({ [draftKey(ME, `page:${R}`)]: expect.objectContaining({ markdown: 'Old rules work', baseRevision: 3 }) });
+    expect(useDocumentDrafts.getState().drafts).toEqual({ [draftKey(ME, `page:${R}`)]: expect.objectContaining({ markdown: 'Old rules work', baseRevision: 1 }) });
     expect(screen.queryByText("There's an unsaved draft of this page from before the update.")).toBeNull();
+    // Saving goes through the server's revision check, so the page's later edits are never overwritten unseen.
+    fireEvent.click(screen.getByRole('button', { name: 'Save page' }));
+    await waitFor(() => expect(pages.savePage).toHaveBeenCalledWith(R, 'Old rules work', 1));
   });
 
   it('drops a page edit from before the update only when I choose Discard it', async () => {
