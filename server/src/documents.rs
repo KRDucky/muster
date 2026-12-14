@@ -13,7 +13,7 @@
 //! silently lost.
 
 use std::{
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
     time::Duration,
 };
 
@@ -664,7 +664,7 @@ async fn new_revision(
     markdown: &str,
     author: Uuid,
     note: &str,
-) -> ApiResult<Option<Content>> {
+) -> ApiResult<Option<(Content, SaveSlot)>> {
     let unchanged: bool = sqlx::query_scalar("SELECT markdown = $2 FROM documents WHERE id = $1")
         .bind(id)
         .bind(markdown)
@@ -673,13 +673,9 @@ async fn new_revision(
     if unchanged {
         return Ok(None);
     }
-    // Counted by `count_save` once committed: what fails uses up nothing.
-    if !save_limiter()
-        .lock()
-        .is_ok_and(|mut limiter| limiter.allows(&author))
-    {
+    let Some(slot) = SaveSlot::reserve(author) else {
         return Err(ApiError::rate_limited());
-    }
+    };
     let revision = current + 1;
     sqlx::query(
         "UPDATE documents SET markdown = $2, revision = $3, updated_at = now() WHERE id = $1",
@@ -690,7 +686,7 @@ async fn new_revision(
     .execute(&mut *conn)
     .await?;
     record_revision(conn, id, revision, markdown, author, note).await?;
-    load_content(conn, id).await.map(Some)
+    Ok(Some((load_content(conn, id).await?, slot)))
 }
 
 /// `PUT /api/v1/documents/{id}/content` `{ markdown, baseRevision, note? }`:
@@ -720,7 +716,7 @@ async fn save(
     if input.base_revision != current {
         return Err(revision_conflict(current));
     }
-    let Some(content) = new_revision(
+    let Some((content, slot)) = new_revision(
         &mut tx,
         id,
         current,
@@ -735,7 +731,7 @@ async fn save(
     communities::levels::award_activity(&mut tx, space.membership.community_id, session.user_id)
         .await?;
     tx.commit().await?;
-    count_save(session.user_id);
+    slot.keep();
     Ok(Json(content))
 }
 
@@ -839,13 +835,13 @@ async fn restore(
     .await?
     .ok_or_else(ApiError::not_found)?;
     let note = format!("Restored revision {revision}");
-    let Some(content) =
+    let Some((content, slot)) =
         new_revision(&mut tx, id, current, &markdown, session.user_id, &note).await?
     else {
         return Ok(Json(load_content(&mut tx, id).await?));
     };
     tx.commit().await?;
-    count_save(session.user_id);
+    slot.keep();
     Ok(Json(content))
 }
 
@@ -871,15 +867,38 @@ macro_rules! comment_columns {
     };
 }
 
-fn save_limiter() -> &'static Mutex<FixedWindow<Uuid>> {
+fn save_mutex() -> &'static Mutex<FixedWindow<Uuid>> {
     static LIMITER: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
     LIMITER.get_or_init(|| Mutex::new(FixedWindow::new(SAVE_LIMIT, SAVE_WINDOW)))
 }
 
-/// Counts a committed revision against `user`'s saves.
-fn count_save(user: Uuid) {
-    if let Ok(mut limiter) = save_limiter().lock() {
-        limiter.hit(user);
+/// The counts stay valid if a holder panicked, so a poisoned lock is used.
+fn save_limiter() -> MutexGuard<'static, FixedWindow<Uuid>> {
+    save_mutex().lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One of `author`'s `SAVE_LIMIT` saves, taken before a revision is stored.
+/// Given back when dropped, unless `keep` is called once the revision is
+/// committed: a save that fails uses up nothing, and saves sent at once
+/// cannot together pass the limit.
+struct SaveSlot(Option<Uuid>);
+
+impl SaveSlot {
+    fn reserve(author: Uuid) -> Option<Self> {
+        let taken = save_limiter().hit(author);
+        taken.then(|| Self(Some(author)))
+    }
+
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for SaveSlot {
+    fn drop(&mut self) {
+        if let Some(author) = self.0.take() {
+            save_limiter().refund(&author);
+        }
     }
 }
 
@@ -1053,4 +1072,39 @@ async fn delete_comment(
         .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_slots_are_given_back_unless_kept() {
+        let author = Uuid::now_v7();
+        for _ in 0..SAVE_LIMIT * 2 {
+            drop(SaveSlot::reserve(author).expect("a dropped slot is given back"));
+        }
+        for _ in 0..SAVE_LIMIT {
+            SaveSlot::reserve(author).expect("under the limit").keep();
+        }
+        assert!(SaveSlot::reserve(author).is_none());
+    }
+
+    #[test]
+    fn a_poisoned_save_limiter_still_counts() {
+        std::thread::spawn(|| {
+            let _held = save_mutex().lock();
+            panic!("poisoning the save limiter");
+        })
+        .join()
+        .unwrap_err();
+        assert!(save_mutex().is_poisoned());
+        let author = Uuid::now_v7();
+        for _ in 0..SAVE_LIMIT {
+            SaveSlot::reserve(author)
+                .expect("a poisoned limiter still allows")
+                .keep();
+        }
+        assert!(SaveSlot::reserve(author).is_none());
+    }
 }

@@ -10191,6 +10191,80 @@ async fn a_failed_document_save_uses_up_nothing() {
     h.cleanup().await;
 }
 
+/// Saves sent at once cannot together store more than the limit.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn concurrent_document_saves_keep_to_the_limit() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 2, 206]).await;
+    let (_, owner) = h.account("dc_owner", false).await;
+    let owner = h.login(&owner).await;
+    let unit = community(&h, &owner, "Busy Docs").await;
+    let (status, _, wiki) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/communities/{unit}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "documents", "name": "wiki" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{wiki}");
+    let mut contents = Vec::new();
+    for n in 0..40 {
+        let (status, _, made) = h
+            .call(
+                Method::POST,
+                &format!(
+                    "/api/v1/channels/{}/documents",
+                    wiki["id"].as_str().unwrap()
+                ),
+                Some(&owner),
+                Some(json!({ "title": format!("Doc {n}"), "markdown": "v0" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        contents.push(format!(
+            "/api/v1/documents/{}/content",
+            made["id"].as_str().unwrap()
+        ));
+    }
+    // Each revision takes a while to store, so the saves overlap.
+    for statement in [
+        "CREATE OR REPLACE FUNCTION test_slow_revision() RETURNS trigger
+         LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.05); RETURN NEW; END $$",
+        "CREATE TRIGGER test_slow_revision BEFORE INSERT ON document_revisions
+         FOR EACH ROW EXECUTE FUNCTION test_slow_revision()",
+    ] {
+        sqlx::query(statement).execute(&h.pool).await.unwrap();
+    }
+    let saves = contents.iter().map(|content| {
+        h.call(
+            Method::PUT,
+            content,
+            Some(&owner),
+            Some(json!({ "markdown": "v1", "baseRevision": 1 })),
+        )
+    });
+    let statuses: Vec<StatusCode> = futures_util::future::join_all(saves)
+        .await
+        .into_iter()
+        .map(|(status, _, _)| status)
+        .collect();
+    for statement in [
+        "DROP TRIGGER test_slow_revision ON document_revisions",
+        "DROP FUNCTION test_slow_revision()",
+    ] {
+        sqlx::query(statement).execute(&h.pool).await.unwrap();
+    }
+    let stored = statuses.iter().filter(|s| **s == StatusCode::OK).count();
+    let refused = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert_eq!((stored, refused), (30, 10), "{statuses:?}");
+    h.cleanup().await;
+}
+
 /// Each stored revision is a full copy, so saving and restoring are
 /// limited per account; what stores nothing does not count.
 #[tokio::test]

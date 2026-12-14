@@ -81,6 +81,15 @@ impl<K: Hash + Eq> FixedWindow<K> {
         entry.1 += 1;
         true
     }
+
+    /// Takes back one event counted for `key` in its current window.
+    pub fn refund(&mut self, key: &K) {
+        if self.count(key) > 0
+            && let Some((_, count)) = self.counts.get_mut(key)
+        {
+            *count -= 1;
+        }
+    }
 }
 
 /// Groups addresses the way they are allocated: one IPv4 address, or one
