@@ -19058,6 +19058,20 @@ async fn automations() {
             .await
             .contains(&Uuid::parse_str(&verified).unwrap())
     );
+    // Accepting the same revision again triggers nothing.
+    let (status, _) = call(
+        Method::POST,
+        format!("/api/v1/channels/{rules}/page/accept"),
+        &member,
+        Some(json!({ "revision": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        run_due(&h.state).await.unwrap(),
+        0,
+        "a re-accept is not an event"
+    );
 
     // An automation acts on its creator's authority: when they lose it, it
     // pauses and says why; a manager can turn it back on as their own.
@@ -19172,11 +19186,19 @@ async fn automations() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, saved) = call(
+        Method::PUT,
+        format!("/api/v1/channels/{rules}/page"),
+        &owner,
+        Some(json!({ "markdown": "Be excellent, always", "baseRevision": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
     let (status, _) = call(
         Method::POST,
         format!("/api/v1/channels/{rules}/page/accept"),
         &member,
-        Some(json!({ "revision": 1 })),
+        Some(json!({ "revision": 2 })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
