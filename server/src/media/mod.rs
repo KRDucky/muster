@@ -980,7 +980,7 @@ impl Media {
         let all = room.routers[router].router.rtp_capabilities().clone();
         // In a broadcast channel, the video can only be H.264 (`hls`): the
         // plan picks it or refuses, before the stream running is touched.
-        let plan = if h264_only {
+        let planned = if h264_only {
             let mut capabilities = all.clone();
             capabilities.codecs.retain(|codec| {
                 let mime = codec_capability_mime(codec);
@@ -993,24 +993,35 @@ impl Media {
                 } else {
                     error
                 }
-            })?
+            })
         } else {
-            offer.plan(&all)?
+            offer.plan(&all)
         };
-        let peer = room.peers.entry(user).or_insert_with(|| Peer {
-            router,
-            ..Peer::default()
-        });
-        peer.end_ingest();
-        if plan
-            .sections
-            .iter()
-            .any(|planned| peer.producers.contains_key(&planned.source))
-        {
-            rooms.tidy(community, user);
-            return Err(ApiError::conflict(
-                "A screen is already being shared from the app",
-            ));
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(error) => {
+                // A newcomer's room may have just been made for this.
+                rooms.tidy(community, user);
+                return Err(error);
+            }
+        };
+        // Refusals leave the running stream alone: it is replaced only once
+        // the new one is made.
+        if let Some(peer) = room.peers.get(&user) {
+            let streaming = peer.ingest.as_ref().map(|i| i.sources.as_slice());
+            let from_app = |source: &Source| {
+                peer.producers.contains_key(source)
+                    && !streaming.is_some_and(|sources| sources.contains(source))
+            };
+            if plan
+                .sections
+                .iter()
+                .any(|planned| from_app(&planned.source))
+            {
+                return Err(ApiError::conflict(
+                    "A screen is already being shared from the app",
+                ));
+            }
         }
         let made = async {
             let mut options = WebRtcTransportOptions::new(WebRtcTransportListenInfos::new(
@@ -1054,6 +1065,7 @@ impl Media {
             router,
             ..Peer::default()
         });
+        peer.end_ingest();
         let sources = producers.iter().map(|(source, _)| *source).collect();
         peer.producers.extend(producers);
         peer.ingest = Some(Ingest {
@@ -1309,9 +1321,20 @@ impl Media {
     }
 
     /// Closes `user`'s own transports in `community`, with what runs on
-    /// them, keeping a WHIP stream. `false` when they had none.
-    pub async fn close_app(&self, community: Uuid, user: Uuid) -> bool {
+    /// them, keeping a WHIP stream, while `still_gone()` gives a hold.
+    /// `false` when nothing was closed.
+    pub async fn close_app<H>(
+        &self,
+        community: Uuid,
+        user: Uuid,
+        still_gone: impl FnOnce() -> Option<H>,
+    ) -> bool {
         let mut rooms = self.rooms.lock().await;
+        // Asked again under the lock, and held while closing, so a return
+        // keeps their media or comes after the close.
+        let Some(_held) = still_gone() else {
+            return false;
+        };
         let rooms = &mut *rooms;
         let Some(peer) = rooms
             .by_community

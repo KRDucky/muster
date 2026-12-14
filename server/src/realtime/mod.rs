@@ -138,6 +138,16 @@ impl Hub {
         self.epochs.lock().expect("hub lock").get(&user).copied()
     }
 
+    /// While `user` has stayed gone since `epoch`, a hold that keeps them
+    /// from coming back until it is dropped, so what is closed under it
+    /// cannot race a return. `None` once they came back.
+    pub(crate) fn hold_if_gone(&self, user: Uuid, epoch: Option<u64>) -> Option<impl Sized + '_> {
+        let connections = self.connections.lock().expect("hub lock");
+        let gone = !connections.contains_key(&user)
+            && self.epochs.lock().expect("hub lock").get(&user).copied() == epoch;
+        gone.then_some(connections)
+    }
+
     /// Drops `user`'s epoch once they have stayed gone since `epoch`, so the
     /// map holds only users connected or just gone.
     fn forget(&self, user: Uuid, epoch: Option<u64>) {
@@ -356,7 +366,10 @@ fn end_media_unless_back(state: &AppState, user: Uuid, epoch: Option<u64>) {
                 if back() {
                     break;
                 }
-                if media.close_app(community, user).await {
+                if media
+                    .close_app(community, user, || state.realtime.hold_if_gone(user, epoch))
+                    .await
+                {
                     tracing::info!(%community, %user, "media ended: no socket left");
                     crate::voice::resync(&state, community);
                     ended = true;
@@ -551,6 +564,37 @@ mod tests {
         assert!(hub.unregister(user, b_id));
         hub.forget(user, hub.epoch(user));
         assert!(hub.epochs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_return_waits_while_media_closes() {
+        use std::sync::atomic::AtomicBool;
+        let hub = Arc::new(Hub::default());
+        let user = Uuid::now_v7();
+        let (a, _qa, _) = connection(&hub, Uuid::now_v7());
+        let a_id = a.id;
+        hub.register(user, a);
+        assert!(hub.unregister(user, a_id));
+        let epoch = hub.epoch(user);
+        let held = hub.hold_if_gone(user, epoch).expect("gone");
+        let back = Arc::new(AtomicBool::new(false));
+        let (b, _qb, _) = connection(&hub, Uuid::now_v7());
+        let returning = {
+            let (hub, back) = (hub.clone(), back.clone());
+            std::thread::spawn(move || {
+                hub.register(user, b);
+                back.store(true, Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!back.load(Ordering::SeqCst), "a return waits for the close");
+        drop(held);
+        returning.join().unwrap();
+        assert!(back.load(Ordering::SeqCst));
+        assert!(
+            hub.hold_if_gone(user, epoch).is_none(),
+            "back: nothing closes"
+        );
     }
 
     #[test]

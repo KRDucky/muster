@@ -1409,7 +1409,8 @@ Off, the key endpoint answers `403` `ingest_disabled`.
   stream's resource. The key's owner must be in a voice channel with
   `voice.share` there, or a stream channel with `stream.live` (`403`
   without, `409` in neither), and not sharing a screen
-  from the app (`409`); a stream they were sending is replaced. One audio
+  from the app (`409`); a stream they were sending is replaced once the
+  new one is up, and kept when the new offer is refused. One audio
   and one video section at most, bundled and sending; Opus, and VP8, H.264
   (constrained baseline, baseline, main or high) or AV1, with RTX and
   simulcast by `rid` or SSRC passed through. Of H.264 simulcast only the

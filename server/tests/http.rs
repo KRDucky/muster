@@ -23186,12 +23186,8 @@ async fn whip_ingest_is_a_screen_share() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "the replaced stream is gone");
-    // A new offer the engine refuses once the running stream has ended
-    // (one SSRC in both sections): Bob is told what he received is gone.
-    sync().await;
-    let address = serve_app(&h).await;
-    let (mut bob_socket, _) = signed_in_socket(address, &bob.1).await;
-    drain(&mut bob_socket).await;
+    // A new offer the engine refuses (one SSRC in both sections) leaves
+    // the running stream going.
     let clash = WHIP_OFFER.replace("879687757", "879687758");
     let (status, _, body) = whip(
         &h,
@@ -23203,14 +23199,7 @@ async fn whip_ingest_is_a_screen_share() {
     )
     .await;
     assert!(status.is_client_error(), "{status}: {body}");
-    assert!(senders().await.is_empty());
-    loop {
-        let event = next_event(&mut bob_socket).await;
-        if event["type"] == "media.consumer.closed" {
-            break;
-        }
-    }
-    drop(bob_socket);
+    assert_eq!(senders().await.len(), 2, "the running stream goes on");
 
     // A suspended account's key stops working.
     sqlx::query("UPDATE users SET status = 'suspended' WHERE id = $1")

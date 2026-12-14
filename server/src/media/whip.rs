@@ -1084,14 +1084,8 @@ async fn publish(
     // A broadcast channel takes only H.264 (OBS's usual choice); an offer
     // without it is refused before any stream running is touched.
     let h264_only = crate::hls::h264_only(&state, community, user).await?;
-    let (transport, plan) = match media.ingest(community, user, &offer, h264_only).await {
-        Ok(made) => made,
-        Err(error) => {
-            // A refusal after the running stream ended: tell its viewers.
-            crate::voice::resync(&state, community);
-            return Err(error);
-        }
-    };
+    // A refusal leaves the running stream as it was.
+    let (transport, plan) = media.ingest(community, user, &offer, h264_only).await?;
     // The key may have been replaced or removed while the stream was set
     // up; that ended any stream already running, but not this one. Checked
     // again now, so a stream that started after it either fails here or was
@@ -1554,14 +1548,66 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert!(engine.close_app(community, alice).await);
+        // Back before the close: nothing is closed.
+        assert!(!engine.close_app(community, alice, || None::<()>).await);
+        assert_eq!(engine.senders(community).await.len(), 2);
+        assert!(engine.close_app(community, alice, || Some(())).await);
         let mut sending = engine.senders(community).await;
         sending.sort();
         assert_eq!(
             sending,
             [(alice, Source::Screen), (alice, Source::ScreenAudio)]
         );
-        assert!(!engine.close_app(community, alice).await, "nothing left");
+        assert!(
+            !engine.close_app(community, alice, || Some(())).await,
+            "nothing left"
+        );
+    }
+
+    /// An offer refused because the app sends one of its sources leaves the
+    /// running stream going.
+    #[tokio::test]
+    async fn a_conflicting_offer_keeps_the_stream() {
+        let engine = engine().await;
+        let (community, alice) = (Uuid::now_v7(), Uuid::now_v7());
+        // Video only from OBS, and screen sound from the app.
+        let audio = FFMPEG.find("m=audio").unwrap();
+        let video = FFMPEG.find("m=video").unwrap();
+        let video_only = format!("{}{}", &FFMPEG[..audio], &FFMPEG[video..])
+            .replace("a=group:BUNDLE 0 1", "a=group:BUNDLE 1");
+        let _stream = engine
+            .ingest(community, alice, &Offer::parse(&video_only).unwrap(), false)
+            .await
+            .unwrap();
+        let app = engine
+            .plain_transport(community, alice, None)
+            .await
+            .unwrap();
+        let parameters = serde_json::from_value(json!({
+            "codecs": [{
+                "mimeType": "audio/opus", "payloadType": 100, "clockRate": 48000,
+                "channels": 2, "parameters": {}, "rtcpFeedback": []
+            }],
+            "headerExtensions": [],
+            "encodings": [{ "ssrc": 4242 }],
+            "rtcp": { "cname": "", "reducedSize": true }
+        }))
+        .unwrap();
+        engine
+            .produce(app.id(), alice, Source::ScreenAudio, parameters)
+            .await
+            .unwrap();
+        let refused = engine
+            .ingest(community, alice, &Offer::parse(FFMPEG).unwrap(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        let mut sending = engine.senders(community).await;
+        sending.sort();
+        assert_eq!(
+            sending,
+            [(alice, Source::Screen), (alice, Source::ScreenAudio)]
+        );
     }
 
     /// A stream the engine refuses for a newcomer leaves no empty room.
@@ -1574,6 +1620,17 @@ mod tests {
         assert!(
             engine
                 .ingest(community, Uuid::now_v7(), &clash, false)
+                .await
+                .is_err()
+        );
+        assert!(!engine.communities().await.contains(&community));
+        // Refused before anything is made (no H.264 for a broadcast): same.
+        let vp8 =
+            Offer::parse(&FFMPEG.replace("a=rtpmap:106 H264/90000", "a=rtpmap:106 VP8/90000"))
+                .unwrap();
+        assert!(
+            engine
+                .ingest(community, Uuid::now_v7(), &vp8, true)
                 .await
                 .is_err()
         );

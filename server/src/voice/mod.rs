@@ -89,30 +89,22 @@ impl Passes {
     }
 }
 
-/// Held while a community's passes run: if one panics, the community is
-/// freed, so later requests start passes again.
-struct Turn<'a> {
-    passes: &'a Passes,
-    community: uuid::Uuid,
-}
-
-impl Drop for Turn<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.passes
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&self.community);
-        }
-    }
-}
-
 impl Passes {
-    fn turn(&self, community: uuid::Uuid) -> Turn<'_> {
-        Turn {
-            passes: self,
-            community,
+    /// Runs `pass` over `community` until no more is asked for. Each pass
+    /// is a task of its own, so one that panics is logged and the next
+    /// still runs.
+    async fn run<P, F>(&self, community: uuid::Uuid, pass: P)
+    where
+        P: Fn() -> F,
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        loop {
+            if let Err(error) = tokio::spawn(pass()).await {
+                tracing::error!(%community, %error, "voice routing pass panicked");
+            }
+            if !self.again(community) {
+                break;
+            }
         }
     }
 }
@@ -166,16 +158,37 @@ mod tests {
         assert!(!passes.again(two));
     }
 
-    #[test]
-    fn a_panicking_pass_frees_its_community() {
-        let passes = Passes::default();
+    /// A pass that panics is logged; a request made during it still gets
+    /// its pass, and the community is idle afterwards.
+    #[tokio::test]
+    async fn a_request_during_a_panicking_pass_still_runs() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let passes = Arc::new(Passes::default());
         let one = uuid::Uuid::now_v7();
         assert!(passes.ask(one));
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _turn = passes.turn(one);
-            panic!("pass failed");
-        }));
-        assert!(panicked.is_err());
-        assert!(passes.ask(one), "requests start passes again");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner = {
+            let (passes, calls) = (passes.clone(), calls.clone());
+            tokio::spawn(async move {
+                let asker = passes.clone();
+                passes
+                    .run(one, move || {
+                        let (passes, calls) = (asker.clone(), calls.clone());
+                        async move {
+                            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                                assert!(!passes.ask(one));
+                                panic!("pass failed");
+                            }
+                        }
+                    })
+                    .await;
+            })
+        };
+        let _ = runner.await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the queued request ran");
+        assert!(passes.ask(one), "idle again");
     }
 }

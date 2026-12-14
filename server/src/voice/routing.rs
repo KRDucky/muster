@@ -49,16 +49,20 @@ pub(crate) fn resync(state: &AppState, community: Uuid) {
     }
     let state = state.clone();
     tokio::spawn(async move {
-        let Some(server) = &state.voice else { return };
-        let _turn = server.passes.turn(community);
-        loop {
-            if let Err(error) = sync(&state, community).await {
-                tracing::warn!(%community, error = format!("{error:#}"), "voice routing failed");
-            }
-            if !server.passes.again(community) {
-                break;
-            }
-        }
+        let Some(server) = state.voice.clone() else {
+            return;
+        };
+        server
+            .passes
+            .run(community, || {
+                let state = state.clone();
+                async move {
+                    if let Err(error) = sync(&state, community).await {
+                        tracing::warn!(%community, error = format!("{error:#}"), "voice routing failed");
+                    }
+                }
+            })
+            .await;
     });
 }
 
