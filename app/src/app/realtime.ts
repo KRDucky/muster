@@ -4,7 +4,6 @@ import type { Page } from '@/services/types';
 import { services } from '@/services/container';
 import { qk } from '@/hooks/queries';
 import { useTyping } from '@/stores/typingStore';
-import { isUsable } from '@/stores/serverStore';
 
 type MessagePages = InfiniteData<Page<Message>, string | undefined>;
 
@@ -23,13 +22,17 @@ type ThreadData = { thread: ForumThread; posts: ForumPost[] };
 export function bindRealtime(qc: QueryClient): () => void {
   // A server signing in, out or ending its session changes who "me" is on that server only.
   const offServers = services().servers.subscribe((serverId, state) => {
-    // Signed out (or gone): nothing that server told the old account stays in memory or on screen. Open panels
-    // are reset (they show the server's state, not the old data); the rest is dropped. `connecting` is a recheck
-    // of the same session, not a change of account.
-    if (!isUsable(state) && state !== 'connecting') {
-      const fromServer = { predicate: (q: Query) => JSON.stringify(q.queryKey).includes(`${serverId}|`) };
+    // The account is gone (signed out, session ended, awaiting approval): nothing that server told it stays in
+    // memory or on screen. Open panels are reset (they show the server's state, not the old data); the rest is
+    // dropped. Unreachable, incompatible or disconnected servers keep theirs: the account did not change.
+    if (state === 'signed-out' || state === 'pending-approval') {
+      const fromServer = { predicate: (q: Query) => { const key = JSON.stringify(q.queryKey); return key.includes(`${serverId}|`) || key.includes(JSON.stringify(serverId)); } };
       void qc.resetQueries(fromServer).catch(() => undefined);
       qc.removeQueries({ ...fromServer, type: 'inactive' });
+      // Lists merged across servers (and "me" on the primary server) hold that account's part too.
+      const merged = { predicate: (q: Query) => { const [head, ...rest] = q.queryKey; return (head === 'events' && rest[2] === 'all') || ['me,primary', 'tasks,mine', 'docTree,all', 'live,all'].includes(q.queryKey.join()); } };
+      void qc.resetQueries(merged).catch(() => undefined);
+      qc.removeQueries({ ...merged, type: 'inactive' });
     }
     void qc.invalidateQueries({ queryKey: qk.account(serverId) });
     void qc.invalidateQueries({ queryKey: qk.sessions(serverId) });

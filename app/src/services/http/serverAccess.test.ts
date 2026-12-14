@@ -298,6 +298,16 @@ describe('server access', () => {
     expect(seen).toEqual(['signed-out']);
   });
 
+  it('ends the old session before signing in again on a signed-in server, so its account is forgotten first', async () => {
+    const { fetcher } = fakeNetwork({ [ORIGIN]: standardServer() });
+    const { servers, accounts } = createServerAccess({ fetcher, primaryOrigin: ORIGIN });
+    await accounts.signIn(ORIGIN, { username: 'alice', password: 'x'.repeat(15) });
+    const seen: string[] = [];
+    servers.subscribe((_id, state) => seen.push(state));
+    await accounts.signIn(ORIGIN, { username: 'bob', password: 'y'.repeat(15) });
+    expect(seen).toEqual(['signed-out', 'authenticated']);
+  });
+
   it('signs out on the server and locally, even if the server is unreachable', async () => {
     const { fetcher, requests } = fakeNetwork({ [ORIGIN]: standardServer() });
     const secrets = memory();

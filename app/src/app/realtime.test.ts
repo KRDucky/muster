@@ -61,6 +61,33 @@ describe('bindRealtime', () => {
     expect(qc.getQueryCache().findAll().map((q) => q.queryKey)).toEqual([qk.messages('https://b.example|c1')]);
   });
 
+  it("drops alice's identity, settings and her part of the merged lists when she signs out", () => {
+    const qc = new QueryClient();
+    const A = 'https://a.example';
+    const B = 'https://b.example';
+    const alice = { id: `${A}|u1`, displayName: 'Alice' };
+    for (const key of [qk.me(A), qk.me(), qk.sessions(A), qk.directMessages(A), qk.communityKinds(A)]) qc.setQueryData(key, alice);
+    qc.setQueryData(qk.tasks(null), [{ id: `${A}|t1` }, { id: `${B}|t2` }]);
+    qc.setQueryData(qk.eventsIn('2026-12-01', '2026-12-31'), [{ id: `${A}|e1` }]);
+    qc.setQueryData(qk.live(), [{ id: `${A}|s1` }]);
+    qc.setQueryData(qk.docTree(), [{ id: `${A}|p1` }]);
+    qc.setQueryData(qk.me(B), { id: `${B}|u9` });
+    bindRealtime(qc);
+    serverChanged(A, 'signed-out');
+    expect(qc.getQueryCache().findAll().filter((q) => q.state.data !== undefined).map((q) => q.queryKey)).toEqual([qk.me(B)]);
+  });
+
+  it('keeps the cache when a server is only unreachable, incompatible or disconnected: the account did not change', () => {
+    const qc = new QueryClient();
+    const A = 'https://a.example';
+    qc.setQueryData(qk.messages(`${A}|c1`), { pages: [], pageParams: [] });
+    qc.setQueryData(qk.me(A), { id: `${A}|u1` });
+    bindRealtime(qc);
+    for (const state of ['unavailable', 'incompatible', 'disconnected', 'connecting']) serverChanged(A, state);
+    expect(qc.getQueryData(qk.messages(`${A}|c1`))).toBeDefined();
+    expect(qc.getQueryData(qk.me(A))).toBeDefined();
+  });
+
   it('reloads the community lists when a server signs in or out', () => {
     const qc = new QueryClient();
     const spy = vi.spyOn(qc, 'invalidateQueries');
