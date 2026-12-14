@@ -83,6 +83,16 @@ describe('message markup', () => {
     expect([...box.querySelectorAll('.mu-mention')].map((m) => m.textContent)).toEqual(['@bob', '@ash']);
   });
 
+  it('starts a word after a block or line break: a mention there needs no space', () => {
+    const box = document.createElement('div');
+    box.innerHTML = renderMessage('[quote]hello[/quote]@bob', 'bbcode', { ...opts, emotes: new Map() });
+    expect([...box.querySelectorAll('.mu-mention')].map((m) => m.textContent)).toEqual(['@bob']);
+    box.innerHTML = renderMessage('[list][*]hello[*]@ash[/list]', 'bbcode', { ...opts, emotes: new Map() });
+    expect([...box.querySelectorAll('.mu-mention')].map((m) => m.textContent)).toEqual(['@ash']);
+    box.innerHTML = renderMessage('[b]hi[/b]@bob', 'bbcode', { ...opts, emotes: new Map() });
+    expect(box.querySelector('.mu-mention')).toBeNull();
+  });
+
   it('does not make a glued @name a mention when an emote follows it', () => {
     const box = document.createElement('div');
     box.innerHTML = renderMessage('**hi**@bob:o7:', 'markdown', opts);

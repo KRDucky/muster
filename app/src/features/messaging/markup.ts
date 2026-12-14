@@ -34,11 +34,16 @@ export function renderMessage(body: string, markup: MessageMarkup, opts: { meHan
 function decorate(html: string, { meHandle, emotes }: { meHandle: string; emotes: ReadonlyMap<string, string> }): string {
   const box = document.createElement('template');
   box.innerHTML = html;
-  const walker = document.createTreeWalker(box.content, NodeFilter.SHOW_TEXT);
+  const walker = document.createTreeWalker(box.content, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
   // Each text with the character before it in the message: `**hi**@bob` is not a mention.
+  // A line break or a block (quote, list item) starts a new word, like a space.
   const texts: { text: Text; glued: boolean }[] = [];
   let before = '';
+  let block: Element | null = null;
   for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (n instanceof Element) { if (n.nodeName === 'BR') before = ' '; continue; }
+    const inBlock = n.parentElement?.closest('blockquote, li') ?? null;
+    if (inBlock !== block) { before = ' '; block = inBlock; }
     const data = (n as Text).data;
     if (!n.parentElement?.closest('a, code')) texts.push({ text: n as Text, glued: before !== '' && !/\s/.test(before) });
     before = data.at(-1) ?? before;
