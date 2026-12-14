@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { DockviewReact, type DockviewReadyEvent } from 'dockview-react';
-import type { DockviewApi, DockviewGroupPanel, DockviewTheme } from 'dockview';
+import type { DockviewApi, DockviewGroupPanel, DockviewTheme } from 'dockview-react';
 import 'dockview-react/dist/styles/dockview.css';
 
 /** Floating cards: the gap between groups (px) matches `--mu-card-gap`. */

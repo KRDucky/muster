@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { DockviewApi } from 'dockview';
+import type { DockviewApi } from 'dockview-react';
 import { useShell } from '@/stores/shellStore';
 import { applyPending, bindDockviewApi, contentGroup, moduleHome, replaceCard, openChannel, openConversation, openForumBoard, openModule, retargetStaleChannel, routeOpen, unbindDockviewApi } from './actions';
 
