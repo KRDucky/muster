@@ -6159,6 +6159,97 @@ async fn signed_in_socket(address: SocketAddr, token: &str) -> (Socket, Value) {
     (ws, ready)
 }
 
+/// A session revoked while its socket waits to join (a media close holds
+/// the user's return) is refused with `4001` and gets nothing else.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn realtime_revoked_while_waiting_gets_nothing() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 120]).await;
+    let (user, name) = h.account("rt_wait", false).await;
+    let token = h.login(&name).await;
+    let address = serve_app(&h).await;
+    let (first, _) = signed_in_socket(address, &token).await;
+    drop(first);
+    // Gone: hold their return, as closing their media does.
+    let mut held = None;
+    for _ in 0..100 {
+        held = h.state.hold_return(user);
+        if held.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let held = held.expect("gone");
+    let mut ws = socket(address).await;
+    send_text(
+        &mut ws,
+        json!({ "type": "auth", "token": token }).to_string(),
+    )
+    .await;
+    // Authenticated, now waiting to join; then the session is revoked.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    muster_server::auth::revoke_session(&h.pool, &token)
+        .await
+        .unwrap();
+    drop(held);
+    let frame = loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .expect("a frame within five seconds");
+        match frame {
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            other => break other,
+        }
+    };
+    match frame {
+        Some(Ok(Message::Close(Some(close)))) => assert_eq!(u16::from(close.code), 4001),
+        other => panic!("expected a 4001 close and nothing before it, got {other:?}"),
+    }
+    h.cleanup().await;
+}
+
+/// A revocation wins over events queued before it: once a live socket is
+/// closed, not one more event goes out, only the `4001` close. The events
+/// and the close are queued before the server's task runs again (one
+/// thread), several times over, as the old order was a coin toss.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn realtime_revocation_wins_over_queued_events() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 121]).await;
+    let (user, name) = h.account("rt_queued", false).await;
+    let token = h.login(&name).await;
+    let address = serve_app(&h).await;
+    let events: Vec<Value> = (0..5)
+        .map(|n| json!({ "type": "test.event", "n": n }))
+        .collect();
+    for round in 0..8 {
+        let (mut ws, _) = signed_in_socket(address, &token).await;
+        h.state.queue_then_close(user, &events);
+        let frame = loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+                .await
+                .expect("a frame within five seconds");
+            match frame {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                other => break other,
+            }
+        };
+        match frame {
+            Some(Ok(Message::Close(Some(close)))) => {
+                assert_eq!(u16::from(close.code), 4001, "round {round}")
+            }
+            other => panic!("round {round}: expected only a 4001 close, got {other:?}"),
+        }
+    }
+    h.cleanup().await;
+}
+
 fn presence_event(user: &Uuid, presence: &str) -> Value {
     json!({ "type": "presence.changed", "userId": user, "presence": presence })
 }
@@ -19668,6 +19759,112 @@ async fn voice_removes_who_may_not_connect() {
     h.cleanup().await;
 }
 
+/// A client that goes away without leaving (sleep, crash, lost network)
+/// loses its media once its last realtime socket has been gone a short
+/// while; a page reload, whose new socket comes in time, keeps it.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_media_ends_with_the_last_socket() {
+    let _serial = serial().await;
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
+    let mut h = Harness::build_with([127, 0, 1, 118], "", None, move |state| {
+        state.with_media(Some(media))
+    })
+    .await;
+    let (owner_id, owner) = h.account("vls_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Voice Last Socket").await;
+    let community_id = Uuid::parse_str(&id).unwrap();
+    let address = serve_app(&h).await;
+    let in_media = || {
+        let media = rig.media.clone();
+        async move { media.members(community_id).await.contains(&owner_id) }
+    };
+    // Past the server's grace for a new socket.
+    let wait = || tokio::time::sleep(std::time::Duration::from_secs(12));
+
+    // A reload: the old socket closes and a new one comes at once.
+    let (first, _) = signed_in_socket(address, &owner).await;
+    rig.connect(&id, [owner_id]).await;
+    drop(first);
+    let (second, _) = signed_in_socket(address, &owner).await;
+    wait().await;
+    assert!(in_media().await, "a reload keeps media");
+
+    // Gone for good: media closes.
+    drop(second);
+    wait().await;
+    assert!(!in_media().await, "media outlives the client");
+    h.cleanup().await;
+}
+
+/// A transport whose client sent its DTLS parameters but never completed
+/// ICE is closed after a while; one created and not yet connected (a
+/// listener nobody speaks to yet, mediasoup-client connecting lazily) is
+/// kept.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_closes_transports_ice_never_connects() {
+    let _serial = serial().await;
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
+    let mut h = Harness::build_with([127, 0, 1, 119], "", None, move |state| {
+        state.with_media(Some(media))
+    })
+    .await;
+    let (_, owner) = h.account("vice_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Voice ICE").await;
+    let post = |path: &str, body: Value| {
+        let (h, token, path) = (&h, owner.clone(), path.to_owned());
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&token), Some(body)).await;
+            (status, body)
+        }
+    };
+    let (status, rtp) = post("/api/v1/media/capabilities", json!({ "communityId": id })).await;
+    assert_eq!(status, StatusCode::OK, "{rtp}");
+    let (status, recv) = post(
+        "/api/v1/media/transports",
+        json!({ "communityId": id, "direction": "recv", "rtpCapabilities": rtp }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{recv}");
+    let (status, send) = post(
+        "/api/v1/media/transports",
+        json!({ "communityId": id, "direction": "send" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{send}");
+    let send_path = format!("/api/v1/media/transports/{}", send["id"].as_str().unwrap());
+    let recv_path = format!("/api/v1/media/transports/{}", recv["id"].as_str().unwrap());
+    let dtls = json!({
+        "dtlsParameters": {
+            "role": "client",
+            "fingerprints": [{ "algorithm": "sha-256", "value":
+                "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99" }]
+        }
+    });
+    let (status, body) = post(&format!("{send_path}/connect"), dtls).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    // Past the server's ICE grace (15 seconds).
+    tokio::time::sleep(std::time::Duration::from_secs(17)).await;
+    let (status, _, _) = h.call(Method::DELETE, &recv_path, Some(&owner), None).await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "an unconnected transport is kept"
+    );
+    let (status, _, _) = h.call(Method::DELETE, &send_path, Some(&owner), None).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a connect without ICE is closed"
+    );
+    h.cleanup().await;
+}
+
 /// The next `voice.*` event on `socket`, skipping others (presence).
 async fn next_voice_event(socket: &mut Socket) -> Value {
     loop {
@@ -21123,13 +21320,17 @@ async fn voice_moderation() {
     h.cleanup().await;
 }
 
+/// One packet received: when, and the sender's own sequence number, which
+/// it puts at the end of each payload (the SFU rewrites the header's).
+type Arrival = (std::time::Instant, u16);
+
 /// RTP packets with `ssrc` arriving on `socket`, by arrival time, until
 /// the task is aborted. Others (mediasoup's probes, RTCP) are skipped.
 fn arrivals(
     socket: tokio::net::UdpSocket,
     ssrc: u32,
 ) -> (
-    Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+    Arc<std::sync::Mutex<Vec<Arrival>>>,
     tokio::task::JoinHandle<()>,
 ) {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -21138,8 +21339,16 @@ fn arrivals(
         async move {
             let mut buffer = [0_u8; 1500];
             while let Ok(len) = socket.recv(&mut buffer).await {
-                if len >= 12 && buffer[8..12] == ssrc.to_be_bytes() {
-                    seen.lock().unwrap().push(std::time::Instant::now());
+                if len >= 14 && buffer[8..12] == ssrc.to_be_bytes() {
+                    // Without any padding (its length is the last byte).
+                    let padding = if buffer[0] & 0x20 != 0 {
+                        usize::from(buffer[len - 1])
+                    } else {
+                        0
+                    };
+                    let end = len - padding;
+                    let seq = u16::from_be_bytes([buffer[end - 2], buffer[end - 1]]);
+                    seen.lock().unwrap().push((std::time::Instant::now(), seq));
                 }
             }
         }
@@ -21284,6 +21493,7 @@ async fn voice_measure_routing() {
             packet.extend_from_slice(&(u32::from(seq) * 960).to_be_bytes());
             packet.extend_from_slice(&1111_u32.to_be_bytes());
             packet.extend_from_slice(&[0xf8, 0xff, 0xfe]);
+            packet.extend_from_slice(&seq.to_be_bytes());
             socket.send_to(&packet, target).await.unwrap();
         }
     });
@@ -21303,19 +21513,23 @@ async fn voice_measure_routing() {
         tasks.push(task);
     }
     let [in_command, in_alpha, in_bravo] = [0, 1, 2].map(|i| heard[i].clone());
-    let first_after = |seen: &Arc<std::sync::Mutex<Vec<Instant>>>, after: Instant| {
-        seen.lock().unwrap().iter().copied().find(|at| *at >= after)
+    let first_after = |seen: &Arc<std::sync::Mutex<Vec<Arrival>>>, after: Instant| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .find(|(at, _)| *at >= after)
     };
-    let wait_for = |seen: Arc<std::sync::Mutex<Vec<Instant>>>, after: Instant| async move {
+    let wait_for = |seen: Arc<std::sync::Mutex<Vec<Arrival>>>, after: Instant| async move {
         for _ in 0..500 {
-            if let Some(at) = first_after(&seen, after) {
-                return at;
+            if let Some(arrival) = first_after(&seen, after) {
+                return arrival;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         panic!("nothing received");
     };
-    let first = wait_for(in_command.clone(), started).await;
+    let (first, _) = wait_for(in_command.clone(), started).await;
     eprintln!(
         "transport to heard in own channel (produce, route, first packet): {} ms",
         (first - started).as_millis()
@@ -21336,7 +21550,7 @@ async fn voice_measure_routing() {
             )
             .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let at = wait_for(in_alpha.clone(), t0).await;
+        let (at, _) = wait_for(in_alpha.clone(), t0).await;
         press.push((at - t0).as_secs_f64() * 1000.0);
         tokio::time::sleep(hold).await;
         // The Command channel was cut off for the whisper.
@@ -21351,11 +21565,19 @@ async fn voice_measure_routing() {
             .call(Method::DELETE, "/api/v1/voice/transmit", Some(&owner), None)
             .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let back = wait_for(in_command.clone(), t1).await;
+        let (back, resumed_at) = wait_for(in_command.clone(), t1).await;
         release.push((back - t1).as_secs_f64() * 1000.0);
         tokio::time::sleep(hold).await;
-        let last = in_alpha.lock().unwrap().last().copied().unwrap();
-        assert!(last < t1 + hold / 2, "Alpha still hears after release");
+        // Alpha is cut before the channel resumes, however long that took
+        // or however late a packet is read: by the sender's own numbering,
+        // the last packet Alpha got was sent before the first one the
+        // channel got again; and nothing reached Alpha since.
+        let (last, cut_at) = in_alpha.lock().unwrap().last().copied().unwrap();
+        assert!(
+            (resumed_at.wrapping_sub(cut_at) as i16) > 0
+                && first_after(&in_alpha, Instant::now() - hold / 2).is_none(),
+            "Alpha still hears after release (packet {cut_at}; the channel resumed at {resumed_at})"
+        );
         cut.push(last.saturating_duration_since(t1).as_secs_f64() * 1000.0);
     }
     sender.abort();
@@ -22498,6 +22720,20 @@ async fn voice_video_follows_channel() {
         owner_gets.contains(&(alice.0, Source::ScreenAudio)),
         "{owner_gets:?}"
     );
+
+    // Screen sound is speech by other means: denied `voice.speak`, she is
+    // not heard through it either.
+    set(
+        &lobby,
+        json!({ "userId": alice.0, "deny": ["voice.video", "voice.speak"] }),
+    )
+    .await;
+    sync().await;
+    let owner_gets = receiving(owner.0).await;
+    assert!(
+        !owner_gets.contains(&(alice.0, Source::ScreenAudio)),
+        "{owner_gets:?}"
+    );
     h.cleanup().await;
 }
 
@@ -23066,6 +23302,20 @@ async fn whip_ingest_is_a_screen_share() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "the replaced stream is gone");
+    // A new offer the engine refuses (one SSRC in both sections) leaves
+    // the running stream going.
+    let clash = WHIP_OFFER.replace("879687757", "879687758");
+    let (status, _, body) = whip(
+        &h,
+        Method::POST,
+        "/api/v1/media/whip",
+        Some(&renewed),
+        "application/sdp",
+        &clash,
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}: {body}");
+    assert_eq!(senders().await.len(), 2, "the running stream goes on");
 
     // A suspended account's key stops working.
     sqlx::query("UPDATE users SET status = 'suspended' WHERE id = $1")

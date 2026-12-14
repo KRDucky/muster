@@ -68,12 +68,6 @@ async fn main() -> Result<()> {
                 Some(web)
             }
             None => None,
-        })
-        .with_media(match config.media.clone() {
-            Some(settings) => Some(Arc::new(
-                muster_server::media::Media::start(settings).await?,
-            )),
-            None => None,
         });
     if config.outbound_allow_local {
         tracing::warn!(
@@ -82,6 +76,19 @@ async fn main() -> Result<()> {
         );
         state = state.with_local_outbound()?;
     }
+    let listener = tokio::net::TcpListener::bind(config.bind)
+        .await
+        .context("Failed to bind HTTP listener")?;
+    // The media workers start last, so a failed setup (the bind included)
+    // never starts them.
+    let media = match config.media.clone() {
+        Some(settings) => Some(Arc::new(
+            muster_server::media::Media::start(settings).await?,
+        )),
+        None => None,
+    };
+    let media_died = media.clone();
+    let state = state.with_media(media);
     tokio::spawn(muster_server::webhooks::deliver::run(state.clone()));
     tokio::spawn(muster_server::announce::run(
         state.clone(),
@@ -90,24 +97,38 @@ async fn main() -> Result<()> {
     tokio::spawn(muster_server::voice::run(state.clone()));
     let app = muster_server::app(state);
 
-    let listener = tokio::net::TcpListener::bind(config.bind)
-        .await
-        .context("Failed to bind HTTP listener")?;
-
     tracing::info!(
         address = %config.bind,
         version = env!("CARGO_PKG_VERSION"),
         "Muster server started"
     );
 
-    axum::serve(
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(muster_server::shutdown_signal())
+    .with_graceful_shutdown(async {
+        let _ = stopped.await;
+    })
+    .into_future();
+    let died = async {
+        match &media_died {
+            Some(media) => media.died().await,
+            None => std::future::pending().await,
+        }
+    };
+    // An error after a media worker died, so systemd or Docker's restart
+    // policy restarts the server with working voice.
+    muster_server::serve_until(
+        server,
+        stop,
+        muster_server::shutdown_signal(),
+        died,
+        Duration::from_secs(5),
+    )
     .await?;
 
     tracing::info!("Muster server stopped");
-
     Ok(())
 }

@@ -25,7 +25,11 @@ use std::{
     net::{IpAddr, SocketAddr},
     num::{NonZeroU8, NonZeroU32},
     ops::RangeInclusive,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -544,6 +548,25 @@ struct Rooms {
 }
 
 impl Rooms {
+    /// Closes `listener`'s receiving transport in `community`, with its
+    /// consumers (added to `closed`), forgetting them once nothing is left.
+    fn cut_off(&mut self, community: Uuid, listener: Uuid, closed: &mut Vec<(Uuid, ConsumerId)>) {
+        let Some(peer) = self
+            .by_community
+            .get_mut(&community)
+            .and_then(|room| room.peers.get_mut(&listener))
+        else {
+            return;
+        };
+        if let Some(transport) = peer.transports.remove(&Direction::Recv) {
+            self.owners.remove(&transport.id());
+        }
+        for (_, consumer) in peer.consumers.drain() {
+            closed.push((listener, consumer.id()));
+        }
+        self.tidy(community, listener);
+    }
+
     /// Forgets `user` in `community` once they have nothing left there, and
     /// the room once it has no one.
     fn tidy(&mut self, community: Uuid, user: Uuid) {
@@ -566,6 +589,8 @@ pub struct Media {
     /// Keeps the workers' threads alive.
     _manager: WorkerManager,
     workers: Vec<Worker>,
+    /// Told when a worker dies (`died`).
+    died: Arc<tokio::sync::Notify>,
     next: AtomicUsize,
     rooms: Mutex<Rooms>,
 }
@@ -582,6 +607,7 @@ impl Media {
     /// Starts `settings.workers` workers.
     pub async fn start(settings: Settings) -> Result<Self> {
         let manager = WorkerManager::new();
+        let died = Arc::new(tokio::sync::Notify::new());
         let mut workers = Vec::with_capacity(settings.workers);
         for _ in 0..settings.workers {
             let mut worker_settings = WorkerSettings::default();
@@ -591,7 +617,13 @@ impl Media {
                 .await
                 .context("Failed to start a media worker")?;
             worker
-                .on_dead(|result| tracing::error!(?result, "Media worker died"))
+                .on_dead({
+                    let died = died.clone();
+                    move |result| {
+                        tracing::error!(?result, "Media worker died");
+                        died.notify_one();
+                    }
+                })
                 .detach();
             workers.push(worker);
         }
@@ -600,9 +632,17 @@ impl Media {
             settings,
             _manager: manager,
             workers,
+            died,
             next: AtomicUsize::new(0),
             rooms: Mutex::new(Rooms::default()),
         })
+    }
+
+    /// Resolves once a worker has died. Voice cannot recover in-process,
+    /// so the server shuts down and exits with an error for its service
+    /// manager to restart it.
+    pub async fn died(&self) {
+        self.died.notified().await;
     }
 
     /// `ok` while every worker runs.
@@ -940,7 +980,7 @@ impl Media {
         let all = room.routers[router].router.rtp_capabilities().clone();
         // In a broadcast channel, the video can only be H.264 (`hls`): the
         // plan picks it or refuses, before the stream running is touched.
-        let plan = if h264_only {
+        let planned = if h264_only {
             let mut capabilities = all.clone();
             capabilities.codecs.retain(|codec| {
                 let mime = codec_capability_mime(codec);
@@ -953,26 +993,35 @@ impl Media {
                 } else {
                     error
                 }
-            })?
+            })
         } else {
-            offer.plan(&all)?
+            offer.plan(&all)
         };
-        let peer = room.peers.entry(user).or_insert_with(|| Peer {
-            router,
-            ..Peer::default()
-        });
-        peer.end_ingest();
-        if plan
-            .sections
-            .iter()
-            .any(|planned| peer.producers.contains_key(&planned.source))
-        {
-            if peer.is_empty() {
-                room.peers.remove(&user);
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(error) => {
+                // A newcomer's room may have just been made for this.
+                rooms.tidy(community, user);
+                return Err(error);
             }
-            return Err(ApiError::conflict(
-                "A screen is already being shared from the app",
-            ));
+        };
+        // Refusals leave the running stream alone: it is replaced only once
+        // the new one is made.
+        if let Some(peer) = room.peers.get(&user) {
+            let streaming = peer.ingest.as_ref().map(|i| i.sources.as_slice());
+            let from_app = |source: &Source| {
+                peer.producers.contains_key(source)
+                    && !streaming.is_some_and(|sources| sources.contains(source))
+            };
+            if plan
+                .sections
+                .iter()
+                .any(|planned| from_app(&planned.source))
+            {
+                return Err(ApiError::conflict(
+                    "A screen is already being shared from the app",
+                ));
+            }
         }
         let made = async {
             let mut options = WebRtcTransportOptions::new(WebRtcTransportListenInfos::new(
@@ -1005,19 +1054,18 @@ impl Media {
             ApiResult::Ok((transport, producers))
         }
         .await;
+        let (transport, producers) = match made {
+            Ok(made) => made,
+            Err(error) => {
+                rooms.tidy(community, user);
+                return Err(error);
+            }
+        };
         let peer = room.peers.entry(user).or_insert_with(|| Peer {
             router,
             ..Peer::default()
         });
-        let (transport, producers) = match made {
-            Ok(made) => made,
-            Err(error) => {
-                if peer.is_empty() {
-                    room.peers.remove(&user);
-                }
-                return Err(error);
-            }
-        };
+        peer.end_ingest();
         let sources = producers.iter().map(|(source, _)| *source).collect();
         peer.producers.extend(producers);
         peer.ingest = Some(Ingest {
@@ -1272,6 +1320,43 @@ impl Media {
         true
     }
 
+    /// Closes `user`'s own transports in `community`, with what runs on
+    /// them, keeping a WHIP stream, while `still_gone()` gives a hold.
+    /// `false` when nothing was closed.
+    pub async fn close_app<H>(
+        &self,
+        community: Uuid,
+        user: Uuid,
+        still_gone: impl FnOnce() -> Option<H>,
+    ) -> bool {
+        let mut rooms = self.rooms.lock().await;
+        // Asked again under the lock, and held while closing, so a return
+        // keeps their media or comes after the close.
+        let Some(_held) = still_gone() else {
+            return false;
+        };
+        let rooms = &mut *rooms;
+        let Some(peer) = rooms
+            .by_community
+            .get_mut(&community)
+            .and_then(|room| room.peers.get_mut(&user))
+        else {
+            return false;
+        };
+        if peer.transports.is_empty() {
+            return false;
+        }
+        for (_, transport) in peer.transports.drain() {
+            rooms.owners.remove(&transport.id());
+        }
+        let ingest = peer.ingest.as_ref().map(|i| i.sources.clone());
+        peer.producers
+            .retain(|source, _| ingest.as_ref().is_some_and(|i| i.contains(source)));
+        peer.consumers.clear();
+        rooms.tidy(community, user);
+        true
+    }
+
     /// Applies `community`'s routing. `receives(listener, sender, source)`
     /// decides which consumers run. Every member with a receiving transport
     /// gets a consumer, created paused:
@@ -1288,8 +1373,9 @@ impl Media {
     ///
     /// Consumers are paused before any is resumed, so a listener never
     /// hears an old and a new audience at once. A listener whose pause
-    /// fails is cut off (its receiving transport closed) rather than left
-    /// receiving someone it may not; the pass then reports the failure.
+    /// fails is cut off (its receiving transport closed) before anyone is
+    /// resumed, rather than left receiving someone it may not; the pass
+    /// then reports the failure.
     pub async fn route(
         &self,
         community: Uuid,
@@ -1447,7 +1533,7 @@ impl Media {
             for (producer, consumer) in &peer.consumers {
                 if !wanted(listener, producer)
                     && !consumer.paused()
-                    && let Err(error) = consumer.pause().await
+                    && let Err(error) = pause(consumer).await
                 {
                     routed.cut_off.push(listener);
                     failure.get_or_insert(error.into());
@@ -1455,17 +1541,30 @@ impl Media {
                 }
             }
         }
+        // Who could not be paused is cut off before anyone is resumed.
         for &listener in &routed.cut_off {
-            let peer = peers.get_mut(&listener).expect("listed");
-            if let Some(transport) = peer.transports.remove(&Direction::Recv) {
-                rooms.owners.remove(&transport.id());
-            }
-            for (_, consumer) in peer.consumers.drain() {
-                routed.closed.push((listener, consumer.id()));
-            }
+            rooms.cut_off(community, listener, &mut routed.closed);
         }
+        // What this pass made for them they were never told of: neither
+        // made nor closed, for them.
+        let unannounced: HashSet<ConsumerId> = routed
+            .created
+            .iter()
+            .filter(|made| routed.cut_off.contains(&made.listener))
+            .map(|made| made.consumer.id)
+            .collect();
+        routed
+            .created
+            .retain(|made| !unannounced.contains(&made.consumer.id));
+        routed
+            .closed
+            .retain(|(_, consumer)| !unannounced.contains(consumer));
         // Then resume.
-        for (&listener, peer) in peers.iter_mut() {
+        let peers = rooms
+            .by_community
+            .get_mut(&community)
+            .map(|room| &mut room.peers);
+        for (&listener, peer) in peers.into_iter().flatten() {
             for (producer, consumer) in &peer.consumers {
                 if !wanted(listener, producer) {
                     continue;
@@ -1599,6 +1698,88 @@ pub struct Consumed {
     pub producer_id: ProducerId,
     pub kind: MediaKind,
     pub rtp_parameters: RtpParameters,
+}
+
+/// Pauses `consumer`. In tests, fails for the one `tests::FAIL_PAUSE`
+/// names, as a pause the worker refuses would.
+async fn pause(consumer: &Consumer) -> Result<(), mediasoup::worker::RequestError> {
+    #[cfg(test)]
+    if tests::FAIL_PAUSE.get() == Some(consumer.id()) {
+        return Err(mediasoup::worker::RequestError::ChannelClosed);
+    }
+    consumer.pause().await
+}
+
+/// Whether ICE, checked a grace after the client connected or lost it,
+/// has stalled.
+fn stalled(ice: mediasoup::types::data_structures::IceState) -> bool {
+    use mediasoup::types::data_structures::IceState;
+    // ICE-lite never goes back to `New`.
+    matches!(ice, IceState::New | IceState::Disconnected)
+}
+
+/// One pending timer, cancelled when the next replaces it.
+#[derive(Default)]
+struct Rearm(std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>);
+
+impl Rearm {
+    fn set(&self, timer: tokio::task::JoinHandle<()>) {
+        let mut pending = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(old) = pending.replace(timer) {
+            old.abort();
+        }
+    }
+}
+
+/// Closes `user`'s `transport` `after` from now if its ICE has stalled.
+fn close_if_stalled(
+    state: &AppState,
+    transport: &WebRtcTransport,
+    user: Uuid,
+    after: Duration,
+) -> tokio::task::JoinHandle<()> {
+    // Weak: a transport closed or replaced meanwhile is not kept open.
+    let (weak, id, state) = (transport.downgrade(), transport.id(), state.clone());
+    tokio::spawn(async move {
+        tokio::time::sleep(after).await;
+        if !weak
+            .upgrade()
+            .is_some_and(|transport| stalled(transport.ice_state()))
+        {
+            return;
+        }
+        if let Some(media) = state.media()
+            && let Ok(community) = media.close_transport(id, user).await
+        {
+            tracing::info!(%community, %user, "closed a transport whose ICE stalled");
+            crate::voice::resync(&state, community);
+        }
+    })
+}
+
+/// Watches `user`'s `transport` once its client connects it: closed when
+/// ICE has not connected `ICE_GRACE` later, or was lost and not regained
+/// within `ICE_GRACE` of the latest loss (one timer per transport). A
+/// transport never connected is left alone: clients connect one only when
+/// they first send or receive on it.
+fn watch_ice(state: &AppState, transport: &WebRtcTransport, user: Uuid) {
+    let timer = std::sync::Arc::new(Rearm::default());
+    timer.set(close_if_stalled(state, transport, user, ICE_GRACE));
+    let (weak, state) = (transport.downgrade(), state.clone());
+    let runtime = tokio::runtime::Handle::current();
+    transport
+        .on_ice_state_change(move |ice| {
+            if ice == mediasoup::types::data_structures::IceState::Disconnected
+                && let Some(transport) = weak.upgrade()
+            {
+                let _runtime = runtime.enter();
+                timer.set(close_if_stalled(&state, &transport, user, ICE_GRACE));
+            }
+        })
+        .detach();
 }
 
 /// One pass: closes the transports, with their producers and consumers, of
@@ -1763,6 +1944,10 @@ struct TransportDescriptor {
     dtls_parameters: DtlsParameters,
 }
 
+/// How long a member transport may go without ICE once its client has
+/// connected it (`watch_ice`).
+const ICE_GRACE: Duration = Duration::from_secs(15);
+
 /// `POST /api/v1/media/transports` `{ communityId, direction,
 /// rtpCapabilities? }`: a WebRTC transport, replacing the member's previous
 /// one in that direction. Needs `voice.connect`.
@@ -1852,6 +2037,7 @@ async fn connect(
         })
         .await
         .map_err(media_rejected)?;
+    watch_ice(&state, &transport, session.user_id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2777,6 +2963,173 @@ mod tests {
                 .status(),
             StatusCode::NOT_FOUND
         );
+    }
+
+    /// Each ICE loss restarts the transport's one close timer rather than
+    /// adding another.
+    #[tokio::test]
+    async fn a_new_timer_replaces_the_pending_one() {
+        let rearm = Rearm::default();
+        let fired = std::sync::Arc::new(AtomicUsize::new(0));
+        for _ in 0..3 {
+            let fired = fired.clone();
+            rearm.set(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                fired.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+    }
+
+    /// ICE that never connected (ICE-lite never goes back to `New`) or
+    /// was lost and not regained has stalled; a connection that came back
+    /// has not.
+    #[test]
+    fn ice_stalls() {
+        use mediasoup::types::data_structures::IceState;
+        assert!(stalled(IceState::New));
+        assert!(stalled(IceState::Disconnected));
+        assert!(!stalled(IceState::Connected));
+        assert!(!stalled(IceState::Completed));
+    }
+
+    /// A listener cut off after a failed pause, with nothing else left in
+    /// the room, no longer counts as in media, and an empty room goes.
+    #[test]
+    fn cut_off_forgets_an_emptied_listener() {
+        let (community, listener) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut rooms = Rooms::default();
+        rooms.by_community.insert(
+            community,
+            Room {
+                routers: Vec::new(),
+                peers: HashMap::from([(listener, Peer::default())]),
+                pipes: HashMap::new(),
+            },
+        );
+        rooms.cut_off(community, listener, &mut Vec::new());
+        assert!(rooms.by_community.is_empty());
+    }
+
+    thread_local! {
+        /// The consumer whose pause fails (`super::pause`).
+        pub(super) static FAIL_PAUSE: std::cell::Cell<Option<ConsumerId>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// A listener whose pause fails is cut off before anyone is resumed,
+    /// so they never hear the old speaker while the new one is heard.
+    #[tokio::test]
+    async fn a_failed_pause_cuts_off_before_resuming() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let media = Media::start(Settings::new(ip, None, 45100..=45199, 1).unwrap())
+            .await
+            .unwrap();
+        let community = Uuid::now_v7();
+        let (alice, carol, erin, bob, dave) = (
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bob_closed = {
+            let recv = media
+                .plain_transport(community, bob, Some("127.0.0.1:9".parse().unwrap()))
+                .await
+                .unwrap();
+            let order = order.clone();
+            recv.on_close(Box::new(move || order.lock().unwrap().push("bob cut off")))
+        };
+        drop(
+            media
+                .plain_transport(community, dave, Some("127.0.0.1:9".parse().unwrap()))
+                .await
+                .unwrap(),
+        );
+        for (speaker, ssrc) in [(alice, 1111), (carol, 2222), (erin, 3333)] {
+            let send = media
+                .plain_transport(community, speaker, None)
+                .await
+                .unwrap();
+            let parameters: RtpParameters = serde_json::from_value(serde_json::json!({
+                "codecs": [{
+                    "mimeType": "audio/opus", "payloadType": 100, "clockRate": 48000,
+                    "channels": 2, "parameters": {}, "rtcpFeedback": []
+                }],
+                "headerExtensions": [],
+                "encodings": [{ "ssrc": ssrc }],
+                "rtcp": { "cname": "", "reducedSize": true }
+            }))
+            .unwrap();
+            media
+                .produce(send.id(), speaker, Source::Microphone, parameters)
+                .await
+                .unwrap();
+        }
+        // Erin is not known yet: her consumers are made by the next pass.
+        media
+            .route(
+                community,
+                |_, speaker| speaker != erin,
+                |_, speaker, _| speaker == alice,
+            )
+            .await
+            .unwrap();
+        let (_resumed, bobs) = {
+            let rooms = media.rooms.lock().await;
+            let room = &rooms.by_community[&community];
+            let alices = room.peers[&alice].producers[&Source::Microphone].id();
+            let carols = room.peers[&carol].producers[&Source::Microphone].id();
+            FAIL_PAUSE.set(Some(room.peers[&bob].consumers[&alices].id()));
+            let order = order.clone();
+            let bobs: HashSet<ConsumerId> = room.peers[&bob]
+                .consumers
+                .values()
+                .map(Consumer::id)
+                .collect();
+            (
+                room.peers[&dave].consumers[&carols]
+                    .on_resume(move || order.lock().unwrap().push("dave hears carol")),
+                bobs,
+            )
+        };
+        let routed = media
+            .route(community, |_, _| true, |_, speaker, _| speaker == carol)
+            .await;
+        FAIL_PAUSE.set(None);
+        let failed = routed.expect_err("the failure is reported");
+        let RouteFailed(routed) = failed.downcast_ref::<RouteFailed>().unwrap();
+        // Bob is told of nothing made for him by the pass that cut him off,
+        // and only of the consumers closed that he knew of.
+        assert!(routed.cut_off.contains(&bob));
+        assert!(
+            routed.created.iter().all(|made| made.listener != bob),
+            "bob is told of a consumer made for him"
+        );
+        let closed: HashSet<ConsumerId> = routed
+            .closed
+            .iter()
+            .filter(|(listener, _)| *listener == bob)
+            .map(|(_, consumer)| *consumer)
+            .collect();
+        assert_eq!(closed, bobs);
+        assert!(
+            routed
+                .created
+                .iter()
+                .any(|made| made.listener == dave && made.sender == erin),
+            "others still hear of theirs"
+        );
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["bob cut off", "dave hears carol"]
+        );
+        assert!(media.hearing(community, bob).await.is_empty());
+        assert_eq!(media.hearing(community, dave).await, vec![carol]);
+        drop(bob_closed);
     }
 
     /// A pass that moves a listener from one speaker to another pauses the

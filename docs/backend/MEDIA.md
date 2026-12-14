@@ -800,7 +800,10 @@ as their **screen share** in the voice channel they are in (Ian, 2026-12-09:
 screen share first, stream channels with OBS as one input later). The
 stream is routed, limited and taken down exactly like a screen shared from
 the app: the others in the channel receive it, `voice.share` is needed
-there and checked on every routing pass, and leaving voice ends it. The
+there and checked on every routing pass (its sound, like any screen
+sound, follows the same right as the microphone in that channel:
+`voice.speak` in a voice channel, `stream.live` on a stage), and leaving
+voice ends it. The
 server forwards what OBS sends and never re-encodes.
 
 **Opt-in.** The instance owner turns it on with

@@ -1064,6 +1064,7 @@ socket also re-checks its session every 30 seconds, which covers expiry.
 | `4008` | Too many or too large frames | Reconnect, and send less |
 | `4009` | Nothing heard for 75 seconds | Reconnect |
 | `4029` | 10 connections already open for this account | Close one |
+| `1013` | The server was still ending this account's voice media from its last socket (sent only if that takes over 5 seconds) | Reconnect |
 
 ### Presence
 
@@ -1314,8 +1315,14 @@ same parameters); every body uses camelCase.
   `direction` is `send` or `recv`; a receiving transport needs the client's
   `rtpCapabilities` and a sending one takes none (`400` otherwise). A member
   has at most one of each per community: creating another replaces it, and
-  closes what ran on the old one.
+  closes what ran on the old one. A member's transports in every community
+  are closed once they have had no realtime socket for 10 seconds (a
+  client gone without leaving); a page reload keeps them, and so does an
+  OBS stream (below).
 - `POST /api/v1/media/transports/{id}/connect` `{ dtlsParameters }` → `204`.
+  From then on the transport is closed if its ICE has not connected within
+  15 seconds, or is lost and not regained within 15 seconds. One never
+  connected is kept.
   Needs `voice.connect` again; `400` `media_rejected` when mediasoup refuses
   the parameters (for example a second connect).
 - `POST /api/v1/media/transports/{id}/produce` `{ kind, source, rtpParameters }`
@@ -1327,7 +1334,9 @@ same parameters); every body uses camelCase.
   channel the member is in, and any of them `stream.live` in a stream
   channel (`403` without, `409` outside any voice or stream channel). Every routing pass checks again: a camera or screen whose
   sender lost the permission or left voice is closed, and the sender gets
-  `media.producer.closed` `{ communityId, producerId, source }`. An empty
+  `media.producer.closed` `{ communityId, producerId, source }`. Screen
+  sound is heard only from a sender who may speak there (`voice.speak`,
+  or `stream.live` in a stream channel), as a microphone is. An empty
   RTCP CNAME is filled in. H.264 with more than one encoding is `400`
   `validation_failed`: simulcast is VP8.
 - `DELETE /api/v1/media/producers/{id}` → `204`: stops one of the caller's
@@ -1401,7 +1410,8 @@ Off, the key endpoint answers `403` `ingest_disabled`.
   stream's resource. The key's owner must be in a voice channel with
   `voice.share` there, or a stream channel with `stream.live` (`403`
   without, `409` in neither), and not sharing a screen
-  from the app (`409`); a stream they were sending is replaced. One audio
+  from the app (`409`); a stream they were sending is replaced once the
+  new one is up, and kept when the new offer is refused. One audio
   and one video section at most, bundled and sending; Opus, and VP8, H.264
   (constrained baseline, baseline, main or high) or AV1, with RTX and
   simulcast by `rid` or SSRC passed through. Of H.264 simulcast only the
@@ -1414,6 +1424,7 @@ Off, the key endpoint answers `403` `ingest_disabled`.
 A stream also ends when its member loses `voice.share` or leaves voice (on
 the next routing pass), loses `voice.connect`, or its client vanishes
 without `DELETE` (DTLS closed, or ICE consent lapsing after 30 seconds).
+Closing the app does not end it.
 
 ## Voice — In progress (Backend 12)
 
@@ -1600,7 +1611,8 @@ audit log.
   `404` for non-members and unknown communities; `403` without
   `voice.connect`.
 - `GET /health/ready` reports `"media": "ok"`, `"unavailable"` or `"off"`.
-  Voice is optional, so it never makes the server unready.
+  Voice is optional, so it never makes the server unready; a media worker
+  that dies makes the server exit, for its service manager to restart it.
 
 ## Direct messages — Implemented (Backend 06)
 

@@ -17,7 +17,9 @@
 //! voice channel only. Sending a camera needs `voice.video` there, and a
 //! screen or its sound `voice.share` (`may_send`); every pass checks again
 //! and takes down what its sender may no longer send. Screen sound follows
-//! the mute and deafen as speech does.
+//! the same right as the microphone in that channel (`voice.speak` in a
+//! voice channel, `stream.live` on a stage), the mute and the deafen as
+//! speech does.
 //!
 //! A community's routing is worked out again whenever it may have changed:
 //! a join, leave or move, a transport or producer appearing or going, and
@@ -38,15 +40,19 @@ use crate::{
 };
 
 /// Works out `community`'s routing again in the background, logging a
-/// failure; the next regular check retries it.
+/// failure; the next regular check retries it. Requests while a pass runs
+/// queue one more pass, not one each.
 pub(crate) fn resync(state: &AppState, community: Uuid) {
-    if state.voice.is_none() {
+    let Some(server) = &state.voice else {
         return;
-    }
+    };
     let state = state.clone();
-    tokio::spawn(async move {
-        if let Err(error) = sync(&state, community).await {
-            tracing::warn!(%community, error = format!("{error:#}"), "voice routing failed");
+    server.passes.start(community, move || {
+        let state = state.clone();
+        async move {
+            if let Err(error) = sync(&state, community).await {
+                tracing::warn!(%community, error = format!("{error:#}"), "voice routing failed");
+            }
         }
     });
 }
@@ -201,6 +207,18 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
             );
         }
     }
+    // Screen sound is speech by other means: heard only from who may speak
+    // in their channel (on a stage `needs` already demands `stream.live`).
+    let mut may_speak = HashSet::new();
+    for &(user, source) in &senders {
+        if source == Source::ScreenAudio
+            && let Some(&channel) = channels.get(&user)
+            && (stages.contains(&channel)
+                || allowed(state, community, user, channel, Permission::VoiceSpeak).await?)
+        {
+            may_speak.insert(user);
+        }
+    }
     let deafened = |listener: Uuid| {
         moderated
             .get(&listener)
@@ -222,7 +240,12 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
         }
         // A screen's sound is heard like speech in the channel: not by the
         // deafened, and not from the server-muted.
-        Source::ScreenAudio => !deafened(listener) && !muted(sender) && together(listener, sender),
+        Source::ScreenAudio => {
+            !deafened(listener)
+                && !muted(sender)
+                && may_speak.contains(&sender)
+                && together(listener, sender)
+        }
         Source::Camera | Source::Screen => together(listener, sender),
     };
     // HLS: each member live in a broadcast channel with H.264 video,
