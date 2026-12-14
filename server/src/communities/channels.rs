@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{groups::MAX_POSITION, record};
+use super::{groups::MAX_POSITION, overrides::require_clearable, record};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Page, Path},
@@ -162,20 +162,31 @@ pub(super) async fn create_category(
     Ok((StatusCode::CREATED, Json(category)))
 }
 
-/// The group of `category` in `community`, or `404`.
-async fn category_group(
+/// Channels moving from category `from` to `to` lose the overrides of one
+/// and gain those of the other: `403` unless the caller manages channels in
+/// each and could clear each of its overrides. `404` for a missing category.
+async fn require_move(
     conn: &mut PgConnection,
     community: Uuid,
-    category: Uuid,
-) -> ApiResult<Option<Uuid>> {
-    let group: Option<Option<Uuid>> = sqlx::query_scalar(
-        "SELECT group_id FROM channel_categories WHERE community_id = $1 AND id = $2",
-    )
-    .bind(community)
-    .bind(category)
-    .fetch_optional(conn)
-    .await?;
-    group.ok_or_else(ApiError::not_found)
+    user: Uuid,
+    from: Option<Uuid>,
+    to: Option<Uuid>,
+) -> ApiResult<()> {
+    if from == to {
+        return Ok(());
+    }
+    for category in [from, to].into_iter().flatten() {
+        let me = permissions::check_in(
+            conn,
+            community,
+            user,
+            Scope::Category(category),
+            Need::Permission(Permission::ChannelsManage),
+        )
+        .await?;
+        require_clearable(conn, &me, Scope::Category(category)).await?;
+    }
+    Ok(())
 }
 
 /// `PUT /api/v1/communities/{id}/categories/{category_id}`: renames or moves
@@ -188,14 +199,11 @@ pub(super) async fn update_category(
 ) -> ApiResult<Json<Category>> {
     let name = validate_category(&input)?;
     let mut tx = state.db.begin().await?;
-    // Membership first, so non-members learn nothing about the category.
-    permissions::check(&mut tx, id, user.user_id, Need::Active).await?;
-    let group = category_group(&mut tx, id, category_id).await?;
     permissions::check_in(
         &mut tx,
         id,
         user.user_id,
-        scope_of(group),
+        Scope::Category(category_id),
         Need::Permission(Permission::ChannelsManage),
     )
     .await?;
@@ -229,16 +237,8 @@ pub(super) async fn remove_category(
     Path((id, category_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
     let mut tx = state.db.begin().await?;
-    permissions::check(&mut tx, id, user.user_id, Need::Active).await?;
-    let group = category_group(&mut tx, id, category_id).await?;
-    permissions::check_in(
-        &mut tx,
-        id,
-        user.user_id,
-        scope_of(group),
-        Need::Permission(Permission::ChannelsManage),
-    )
-    .await?;
+    // Its channels leave it, and its overrides go.
+    require_move(&mut tx, id, user.user_id, Some(category_id), None).await?;
     sqlx::query("DELETE FROM channel_categories WHERE community_id = $1 AND id = $2")
         .bind(id)
         .bind(category_id)
@@ -420,6 +420,7 @@ pub(super) async fn create(
     )
     .await?;
     validate_details(&mut tx, id, input.group_id, &mut input.details).await?;
+    require_move(&mut tx, id, user.user_id, None, input.details.category_id).await?;
     ensure_channel_room(&mut tx, id).await?;
     let details = &input.details;
     let channel: Channel = sqlx::query_as(concat!(
@@ -471,19 +472,7 @@ pub(super) async fn clone(
     )
     .await?;
     // Each copied override is one the copier could set on the channel.
-    let overrides: Vec<super::overrides::StoredOverride> = sqlx::query_as(
-        "SELECT role_id, user_id, allow, deny FROM permission_overrides WHERE channel_id = $1",
-    )
-    .bind(channel_id)
-    .fetch_all(&mut *tx)
-    .await?;
-    for (role, member, allow, deny) in &overrides {
-        let touched: Vec<Permission> = permissions::parse_stored(allow)
-            .into_iter()
-            .chain(permissions::parse_stored(deny))
-            .collect();
-        super::overrides::require_settable(&mut tx, &me, *role, *member, &touched).await?;
-    }
+    require_clearable(&mut tx, &me, Scope::Channel(channel_id)).await?;
     let source: Channel = sqlx::query_as(concat!(
         "SELECT ",
         channel_columns!(),
@@ -501,6 +490,7 @@ pub(super) async fn clone(
         archived: false,
     };
     validate_details(&mut tx, id, source.group_id, &mut details).await?;
+    require_move(&mut tx, id, user.user_id, None, details.category_id).await?;
     ensure_channel_room(&mut tx, id).await?;
     let channel: Channel = sqlx::query_as(concat!(
         "INSERT INTO channels (id, community_id, group_id, category_id, type, name, topic,
@@ -585,13 +575,15 @@ pub(super) async fn update(
         Need::Permission(Permission::ChannelsManage),
     )
     .await?;
-    let group: Option<Uuid> =
-        sqlx::query_scalar("SELECT group_id FROM channels WHERE community_id = $1 AND id = $2")
-            .bind(id)
-            .bind(channel_id)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (group, category): (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT group_id, category_id FROM channels WHERE community_id = $1 AND id = $2",
+    )
+    .bind(id)
+    .bind(channel_id)
+    .fetch_one(&mut *tx)
+    .await?;
     validate_details(&mut tx, id, group, &mut details).await?;
+    require_move(&mut tx, id, user.user_id, category, details.category_id).await?;
     let mut channel: Channel = sqlx::query_as(concat!(
         "UPDATE channels SET category_id = $3, name = $4, topic = $5, position = $6, archived = $7
          WHERE community_id = $1 AND id = $2 RETURNING ",

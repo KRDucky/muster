@@ -51,6 +51,36 @@ pub(super) async fn require_settable(
     }
 }
 
+/// `403` unless `me`, checked in `scope`, could clear each override there
+/// (as setting it to empty lists would): needed to take overrides away from,
+/// or bring them to, a channel.
+pub(super) async fn require_clearable(
+    conn: &mut PgConnection,
+    me: &Membership,
+    scope: Scope,
+) -> ApiResult<()> {
+    let (group, category, channel) = columns(scope);
+    let overrides: Vec<StoredOverride> = sqlx::query_as(
+        "SELECT role_id, user_id, allow, deny FROM permission_overrides
+         WHERE community_id = $1 AND group_id IS NOT DISTINCT FROM $2
+           AND category_id IS NOT DISTINCT FROM $3 AND channel_id IS NOT DISTINCT FROM $4",
+    )
+    .bind(me.community_id)
+    .bind(group)
+    .bind(category)
+    .bind(channel)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (role, member, allow, deny) in &overrides {
+        let touched: Vec<Permission> = permissions::parse_stored(allow)
+            .into_iter()
+            .chain(permissions::parse_stored(deny))
+            .collect();
+        require_settable(conn, me, *role, *member, &touched).await?;
+    }
+    Ok(())
+}
+
 #[derive(Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Override {

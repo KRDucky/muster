@@ -15854,13 +15854,233 @@ async fn category_overrides() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let left: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM permission_overrides WHERE category_id IS NOT NULL",
+        "SELECT count(*) FROM permission_overrides
+         WHERE community_id = $1 AND category_id IS NOT NULL",
     )
+    .bind(Uuid::parse_str(&id).unwrap())
     .fetch_one(&h.pool)
     .await
     .unwrap();
     assert_eq!(left, 0);
     let _ = lobby;
+    h.cleanup().await;
+}
+
+/// A channel manager shut out of a category by its overrides can neither
+/// delete or rename it nor move channels into or out of it: each would
+/// remove or apply overrides they could not set themselves.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn category_overrides_bind_channel_managers() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 201]).await;
+    let (_, owner) = h.account("catg_owner", false).await;
+    let (mod_id, moderator) = h.account("catg_mod", false).await;
+    let owner = h.login(&owner).await;
+    let moderator = h.login(&moderator).await;
+    let id = community(&h, &owner, "Category Guard").await;
+    clear_presets(&h, &owner, &id).await;
+    let base = format!("/api/v1/communities/{id}");
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let (_, invite) = call(
+        Method::POST,
+        format!("{base}/invites"),
+        &owner,
+        Some(json!({ "maxUses": 1 })),
+    )
+    .await;
+    let (status, _) = call(
+        Method::POST,
+        "/api/v1/communities/join".into(),
+        &moderator,
+        Some(json!({ "code": invite["code"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, mods) = call(
+        Method::POST,
+        format!("{base}/roles"),
+        &owner,
+        Some(json!({ "name": "Mods", "permissions": ["channels.manage", "messages.manage"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{mods}");
+    let mods = mods["id"].as_str().unwrap().to_owned();
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/members/{mod_id}/roles/{mods}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let everyone = role_id(&roles(&h, &owner, &id).await, "everyone");
+    let (status, staff) = call(
+        Method::POST,
+        format!("{base}/categories"),
+        &owner,
+        Some(json!({ "name": "Staff" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{staff}");
+    let staff = staff["id"].as_str().unwrap().to_owned();
+    let channel = |name: &'static str, category: Option<&str>| {
+        let body = json!({ "type": "text", "name": name, "categoryId": category });
+        let fetch = call(Method::POST, format!("{base}/channels"), &owner, Some(body));
+        async move {
+            let (status, body) = fetch.await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let desk = channel("desk", Some(&staff)).await;
+    let lobby = channel("lobby", None).await;
+    // Staff is hidden from everyone; its desk channel is shown again.
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/categories/{staff}/overrides"),
+        &owner,
+        Some(json!({ "roleId": everyone, "deny": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/channels/{desk}/overrides"),
+        &owner,
+        Some(json!({ "roleId": everyone, "allow": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let staff_overrides = || {
+        let pool = h.pool.clone();
+        let staff = Uuid::parse_str(&staff).unwrap();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM permission_overrides WHERE category_id = $1",
+            )
+            .bind(staff)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // Deleting the category would drop its override and show its channels.
+    let (status, body) = call(
+        Method::DELETE,
+        format!("{base}/categories/{staff}"),
+        &moderator,
+        None,
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    assert_eq!(staff_overrides().await, 1);
+
+    // Moving a channel out of it would show the channel to everyone.
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/channels/{desk}"),
+        &moderator,
+        Some(json!({ "name": "desk", "categoryId": null })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    // Editing it in place stays allowed.
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/channels/{desk}"),
+        &moderator,
+        Some(json!({ "name": "front-desk", "categoryId": staff })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Moving, creating or copying a channel into it applies an override the
+    // moderator could not set there.
+    let (status, body) = call(
+        Method::POST,
+        format!("{base}/channels/{desk}/clone"),
+        &moderator,
+        Some(json!({})),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/channels/{lobby}"),
+        &moderator,
+        Some(json!({ "name": "lobby", "categoryId": staff })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let (status, body) = call(
+        Method::POST,
+        format!("{base}/channels"),
+        &moderator,
+        Some(json!({ "type": "text", "name": "sneak", "categoryId": staff })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+
+    // A category whose overrides the moderator could set is theirs to use.
+    let (status, open) = call(
+        Method::POST,
+        format!("{base}/categories"),
+        &moderator,
+        Some(json!({ "name": "Open" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{open}");
+    let open = open["id"].as_str().unwrap().to_owned();
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/categories/{open}/overrides"),
+        &moderator,
+        Some(json!({ "roleId": everyone, "allow": ["messages.manage"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/channels/{lobby}"),
+        &moderator,
+        Some(json!({ "name": "lobby", "categoryId": open })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        Method::DELETE,
+        format!("{base}/categories/{open}"),
+        &moderator,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // Where the category takes channels.manage away, renaming it is refused.
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/categories/{staff}/overrides"),
+        &owner,
+        Some(json!({ "roleId": mods, "deny": ["channels.manage"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/categories/{staff}"),
+        &moderator,
+        Some(json!({ "name": "Renamed" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
     h.cleanup().await;
 }
 
