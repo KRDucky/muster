@@ -97,7 +97,7 @@ pub(super) async fn list(
     Query(page): Query<PageQuery>,
 ) -> ApiResult<Json<Page<Member>>> {
     let mut conn = state.db.acquire().await?;
-    permissions::check(&mut conn, id, user.user_id, Need::View).await?;
+    permissions::check_shared(&mut conn, id, user.user_id, Need::View).await?;
     let members: Vec<Member> = sqlx::query_as(
         "SELECT m.user_id, u.username, u.display_name, u.bot_owner_id IS NOT NULL AS bot,
                 m.nickname, m.joined_at,
@@ -119,9 +119,6 @@ pub(super) async fn list(
     })))
 }
 
-/// Requires `target` to be a member that `me` may act on: themselves, or
-/// someone they outrank. `404` when not a member. Rank comes from
-/// community-wide roles only, for both sides: group roles never raise it.
 /// Whether `user` belongs to `community`.
 pub(crate) async fn is_member(
     db: impl sqlx::PgExecutor<'_>,
@@ -137,6 +134,9 @@ pub(crate) async fn is_member(
     .await
 }
 
+/// Requires `target` to be a member that `me` may act on: themselves, or
+/// someone they outrank. `404` when not a member. Rank comes from
+/// community-wide roles only, for both sides: group roles never raise it.
 pub(crate) async fn require_actionable(
     conn: &mut PgConnection,
     me: &Membership,

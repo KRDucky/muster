@@ -477,7 +477,7 @@ async fn show(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<CommunityDetail>> {
     let mut conn = state.db.acquire().await?;
-    let membership = permissions::check(&mut conn, id, user.user_id, Need::View).await?;
+    let membership = permissions::check_shared(&mut conn, id, user.user_id, Need::View).await?;
     Ok(Json(detail(&mut conn, &membership).await?))
 }
 
@@ -645,6 +645,7 @@ async fn transfer(
     )
     .await?;
     tx.commit().await?;
+    crate::voice::nudge(&state);
     Ok(StatusCode::NO_CONTENT)
 }
 

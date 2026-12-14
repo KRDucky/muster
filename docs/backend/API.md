@@ -796,12 +796,23 @@ Messages, and Notifications).
 `type` and `groupId` are fixed at creation; `PUT …/channels/{channelId}`
 replaces `name`, `topic`, `categoryId`, `position` and `archived`. A channel's
 category must be in the channel's group. `GET …/channels` lists only channels
-the caller can view, by position; a channel they cannot view is `404`, like a
-missing one. Creating, editing and deleting needs `channels.manage` where the
-object lives: in the group for group objects, community-wide otherwise, and in
-the channel for a channel. Deleting a category keeps its channels; deleting a
-group deletes its categories and channels and is refused (`409`) while it
-still has roles. Limits: 50 groups, 200 categories, 500 channels.
+the caller can view, by position, and `GET …/categories` only categories
+they can view (`channels.view` there); a channel or category they cannot view
+is `404`, like a missing one, for anything addressed to it. While the
+community is suspended or being deleted, a change answers with that state
+first, whether the place is visible, hidden or missing. Creating, editing and deleting needs
+`channels.manage` where the object lives: in the group for groups,
+community-wide (or in the group) for a new category or channel, in the
+category for a category, and in the channel for a channel. A new or copied
+channel in a category also needs `channels.manage` in that category. An
+existing channel moving into or out of a category (`categoryId`), and
+deleting a category, also need that the caller could clear each of the
+category's overrides (see Overrides; `403` otherwise), since its channels
+gain or lose them. Deleting a category keeps its channels; deleting a group
+deletes its categories and channels, so it needs `channels.manage` in each
+of them (`404` for one the caller cannot see), and is refused (`409`) while
+it still has roles, or if a category or channel joined it meanwhile.
+Limits: 50 groups, 200 categories, 500 channels.
 
 **Icons.** A community and each of its groups may have a custom icon:
 `PUT …/icon` or `PUT …/groups/{groupId}/icon` with the image as the request
@@ -845,7 +856,8 @@ Returns `{ "categories", "channels", "roles" }` counts; audited as
   `announcement`, `forum` and `media` channels in them. Other channel types are
   skipped. Names, topics and positions are cut to Muster's limits.
 - A category's or channel's role overwrites become category or channel
-  overrides with the channel-scoped permissions (deny wins over allow). Member
+  overrides with the channel-scoped permissions (deny wins over allow).
+  Several overwrites for one role in one place merge into one override. Member
   overwrites are skipped.
 - Members, messages, emoji and settings are not imported. The whole import is
   refused (`409`) if it would pass 250 roles, 200 categories or 500 channels;
@@ -858,7 +870,8 @@ topic and position, unarchived, with copies of its overrides. Its content
 defaults to `<source name> copy`, shortened to fit 80 characters. Needs
 `channels.manage` where the source is, and each copied override must be one
 the copier could set (a role below theirs or a member they outrank, and every
-permission it touches; `403` otherwise); a channel you cannot see is `404`.
+permission it touches; `403` otherwise), and `channels.manage` in its
+category; a channel or category you cannot see is `404`.
 `201` with the channel; audited as `channel.clone`.
 
 **Overrides.** `GET`, `PUT …/groups/{groupId}/overrides`,

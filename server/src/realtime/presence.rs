@@ -145,7 +145,8 @@ async fn community(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let mut tx = state.db.begin().await?;
-    permissions::check_in(&mut tx, id, session.user_id, Scope::Community, Need::View).await?;
+    permissions::check_in_shared(&mut tx, id, session.user_id, Scope::Community, Need::View)
+        .await?;
     let members: Vec<(Uuid, Presence)> = sqlx::query_as(
         "SELECT u.id, u.presence FROM community_members m JOIN users u ON u.id = m.user_id
          WHERE m.community_id = $1",

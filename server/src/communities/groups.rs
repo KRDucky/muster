@@ -86,7 +86,7 @@ pub(super) async fn list(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Page<Group>>> {
     let mut conn = state.db.acquire().await?;
-    permissions::check(&mut conn, id, user.user_id, Need::View).await?;
+    permissions::check_shared(&mut conn, id, user.user_id, Need::View).await?;
     let items = sqlx::query_as(concat!(
         "SELECT ",
         group_columns!(),
@@ -179,8 +179,8 @@ pub(super) async fn update(
 }
 
 /// `DELETE /api/v1/communities/{id}/groups/{group_id}`: needs
-/// `channels.manage` community-wide. Deletes the group's categories, channels
-/// and overrides. A group that still has roles cannot be deleted: delete them
+/// `channels.manage` community-wide and in each of the group's categories
+/// and channels, which it deletes with their overrides. A group that still has roles cannot be deleted: delete them
 /// first, under the role rules.
 pub(super) async fn remove(
     State(state): State<AppState>,
@@ -212,6 +212,59 @@ pub(super) async fn remove(
             ));
         }
     }
+    // Its categories and channels go with it: each must be one the caller
+    // could delete (`404` for one they cannot see).
+    let places: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT id, true FROM channel_categories WHERE community_id = $1 AND group_id = $2
+         UNION ALL
+         SELECT id, false FROM channels WHERE community_id = $1 AND group_id = $2",
+    )
+    .bind(id)
+    .bind(group_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut checked = Vec::with_capacity(places.len());
+    for (place, is_category) in places {
+        let scope = if is_category {
+            Scope::Category(place)
+        } else {
+            Scope::Channel(place)
+        };
+        permissions::check_in(
+            &mut tx,
+            id,
+            user.user_id,
+            scope,
+            Need::Permission(Permission::ChannelsManage),
+        )
+        .await?;
+        checked.push(place);
+    }
+    // Delete only what was checked; anything attached since stops the delete
+    // rather than going with the group unchecked.
+    for statement in [
+        "DELETE FROM channel_categories
+         WHERE community_id = $1 AND id = ANY($2) AND group_id = $3",
+        "DELETE FROM channels WHERE community_id = $1 AND id = ANY($2) AND group_id = $3",
+    ] {
+        sqlx::query(statement)
+            .bind(id)
+            .bind(&checked)
+            .bind(group_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let changed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM channels WHERE community_id = $1 AND group_id = $2)
+             OR EXISTS (SELECT 1 FROM channel_categories WHERE community_id = $1 AND group_id = $2)",
+    )
+    .bind(id)
+    .bind(group_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if changed {
+        return Err(ApiError::conflict("The group changed; try again"));
+    }
     sqlx::query("DELETE FROM community_groups WHERE community_id = $1 AND id = $2")
         .bind(id)
         .bind(group_id)
@@ -219,5 +272,6 @@ pub(super) async fn remove(
         .await?;
     record(&mut tx, id, user.user_id, "group.delete", Some(group_id)).await?;
     tx.commit().await?;
+    crate::voice::nudge(&state);
     Ok(StatusCode::NO_CONTENT)
 }

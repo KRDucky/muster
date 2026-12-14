@@ -13,7 +13,10 @@ use axum::{
 use mediasoup::prelude::Transport;
 use muster_server::{AppState, auth::hash_password, config::Config, db, storage};
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 use std::net::SocketAddr;
 use std::sync::{
     Arc,
@@ -41,6 +44,8 @@ struct Harness {
     /// tests run directly.
     state: AppState,
     pool: PgPool,
+    /// The `application_name` of this harness's connections.
+    tag: String,
     instance_id: Uuid,
     users: Vec<Uuid>,
     storage: opendal::Operator,
@@ -78,9 +83,14 @@ impl Harness {
         steam: Option<reqwest::Url>,
         configure: impl FnOnce(AppState) -> AppState,
     ) -> Self {
+        let tag = format!("muster-test-{}", Uuid::now_v7());
+        let options: PgConnectOptions = std::env::var("DATABASE_URL")
+            .expect("DATABASE_URL")
+            .parse()
+            .expect("DATABASE_URL");
         let pool = PgPoolOptions::new()
             .max_connections(4)
-            .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+            .connect_with(options.application_name(&tag))
             .await
             .expect("database");
         let instance_id = db::initialize(&pool).await.expect("migrations");
@@ -121,6 +131,7 @@ impl Harness {
             app,
             state,
             pool,
+            tag,
             instance_id,
             users: Vec::new(),
             storage,
@@ -315,75 +326,164 @@ impl Harness {
         (status, headers, body)
     }
 
-    async fn cleanup(self) {
-        // Instance settings are instance-wide; restore the defaults.
-        sqlx::query(
-            "UPDATE instance_settings SET registration_policy = 'invite', name = 'Muster',
-             description = '', accent_color = NULL, language = 'en', tags = '{}',
-             public_listing = false, show_member_count = false, steam_sign_in = false,
-             interconnect_policy = 'disabled'",
-        )
-        .execute(&self.pool)
-        .await
-        .unwrap();
-        sqlx::query("DELETE FROM instance_keys")
-            .execute(&self.pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "DELETE FROM admin_audit WHERE target_id IN
-             (SELECT id FROM instance_invites WHERE created_by = ANY($1))",
-        )
-        .bind(&self.users)
-        .execute(&self.pool)
-        .await
-        .unwrap();
-        sqlx::query("DELETE FROM users WHERE invite_id IN (SELECT id FROM instance_invites WHERE created_by = ANY($1))")
-            .bind(&self.users)
-            .execute(&self.pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM instance_invites WHERE created_by = ANY($1)")
-            .bind(&self.users)
-            .execute(&self.pool)
-            .await
-            .unwrap();
-        // Owners cannot be deleted while they own a community.
-        sqlx::query(
-            "DELETE FROM admin_audit WHERE target_id IN
-             (SELECT id FROM communities WHERE owner_id = ANY($1))",
-        )
-        .bind(&self.users)
-        .execute(&self.pool)
-        .await
-        .unwrap();
-        sqlx::query("DELETE FROM communities WHERE owner_id = ANY($1)")
-            .bind(&self.users)
-            .execute(&self.pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM address_bans WHERE created_by = ANY($1)")
-            .bind(&self.users)
-            .execute(&self.pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM admin_audit WHERE actor_id = ANY($1) OR target_id = ANY($1)")
-            .bind(&self.users)
-            .execute(&self.pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM users WHERE id = ANY($1)")
-            .bind(&self.users)
-            .execute(&self.pool)
-            .await
-            .unwrap();
+    async fn cleanup(mut self) {
+        purge(&self.pool, &self.users).await;
+        self.users.clear();
     }
+}
+
+/// A test that panics midway still removes what it made, so that later tests
+/// (those that need a server without communities, say) do not trip over it.
+impl Drop for Harness {
+    fn drop(&mut self) {
+        if self.users.is_empty() || !std::thread::panicking() {
+            return;
+        }
+        let users = std::mem::take(&mut self.users);
+        let tag = std::mem::take(&mut self.tag);
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        // The test's runtime is unwinding: clean up from a runtime of our own.
+        let _ = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let pool = PgPoolOptions::new()
+                        .max_connections(1)
+                        // A lock the panicking test still holds must not hang us.
+                        .after_connect(|conn, _| {
+                            Box::pin(async move {
+                                sqlx::Executor::execute(conn, "SET lock_timeout = '10s'").await?;
+                                Ok(())
+                            })
+                        })
+                        .connect(&url)
+                        .await
+                        .unwrap();
+                    // The test's runtime is blocked, so its connections can
+                    // hold a transaction open; end them first.
+                    sqlx::query(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                         WHERE application_name = $1",
+                    )
+                    .bind(&tag)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                    purge(&pool, &users).await;
+                });
+        })
+        .join();
+    }
+}
+
+/// Removes `users` and what they made, and restores the instance defaults.
+async fn purge(pool: &PgPool, users: &[Uuid]) {
+    // Instance settings are instance-wide; restore the defaults.
+    sqlx::query(
+        "UPDATE instance_settings SET registration_policy = 'invite', name = 'Muster',
+         description = '', accent_color = NULL, language = 'en', tags = '{}',
+         public_listing = false, show_member_count = false, steam_sign_in = false,
+         interconnect_policy = 'disabled'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM instance_keys")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM admin_audit WHERE target_id IN
+         (SELECT id FROM instance_invites WHERE created_by = ANY($1))",
+    )
+    .bind(users)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM users WHERE invite_id IN (SELECT id FROM instance_invites WHERE created_by = ANY($1))")
+        .bind(users)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM instance_invites WHERE created_by = ANY($1)")
+        .bind(users)
+        .execute(pool)
+        .await
+        .unwrap();
+    // Owners cannot be deleted while they own a community.
+    sqlx::query(
+        "DELETE FROM admin_audit WHERE target_id IN
+         (SELECT id FROM communities WHERE owner_id = ANY($1))",
+    )
+    .bind(users)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM communities WHERE owner_id = ANY($1)")
+        .bind(users)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM address_bans WHERE created_by = ANY($1)")
+        .bind(users)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM admin_audit WHERE actor_id = ANY($1) OR target_id = ANY($1)")
+        .bind(users)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind(users)
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 fn assert_error(status: StatusCode, body: &Value, expected: StatusCode, code: &str) {
     assert_eq!(status, expected, "{body}");
     assert_eq!(body["code"], code, "{body}");
     assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()));
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn a_test_that_panics_still_cleans_up() {
+    let _serial = serial().await;
+    let made = Arc::new(std::sync::Mutex::new(None));
+    let seen = made.clone();
+    let failed = tokio::spawn(async move {
+        let mut h = Harness::new([127, 0, 1, 204]).await;
+        let (user, name) = h.account("panicky", false).await;
+        let token = h.login(&name).await;
+        let id = community(&h, &token, "Left Behind").await;
+        *seen.lock().unwrap() = Some((user, Uuid::parse_str(&id).unwrap()));
+        panic!("a test failing midway");
+    })
+    .await;
+    assert!(failed.unwrap_err().is_panic());
+    let (user, id) = made.lock().unwrap().unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let left: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM users WHERE id = $1),
+                (SELECT count(*) FROM communities WHERE id = $2)",
+    )
+    .bind(user)
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    if left != (0, 0) {
+        purge(&pool, &[user]).await;
+    }
+    assert_eq!(left, (0, 0));
 }
 
 #[tokio::test]
@@ -4117,11 +4217,21 @@ async fn groups_channels_and_overrides() {
         )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, _, _) = h
+    // The Lead cannot see the group's channels, so cannot delete them with it.
+    let (status, _, body) = h
         .call(
             Method::DELETE,
             &format!("{base}/groups/{group}"),
             Some(&lead_token),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/groups/{group}"),
+            Some(&owner),
             None,
         )
         .await;
@@ -15457,6 +15567,45 @@ async fn discord_template_import() {
         .count();
     assert_eq!(imports, 3);
 
+    // Two overwrites for one role in one channel merge into one override;
+    // a permission both allowed and denied stays denied.
+    let mut twice = discord_template();
+    twice["serialized_source_guild"]["roles"] =
+        json!([{ "id": 1, "name": "Twice", "color": 0, "permissions": "0" }]);
+    twice["serialized_source_guild"]["channels"] = json!([{
+        "id": 20, "type": 0, "name": "twice", "position": 0, "parent_id": null,
+        "permission_overwrites": [
+            { "id": 1, "type": 0, "allow": "1024", "deny": "0" },
+            { "id": 1, "type": 0, "allow": "2048", "deny": "1024" }
+        ]
+    }]);
+    let (status, body) = call(&owner, json!({ "template": twice })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, channels) = h
+        .call(Method::GET, &format!("{base}/channels"), Some(&owner), None)
+        .await;
+    let twice = channels["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "twice")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (_, _, listed) = h
+        .call(
+            Method::GET,
+            &format!("{base}/channels/{twice}/overrides"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    let listed = listed["items"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["allow"], json!(["messages.send"]));
+    assert_eq!(listed[0]["deny"], json!(["channels.view"]));
+
     // Past a limit, nothing is created.
     let before = role_count(&h, &owner, &id).await;
     for (list, entry) in [
@@ -15854,13 +16003,602 @@ async fn category_overrides() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let left: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM permission_overrides WHERE category_id IS NOT NULL",
+        "SELECT count(*) FROM permission_overrides
+         WHERE community_id = $1 AND category_id IS NOT NULL",
     )
+    .bind(Uuid::parse_str(&id).unwrap())
     .fetch_one(&h.pool)
     .await
     .unwrap();
     assert_eq!(left, 0);
     let _ = lobby;
+    h.cleanup().await;
+}
+
+/// A category a channel manager cannot see does not exist for them. One
+/// whose overrides they could not set or clear they cannot delete, or move
+/// channels into or out of, though they may add new channels to it. Deleting
+/// a group needs seeing and managing each of its categories and channels.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn category_overrides_bind_channel_managers() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 201]).await;
+    let (_, owner) = h.account("catg_owner", false).await;
+    let (_, admin) = h.account("catg_admin", true).await;
+    let admin = h.login(&admin).await;
+    let (mod_id, moderator) = h.account("catg_mod", false).await;
+    let owner = h.login(&owner).await;
+    let moderator = h.login(&moderator).await;
+    let id = community(&h, &owner, "Category Guard").await;
+    clear_presets(&h, &owner, &id).await;
+    let base = format!("/api/v1/communities/{id}");
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let (_, invite) = call(
+        Method::POST,
+        format!("{base}/invites"),
+        &owner,
+        Some(json!({ "maxUses": 1 })),
+    )
+    .await;
+    let (status, _) = call(
+        Method::POST,
+        "/api/v1/communities/join".into(),
+        &moderator,
+        Some(json!({ "code": invite["code"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, mods) = call(
+        Method::POST,
+        format!("{base}/roles"),
+        &owner,
+        Some(json!({ "name": "Mods", "permissions": ["channels.manage", "messages.manage"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{mods}");
+    let mods = mods["id"].as_str().unwrap().to_owned();
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/members/{mod_id}/roles/{mods}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let everyone = role_id(&roles(&h, &owner, &id).await, "everyone");
+    let (status, staff) = call(
+        Method::POST,
+        format!("{base}/categories"),
+        &owner,
+        Some(json!({ "name": "Staff" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{staff}");
+    let staff = staff["id"].as_str().unwrap().to_owned();
+    let channel = |name: &'static str, category: Option<&str>| {
+        let body = json!({ "type": "text", "name": name, "categoryId": category });
+        let fetch = call(Method::POST, format!("{base}/channels"), &owner, Some(body));
+        async move {
+            let (status, body) = fetch.await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let desk = channel("desk", Some(&staff)).await;
+    let lobby = channel("lobby", None).await;
+    // Staff is hidden from everyone; its desk channel is shown again.
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/categories/{staff}/overrides"),
+        &owner,
+        Some(json!({ "roleId": everyone, "deny": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/channels/{desk}/overrides"),
+        &owner,
+        Some(json!({ "roleId": everyone, "allow": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let category_overrides = |category: &str| {
+        let pool = h.pool.clone();
+        let category = Uuid::parse_str(category).unwrap();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM permission_overrides WHERE category_id = $1",
+            )
+            .bind(category)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // A category hidden from the moderator does not exist for them, as a
+    // hidden channel does not: no renaming, deleting, or putting channels in.
+    for (method, path, body) in [
+        (
+            Method::PUT,
+            format!("{base}/categories/{staff}"),
+            Some(json!({ "name": "Renamed" })),
+        ),
+        (Method::DELETE, format!("{base}/categories/{staff}"), None),
+        (
+            Method::POST,
+            format!("{base}/channels"),
+            Some(json!({ "type": "text", "name": "sneak", "categoryId": staff })),
+        ),
+        (
+            Method::PUT,
+            format!("{base}/channels/{lobby}"),
+            Some(json!({ "name": "lobby", "categoryId": staff })),
+        ),
+        // Desk is shown to everyone, its category is not.
+        (
+            Method::POST,
+            format!("{base}/channels/{desk}/clone"),
+            Some(json!({})),
+        ),
+        (
+            Method::PUT,
+            format!("{base}/channels/{desk}"),
+            Some(json!({ "name": "desk", "categoryId": null })),
+        ),
+    ] {
+        let (status, body) = call(method, path.clone(), &moderator, body).await;
+        assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    }
+    assert_eq!(category_overrides(&staff).await, 1);
+    // Nor is it listed for them.
+    let listed = |token: &str| {
+        let fetch = call(Method::GET, format!("{base}/categories"), token, None);
+        async move {
+            let (status, body) = fetch.await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert!(!listed(&moderator).await.contains(&"Staff".to_owned()));
+    assert!(listed(&owner).await.contains(&"Staff".to_owned()));
+
+    // Guarded is visible, but its override touches a permission the moderator
+    // lacks, so they could not set or clear it.
+    let (status, guarded) = call(
+        Method::POST,
+        format!("{base}/categories"),
+        &owner,
+        Some(json!({ "name": "Guarded" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{guarded}");
+    let guarded = guarded["id"].as_str().unwrap().to_owned();
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/categories/{guarded}/overrides"),
+        &owner,
+        Some(json!({ "roleId": everyone, "deny": ["voice.moderate"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let post = channel("post", Some(&guarded)).await;
+    // Deleting it would drop the override; moving an existing channel in or
+    // out would apply or remove it there.
+    for (method, path, body) in [
+        (Method::DELETE, format!("{base}/categories/{guarded}"), None),
+        (
+            Method::PUT,
+            format!("{base}/channels/{lobby}"),
+            Some(json!({ "name": "lobby", "categoryId": guarded })),
+        ),
+        (
+            Method::PUT,
+            format!("{base}/channels/{post}"),
+            Some(json!({ "name": "post", "categoryId": null })),
+        ),
+    ] {
+        let (status, body) = call(method, path.clone(), &moderator, body).await;
+        assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    }
+    assert_eq!(category_overrides(&guarded).await, 1);
+    // A new channel there exposes nothing: creating, copying, renaming and
+    // editing in place are fine.
+    let (status, body) = call(
+        Method::POST,
+        format!("{base}/channels"),
+        &moderator,
+        Some(json!({ "type": "text", "name": "fresh", "categoryId": guarded })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        Method::POST,
+        format!("{base}/channels/{post}/clone"),
+        &moderator,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/channels/{post}"),
+        &moderator,
+        Some(json!({ "name": "front-post", "categoryId": guarded })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/categories/{guarded}"),
+        &moderator,
+        Some(json!({ "name": "Still Guarded" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A category whose overrides the moderator could set is theirs to use.
+    let (status, open) = call(
+        Method::POST,
+        format!("{base}/categories"),
+        &moderator,
+        Some(json!({ "name": "Open" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{open}");
+    let open = open["id"].as_str().unwrap().to_owned();
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/categories/{open}/overrides"),
+        &moderator,
+        Some(json!({ "roleId": everyone, "allow": ["messages.manage"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/channels/{lobby}"),
+        &moderator,
+        Some(json!({ "name": "lobby", "categoryId": open })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        Method::DELETE,
+        format!("{base}/categories/{open}"),
+        &moderator,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // Where a visible category takes channels.manage away, renaming it is
+    // refused.
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/categories/{guarded}/overrides"),
+        &owner,
+        Some(json!({ "roleId": mods, "deny": ["channels.manage"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/categories/{guarded}"),
+        &moderator,
+        Some(json!({ "name": "Renamed" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+
+    // Deleting a group deletes its categories and channels: the moderator
+    // must see and manage each of them.
+    let group = |name: &'static str| {
+        let fetch = call(
+            Method::POST,
+            format!("{base}/groups"),
+            &owner,
+            Some(json!({ "name": name })),
+        );
+        async move {
+            let (status, body) = fetch.await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let in_group = |kind: &'static str, group: &str, mut body: Value| {
+        body["groupId"] = json!(group);
+        let fetch = call(Method::POST, format!("{base}/{kind}"), &owner, Some(body));
+        async move {
+            let (status, body) = fetch.await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let delete_group = |group: &str| {
+        call(
+            Method::DELETE,
+            format!("{base}/groups/{group}"),
+            &moderator,
+            None,
+        )
+    };
+    let hidden_group = group("Hidden Ops").await;
+    let vault = in_group("categories", &hidden_group, json!({ "name": "Vault" })).await;
+    in_group(
+        "channels",
+        &hidden_group,
+        json!({ "type": "text", "name": "plans", "categoryId": vault }),
+    )
+    .await;
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/categories/{vault}/overrides"),
+        &owner,
+        Some(json!({ "roleId": everyone, "deny": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = delete_group(&hidden_group).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let locked_group = group("Locked Ops").await;
+    let locked = in_group(
+        "channels",
+        &locked_group,
+        json!({ "type": "text", "name": "locked" }),
+    )
+    .await;
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/channels/{locked}/overrides"),
+        &owner,
+        Some(json!({ "roleId": mods, "deny": ["channels.manage"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = delete_group(&locked_group).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let groups_left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM community_groups WHERE id = ANY($1)")
+            .bind(
+                [&hidden_group, &locked_group]
+                    .map(|group| Uuid::parse_str(group).unwrap())
+                    .to_vec(),
+            )
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(groups_left, 2);
+    let open_group = group("Open Ops").await;
+    in_group("categories", &open_group, json!({ "name": "Desk" })).await;
+    in_group(
+        "channels",
+        &open_group,
+        json!({ "type": "text", "name": "chatter" }),
+    )
+    .await;
+    let (status, body) = delete_group(&open_group).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // While the community is suspended, the lock is what a member learns,
+    // the same for a hidden category as for one that does not exist.
+    let (status, _) = call(
+        Method::POST,
+        format!("/api/v1/admin/communities/{id}/suspend"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    for category in [staff.clone(), Uuid::now_v7().to_string()] {
+        let (status, body) = call(
+            Method::PUT,
+            format!("{base}/categories/{category}"),
+            &moderator,
+            Some(json!({ "name": "Renamed" })),
+        )
+        .await;
+        assert_error(status, &body, StatusCode::FORBIDDEN, "community_suspended");
+    }
+    h.cleanup().await;
+}
+
+/// Deleting a group deletes only the categories and channels it checked: one
+/// attached to the group meanwhile (here by a trigger, standing in for a
+/// writer that skips the community lock) makes it refuse, deleting nothing.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn group_delete_refuses_places_it_did_not_check() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 205]).await;
+    let (_, owner) = h.account("gdel_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Group Race").await;
+    let base = format!("/api/v1/communities/{id}");
+    let made = |path: String, body: Value| {
+        let (h, owner) = (&h, owner.clone());
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&owner), Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            Uuid::parse_str(body["id"].as_str().unwrap()).unwrap()
+        }
+    };
+    let group = made(format!("{base}/groups"), json!({ "name": "Racing" })).await;
+    made(
+        format!("{base}/channels"),
+        json!({ "type": "text", "name": "group-race-bait", "groupId": group }),
+    )
+    .await;
+    // When the bait is deleted, a channel nobody checked joins the group.
+    for statement in [
+        "DROP TRIGGER IF EXISTS muster_test_sneak ON channels",
+        "CREATE OR REPLACE FUNCTION muster_test_sneak() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO channels (id, community_id, group_id, type, name)
+             VALUES (gen_random_uuid(), OLD.community_id, OLD.group_id, 'text', 'sneak');
+             RETURN OLD;
+         END $$",
+        "CREATE TRIGGER muster_test_sneak BEFORE DELETE ON channels FOR EACH ROW
+         WHEN (OLD.name = 'group-race-bait') EXECUTE FUNCTION muster_test_sneak()",
+    ] {
+        sqlx::query(statement).execute(&h.pool).await.unwrap();
+    }
+    let (status, _, body) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/groups/{group}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    for statement in [
+        "DROP TRIGGER muster_test_sneak ON channels",
+        "DROP FUNCTION muster_test_sneak()",
+    ] {
+        sqlx::query(statement).execute(&h.pool).await.unwrap();
+    }
+    assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    let left: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM community_groups WHERE id = $1),
+                (SELECT count(*) FROM channels WHERE group_id = $1)",
+    )
+    .bind(group)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        left,
+        (1, 1),
+        "the group and its bait survive, the sneak is rolled back"
+    );
+    // Without interference it deletes as before.
+    let (status, _, body) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/groups/{group}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // A channel moved out of the group after the check stays.
+    let group = made(format!("{base}/groups"), json!({ "name": "Leaving" })).await;
+    made(
+        format!("{base}/categories"),
+        json!({ "name": "group-race-hall", "groupId": group }),
+    )
+    .await;
+    let leaver = made(
+        format!("{base}/channels"),
+        json!({ "type": "text", "name": "group-race-leaver", "groupId": group }),
+    )
+    .await;
+    for statement in [
+        "DROP TRIGGER IF EXISTS muster_test_leave ON channel_categories",
+        "CREATE OR REPLACE FUNCTION muster_test_leave() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             UPDATE channels SET group_id = NULL WHERE name = 'group-race-leaver';
+             RETURN OLD;
+         END $$",
+        "CREATE TRIGGER muster_test_leave BEFORE DELETE ON channel_categories FOR EACH ROW
+         WHEN (OLD.name = 'group-race-hall') EXECUTE FUNCTION muster_test_leave()",
+    ] {
+        sqlx::query(statement).execute(&h.pool).await.unwrap();
+    }
+    let (status, _, body) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/groups/{group}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    for statement in [
+        "DROP TRIGGER muster_test_leave ON channel_categories",
+        "DROP FUNCTION muster_test_leave()",
+    ] {
+        sqlx::query(statement).execute(&h.pool).await.unwrap();
+    }
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM channels WHERE id = $1")
+        .bind(leaver)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        kept, 1,
+        "the channel that left the group is not deleted with it"
+    );
+    h.cleanup().await;
+}
+
+/// Reads that only need membership take the community's shared lock, so
+/// they do not queue behind a message being sent (which holds it shared).
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn view_reads_share_the_community_lock() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 203]).await;
+    let (_, owner) = h.account("vshare_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Shared Reads").await;
+    let base = format!("/api/v1/communities/{id}");
+    let (status, _, channel) = h
+        .call(
+            Method::POST,
+            &format!("{base}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "text", "name": "general" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{channel}");
+    let channel = channel["id"].as_str().unwrap();
+    let mut held = h.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM communities WHERE id = $1 FOR SHARE")
+        .bind(Uuid::parse_str(&id).unwrap())
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    for path in [
+        base.clone(),
+        format!("{base}/categories"),
+        format!("{base}/channels"),
+        format!("{base}/channels/{channel}"),
+        format!("{base}/members"),
+        format!("{base}/groups"),
+        format!("{base}/roles"),
+        format!("{base}/levels"),
+        format!("{base}/levels/members"),
+        format!("{base}/forums"),
+        format!("{base}/streams"),
+        format!("{base}/presence"),
+    ] {
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            h.call(Method::GET, &path, Some(&owner), None),
+        )
+        .await;
+        let (status, _, body) = answered.unwrap_or_else(|_| panic!("{path} waited for the lock"));
+        assert!(
+            status == StatusCode::OK || status == StatusCode::CONFLICT,
+            "{path}: {status} {body}"
+        );
+    }
+    held.rollback().await.unwrap();
     h.cleanup().await;
 }
 
@@ -21230,6 +21968,275 @@ async fn voice_consumers_follow_visibility() {
     join(&alice, &hidden).await;
     sync().await;
     assert_eq!(consumers_of(bob.0).await, vec![owner.0]);
+    h.cleanup().await;
+}
+
+/// Deleting a category or a group, moving or deleting a channel, and handing
+/// over ownership reach voice at once, not at the next regular pass.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_follows_structure_changes_at_once() {
+    use muster_server::voice;
+    let _serial = serial().await;
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
+    let mut h = Harness::build_with([127, 0, 1, 202], "", None, move |state| {
+        state.with_media(Some(media))
+    })
+    .await;
+    let (_, admin) = h.account("vsc_admin", true).await;
+    let admin = h.login(&admin).await;
+    let (owner_id, owner) = h.account("vsc_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Voice Structure").await;
+    let base = format!("/api/v1/communities/{id}");
+    let mut people = vec![(owner_id, owner.clone())];
+    for name in ["vsc_alice", "vsc_bob"] {
+        let (user, token) = h.account(name, false).await;
+        let token = h.login(&token).await;
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        people.push((user, token));
+    }
+    let [owner, alice, bob] = [0, 1, 2].map(|i| people[i].clone());
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let made = |path: String, body: Value| {
+        let fetch = call(Method::POST, path, &owner.1, Some(body));
+        async move {
+            let (status, body) = fetch.await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let everyone = role_id(&roles(&h, &owner.1, &id).await, "everyone");
+    let hide = |category: String| {
+        let fetch = call(
+            Method::PUT,
+            format!("{base}/categories/{category}/overrides"),
+            &owner.1,
+            Some(json!({ "roleId": everyone, "deny": ["channels.view"] })),
+        );
+        async move { assert_eq!(fetch.await.0, StatusCode::NO_CONTENT) }
+    };
+    let hidden = made(format!("{base}/categories"), json!({ "name": "Hidden" })).await;
+    hide(hidden.clone()).await;
+    let lobby = made(
+        format!("{base}/channels"),
+        json!({ "type": "voice", "name": "Lobby" }),
+    )
+    .await;
+    let ops = made(
+        format!("{base}/channels"),
+        json!({ "type": "voice", "name": "Ops", "categoryId": hidden }),
+    )
+    .await;
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/channels/{ops}/overrides"),
+        &owner.1,
+        Some(json!({ "userId": alice.0, "allow": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let group = made(format!("{base}/groups"), json!({ "name": "Squad" })).await;
+    let squad = made(
+        format!("{base}/channels"),
+        json!({ "type": "voice", "name": "Squad", "groupId": group }),
+    )
+    .await;
+    let join = |who: &(Uuid, String), channel: &str| {
+        let fetch = call(
+            Method::POST,
+            format!("/api/v1/voice/channels/{channel}/join"),
+            &who.1,
+            None,
+        );
+        async move {
+            let (status, body) = fetch.await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    join(&owner, &squad).await;
+    join(&alice, &ops).await;
+    join(&bob, &lobby).await;
+    rig.connect(&id, people.iter().map(|(user, _)| *user)).await;
+    rig.publish(&id, people.iter().map(|(user, _)| *user)).await;
+    let community_id = Uuid::parse_str(&id).unwrap();
+    let consumers_of = |listener: Uuid| {
+        let media = rig.media.clone();
+        async move {
+            let mut speakers: Vec<Uuid> = media
+                .consumers(community_id, listener)
+                .await
+                .into_iter()
+                .map(|(speaker, _, _, _)| speaker)
+                .collect();
+            speakers.sort();
+            speakers
+        }
+    };
+    let sorted = |mut users: Vec<Uuid>| {
+        users.sort();
+        users
+    };
+    // Well inside the regular pass (15 s).
+    let soon = |listener: Uuid, expected: Vec<Uuid>| {
+        let consumers_of = &consumers_of;
+        async move {
+            let mut seen = Vec::new();
+            for _ in 0..30 {
+                seen = consumers_of(listener).await;
+                if seen == expected {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            panic!("{listener} consumes {seen:?}, expected {expected:?}");
+        }
+    };
+    let task = tokio::spawn(voice::run(h.state.clone()));
+    soon(bob.0, vec![owner.0]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // Deleting the category shows Ops, and Alice in it, to Bob.
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/categories/{hidden}"),
+        &owner.1,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    soon(bob.0, sorted(vec![owner.0, alice.0])).await;
+
+    // Deleting the group takes Squad, and the owner, out of voice.
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/groups/{group}"),
+        &owner.1,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    soon(bob.0, vec![alice.0]).await;
+
+    // Moving Ops into a hidden category hides Alice from Bob again.
+    let again = made(format!("{base}/categories"), json!({ "name": "Again" })).await;
+    hide(again.clone()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/channels/{ops}"),
+        &owner.1,
+        Some(json!({ "name": "Ops", "categoryId": again })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    soon(bob.0, vec![]).await;
+
+    // Deleting Lobby takes Bob out of voice: Alice stops receiving him.
+    soon(alice.0, vec![bob.0]).await;
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/channels/{lobby}"),
+        &owner.1,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    soon(alice.0, vec![]).await;
+
+    // Handing over ownership disconnects a previous owner without
+    // voice.connect: by the owner, then by an instance administrator.
+    let voice_role = made(
+        format!("{base}/roles"),
+        json!({ "name": "Voice", "permissions": ["voice.connect"] }),
+    )
+    .await;
+    for user in [alice.0, bob.0] {
+        let (status, _) = call(
+            Method::PUT,
+            format!("{base}/members/{user}/roles/{voice_role}"),
+            &owner.1,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/roles/{everyone}"),
+        &owner.1,
+        Some(json!({ "name": "everyone", "permissions": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(rig.take_removed().await.is_empty());
+    let removed_soon = |expected: Uuid| {
+        let rig = &rig;
+        let expected = vec![(id.clone(), expected.to_string())];
+        async move {
+            let mut seen = Vec::new();
+            for _ in 0..30 {
+                seen.extend(rig.take_removed().await);
+                if seen == expected {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            panic!("removed {seen:?}, expected {expected:?}");
+        }
+    };
+    let (status, body) = call(
+        Method::POST,
+        format!("{base}/owner"),
+        &owner.1,
+        Some(json!({ "userId": alice.0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    removed_soon(owner.0).await;
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/members/{}/roles/{voice_role}", alice.0),
+        &alice.1,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (status, body) = call(
+        Method::POST,
+        format!("/api/v1/admin/communities/{id}/owner"),
+        &admin,
+        Some(json!({ "userId": bob.0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    removed_soon(alice.0).await;
+    task.abort();
     h.cleanup().await;
 }
 

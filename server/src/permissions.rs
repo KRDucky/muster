@@ -359,6 +359,15 @@ impl Membership {
         in_order(&self.granted)
     }
 
+    /// Permissions in a category of the same community, as `in_channel`.
+    pub fn in_category(&self, group: Option<Uuid>, category: Uuid) -> HashSet<Permission> {
+        self.grants.resolve(Place {
+            group,
+            category: Some(category),
+            channel: None,
+        })
+    }
+
     /// Permissions in another channel of the same community, resolved from
     /// data already loaded (for filtering lists).
     pub fn in_channel(
@@ -414,6 +423,16 @@ pub async fn check(
     check_in(conn, community, user, Scope::Community, need).await
 }
 
+/// `check_in_shared` at community scope: for reads.
+pub async fn check_shared(
+    conn: &mut PgConnection,
+    community: Uuid,
+    user: Uuid,
+    need: Need,
+) -> ApiResult<Membership> {
+    check_in_shared(conn, community, user, Scope::Community, need).await
+}
+
 /// Decides whether `user` may do what `need` describes in `scope` of
 /// `community`. The only community authorization path.
 ///
@@ -421,9 +440,9 @@ pub async fn check(
 /// transaction, authorization and the change it guards see the same roles
 /// and overrides: two moderators cannot demote each other concurrently.
 ///
-/// Non-members, missing communities, groups and channels, and channels the
-/// member cannot view, are all `404`, so their existence does not leak.
-/// Members lacking the need get `403`.
+/// Non-members, missing communities, groups, categories and channels, and
+/// categories and channels the member cannot view, are all `404`, so their
+/// existence does not leak. Members lacking the need get `403`.
 pub async fn check_in(
     conn: &mut PgConnection,
     community: Uuid,
@@ -474,6 +493,14 @@ async fn decide(
     let Some((owner, suspended, deleting)) = row else {
         return Err(ApiError::not_found());
     };
+    // Before anything about the place: a locked community answers the same
+    // whether the place is hidden, missing or there.
+    if suspended && need != Need::View {
+        return Err(community_suspended());
+    }
+    if deleting && need != Need::View {
+        return Err(community_deleting());
+    }
     let grants = load_grants(conn, community, user, owner == user).await?;
     let place = match scope {
         Scope::Community => Place::default(),
@@ -523,7 +550,8 @@ async fn decide(
             }
         }
     };
-    let channel = place.channel;
+    // Channels and categories the member cannot view do not exist for them.
+    let hidden_place = place.channel.is_some() || place.category.is_some();
     let membership = Membership {
         community_id: community,
         user_id: user,
@@ -534,14 +562,8 @@ async fn decide(
         granted: grants.resolve(place),
         grants,
     };
-    if channel.is_some() && !membership.has(Permission::ChannelsView) {
+    if hidden_place && !membership.has(Permission::ChannelsView) {
         return Err(ApiError::not_found());
-    }
-    if suspended && need != Need::View {
-        return Err(community_suspended());
-    }
-    if deleting && need != Need::View {
-        return Err(community_deleting());
     }
     let allowed = match need {
         Need::View | Need::Active => true,

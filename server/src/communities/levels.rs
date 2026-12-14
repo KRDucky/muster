@@ -214,7 +214,7 @@ pub(super) async fn show(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Levels>> {
     let mut conn = state.db.acquire().await?;
-    permissions::check(&mut conn, id, user.user_id, Need::View).await?;
+    permissions::check_shared(&mut conn, id, user.user_id, Need::View).await?;
     Ok(Json(load(&mut conn, id, user.user_id).await?))
 }
 
@@ -365,7 +365,7 @@ pub(super) async fn leaderboard(
 ) -> ApiResult<Json<Page<Ranked>>> {
     let after = page.cursor.as_deref().map(parse_rank_cursor).transpose()?;
     let mut conn = state.db.acquire().await?;
-    permissions::check(&mut conn, id, user.user_id, Need::View).await?;
+    permissions::check_shared(&mut conn, id, user.user_id, Need::View).await?;
     let enabled: bool = sqlx::query_scalar("SELECT levels_enabled FROM communities WHERE id = $1")
         .bind(id)
         .fetch_one(&mut *conn)

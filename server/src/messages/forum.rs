@@ -98,7 +98,7 @@ async fn summaries(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Vec<ForumSummary>>> {
     let mut conn = state.db.acquire().await?;
-    let me = permissions::check(&mut conn, id, user.user_id, Need::View).await?;
+    let me = permissions::check_shared(&mut conn, id, user.user_id, Need::View).await?;
     let rows: Vec<SummaryRow> = sqlx::query_as(
         "SELECT ch.id, ch.group_id, ch.category_id, ch.archived,
                 (SELECT count(*) FROM forum_threads t WHERE t.channel_id = ch.id) AS thread_count,
