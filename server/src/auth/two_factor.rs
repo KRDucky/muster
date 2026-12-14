@@ -107,6 +107,12 @@ pub(crate) async fn verify(
     input: &str,
     pending: bool,
 ) -> ApiResult<bool> {
+    // Lock order: the account, then its TOTP row, as every sign-in path
+    // takes them; the other order can deadlock with key or Steam sign-in.
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
     match classify(input) {
         Code::Totp(code) => {
             let row: Option<(Vec<u8>, Option<i64>, String)> = sqlx::query_as(

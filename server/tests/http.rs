@@ -2159,6 +2159,66 @@ async fn enrol(h: &Harness, token: &str) -> (String, Vec<String>) {
     (secret, codes)
 }
 
+/// Every sign-in locks the account before its TOTP row. Here another
+/// transaction holds the account and then wants the TOTP row, as key and
+/// Steam sign-in do: a password sign-in that took the TOTP row first would
+/// deadlock with it.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn password_sign_in_locks_the_account_before_its_second_factor() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 2, 201]).await;
+    let (id, member) = h.account("lock_order", false).await;
+    let token = h.login(&member).await;
+    let (secret, _) = enrol(&h, &token).await;
+    sqlx::query("UPDATE user_totp SET last_used_step = NULL WHERE user_id = $1")
+        .bind(id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let mut other = h.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let body =
+        json!({ "username": member, "password": PASSWORD, "twoFactorCode": totp_code(&secret, 0) });
+    let login = h.send(
+        Request::post("/api/v1/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    );
+    let other_path = async {
+        // Wait until the sign-in is blocked on a lock.
+        for _ in 0..600 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let taken = sqlx::query("SELECT 1 FROM user_totp WHERE user_id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *other)
+            .await
+            .map(|_| ());
+        let _ = other.commit().await;
+        taken
+    };
+    let ((status, _, body), taken) = tokio::join!(login, other_path);
+    assert!(taken.is_ok(), "deadlock: {taken:?}");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    h.cleanup().await;
+}
+
 #[tokio::test]
 #[ignore = "requires a dedicated PostgreSQL test database"]
 async fn two_factor_lifecycle() {
