@@ -6,6 +6,7 @@ import type { DocumentNode } from '@/types/models';
 import { ApiError } from '@/services/http/client';
 import { qk } from '@/hooks/queries';
 import { act } from '@testing-library/react';
+import { useLayoutEffect } from 'react';
 import { draftKey, hasUnsavedDocuments, useDocumentDrafts } from '@/stores/documentDraftStore';
 
 const A = 'https://a.example';
@@ -157,6 +158,27 @@ describe('document editor', () => {
     await waitFor(() => expect(documents.save).toHaveBeenLastCalledWith(OTHER, 'Other text', 5, 'My note'));
   });
 
+  it('a note saved while I was on another document does not come back with my next edit', async () => {
+    const OTHER = `${A}|p2`;
+    documents.getContent.mockImplementation(async (id: string) => (id === OTHER ? { id: OTHER, markdown: 'Their text', revision: 5 } : { id: DOC, markdown: 'Old text', revision: 2 }));
+    let finish: (v: { id: string; markdown: string; revision: number }) => void = () => undefined;
+    documents.save.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const at = (docId: string) => <QueryClientProvider client={client}><Tooltip.Provider><DocumentEditor docId={docId} node={{ ...node, id: docId }} /></Tooltip.Provider></QueryClientProvider>;
+    const view = render(at(DOC));
+    await type('New text');
+    fireEvent.change(screen.getByLabelText('Note for this revision'), { target: { value: 'Saved note' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    view.rerender(at(OTHER));
+    const source = () => screen.getByLabelText('Markdown source') as HTMLTextAreaElement;
+    await waitFor(() => expect(source().value).toBe('Their text'));
+    await act(async () => { finish({ id: DOC, markdown: 'New text', revision: 9 }); });
+    view.rerender(at(DOC));
+    await waitFor(() => expect(source().value).toBe('New text'));
+    fireEvent.change(source(), { target: { value: 'Next edit' } });
+    expect((screen.getByLabelText('Note for this revision') as HTMLInputElement).value).toBe('');
+  });
+
   it('cannot discard while a save is under way', async () => {
     let finish: (v: { id: string; markdown: string; revision: number }) => void = () => undefined;
     documents.save.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
@@ -165,6 +187,66 @@ describe('document editor', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect((screen.getByRole('button', { name: 'Discard' }) as HTMLButtonElement).disabled).toBe(true);
     await act(async () => { finish({ id: DOC, markdown: 'New text', revision: 3 }); });
+  });
+
+  it("a save that finishes after the account changed writes nothing the next account could see", async () => {
+    let finish: (v: { id: string; markdown: string; revision: number }) => void = () => undefined;
+    documents.save.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    show(client);
+    await type("Alice's text");
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(documents.save).toHaveBeenCalled());
+    act(() => client.setQueryData(qk.me(A), { id: `${A}|u2` }));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Old text'));
+    await act(async () => { finish({ id: DOC, markdown: "Alice's text", revision: 3 }); });
+    expect(client.getQueryData(qk.doc(DOC))).toEqual({ id: DOC, markdown: 'Old text', revision: 2 });
+    expect(useDocumentDrafts.getState().drafts[MINE()]).toMatchObject({ markdown: "Alice's text", baseRevision: 2 });
+  });
+
+  it('forgets the revision note when I discard my changes or switch documents', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    try {
+      const OTHER = `${A}|p2`;
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const at = (docId: string) => <QueryClientProvider client={client}><Tooltip.Provider><DocumentEditor docId={docId} node={{ ...node, id: docId }} /></Tooltip.Provider></QueryClientProvider>;
+      const view = render(at(DOC));
+      await type('New text');
+      const note = () => screen.getByLabelText('Note for this revision') as HTMLInputElement;
+      fireEvent.change(note(), { target: { value: 'Old note' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+      fireEvent.change(screen.getByLabelText('Markdown source'), { target: { value: 'Again' } });
+      expect(note().value).toBe('');
+      fireEvent.change(note(), { target: { value: 'Note for p1' } });
+      documents.getContent.mockImplementation(async (id: string) => ({ id, markdown: 'Old text', revision: 2 }));
+      useDocumentDrafts.getState().setDraft(draftKey(ME, OTHER), 'Other draft', 2, 'Old text');
+      view.rerender(at(OTHER));
+      await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Other draft'));
+      expect(note().value).toBe('');
+    } finally {
+      vi.mocked(window.confirm).mockRestore();
+    }
+  });
+
+  it('ignores edits after a document switch until the new document is loaded', async () => {
+    const OTHER = `${A}|p2`;
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(qk.doc(OTHER), { id: OTHER, markdown: 'Their text', revision: 7 });
+    documents.getContent.mockImplementation(async (id: string) => (id === OTHER ? { id: OTHER, markdown: 'Their text', revision: 7 } : { id: DOC, markdown: 'Old text', revision: 2 }));
+    // Types the moment the switch is on screen: after React commits it, before the editor's effects load it.
+    function TypeOnSwitch({ docId }: { docId: string }) {
+      useLayoutEffect(() => {
+        if (docId === OTHER) fireEvent.change(screen.getByLabelText('Markdown source'), { target: { value: 'Typed in the gap' } });
+      }, [docId]);
+      return null;
+    }
+    const at = (docId: string) => <QueryClientProvider client={client}><Tooltip.Provider><DocumentEditor docId={docId} node={{ ...node, id: docId }} /><TypeOnSwitch docId={docId} /></Tooltip.Provider></QueryClientProvider>;
+    const view = render(at(DOC));
+    fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Old text'));
+    view.rerender(at(OTHER));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Their text'));
+    expect(useDocumentDrafts.getState().drafts[draftKey(ME, OTHER)]).toBeUndefined();
   });
 
   it('refuses a note over 200 characters before sending', async () => {

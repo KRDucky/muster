@@ -33,12 +33,13 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   const key = me ? draftKey(me, docId) : null;
   const keyRef = useRef(key);
   keyRef.current = key;
+  const meRef = useRef(me);
+  meRef.current = me;
   const draft = useDocumentDrafts((s) => (key ? s.drafts[key] : undefined));
   const { setDraft, clearDraft } = useDocumentDrafts.getState();
   const [mode, setMode] = useState<Mode>('rich');
   const [source, setSource] = useState('');
   const [saving, setSaving] = useState(false);
-  const [note, setNote] = useState('');
   const [problem, setProblem] = useState<string | null>(null);
   const savePending = useRef(false);
   const baseRevision = useRef<number | null>(null);
@@ -49,8 +50,15 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   // Text changed back to what it started from holds nothing to save.
   const dirty = !!draft && draft.markdown !== draft.base;
   const noteId = useId();
+  // A note belongs to one account's changes to one document: any other key reads none, from
+  // its very first render (no effect that clears it a frame late, showing the last one's note).
+  const [noteOf, setNoteOf] = useState<{ key: string | null; text: string }>({ key: null, text: '' });
+  const note = noteOf.key === key ? noteOf.text : '';
+  const setNote = (text: string) => setNoteOf({ key, text });
 
   const onLocalEdit = (markdown: string) => {
+    // Until this document's (or account's) text and base revision are loaded, the editor still holds the last one.
+    if (appliedKey.current !== keyRef.current) return;
     setSource(markdown);
     if (baseRevision.current === null || !keyRef.current) return;
     // The server text of the revision the draft builds on, so a draft changed back to it holds nothing unsaved.
@@ -98,9 +106,13 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
       // Publishing unchanged text saves nothing: a save always makes a revision.
       if (dirty || !publish) {
         const saved = await services().documents.save(docId, source, baseRevision.current ?? query.data.revision, note.trim() || undefined);
+        // Signed out or another account meanwhile: nothing of this save reaches what the next one sees.
+        if (meRef.current !== me) return;
         const currentDraft = useDocumentDrafts.getState().drafts[key];
-        // Switched to another document meanwhile: its revision and note are not this save's.
-        if (keyRef.current === key) { setNote(''); baseRevision.current = saved.revision; appliedServerRevision.current = saved.revision; }
+        // This save's note is used up, even if another document is open now (its own note is left alone).
+        setNoteOf((n) => (n.key === key ? { key: null, text: '' } : n));
+        // Switched to another document meanwhile: its revision is not this save's.
+        if (keyRef.current === key) { baseRevision.current = saved.revision; appliedServerRevision.current = saved.revision; }
         if (currentDraft === submittedDraft) clearDraft(key);
         else if (currentDraft) setDraft(key, currentDraft.markdown, saved.revision, saved.markdown);
         qc.setQueryData(qk.doc(docId), saved);
@@ -128,6 +140,7 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   const discardDraft = () => {
     if (savePending.current) return;
     if (key) clearDraft(key);
+    setNote('');
     if (query.data && editor) { baseRevision.current = query.data.revision; editor.commands.setContent(query.data.markdown, { contentType: 'markdown', emitUpdate: false }); setSource(query.data.markdown); }
   };
   // Only into an editor holding my text: before that nothing inserted could be kept.

@@ -36,9 +36,10 @@ export function bindRealtime(qc: QueryClient): () => void {
       const merged = { predicate: (q: Query) => { const [head, ...rest] = q.queryKey; return (head === 'events' && rest[2] === 'all') || ['me,primary', 'tasks,mine', 'docTree,all', 'live,all'].includes(q.queryKey.join()); } };
       void qc.resetQueries(merged).catch(() => undefined);
       qc.removeQueries({ ...merged, type: 'inactive' });
-      // Conversations and notifications lose that server's items now; the refetch below brings the rest up to date.
+      // Conversations, notifications and user lists (a key may join several servers' ids) lose that server's items
+      // now; the refetch below brings the rest up to date.
       const others = (list: unknown) => (Array.isArray(list) ? list.filter((item: { id?: unknown }) => !names(item.id)) : list);
-      for (const queryKey of [qk.dms, qk.notifications]) qc.setQueriesData({ queryKey }, others);
+      for (const queryKey of [qk.dms, qk.notifications, ['users']]) qc.setQueriesData({ queryKey }, others);
     }
     void qc.invalidateQueries({ queryKey: qk.account(serverId) });
     void qc.invalidateQueries({ queryKey: qk.sessions(serverId) });
@@ -46,7 +47,7 @@ export function bindRealtime(qc: QueryClient): () => void {
     void qc.invalidateQueries({ queryKey: qk.me() });
     // What lists come from that server changed: signed-in servers are asked, others left out.
     void qc.invalidateQueries({ queryKey: qk.communities });
-    for (const key of ['groups', 'channels', 'channel', 'members']) void qc.invalidateQueries({ queryKey: [key] });
+    for (const key of ['groups', 'channels', 'channel', 'members', 'users']) void qc.invalidateQueries({ queryKey: [key] });
     // Conversations and notifications are merged across servers: that server's part changed too.
     void qc.invalidateQueries({ queryKey: qk.dms });
     void qc.invalidateQueries({ queryKey: qk.notifications });
