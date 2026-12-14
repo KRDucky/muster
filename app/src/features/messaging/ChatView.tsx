@@ -129,7 +129,7 @@ export function ChatView({ channel }: { channel: Channel }) {
     if (!newestId) return undefined;
     const send = (leaving = false) => {
       // The server marks its newest message: never while hidden, when it may be one I have not seen. The read
-      // stays waiting: seeing the tab again or leaving the channel sends it.
+      // stays waiting: seeing the tab again sends it, and so does leaving unless a message came while hidden.
       if (!leaving && document.visibilityState === 'hidden') return;
       trailingRead.current = null;
       lastRead.current = Date.now();
@@ -146,6 +146,9 @@ export function ChatView({ channel }: { channel: Channel }) {
       if (wait <= 0) send();
       else trailingRead.current = { timer: setTimeout(send, wait), send };
     };
+    // A message arrived while hidden: a waiting read would mark it too (the server marks its newest), so it must
+    // not go on leaving; seeing the tab again marks what is then seen.
+    if (document.visibilityState === 'hidden' && trailingRead.current) { clearTimeout(trailingRead.current.timer); trailingRead.current = null; }
     markRead();
     document.addEventListener('visibilitychange', markRead);
     return () => document.removeEventListener('visibilitychange', markRead);

@@ -246,6 +246,25 @@ describe('chat', () => {
     } finally { state.mockRestore(); }
   });
 
+  it('sends no waiting read when I leave while hidden after a message I never saw arrived', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(<QueryClientProvider client={client}><Tooltip.Provider><ChatView channel={channel} /></Tooltip.Provider></QueryClientProvider>);
+    await screen.findByText('body m1');
+    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
+    messaging.listMessages.mockResolvedValue(page([msg('m2'), msg('m1')]));
+    await act(() => client.invalidateQueries());
+    await screen.findByText('body m2');
+    const state = vi.spyOn(document, 'visibilityState', 'get');
+    state.mockReturnValue('hidden');
+    try {
+      messaging.listMessages.mockResolvedValue(page([msg('m3'), msg('m2'), msg('m1')]));
+      await act(() => client.invalidateQueries());
+      await screen.findByText('body m3');
+      view.unmount();
+      expect(markRead).toHaveBeenCalledTimes(1);
+    } finally { state.mockRestore(); }
+  });
+
   it('sends no waiting read when I leave because I signed out', async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const view = render(<QueryClientProvider client={client}><Tooltip.Provider><ChatView channel={channel} /></Tooltip.Provider></QueryClientProvider>);
