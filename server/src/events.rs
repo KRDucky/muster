@@ -846,24 +846,36 @@ async fn notify_promoted(
     let (Some(channel), Some(community)) = (row.channel_id, row.community_id) else {
         return Ok(Vec::new());
     };
+    let promoted: Vec<(OffsetDateTime, Vec<Uuid>)> = after
+        .iter()
+        .map(|(at, users)| {
+            let had = before.get(at);
+            let users = users
+                .iter()
+                .copied()
+                .filter(|user| Some(*user) != actor && had.is_none_or(|had| !had.contains(user)))
+                .collect();
+            (*at, users)
+        })
+        .collect();
+    // Only those who can still see the calendar: the note names the event.
+    // One check for everyone promoted, at any occurrence.
+    let mut everyone: Vec<Uuid> = promoted
+        .iter()
+        .flat_map(|(_, users)| users.clone())
+        .collect();
+    everyone.sort_unstable();
+    everyone.dedup();
+    if everyone.is_empty() {
+        return Ok(Vec::new());
+    }
+    let viewers = permissions::channel_viewers(conn, community, channel, &everyone).await?;
     let mut sent = Vec::new();
-    for (at, users) in after {
-        let had = before.get(at);
-        let promoted: Vec<Uuid> = users
-            .iter()
-            .copied()
-            .filter(|user| Some(*user) != actor && had.is_none_or(|had| !had.contains(user)))
-            .collect();
-        // Only those who can still see the calendar: the note names the event.
-        let promoted = if promoted.is_empty() {
-            promoted
-        } else {
-            permissions::channel_viewers(conn, community, channel, &promoted).await?
-        };
-        if !promoted.is_empty() {
+    for (at, mut users) in promoted {
+        users.retain(|user| viewers.contains(user));
+        if !users.is_empty() {
             sent.extend(
-                notifications::notify_event_place(conn, &promoted, channel, row.id, *at, title)
-                    .await?,
+                notifications::notify_event_place(conn, &users, channel, row.id, at, title).await?,
             );
         }
     }
