@@ -1373,8 +1373,9 @@ impl Media {
     ///
     /// Consumers are paused before any is resumed, so a listener never
     /// hears an old and a new audience at once. A listener whose pause
-    /// fails is cut off (its receiving transport closed) rather than left
-    /// receiving someone it may not; the pass then reports the failure.
+    /// fails is cut off (its receiving transport closed) before anyone is
+    /// resumed, rather than left receiving someone it may not; the pass
+    /// then reports the failure.
     pub async fn route(
         &self,
         community: Uuid,
@@ -1532,7 +1533,7 @@ impl Media {
             for (producer, consumer) in &peer.consumers {
                 if !wanted(listener, producer)
                     && !consumer.paused()
-                    && let Err(error) = consumer.pause().await
+                    && let Err(error) = pause(consumer).await
                 {
                     routed.cut_off.push(listener);
                     failure.get_or_insert(error.into());
@@ -1540,11 +1541,16 @@ impl Media {
                 }
             }
         }
-        // Then resume, for everyone not cut off.
-        for (&listener, peer) in peers.iter_mut() {
-            if routed.cut_off.contains(&listener) {
-                continue;
-            }
+        // Who could not be paused is cut off before anyone is resumed.
+        for &listener in &routed.cut_off {
+            rooms.cut_off(community, listener, &mut routed.closed);
+        }
+        // Then resume.
+        let peers = rooms
+            .by_community
+            .get_mut(&community)
+            .map(|room| &mut room.peers);
+        for (&listener, peer) in peers.into_iter().flatten() {
             for (producer, consumer) in &peer.consumers {
                 if !wanted(listener, producer) {
                     continue;
@@ -1560,9 +1566,6 @@ impl Media {
                 }
                 peer.heard.insert(*producer);
             }
-        }
-        for &listener in &routed.cut_off {
-            rooms.cut_off(community, listener, &mut routed.closed);
         }
         // Reported once the room is done, so the next pass retries.
         match failure {
@@ -1681,6 +1684,16 @@ pub struct Consumed {
     pub producer_id: ProducerId,
     pub kind: MediaKind,
     pub rtp_parameters: RtpParameters,
+}
+
+/// Pauses `consumer`. In tests, fails for the one `tests::FAIL_PAUSE`
+/// names, as a pause the worker refuses would.
+async fn pause(consumer: &Consumer) -> Result<(), mediasoup::worker::RequestError> {
+    #[cfg(test)]
+    if tests::FAIL_PAUSE.get() == Some(consumer.id()) {
+        return Err(mediasoup::worker::RequestError::ChannelClosed);
+    }
+    consumer.pause().await
 }
 
 /// Whether ICE, checked a grace after the client connected or lost it,
@@ -2983,6 +2996,90 @@ mod tests {
         );
         rooms.cut_off(community, listener, &mut Vec::new());
         assert!(rooms.by_community.is_empty());
+    }
+
+    thread_local! {
+        /// The consumer whose pause fails (`super::pause`).
+        pub(super) static FAIL_PAUSE: std::cell::Cell<Option<ConsumerId>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// A listener whose pause fails is cut off before anyone is resumed,
+    /// so they never hear the old speaker while the new one is heard.
+    #[tokio::test]
+    async fn a_failed_pause_cuts_off_before_resuming() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let media = Media::start(Settings::new(ip, None, 45100..=45199, 1).unwrap())
+            .await
+            .unwrap();
+        let community = Uuid::now_v7();
+        let (alice, carol, bob, dave) = (
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bob_closed = {
+            let recv = media
+                .plain_transport(community, bob, Some("127.0.0.1:9".parse().unwrap()))
+                .await
+                .unwrap();
+            let order = order.clone();
+            recv.on_close(Box::new(move || order.lock().unwrap().push("bob cut off")))
+        };
+        drop(
+            media
+                .plain_transport(community, dave, Some("127.0.0.1:9".parse().unwrap()))
+                .await
+                .unwrap(),
+        );
+        for (speaker, ssrc) in [(alice, 1111), (carol, 2222)] {
+            let send = media
+                .plain_transport(community, speaker, None)
+                .await
+                .unwrap();
+            let parameters: RtpParameters = serde_json::from_value(serde_json::json!({
+                "codecs": [{
+                    "mimeType": "audio/opus", "payloadType": 100, "clockRate": 48000,
+                    "channels": 2, "parameters": {}, "rtcpFeedback": []
+                }],
+                "headerExtensions": [],
+                "encodings": [{ "ssrc": ssrc }],
+                "rtcp": { "cname": "", "reducedSize": true }
+            }))
+            .unwrap();
+            media
+                .produce(send.id(), speaker, Source::Microphone, parameters)
+                .await
+                .unwrap();
+        }
+        media
+            .route(community, |_, _| true, |_, speaker, _| speaker == alice)
+            .await
+            .unwrap();
+        let _resumed = {
+            let rooms = media.rooms.lock().await;
+            let room = &rooms.by_community[&community];
+            let alices = room.peers[&alice].producers[&Source::Microphone].id();
+            let carols = room.peers[&carol].producers[&Source::Microphone].id();
+            FAIL_PAUSE.set(Some(room.peers[&bob].consumers[&alices].id()));
+            let order = order.clone();
+            room.peers[&dave].consumers[&carols]
+                .on_resume(move || order.lock().unwrap().push("dave hears carol"))
+        };
+        let routed = media
+            .route(community, |_, _| true, |_, speaker, _| speaker == carol)
+            .await;
+        FAIL_PAUSE.set(None);
+        assert!(routed.is_err(), "the failure is reported");
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["bob cut off", "dave hears carol"]
+        );
+        assert!(media.hearing(community, bob).await.is_empty());
+        assert_eq!(media.hearing(community, dave).await, vec![carol]);
+        drop(bob_closed);
     }
 
     /// A pass that moves a listener from one speaker to another pauses the

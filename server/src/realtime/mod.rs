@@ -17,10 +17,10 @@
 mod presence;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::IpAddr,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -92,6 +92,10 @@ pub struct Hub {
     connections: Mutex<HashMap<Uuid, Vec<Connection>>>,
     /// Each user's newest connection id (`epoch`).
     epochs: Mutex<HashMap<Uuid, u64>>,
+    /// Users whose media is being closed (`hold_if_gone`); changed only
+    /// under `connections`, whose waits `closed` wakes.
+    closing: Mutex<HashSet<Uuid>>,
+    closed: Condvar,
     next_id: AtomicU64,
     /// The newest presence announcement started for each user; older ones
     /// that finish later are dropped, so the last event a client sees
@@ -103,8 +107,12 @@ pub struct Hub {
 impl Hub {
     /// Adds a connection. `None` when the account has too many already;
     /// otherwise whether this is its first (the user just came online).
+    /// While `user`'s media is being closed, waits for that to finish.
     fn register(&self, user: Uuid, connection: Connection) -> Option<bool> {
         let mut connections = self.connections.lock().expect("hub lock");
+        while self.closing.lock().expect("hub lock").contains(&user) {
+            connections = self.closed.wait(connections).expect("hub lock");
+        }
         let entry = connections.entry(user).or_default();
         if entry.len() >= MAX_CONNECTIONS_PER_USER {
             return None;
@@ -139,13 +147,16 @@ impl Hub {
     }
 
     /// While `user` has stayed gone since `epoch`, a hold that keeps them
-    /// from coming back until it is dropped, so what is closed under it
-    /// cannot race a return. `None` once they came back.
+    /// (and only them) from coming back until it is dropped, so what is
+    /// closed under it cannot race a return. `None` once they came back.
     pub(crate) fn hold_if_gone(&self, user: Uuid, epoch: Option<u64>) -> Option<impl Sized + '_> {
         let connections = self.connections.lock().expect("hub lock");
         let gone = !connections.contains_key(&user)
             && self.epochs.lock().expect("hub lock").get(&user).copied() == epoch;
-        gone.then_some(connections)
+        gone.then(|| {
+            self.closing.lock().expect("hub lock").insert(user);
+            Hold { hub: self, user }
+        })
     }
 
     /// Drops `user`'s epoch once they have stayed gone since `epoch`, so the
@@ -232,6 +243,29 @@ impl Hub {
                 }
             }
         }
+    }
+}
+
+/// `Hub::hold_if_gone`'s hold: dropped, it lets its user come back.
+struct Hold<'a> {
+    hub: &'a Hub,
+    user: Uuid,
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        // Never panics, as it may run while a close unwinds.
+        let _connections = self
+            .hub
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.hub
+            .closing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.user);
+        self.hub.closed.notify_all();
     }
 }
 
@@ -586,7 +620,16 @@ mod tests {
                 back.store(true, Ordering::SeqCst);
             })
         };
+        // Nobody else waits: another user connects meanwhile.
+        let other = {
+            let hub = hub.clone();
+            let (c, _qc, _) = connection(&hub, Uuid::now_v7());
+            std::thread::spawn(move || {
+                hub.register(Uuid::now_v7(), c);
+            })
+        };
         std::thread::sleep(Duration::from_millis(100));
+        assert!(other.is_finished(), "another user is not held up");
         assert!(!back.load(Ordering::SeqCst), "a return waits for the close");
         drop(held);
         returning.join().unwrap();

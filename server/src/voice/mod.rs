@@ -55,8 +55,8 @@ impl Server {
 
 /// Background routing passes, coalesced per community: while one runs,
 /// any number of requests queue exactly one more.
-#[derive(Default)]
-struct Passes(std::sync::Mutex<std::collections::HashMap<uuid::Uuid, bool>>);
+#[derive(Clone, Default)]
+struct Passes(Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, bool>>>);
 
 impl Passes {
     /// Asks for a pass over `community`: `true` when the caller should run
@@ -90,21 +90,50 @@ impl Passes {
 }
 
 impl Passes {
-    /// Runs `pass` over `community` until no more is asked for. Each pass
+    /// Asks for a pass over `community`; unless passes run there already,
+    /// starts a task that runs `pass` until no more is asked for. Each pass
     /// is a task of its own, so one that panics is logged and the next
-    /// still runs.
-    async fn run<P, F>(&self, community: uuid::Uuid, pass: P)
+    /// still runs; however the task ends, the community is left idle.
+    fn start<P, F>(&self, community: uuid::Uuid, pass: P) -> Option<tokio::task::JoinHandle<()>>
     where
-        P: Fn() -> F,
+        P: Fn() -> F + Send + 'static,
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        loop {
-            if let Err(error) = tokio::spawn(pass()).await {
-                tracing::error!(%community, %error, "voice routing pass panicked");
+        if !self.ask(community) {
+            return None;
+        }
+        let passes = self.clone();
+        let mut running = Running(Some((self.clone(), community)));
+        Some(tokio::spawn(async move {
+            loop {
+                if let Err(error) = tokio::spawn(pass()).await {
+                    tracing::error!(%community, %error, "voice routing pass panicked");
+                }
+                if !passes.again(community) {
+                    running.finished();
+                    break;
+                }
             }
-            if !self.again(community) {
-                break;
-            }
+        }))
+    }
+}
+
+/// Owned by a task running passes: dropped before it finished (cancelled,
+/// or the runtime shut down), it leaves its community idle.
+struct Running(Option<(Passes, uuid::Uuid)>);
+
+impl Running {
+    /// The task's last pass is done and `again` left the community idle:
+    /// nothing is left to clear, and a newer task's mark must stay.
+    fn finished(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some((passes, community)) = self.0.take() {
+            passes.0.lock().expect("passes lock").remove(&community);
         }
     }
 }
@@ -166,29 +195,48 @@ mod tests {
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
-        let passes = Arc::new(Passes::default());
+        let passes = Passes::default();
         let one = uuid::Uuid::now_v7();
-        assert!(passes.ask(one));
         let calls = Arc::new(AtomicUsize::new(0));
         let runner = {
-            let (passes, calls) = (passes.clone(), calls.clone());
-            tokio::spawn(async move {
-                let asker = passes.clone();
-                passes
-                    .run(one, move || {
-                        let (passes, calls) = (asker.clone(), calls.clone());
-                        async move {
-                            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                                assert!(!passes.ask(one));
-                                panic!("pass failed");
-                            }
-                        }
-                    })
-                    .await;
+            let (asker, calls) = (passes.clone(), calls.clone());
+            passes.start(one, move || {
+                let (passes, calls) = (asker.clone(), calls.clone());
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        assert!(!passes.ask(one));
+                        panic!("pass failed");
+                    }
+                }
             })
         };
-        let _ = runner.await;
+        runner.expect("idle: started").await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2, "the queued request ran");
         assert!(passes.ask(one), "idle again");
+    }
+
+    /// Passes cancelled mid-pass leave the community idle, so a later
+    /// request still gets its pass.
+    #[tokio::test]
+    async fn cancelled_passes_leave_the_community_idle() {
+        use std::sync::Arc;
+        let passes = Passes::default();
+        let one = uuid::Uuid::now_v7();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let runner = {
+            let started = started.clone();
+            passes.start(one, move || {
+                let started = started.clone();
+                async move {
+                    started.notify_one();
+                    std::future::pending::<()>().await;
+                }
+            })
+        }
+        .expect("idle: started");
+        started.notified().await;
+        runner.abort();
+        let _ = runner.await;
+        assert!(passes.ask(one), "a later request runs");
     }
 }

@@ -292,9 +292,10 @@ pub fn app(state: AppState) -> Router {
 
 /// Drives `server`, whose graceful shutdown waits on `stopped`, until it
 /// ends, `signal` asks it to stop (then until it has drained), or `died`
-/// (a media worker died): then it is given `grace` to drain and an error
-/// is returned whatever is still open, so the process exits for its
-/// service manager to restart it with working voice.
+/// (a media worker died, even during that drain): then it is given
+/// `grace` to drain and an error is returned whatever is still open, so
+/// the process exits for its service manager to restart it with working
+/// voice.
 pub async fn serve_until(
     server: impl std::future::Future<Output = std::io::Result<()>>,
     stopped: tokio::sync::oneshot::Sender<()>,
@@ -302,15 +303,19 @@ pub async fn serve_until(
     died: impl std::future::Future<Output = ()>,
     grace: std::time::Duration,
 ) -> anyhow::Result<()> {
-    tokio::pin!(server);
-    let died = tokio::select! {
+    tokio::pin!(server, died);
+    tokio::select! {
         result = &mut server => return Ok(result?),
-        () = signal => false,
-        () = died => true,
-    };
-    let _ = stopped.send(());
-    if !died {
-        return Ok(server.await?);
+        () = signal => {
+            let _ = stopped.send(());
+            tokio::select! {
+                result = &mut server => return Ok(result?),
+                () = &mut died => {}
+            }
+        }
+        () = &mut died => {
+            let _ = stopped.send(());
+        }
     }
     if tokio::time::timeout(grace, server).await.is_err() {
         tracing::warn!("Connections still open; exiting anyway");
@@ -358,6 +363,27 @@ mod serve_tests {
                 stop,
                 std::future::pending(),
                 async {},
+                Duration::from_millis(100),
+            ),
+        )
+        .await
+        .expect("stopped within the grace");
+        assert!(ended.is_err(), "exits with an error for a restart");
+    }
+
+    /// A worker dying while the server drains after a signal still bounds
+    /// the drain.
+    #[tokio::test]
+    async fn a_death_during_the_drain_still_stops() {
+        let (stop, _stopped) = tokio::sync::oneshot::channel();
+        let server = std::future::pending::<std::io::Result<()>>();
+        let ended = tokio::time::timeout(
+            Duration::from_secs(2),
+            super::serve_until(
+                server,
+                stop,
+                async {},
+                tokio::time::sleep(Duration::from_millis(50)),
                 Duration::from_millis(100),
             ),
         )
