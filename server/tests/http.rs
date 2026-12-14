@@ -15457,6 +15457,45 @@ async fn discord_template_import() {
         .count();
     assert_eq!(imports, 3);
 
+    // Two overwrites for one role in one channel merge into one override;
+    // a permission both allowed and denied stays denied.
+    let mut twice = discord_template();
+    twice["serialized_source_guild"]["roles"] =
+        json!([{ "id": 1, "name": "Twice", "color": 0, "permissions": "0" }]);
+    twice["serialized_source_guild"]["channels"] = json!([{
+        "id": 20, "type": 0, "name": "twice", "position": 0, "parent_id": null,
+        "permission_overwrites": [
+            { "id": 1, "type": 0, "allow": "1024", "deny": "0" },
+            { "id": 1, "type": 0, "allow": "2048", "deny": "1024" }
+        ]
+    }]);
+    let (status, body) = call(&owner, json!({ "template": twice })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, channels) = h
+        .call(Method::GET, &format!("{base}/channels"), Some(&owner), None)
+        .await;
+    let twice = channels["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "twice")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (_, _, listed) = h
+        .call(
+            Method::GET,
+            &format!("{base}/channels/{twice}/overrides"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    let listed = listed["items"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["allow"], json!(["messages.send"]));
+    assert_eq!(listed[0]["deny"], json!(["channels.view"]));
+
     // Past a limit, nothing is created.
     let before = role_count(&h, &owner, &id).await;
     for (list, entry) in [

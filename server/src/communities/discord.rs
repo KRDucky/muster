@@ -308,7 +308,9 @@ struct Place {
 }
 
 /// Stores a Discord category's or channel's role overwrites as Muster
-/// overrides there. Member overwrites name Discord users, who are not here.
+/// overrides there, one per role: several overwrites for one role merge, a
+/// deny winning over an allow. Member overwrites name Discord users, who are
+/// not here.
 async fn overrides(
     tx: &mut PgConnection,
     community: Uuid,
@@ -316,6 +318,7 @@ async fn overrides(
     overwrites: &[Overwrite],
     role_ids: &HashMap<String, Uuid>,
 ) -> ApiResult<()> {
+    let mut merged: HashMap<Uuid, (u64, u64)> = HashMap::new();
     for overwrite in overwrites {
         let Some(role) = (overwrite.kind == 0)
             .then(|| key(&overwrite.id))
@@ -324,8 +327,13 @@ async fn overrides(
         else {
             continue;
         };
-        let deny = scoped(bits(&overwrite.deny));
-        let allow: Vec<Permission> = scoped(bits(&overwrite.allow))
+        let (allow, deny) = merged.entry(role).or_default();
+        *allow |= bits(&overwrite.allow);
+        *deny |= bits(&overwrite.deny);
+    }
+    for (role, (allow, deny)) in merged {
+        let deny = scoped(deny);
+        let allow: Vec<Permission> = scoped(allow)
             .into_iter()
             .filter(|p| !deny.contains(p))
             .collect();
