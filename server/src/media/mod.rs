@@ -1668,8 +1668,29 @@ fn stalled(ice: mediasoup::types::data_structures::IceState) -> bool {
     matches!(ice, IceState::New | IceState::Disconnected)
 }
 
+/// One pending timer, cancelled when the next replaces it.
+#[derive(Default)]
+struct Rearm(std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>);
+
+impl Rearm {
+    fn set(&self, timer: tokio::task::JoinHandle<()>) {
+        let mut pending = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(old) = pending.replace(timer) {
+            old.abort();
+        }
+    }
+}
+
 /// Closes `user`'s `transport` `after` from now if its ICE has stalled.
-fn close_if_stalled(state: &AppState, transport: &WebRtcTransport, user: Uuid, after: Duration) {
+fn close_if_stalled(
+    state: &AppState,
+    transport: &WebRtcTransport,
+    user: Uuid,
+    after: Duration,
+) -> tokio::task::JoinHandle<()> {
     // Weak: a transport closed or replaced meanwhile is not kept open.
     let (weak, id, state) = (transport.downgrade(), transport.id(), state.clone());
     tokio::spawn(async move {
@@ -1686,15 +1707,17 @@ fn close_if_stalled(state: &AppState, transport: &WebRtcTransport, user: Uuid, a
             tracing::info!(%community, %user, "closed a transport whose ICE stalled");
             crate::voice::resync(&state, community);
         }
-    });
+    })
 }
 
 /// Watches `user`'s `transport` once its client connects it: closed when
 /// ICE has not connected `ICE_GRACE` later, or was lost and not regained
-/// within `ICE_GRACE`. A transport never connected is left alone: clients
-/// connect one only when they first send or receive on it.
+/// within `ICE_GRACE` of the latest loss (one timer per transport). A
+/// transport never connected is left alone: clients connect one only when
+/// they first send or receive on it.
 fn watch_ice(state: &AppState, transport: &WebRtcTransport, user: Uuid) {
-    close_if_stalled(state, transport, user, ICE_GRACE);
+    let timer = std::sync::Arc::new(Rearm::default());
+    timer.set(close_if_stalled(state, transport, user, ICE_GRACE));
     let (weak, state) = (transport.downgrade(), state.clone());
     let runtime = tokio::runtime::Handle::current();
     transport
@@ -1703,7 +1726,7 @@ fn watch_ice(state: &AppState, transport: &WebRtcTransport, user: Uuid) {
                 && let Some(transport) = weak.upgrade()
             {
                 let _runtime = runtime.enter();
-                close_if_stalled(&state, &transport, user, ICE_GRACE);
+                timer.set(close_if_stalled(&state, &transport, user, ICE_GRACE));
             }
         })
         .detach();
@@ -2890,6 +2913,23 @@ mod tests {
                 .status(),
             StatusCode::NOT_FOUND
         );
+    }
+
+    /// Each ICE loss restarts the transport's one close timer rather than
+    /// adding another.
+    #[tokio::test]
+    async fn a_new_timer_replaces_the_pending_one() {
+        let rearm = Rearm::default();
+        let fired = std::sync::Arc::new(AtomicUsize::new(0));
+        for _ in 0..3 {
+            let fired = fired.clone();
+            rearm.set(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                fired.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
     }
 
     /// ICE that never connected (ICE-lite never goes back to `New`) or

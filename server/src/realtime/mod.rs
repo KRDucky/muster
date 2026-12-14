@@ -134,13 +134,19 @@ impl Hub {
 
     /// Changes whenever `user` gets a new connection, so a timer started
     /// when they left can tell they came back meanwhile.
-    pub(crate) fn epoch(&self, user: Uuid) -> u64 {
-        self.epochs
-            .lock()
-            .expect("hub lock")
-            .get(&user)
-            .copied()
-            .unwrap_or_default()
+    pub(crate) fn epoch(&self, user: Uuid) -> Option<u64> {
+        self.epochs.lock().expect("hub lock").get(&user).copied()
+    }
+
+    /// Drops `user`'s epoch once they have stayed gone since `epoch`, so the
+    /// map holds only users connected or just gone.
+    fn forget(&self, user: Uuid, epoch: Option<u64>) {
+        // Both locks, in `register`'s order, so a return cannot slip between.
+        let connections = self.connections.lock().expect("hub lock");
+        let mut epochs = self.epochs.lock().expect("hub lock");
+        if !connections.contains_key(&user) && epochs.get(&user).copied() == epoch {
+            epochs.remove(&user);
+        }
     }
 
     /// Whether the user has any open connection.
@@ -336,32 +342,32 @@ const MEDIA_GRACE: Duration = Duration::from_secs(10);
 /// Closes `user`'s media from the app (not a WHIP stream) in every
 /// community unless a socket of theirs comes back within `MEDIA_GRACE`
 /// (`epoch` is theirs as they left): a client gone without leaving (sleep,
-/// crash, lost network) would otherwise stay in voice for good.
-fn end_media_unless_back(state: &AppState, user: Uuid, epoch: u64) {
-    if state.voice.is_none() {
-        return;
-    }
+/// crash, lost network) would otherwise stay in voice for good. Then
+/// forgets their epoch if they are still gone.
+fn end_media_unless_back(state: &AppState, user: Uuid, epoch: Option<u64>) {
     let state = state.clone();
     tokio::spawn(async move {
         tokio::time::sleep(MEDIA_GRACE).await;
-        let Some(media) = state.media() else { return };
         // Back meanwhile, even if gone again (that leave has its own timer).
         let back = || state.realtime.epoch(user) != epoch || state.realtime.is_connected(user);
-        let mut ended = false;
-        for community in media.communities().await {
-            if back() {
-                break;
+        if let Some(media) = state.media() {
+            let mut ended = false;
+            for community in media.communities().await {
+                if back() {
+                    break;
+                }
+                if media.close_app(community, user).await {
+                    tracing::info!(%community, %user, "media ended: no socket left");
+                    crate::voice::resync(&state, community);
+                    ended = true;
+                }
             }
-            if media.close_app(community, user).await {
-                tracing::info!(%community, %user, "media ended: no socket left");
-                crate::voice::resync(&state, community);
-                ended = true;
+            // Out of their voice channel too, at once.
+            if ended {
+                crate::voice::nudge(&state);
             }
         }
-        // Out of their voice channel too, at once.
-        if ended {
-            crate::voice::nudge(&state);
-        }
+        state.realtime.forget(user, epoch);
     });
 }
 
@@ -521,6 +527,30 @@ mod tests {
         assert_ne!(hub.epoch(user), gone, "a return is seen");
         assert!(hub.unregister(user, b_id));
         assert_ne!(hub.epoch(user), gone, "even once they left again");
+    }
+
+    #[test]
+    fn forgets_the_epoch_of_who_stayed_gone() {
+        let hub = Hub::default();
+        let user = Uuid::now_v7();
+        let (a, _qa, _) = connection(&hub, Uuid::now_v7());
+        let a_id = a.id;
+        hub.register(user, a);
+        assert!(hub.unregister(user, a_id));
+        let gone = hub.epoch(user);
+        // Back, then a stale timer: kept.
+        let (b, _qb, _) = connection(&hub, Uuid::now_v7());
+        let b_id = b.id;
+        hub.register(user, b);
+        hub.forget(user, gone);
+        assert!(hub.epoch(user).is_some());
+        // Connected: kept even for the current epoch.
+        hub.forget(user, hub.epoch(user));
+        assert!(hub.epoch(user).is_some());
+        // Gone since: forgotten.
+        assert!(hub.unregister(user, b_id));
+        hub.forget(user, hub.epoch(user));
+        assert!(hub.epochs.lock().unwrap().is_empty());
     }
 
     #[test]
