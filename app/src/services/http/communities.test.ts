@@ -520,6 +520,25 @@ describe('direct messages and members', () => {
     await expect(ended).rejects.toMatchObject({ code: 'unauthorized' });
   });
 
+  it('never lists the communities of a session that ended while the list was in flight', async () => {
+    const listeners: ((origin: string, state: string) => void)[] = [];
+    const servers = { list: async () => [], subscribe: (cb: (origin: string, state: string) => void) => { listeners.push(cb); return () => undefined; } } as unknown as ServerConnectionService;
+    let release: () => void = () => undefined;
+    let hold = false;
+    const { api } = fakeApi({ [A]: { 'GET /auth/me': me('u1'), 'GET /communities': () => hold ? new Promise((r) => { release = () => r(page([community('k1', 'Ops')])); }) : page([community('k1', 'Ops')]) } });
+    const identity = createIdentity(api, undefined, servers);
+    const communities = createCommunities(api, identity.directory, servers, vi.fn());
+    // Who I am is known already, so only the list itself is in flight.
+    expect(await communities.listMyCommunities()).toHaveLength(1);
+    hold = true;
+    const listed = communities.listMyCommunities();
+    await Promise.resolve();
+    listeners.forEach((l) => l(A, 'signed-out'));
+    release();
+    // Its only server's answer is stale: nothing comes back, as for every other read.
+    await expect(listed).rejects.toMatchObject({ code: 'unauthorized' });
+  });
+
   it('lists members when the presence reply is not a list', async () => {
     for (const reply of [null, { items: null }, { items: 'x' }]) {
       const { communities } = setup({ [A]: {

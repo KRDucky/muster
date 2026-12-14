@@ -132,8 +132,9 @@ export function createCommunities(
   };
 
   async function communitiesOn(origin: string): Promise<Community[]> {
+    const read = begin(origin);
     const [list, me] = await Promise.all([all(origin, '/communities', isCommunity), myId(origin)]);
-    return list.map((w) => toCommunity(origin, w, me)).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+    return fresh(read, list).map((w) => toCommunity(origin, w, me)).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
   }
 
   /** One read at a time per key: callers that ask while it runs share it; nothing is kept after. */
