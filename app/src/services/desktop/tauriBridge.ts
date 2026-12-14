@@ -9,8 +9,7 @@ import { browserBridge } from './browserBridge';
  * fall back to the browser bridge so the app keeps working.
  */
 export async function createTauriBridge(): Promise<DesktopBridge> {
-  const { getCurrentWindow, availableMonitors } = await import('@tauri-apps/api/window');
-  const { WebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+  const { getCurrentWindow } = await import('@tauri-apps/api/window');
   const { invoke } = await import('@tauri-apps/api/core');
   const win = getCurrentWindow();
   const ua = navigator.userAgent;
@@ -24,15 +23,6 @@ export async function createTauriBridge(): Promise<DesktopBridge> {
       minimize: () => win.minimize(),
       toggleMaximize: () => win.toggleMaximize(),
       close: () => win.close(),
-      async openDetached(req) {
-        // The detached window loads the same bundle with ?panel=<label>; WorkspaceHost renders only that panel.
-        const w = new WebviewWindow(req.label, { url: `index.html?detached=${encodeURIComponent(req.label)}`, title: req.title, width: req.width, height: req.height, decorations: false });
-        return new Promise((resolve) => { w.once('tauri://created', () => resolve(true)); w.once('tauri://error', () => resolve(false)); });
-      },
-      async listMonitors() {
-        const ms = await availableMonitors();
-        return ms.map((m, index) => ({ index, name: m.name ?? `Display ${index + 1}`, width: m.size.width, height: m.size.height }));
-      },
     },
     secrets: {
       get: (key) => invoke<string | null>('secret_get', { key }),

@@ -95,8 +95,6 @@ export function tagEvent(origin: string, event: RealtimeEvent): RealtimeEvent | 
       return { ...event, channelId: tag(origin, event.channelId), lastReadId: tag(origin, event.lastReadId) };
     case 'presence.changed':
       return { ...event, userId: tag(origin, event.userId) };
-    case 'voice.room.updated':
-      return { ...event, room: { ...event.room, id: tag(origin, event.room.id), channelId: tag(origin, event.room.channelId) } };
     case 'voice.joined':
     case 'voice.updated':
     case 'voice.left':

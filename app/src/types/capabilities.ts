@@ -85,8 +85,6 @@ export const hasFeature = (caps: ServerCapabilities | undefined, feature: string
 /** Whether to offer a feature's controls: a real server must list it; mock fixtures (no feature list) offer everything. */
 export const offersFeature = (caps: ServerCapabilities | undefined, feature: string) => !caps?.features || caps.features.includes(feature);
 
-export const MIN_SERVER_VERSION = '0.8.0';
-
 export function isModuleEnabled(caps: ServerCapabilities | undefined, module: ServerModule | null | undefined): boolean {
   if (!module || !caps) return true;
   return caps.modules[module];
@@ -94,26 +92,10 @@ export function isModuleEnabled(caps: ServerCapabilities | undefined, module: Se
 
 export const isChannelAvailable = (caps: ServerCapabilities | undefined, type: ChannelType) => isModuleEnabled(caps, CHANNEL_MODULE[type]);
 
-/** The client never sends more than the negotiated limit. */
-export function negotiatedAudioKbps(requested: number, caps: ServerCapabilities, roomLimitKbps = Number.POSITIVE_INFINITY): number {
-  return Math.min(requested, caps.limits.maxAudioKbps, roomLimitKbps);
-}
-
 export function clampShare(req: { height: number; fps: number }, caps: ServerCapabilities) {
   const height = Math.min(req.height, caps.limits.maxVideoHeight);
   const fps = Math.min(req.fps, caps.limits.maxFps);
   return { height, fps, reduced: height < req.height || fps < req.fps };
-}
-
-export function isCompatible(serverVersion: string, min = MIN_SERVER_VERSION): boolean {
-  const a = serverVersion.split('.').map(Number);
-  const b = min.split('.').map(Number);
-  for (let i = 0; i < 3; i++) {
-    const x = a[i] ?? 0;
-    const y = b[i] ?? 0;
-    if (x !== y) return x > y;
-  }
-  return true;
 }
 
 /** Per-server connection lifecycle. Each server is authenticated independently. */

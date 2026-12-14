@@ -128,9 +128,6 @@ export function bindRealtime(qc: QueryClient): () => void {
         }
         if (qc.getQueriesData({ queryKey: ['media', e.channelId] }).length) void qc.invalidateQueries({ queryKey: ['media', e.channelId] });
         break;
-      case 'voice.room.updated':
-        void qc.invalidateQueries({ queryKey: qk.rooms(e.room.channelId) });
-        break;
       case 'voice.joined':
       case 'voice.updated':
       case 'voice.left':

@@ -13,8 +13,6 @@ export const browserBridge: DesktopBridge = {
       else await document.documentElement.requestFullscreen().catch(() => undefined);
     },
     async close() {},
-    async openDetached() { return false; }, // caller falls back to a Dockview floating group
-    async listMonitors() { return [{ index: 0, name: 'Display 1', width: window.screen.width, height: window.screen.height }]; },
   },
   async notify({ title, body }) {
     if (!('Notification' in window)) return;
