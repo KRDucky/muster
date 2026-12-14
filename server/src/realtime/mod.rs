@@ -58,6 +58,14 @@ const IDLE_LIMIT: Duration = Duration::from_secs(75);
 const QUEUE: usize = 64;
 /// Open connections per account (devices, windows).
 const MAX_CONNECTIONS_PER_USER: usize = 10;
+/// How long a returning connection waits for its user's media to finish
+/// closing (`Hub::hold_if_gone`) before it is turned away. The close
+/// itself takes no time worth counting; this bounds the wait should it
+/// ever stick. The socket is not read meanwhile, which is harmless: the
+/// client, having authenticated, waits for `ready` before it sends
+/// anything; what it does send waits in the socket's buffer; and the
+/// server has not pinged it yet, so no pong is due (`IDLE_LIMIT`).
+const RETURN_WAIT: Duration = Duration::from_secs(5);
 /// Frames a client may send per `PING_EVERY` window.
 const MAX_CLIENT_FRAMES: u32 = 60;
 /// Largest frame a client may send.
@@ -76,7 +84,15 @@ mod close {
     pub const IDLE: u16 = 4009;
     /// Too many connections for this account.
     pub const TOO_MANY: u16 = 4029;
+    /// Busy ending this account's previous media: reconnect (the standard
+    /// "try again later").
+    pub const TRY_AGAIN: u16 = 1013;
 }
+
+/// A return turned away: its user's media was still being closed after
+/// `RETURN_WAIT`.
+#[derive(Debug, PartialEq)]
+struct Busy;
 
 struct Connection {
     id: u64,
@@ -106,8 +122,10 @@ pub struct Hub {
 impl Hub {
     /// Adds a connection. `None` when the account has too many already;
     /// otherwise whether this is its first (the user just came online).
-    /// While `user`'s media is being closed, waits for that to finish.
-    async fn register(&self, user: Uuid, connection: Connection) -> Option<bool> {
+    /// While `user`'s media is being closed, waits for that to finish, but
+    /// for `RETURN_WAIT` at most: then `Busy`, and nothing is added.
+    async fn register(&self, user: Uuid, connection: Connection) -> Result<Option<bool>, Busy> {
+        let deadline = tokio::time::Instant::now() + RETURN_WAIT;
         loop {
             let closed = {
                 let mut connections = self.connections.lock().expect("hub lock");
@@ -115,14 +133,14 @@ impl Hub {
                 else {
                     let entry = connections.entry(user).or_default();
                     if entry.len() >= MAX_CONNECTIONS_PER_USER {
-                        return None;
+                        return Ok(None);
                     }
                     self.epochs
                         .lock()
                         .expect("hub lock")
                         .insert(user, connection.id);
                     entry.push(connection);
-                    return Some(entry.len() == 1);
+                    return Ok(Some(entry.len() == 1));
                 };
                 // Waiting before the lock is let go, so the close cannot
                 // finish unseen in between.
@@ -130,7 +148,9 @@ impl Hub {
                 closed.as_mut().enable();
                 closed
             };
-            closed.await;
+            if tokio::time::timeout_at(deadline, closed).await.is_err() {
+                return Err(Busy);
+            }
         }
     }
 
@@ -366,11 +386,18 @@ async fn run(state: AppState, mut socket: WebSocket) {
         events,
         kill: kill.clone(),
     };
-    let Some(first) = hub.register(user, connection).await else {
-        let _ = socket
-            .send(closing(close::TOO_MANY, "Too many connections"))
-            .await;
-        return;
+    let first = match hub.register(user, connection).await {
+        Ok(Some(first)) => first,
+        Ok(None) => {
+            let _ = socket
+                .send(closing(close::TOO_MANY, "Too many connections"))
+                .await;
+            return;
+        }
+        Err(Busy) => {
+            let _ = socket.send(closing(close::TRY_AGAIN, "Try again")).await;
+            return;
+        }
     };
 
     let own = presence::preference(&state.db, user)
@@ -566,8 +593,8 @@ mod tests {
         let (a, _qa, _) = connection(&hub, Uuid::now_v7());
         let (b, _qb, _) = connection(&hub, Uuid::now_v7());
         let (a_id, b_id) = (a.id, b.id);
-        assert_eq!(hub.register(user, a).await, Some(true));
-        assert_eq!(hub.register(user, b).await, Some(false));
+        assert_eq!(hub.register(user, a).await.unwrap(), Some(true));
+        assert_eq!(hub.register(user, b).await.unwrap(), Some(false));
         assert!(hub.is_connected(user));
         assert!(hub.unregister(user, a_id).is_none());
         assert!(hub.unregister(user, b_id).is_some());
@@ -580,12 +607,12 @@ mod tests {
         let user = Uuid::now_v7();
         let (a, _qa, _) = connection(&hub, Uuid::now_v7());
         let a_id = a.id;
-        hub.register(user, a).await;
+        hub.register(user, a).await.unwrap();
         assert!(hub.unregister(user, a_id).is_some());
         let gone = hub.epoch(user);
         let (b, _qb, _) = connection(&hub, Uuid::now_v7());
         let b_id = b.id;
-        hub.register(user, b).await;
+        hub.register(user, b).await.unwrap();
         assert_ne!(hub.epoch(user), gone, "a return is seen");
         assert!(hub.unregister(user, b_id).is_some());
         assert_ne!(hub.epoch(user), gone, "even once they left again");
@@ -597,13 +624,13 @@ mod tests {
         let user = Uuid::now_v7();
         let (a, _qa, _) = connection(&hub, Uuid::now_v7());
         let a_id = a.id;
-        hub.register(user, a).await;
+        hub.register(user, a).await.unwrap();
         assert!(hub.unregister(user, a_id).is_some());
         let gone = hub.epoch(user);
         // Back, then a stale timer: kept.
         let (b, _qb, _) = connection(&hub, Uuid::now_v7());
         let b_id = b.id;
-        hub.register(user, b).await;
+        hub.register(user, b).await.unwrap();
         hub.forget(user, gone);
         assert!(hub.epoch(user).is_some());
         // Connected: kept even for the current epoch.
@@ -632,7 +659,7 @@ mod tests {
                 let user = Uuid::now_v7();
                 let (a, _qa, _) = connection(&hub, Uuid::now_v7());
                 let a_id = a.id;
-                hub.register(user, a).await;
+                hub.register(user, a).await.unwrap();
                 assert!(hub.unregister(user, a_id).is_some());
                 let epoch = hub.epoch(user);
                 let held = hub.hold_if_gone(user, epoch).expect("gone");
@@ -641,7 +668,7 @@ mod tests {
                 let returning = {
                     let (hub, back) = (hub.clone(), back.clone());
                     tokio::spawn(async move {
-                        hub.register(user, b).await;
+                        hub.register(user, b).await.unwrap();
                         back.store(true, Ordering::SeqCst);
                     })
                 };
@@ -650,7 +677,7 @@ mod tests {
                     let hub = hub.clone();
                     let (c, _qc, _) = connection(&hub, Uuid::now_v7());
                     tokio::spawn(async move {
-                        hub.register(Uuid::now_v7(), c).await;
+                        hub.register(Uuid::now_v7(), c).await.unwrap();
                     })
                 };
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -672,17 +699,43 @@ mod tests {
         test.join().unwrap();
     }
 
+    /// A return gives up after `RETURN_WAIT` on a close that never ends,
+    /// and is not let in meanwhile; once the close ends, it gets in.
+    #[tokio::test(start_paused = true)]
+    async fn a_return_gives_up_on_a_stuck_close() {
+        let hub = Hub::default();
+        let user = Uuid::now_v7();
+        let (a, _qa, _) = connection(&hub, Uuid::now_v7());
+        let a_id = a.id;
+        hub.register(user, a).await.unwrap();
+        assert!(hub.unregister(user, a_id).is_some());
+        let epoch = hub.epoch(user);
+        let held = hub.hold_if_gone(user, epoch).expect("gone");
+        let (b, _qb, _) = connection(&hub, Uuid::now_v7());
+        let gave_up = tokio::time::timeout(RETURN_WAIT * 2, hub.register(user, b)).await;
+        assert_eq!(
+            gave_up,
+            Ok(Err(Busy)),
+            "the return gave up within its bound"
+        );
+        assert!(!hub.is_connected(user), "not let in during the close");
+        drop(held);
+        let (c, _qc, _) = connection(&hub, Uuid::now_v7());
+        assert_eq!(hub.register(user, c).await, Ok(Some(true)));
+        assert!(hub.is_connected(user));
+    }
+
     #[tokio::test]
     async fn each_leave_keeps_its_own_epoch() {
         let hub = Hub::default();
         let user = Uuid::now_v7();
         let (a, _qa, _) = connection(&hub, Uuid::now_v7());
         let a_id = a.id;
-        hub.register(user, a).await;
+        hub.register(user, a).await.unwrap();
         let left_a = hub.unregister(user, a_id).expect("last");
         let (b, _qb, _) = connection(&hub, Uuid::now_v7());
         let b_id = b.id;
-        hub.register(user, b).await;
+        hub.register(user, b).await.unwrap();
         let left_b = hub.unregister(user, b_id).expect("last");
         assert_ne!(left_a, left_b, "each leave has its own epoch");
         assert!(
@@ -715,10 +768,10 @@ mod tests {
         for _ in 0..MAX_CONNECTIONS_PER_USER {
             let (c, q, _) = connection(&hub, Uuid::now_v7());
             keep.push(q);
-            assert!(hub.register(user, c).await.is_some());
+            assert!(hub.register(user, c).await.unwrap().is_some());
         }
         let (extra, _q, _) = connection(&hub, Uuid::now_v7());
-        assert_eq!(hub.register(user, extra).await, None);
+        assert_eq!(hub.register(user, extra).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -726,7 +779,7 @@ mod tests {
         let hub = Hub::default();
         let (user, session) = (Uuid::now_v7(), Uuid::now_v7());
         let (c, mut queue, kill) = connection(&hub, session);
-        hub.register(user, c).await;
+        hub.register(user, c).await.unwrap();
         // Queue of two: the third event finds it full.
         for n in 0..3 {
             hub.send(&[user], &json!({ "n": n }));
@@ -738,7 +791,7 @@ mod tests {
 
         let other = Uuid::now_v7();
         let (c, _q, kill) = connection(&hub, Uuid::now_v7());
-        hub.register(other, c).await;
+        hub.register(other, c).await.unwrap();
         apply(&hub, &format!("session:{}", Uuid::now_v7()));
         assert!(
             tokio::time::timeout(Duration::from_millis(50), kill.notified())

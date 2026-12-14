@@ -21229,13 +21229,17 @@ async fn voice_moderation() {
     h.cleanup().await;
 }
 
+/// One packet received: when, and the sender's own sequence number, which
+/// it puts at the end of each payload (the SFU rewrites the header's).
+type Arrival = (std::time::Instant, u16);
+
 /// RTP packets with `ssrc` arriving on `socket`, by arrival time, until
 /// the task is aborted. Others (mediasoup's probes, RTCP) are skipped.
 fn arrivals(
     socket: tokio::net::UdpSocket,
     ssrc: u32,
 ) -> (
-    Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+    Arc<std::sync::Mutex<Vec<Arrival>>>,
     tokio::task::JoinHandle<()>,
 ) {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -21244,8 +21248,16 @@ fn arrivals(
         async move {
             let mut buffer = [0_u8; 1500];
             while let Ok(len) = socket.recv(&mut buffer).await {
-                if len >= 12 && buffer[8..12] == ssrc.to_be_bytes() {
-                    seen.lock().unwrap().push(std::time::Instant::now());
+                if len >= 14 && buffer[8..12] == ssrc.to_be_bytes() {
+                    // Without any padding (its length is the last byte).
+                    let padding = if buffer[0] & 0x20 != 0 {
+                        usize::from(buffer[len - 1])
+                    } else {
+                        0
+                    };
+                    let end = len - padding;
+                    let seq = u16::from_be_bytes([buffer[end - 2], buffer[end - 1]]);
+                    seen.lock().unwrap().push((std::time::Instant::now(), seq));
                 }
             }
         }
@@ -21390,6 +21402,7 @@ async fn voice_measure_routing() {
             packet.extend_from_slice(&(u32::from(seq) * 960).to_be_bytes());
             packet.extend_from_slice(&1111_u32.to_be_bytes());
             packet.extend_from_slice(&[0xf8, 0xff, 0xfe]);
+            packet.extend_from_slice(&seq.to_be_bytes());
             socket.send_to(&packet, target).await.unwrap();
         }
     });
@@ -21409,19 +21422,23 @@ async fn voice_measure_routing() {
         tasks.push(task);
     }
     let [in_command, in_alpha, in_bravo] = [0, 1, 2].map(|i| heard[i].clone());
-    let first_after = |seen: &Arc<std::sync::Mutex<Vec<Instant>>>, after: Instant| {
-        seen.lock().unwrap().iter().copied().find(|at| *at >= after)
+    let first_after = |seen: &Arc<std::sync::Mutex<Vec<Arrival>>>, after: Instant| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .find(|(at, _)| *at >= after)
     };
-    let wait_for = |seen: Arc<std::sync::Mutex<Vec<Instant>>>, after: Instant| async move {
+    let wait_for = |seen: Arc<std::sync::Mutex<Vec<Arrival>>>, after: Instant| async move {
         for _ in 0..500 {
-            if let Some(at) = first_after(&seen, after) {
-                return at;
+            if let Some(arrival) = first_after(&seen, after) {
+                return arrival;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         panic!("nothing received");
     };
-    let first = wait_for(in_command.clone(), started).await;
+    let (first, _) = wait_for(in_command.clone(), started).await;
     eprintln!(
         "transport to heard in own channel (produce, route, first packet): {} ms",
         (first - started).as_millis()
@@ -21442,7 +21459,7 @@ async fn voice_measure_routing() {
             )
             .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let at = wait_for(in_alpha.clone(), t0).await;
+        let (at, _) = wait_for(in_alpha.clone(), t0).await;
         press.push((at - t0).as_secs_f64() * 1000.0);
         tokio::time::sleep(hold).await;
         // The Command channel was cut off for the whisper.
@@ -21457,18 +21474,18 @@ async fn voice_measure_routing() {
             .call(Method::DELETE, "/api/v1/voice/transmit", Some(&owner), None)
             .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let back = wait_for(in_command.clone(), t1).await;
+        let (back, resumed_at) = wait_for(in_command.clone(), t1).await;
         release.push((back - t1).as_secs_f64() * 1000.0);
         tokio::time::sleep(hold).await;
-        // Alpha is cut in the pass that resumes the channel, however long
-        // that pass took: Alpha's last packet comes at most a packet or two
-        // after the channel's first (`back`), and nothing since.
-        let last = in_alpha.lock().unwrap().last().copied().unwrap();
+        // Alpha is cut before the channel resumes, however long that took
+        // or however late a packet is read: by the sender's own numbering,
+        // the last packet Alpha got was sent before the first one the
+        // channel got again; and nothing reached Alpha since.
+        let (last, cut_at) = in_alpha.lock().unwrap().last().copied().unwrap();
         assert!(
-            last <= back + Duration::from_millis(50)
+            (resumed_at.wrapping_sub(cut_at) as i16) > 0
                 && first_after(&in_alpha, Instant::now() - hold / 2).is_none(),
-            "Alpha still hears after release ({} ms after the channel resumed)",
-            last.saturating_duration_since(back).as_millis()
+            "Alpha still hears after release (packet {cut_at}; the channel resumed at {resumed_at})"
         );
         cut.push(last.saturating_duration_since(t1).as_secs_f64() * 1000.0);
     }

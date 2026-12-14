@@ -1064,6 +1064,7 @@ socket also re-checks its session every 30 seconds, which covers expiry.
 | `4008` | Too many or too large frames | Reconnect, and send less |
 | `4009` | Nothing heard for 75 seconds | Reconnect |
 | `4029` | 10 connections already open for this account | Close one |
+| `1013` | The server was still ending this account's voice media from its last socket (sent only if that takes over 5 seconds) | Reconnect |
 
 ### Presence
 

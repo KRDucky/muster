@@ -317,10 +317,18 @@ pub async fn serve_until(
             let _ = stopped.send(());
         }
     }
-    if tokio::time::timeout(grace, server).await.is_err() {
-        tracing::warn!("Connections still open; exiting anyway");
-    }
-    anyhow::bail!("A media worker died")
+    let drained = match tokio::time::timeout(grace, server).await {
+        Ok(drained) => drained,
+        Err(_) => {
+            tracing::warn!("Connections still open; exiting anyway");
+            Ok(())
+        }
+    };
+    let error = match drained {
+        Ok(()) => anyhow::anyhow!("A media worker died"),
+        Err(error) => anyhow::Error::from(error).context("A media worker died"),
+    };
+    Err(error)
 }
 
 /// Resolves when the process is asked to stop (Ctrl-C, or SIGTERM on Unix).
@@ -390,6 +398,28 @@ mod serve_tests {
         .await
         .expect("stopped within the grace");
         assert!(ended.is_err(), "exits with an error for a restart");
+    }
+
+    /// An error from the server while it drains after a death is kept.
+    #[tokio::test]
+    async fn a_drain_error_after_a_death_is_kept() {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = async move {
+            let _ = stopped.await;
+            Err(std::io::Error::other("accept failed"))
+        };
+        let ended = super::serve_until(
+            server,
+            stop,
+            std::future::pending(),
+            async {},
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        let shown = format!("{ended:#}");
+        assert!(shown.contains("accept failed"), "{shown}");
+        assert!(shown.contains("A media worker died"), "{shown}");
     }
 
     /// A normal stop still waits for the server to drain.

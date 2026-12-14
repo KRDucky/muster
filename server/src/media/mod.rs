@@ -1545,6 +1545,20 @@ impl Media {
         for &listener in &routed.cut_off {
             rooms.cut_off(community, listener, &mut routed.closed);
         }
+        // What this pass made for them they were never told of: neither
+        // made nor closed, for them.
+        let unannounced: HashSet<ConsumerId> = routed
+            .created
+            .iter()
+            .filter(|made| routed.cut_off.contains(&made.listener))
+            .map(|made| made.consumer.id)
+            .collect();
+        routed
+            .created
+            .retain(|made| !unannounced.contains(&made.consumer.id));
+        routed
+            .closed
+            .retain(|(_, consumer)| !unannounced.contains(consumer));
         // Then resume.
         let peers = rooms
             .by_community
@@ -3013,7 +3027,8 @@ mod tests {
             .await
             .unwrap();
         let community = Uuid::now_v7();
-        let (alice, carol, bob, dave) = (
+        let (alice, carol, erin, bob, dave) = (
+            Uuid::now_v7(),
             Uuid::now_v7(),
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -3034,7 +3049,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        for (speaker, ssrc) in [(alice, 1111), (carol, 2222)] {
+        for (speaker, ssrc) in [(alice, 1111), (carol, 2222), (erin, 3333)] {
             let send = media
                 .plain_transport(community, speaker, None)
                 .await
@@ -3054,25 +3069,60 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // Erin is not known yet: her consumers are made by the next pass.
         media
-            .route(community, |_, _| true, |_, speaker, _| speaker == alice)
+            .route(
+                community,
+                |_, speaker| speaker != erin,
+                |_, speaker, _| speaker == alice,
+            )
             .await
             .unwrap();
-        let _resumed = {
+        let (_resumed, bobs) = {
             let rooms = media.rooms.lock().await;
             let room = &rooms.by_community[&community];
             let alices = room.peers[&alice].producers[&Source::Microphone].id();
             let carols = room.peers[&carol].producers[&Source::Microphone].id();
             FAIL_PAUSE.set(Some(room.peers[&bob].consumers[&alices].id()));
             let order = order.clone();
-            room.peers[&dave].consumers[&carols]
-                .on_resume(move || order.lock().unwrap().push("dave hears carol"))
+            let bobs: HashSet<ConsumerId> = room.peers[&bob]
+                .consumers
+                .values()
+                .map(Consumer::id)
+                .collect();
+            (
+                room.peers[&dave].consumers[&carols]
+                    .on_resume(move || order.lock().unwrap().push("dave hears carol")),
+                bobs,
+            )
         };
         let routed = media
             .route(community, |_, _| true, |_, speaker, _| speaker == carol)
             .await;
         FAIL_PAUSE.set(None);
-        assert!(routed.is_err(), "the failure is reported");
+        let failed = routed.expect_err("the failure is reported");
+        let RouteFailed(routed) = failed.downcast_ref::<RouteFailed>().unwrap();
+        // Bob is told of nothing made for him by the pass that cut him off,
+        // and only of the consumers closed that he knew of.
+        assert!(routed.cut_off.contains(&bob));
+        assert!(
+            routed.created.iter().all(|made| made.listener != bob),
+            "bob is told of a consumer made for him"
+        );
+        let closed: HashSet<ConsumerId> = routed
+            .closed
+            .iter()
+            .filter(|(listener, _)| *listener == bob)
+            .map(|(_, consumer)| *consumer)
+            .collect();
+        assert_eq!(closed, bobs);
+        assert!(
+            routed
+                .created
+                .iter()
+                .any(|made| made.listener == dave && made.sender == erin),
+            "others still hear of theirs"
+        );
         assert_eq!(
             *order.lock().unwrap(),
             vec!["bob cut off", "dave hears carol"]
