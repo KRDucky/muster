@@ -1,5 +1,5 @@
 import type { Id, User } from '@/types/models';
-import type { IdentityService, RealtimeService } from '../types';
+import type { IdentityService, RealtimeService, ServerConnectionService } from '../types';
 import type { ServerApi } from './serverAccess';
 import { ApiError } from './client';
 import { notAvailable } from './notAvailable';
@@ -29,7 +29,7 @@ function unknown(id: Id): User {
  * Who people are, per server (design 2026-12-11 §3–4). The API has no lookup of users by id,
  * so names come from what the client has already seen; anyone else is "Unknown member".
  */
-export function createIdentity(api: ServerApi, realtime?: RealtimeService): IdentityService & { directory: UserDirectory } {
+export function createIdentity(api: ServerApi, realtime?: RealtimeService, servers?: ServerConnectionService): IdentityService & { directory: UserDirectory } {
   const users = new Map<Id, User>();
   /** The latest presence event per user, numbered in arrival order. */
   const events = new Map<Id, { presence: User['presence']; at: number }>();
@@ -56,6 +56,11 @@ export function createIdentity(api: ServerApi, realtime?: RealtimeService): Iden
     events.set(e.userId, { presence: e.presence, at: ++version });
     const known = users.get(e.userId);
     if (known) users.set(known.id, { ...known, presence: e.presence });
+  });
+  // The account is gone (same trigger as the query cache purge): so is everyone that account saw there.
+  servers?.subscribe((origin, state) => {
+    if (state !== 'signed-out' && state !== 'pending-approval') return;
+    for (const map of [users, events]) for (const id of [...map.keys()]) if (id.startsWith(`${origin}|`)) map.delete(id);
   });
 
   return {

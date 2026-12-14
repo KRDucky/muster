@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ServerApi } from './serverAccess';
 import { createIdentity } from './identity';
 import { tag } from './scopedId';
-import type { RealtimeEvent } from '../types';
+import type { RealtimeEvent, ServerConnectionService } from '../types';
+import type { ServerConnectionState } from '@/types/capabilities';
 
 const A = 'https://a.example';
 const B = 'https://b.example:8443';
@@ -68,6 +69,23 @@ describe('identity per server', () => {
     const identity = createIdentity(api, { subscribe: (l) => { push = l; return () => undefined; }, state: () => 'online' });
     push({ type: 'presence.changed', userId: tag(A, 'u5'), presence: 'dnd' });
     expect(identity.directory.put(A, { id: 'u5', username: 'eve', displayName: 'Eve' }).presence).toBe('dnd');
+  });
+
+  it("forgets a server's people and their presence when its session ends, and keeps other servers'", async () => {
+    const { api } = fakeApi([A, B], {});
+    let push: (e: RealtimeEvent) => void = () => undefined;
+    let changed: (origin: string, state: ServerConnectionState) => void = () => undefined;
+    const identity = createIdentity(api, { subscribe: (l) => { push = l; return () => undefined; }, state: () => 'online' },
+      { subscribe: (cb: typeof changed) => { changed = cb; return () => undefined; } } as unknown as ServerConnectionService);
+    identity.directory.put(A, { id: 'u2', username: 'ash', displayName: 'Ash' });
+    identity.directory.put(B, { id: 'u2', username: 'bea', displayName: 'Bea' });
+    push({ type: 'presence.changed', userId: tag(A, 'u7'), presence: 'online' });
+    changed(A, 'authenticated');
+    expect(identity.directory.get(tag(A, 'u2'))).toBeDefined();
+    changed(A, 'signed-out');
+    expect(identity.directory.get(tag(A, 'u2'))).toBeUndefined();
+    expect(identity.directory.get(tag(B, 'u2'))).toBeDefined();
+    expect(identity.directory.put(A, { id: 'u7', username: 'g', displayName: 'G' }).presence).toBe('offline');
   });
 
   it('keeps the presence a realtime event reports', async () => {
