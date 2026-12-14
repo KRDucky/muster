@@ -13,6 +13,15 @@ describe('unsaved document guard', () => {
   it('shows server content when there is no draft', () => {
     expect(resolveDocumentSource(server, undefined)).toEqual({ kind: 'server', markdown: '# Comms', revision: 14 });
   });
+  it('keeps the known base text when a later write on the same revision does not know it', () => {
+    const key = draftKey('https://a.example|u1', 'https://a.example|d1');
+    useDocumentDrafts.getState().setDraft(key, '# Changed', 3, '# Same');
+    useDocumentDrafts.getState().setDraft(key, '# Same', 3);
+    expect(hasUnsavedDocuments((o) => o)).toBe(false);
+    useDocumentDrafts.getState().setDraft(key, '# Same', 4);
+    expect(useDocumentDrafts.getState().drafts[key]!.base).toBeUndefined();
+  });
+
   it('restores a draft based on the current revision', () => {
     expect(resolveDocumentSource(server, draft('# Comms\n\nedit', 14))).toMatchObject({ kind: 'draft', markdown: '# Comms\n\nedit' });
   });

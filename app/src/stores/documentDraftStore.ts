@@ -32,7 +32,12 @@ export interface DocumentDraftState {
 
 export const useDocumentDrafts = create<DocumentDraftState>()(persist((set, get) => ({
   drafts: {},
-  setDraft: (key, markdown, baseRevision, base) => set({ drafts: { ...get().drafts, [key]: { markdown, baseRevision, updatedAt: new Date().toISOString(), base } } }),
+  setDraft: (key, markdown, baseRevision, base) => {
+    // Not given: the base text known for this revision still holds.
+    const prev = get().drafts[key];
+    base ??= prev?.baseRevision === baseRevision ? prev.base : undefined;
+    set({ drafts: { ...get().drafts, [key]: { markdown, baseRevision, updatedAt: new Date().toISOString(), base } } });
+  },
   clearDraft: (key) => { const { [key]: _done, ...rest } = get().drafts; set({ drafts: rest }); },
   dropDoc: (docId) => set({ drafts: Object.fromEntries(Object.entries(get().drafts).filter(([key]) => key !== docId && !key.endsWith(`>${docId}`))) }),
 }), { name: 'muster.documentDrafts.v1', version: 1, storage: createJSONStorage(() => bridgeStorage) }));

@@ -49,7 +49,8 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   /** Whose text the editor holds: another account's means load again. Until then the editor is read-only. */
   const appliedKey = useRef<string | null>(null);
   const [ready, setReady] = useState(false);
-  const dirty = !!draft;
+  // Text changed back to what it started from holds nothing to save.
+  const dirty = !!draft && draft.markdown !== draft.base;
   const noteId = useId();
 
   const onLocalEdit = (markdown: string) => {

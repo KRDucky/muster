@@ -50,6 +50,8 @@ describe('document editor', () => {
     expect(hasUnsavedDocuments(mine)).toBe(true);
     fireEvent.change(screen.getByLabelText('Markdown source'), { target: { value: 'Old text' } });
     expect(hasUnsavedDocuments(mine)).toBe(false);
+    expect(screen.queryByText('Unsaved changes')).toBeNull();
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('brings back my draft after I sign out and in again', async () => {
