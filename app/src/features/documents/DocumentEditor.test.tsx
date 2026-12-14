@@ -167,6 +167,21 @@ describe('document editor', () => {
     await act(async () => { finish({ id: DOC, markdown: 'New text', revision: 3 }); });
   });
 
+  it("a save that finishes after the account changed writes nothing the next account could see", async () => {
+    let finish: (v: { id: string; markdown: string; revision: number }) => void = () => undefined;
+    documents.save.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    show(client);
+    await type("Alice's text");
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(documents.save).toHaveBeenCalled());
+    act(() => client.setQueryData(qk.me(A), { id: `${A}|u2` }));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Old text'));
+    await act(async () => { finish({ id: DOC, markdown: "Alice's text", revision: 3 }); });
+    expect(client.getQueryData(qk.doc(DOC))).toEqual({ id: DOC, markdown: 'Old text', revision: 2 });
+    expect(useDocumentDrafts.getState().drafts[MINE()]).toMatchObject({ markdown: "Alice's text", baseRevision: 2 });
+  });
+
   it('refuses a note over 200 characters before sending', async () => {
     show();
     await type('New text');

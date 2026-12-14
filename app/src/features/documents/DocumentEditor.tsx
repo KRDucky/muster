@@ -33,6 +33,8 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   const key = me ? draftKey(me, docId) : null;
   const keyRef = useRef(key);
   keyRef.current = key;
+  const meRef = useRef(me);
+  meRef.current = me;
   const draft = useDocumentDrafts((s) => (key ? s.drafts[key] : undefined));
   const { setDraft, clearDraft } = useDocumentDrafts.getState();
   const [mode, setMode] = useState<Mode>('rich');
@@ -98,6 +100,8 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
       // Publishing unchanged text saves nothing: a save always makes a revision.
       if (dirty || !publish) {
         const saved = await services().documents.save(docId, source, baseRevision.current ?? query.data.revision, note.trim() || undefined);
+        // Signed out or another account meanwhile: nothing of this save reaches what the next one sees.
+        if (meRef.current !== me) return;
         const currentDraft = useDocumentDrafts.getState().drafts[key];
         // Switched to another document meanwhile: its revision and note are not this save's.
         if (keyRef.current === key) { setNote(''); baseRevision.current = saved.revision; appliedServerRevision.current = saved.revision; }
