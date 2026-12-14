@@ -5884,6 +5884,31 @@ async fn identity_keys() {
         .await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
     assert!(body["fields"]["currentPassword"].is_string());
+    // A password on an account without one is a field error, not a 401
+    // that would sign the client out.
+    for (path, body) in [
+        (
+            "/api/v1/account/keys",
+            json!({ "key": h.key_signed(&client(), &key_b).await, "label": "Laptop", "currentPassword": "guess" }),
+        ),
+        (
+            "/api/v1/auth/password",
+            json!({ "currentPassword": "guess", "newPassword": "a new passphrase here" }),
+        ),
+        (
+            "/api/v1/auth/2fa/totp/enable",
+            json!({ "currentPassword": "guess", "code": "000000" }),
+        ),
+    ] {
+        let (status, body) = h
+            .call_from(&client(), Method::POST, path, Some(&token), body)
+            .await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+        assert_eq!(
+            body["fields"]["currentPassword"], "This account has no password",
+            "{path}"
+        );
+    }
     let stranger = h.key_signed(&client(), &new_signing_key()).await;
     let new_b = h.key_signed(&client(), &key_b).await;
     let (status, body) = h

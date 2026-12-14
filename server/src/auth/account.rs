@@ -115,7 +115,8 @@ pub(crate) async fn reauthenticate(
     .bind(user_id)
     .fetch_optional(&state.db)
     .await?
-    .ok_or_else(ApiError::unauthorized)?;
+    // Steam- or key-only: a field error too, not a 401 that signs out.
+    .ok_or_else(|| ApiError::validation([("currentPassword", "This account has no password")]))?;
     if !account_may_attempt(&username) {
         return Err(ApiError::rate_limited());
     }

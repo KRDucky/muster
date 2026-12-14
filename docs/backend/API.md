@@ -262,7 +262,7 @@ cookies), and `Access-Control-Allow-Private-Network` is never sent. Other paths
 | Device list | `GET /api/v1/auth/sessions` returns the caller's active sessions with `id`, `createdAt`, `lastUsedAt` (refreshed at most every 5 minutes), `expiresAt`, `userAgent` (as sent at sign-in, untrusted, ≤256 chars), `ipAddress` (client address at sign-in, after trusted-proxy resolution; may be `null`) and `current`. Always one page. |
 | Sign out a device | `DELETE /api/v1/auth/sessions/{id}`. Another account's session id returns `404`, like a missing one. |
 | Sign out everywhere else | `POST /api/v1/auth/sessions/revoke-others`. |
-| Password change | `POST /api/v1/auth/password` with `{ currentPassword, newPassword }`. Signs out every other session; the current one stays valid. A wrong current password is `validation_failed` on `currentPassword` (not `401`, which would make clients sign out). Shares login's rate limits, including the per-account failure budget. |
+| Password change | `POST /api/v1/auth/password` with `{ currentPassword, newPassword }`. Signs out every other session; the current one stays valid. A wrong current password, or none on an account without one (Steam or keys only: "This account has no password"), is `validation_failed` on `currentPassword` (not `401`, which would make clients sign out). Shares login's rate limits, including the per-account failure budget. |
 | Admin password reset | `POST /api/v1/admin/users/{id}/password` with `{ password }`. Signs out every session of the account and is audited. Refused with `admin_protected` for administrator accounts, including the caller's own: administrators change their password with the current one. |
 | Account status change | Suspending or disabling an account revokes all of its sessions immediately. |
 | Cleanup | Sessions that expired or were revoked more than a day ago are deleted hourly. |
@@ -340,7 +340,7 @@ There is no intermediate token to steal or expire.
   passwords. Enabling, disabling and regenerating also need the current
   password, so a stolen session cannot enrol an attacker's device.
 - Wrong `currentPassword` or `code` on those routes is `validation_failed` on
-  that field; doing them in the wrong state (enable twice, disable when off)
+  that field, as is `currentPassword` on an account without a password; doing them in the wrong state (enable twice, disable when off)
   is `409 conflict`.
 - **Limitation:** TOTP secrets are stored unencrypted in PostgreSQL, as is
   common for self-hosted services; anyone with database access can generate
