@@ -277,10 +277,12 @@ pub(crate) async fn discard(storage: &Operator, key: &str) {
 /// Bytes `sniff` looks at.
 const HEAD: usize = 12;
 
-/// `ftyp` major brands of MP4 video browsers play.
-const MP4_BRANDS: [[u8; 4]; 12] = [
+/// `ftyp` major brands browsers play in a video element: MP4 video, iPhone
+/// H.264 QuickTime and M4A audio. HEIC/HEIF/AVIF photos and 3GP are not
+/// among them.
+const MP4_BRANDS: [[u8; 4]; 14] = [
     *b"isom", *b"iso2", *b"iso4", *b"iso5", *b"iso6", *b"mp41", *b"mp42", *b"avc1", *b"dash",
-    *b"M4V ", *b"M4VP", *b"MSNV",
+    *b"M4V ", *b"M4VP", *b"MSNV", *b"qt  ", *b"M4A ",
 ];
 
 /// The content type and kind of a file, from its first bytes. Only formats
@@ -306,8 +308,7 @@ fn sniff(head: &[u8]) -> (&'static str, &'static str) {
             b'P',
             ..,
         ] => ("image/webp", "image"),
-        // An `ftyp` box names its brand: only MP4 video brands, not
-        // HEIC/AVIF photos or QuickTime.
+        // An `ftyp` box names its brand: only those in `MP4_BRANDS`.
         [_, _, _, _, b'f', b't', b'y', b'p', a, b, c, d, ..]
             if MP4_BRANDS.contains(&[*a, *b, *c, *d]) =>
         {
@@ -517,6 +518,9 @@ mod tests {
         assert_eq!(sniff(b"RIFF\0\0\0\0WEBPVP8 "), ("image/webp", "image"));
         assert_eq!(sniff(b"\0\0\0\x18ftypmp42"), ("video/mp4", "video"));
         assert_eq!(sniff(b"\0\0\0\x20ftypisom"), ("video/mp4", "video"));
+        // iPhone H.264 MOV and M4A audio play in a video element.
+        assert_eq!(sniff(b"\0\0\0\x14ftypqt  "), ("video/mp4", "video"));
+        assert_eq!(sniff(b"\0\0\0\x1cftypM4A "), ("video/mp4", "video"));
         assert_eq!(sniff(b"\x1A\x45\xDF\xA3"), ("video/webm", "video"));
         for other in [
             &b"<svg xmlns='http://www.w3.org/2000/svg'>"[..],
@@ -524,11 +528,12 @@ mod tests {
             b"RIFF\0\0\0\0WAVE",
             b"GIF8",
             b"",
-            // HEIC/AVIF photos and QuickTime are not MP4 video.
+            // HEIC/HEIF/AVIF photos are images browsers may not show, and
+            // 3GP rarely plays.
             b"\0\0\0\x18ftypheic",
             b"\0\0\0\x18ftypmif1",
             b"\0\0\0\x1cftypavif",
-            b"\0\0\0\x14ftypqt  ",
+            b"\0\0\0\x18ftyp3gp4",
             b"\0\0\0\x18ftyp",
         ] {
             assert_eq!(sniff(other), ("application/octet-stream", "file"));
