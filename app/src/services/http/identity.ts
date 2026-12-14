@@ -42,7 +42,8 @@ export function createIdentity(api: ServerApi, realtime?: RealtimeService): Iden
       const presence = given && since !== undefined && event && event.at > since ? event.presence : given;
       const user: User = {
         id, handle: wire.username || known?.handle || '', instanceHost: hostOf(origin), displayName: wire.displayName,
-        presence: presence ?? known?.presence ?? 'offline', activity: known?.activity ?? null,
+        // Without a presence here: what I knew, else an event that came before I first recorded them.
+        presence: presence ?? known?.presence ?? event?.presence ?? 'offline', activity: known?.activity ?? null,
       };
       users.set(user.id, user);
       return user;

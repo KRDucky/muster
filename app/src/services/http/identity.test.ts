@@ -62,6 +62,14 @@ describe('identity per server', () => {
     await expect(createIdentity(api).getUsers(['rook', tag(A, 'u2')])).rejects.toMatchObject({ code: 'invalid_id' });
   });
 
+  it('uses a presence event that arrived before the person was first recorded', async () => {
+    const { api } = fakeApi([A], {});
+    let push: (e: RealtimeEvent) => void = () => undefined;
+    const identity = createIdentity(api, { subscribe: (l) => { push = l; return () => undefined; }, state: () => 'online' });
+    push({ type: 'presence.changed', userId: tag(A, 'u5'), presence: 'dnd' });
+    expect(identity.directory.put(A, { id: 'u5', username: 'eve', displayName: 'Eve' }).presence).toBe('dnd');
+  });
+
   it('keeps the presence a realtime event reports', async () => {
     const { api } = fakeApi([A], {});
     let push: (e: RealtimeEvent) => void = () => undefined;
