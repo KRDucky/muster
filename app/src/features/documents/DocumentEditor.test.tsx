@@ -158,6 +158,27 @@ describe('document editor', () => {
     await waitFor(() => expect(documents.save).toHaveBeenLastCalledWith(OTHER, 'Other text', 5, 'My note'));
   });
 
+  it('a note saved while I was on another document does not come back with my next edit', async () => {
+    const OTHER = `${A}|p2`;
+    documents.getContent.mockImplementation(async (id: string) => (id === OTHER ? { id: OTHER, markdown: 'Their text', revision: 5 } : { id: DOC, markdown: 'Old text', revision: 2 }));
+    let finish: (v: { id: string; markdown: string; revision: number }) => void = () => undefined;
+    documents.save.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const at = (docId: string) => <QueryClientProvider client={client}><Tooltip.Provider><DocumentEditor docId={docId} node={{ ...node, id: docId }} /></Tooltip.Provider></QueryClientProvider>;
+    const view = render(at(DOC));
+    await type('New text');
+    fireEvent.change(screen.getByLabelText('Note for this revision'), { target: { value: 'Saved note' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    view.rerender(at(OTHER));
+    const source = () => screen.getByLabelText('Markdown source') as HTMLTextAreaElement;
+    await waitFor(() => expect(source().value).toBe('Their text'));
+    await act(async () => { finish({ id: DOC, markdown: 'New text', revision: 9 }); });
+    view.rerender(at(DOC));
+    await waitFor(() => expect(source().value).toBe('New text'));
+    fireEvent.change(source(), { target: { value: 'Next edit' } });
+    expect((screen.getByLabelText('Note for this revision') as HTMLInputElement).value).toBe('');
+  });
+
   it('cannot discard while a save is under way', async () => {
     let finish: (v: { id: string; markdown: string; revision: number }) => void = () => undefined;
     documents.save.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));

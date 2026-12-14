@@ -109,8 +109,10 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
         // Signed out or another account meanwhile: nothing of this save reaches what the next one sees.
         if (meRef.current !== me) return;
         const currentDraft = useDocumentDrafts.getState().drafts[key];
-        // Switched to another document meanwhile: its revision and note are not this save's.
-        if (keyRef.current === key) { setNote(''); baseRevision.current = saved.revision; appliedServerRevision.current = saved.revision; }
+        // This save's note is used up, even if another document is open now (its own note is left alone).
+        setNoteOf((n) => (n.key === key ? { key: null, text: '' } : n));
+        // Switched to another document meanwhile: its revision is not this save's.
+        if (keyRef.current === key) { baseRevision.current = saved.revision; appliedServerRevision.current = saved.revision; }
         if (currentDraft === submittedDraft) clearDraft(key);
         else if (currentDraft) setDraft(key, currentDraft.markdown, saved.revision, saved.markdown);
         qc.setQueryData(qk.doc(docId), saved);
