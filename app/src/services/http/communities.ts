@@ -376,7 +376,6 @@ export function createCommunities(
 
     async createCategory(communityId: Id, input: { name: string; groupId: Id | null }): Promise<Category> {
       const { origin, id } = untag(communityId);
-      const read = begin(origin);
       const groupId = wireRef(communityId, input.groupId);
       const siblings = (await all(origin, `/communities/${id}/categories`, isCategory)).filter((c) => c.groupId === groupId);
       const created = await api.call<unknown>(origin, `/communities/${id}/categories`, {
