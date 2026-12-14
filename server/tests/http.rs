@@ -4117,11 +4117,21 @@ async fn groups_channels_and_overrides() {
         )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, _, _) = h
+    // The Lead cannot see the group's channels, so cannot delete them with it.
+    let (status, _, body) = h
         .call(
             Method::DELETE,
             &format!("{base}/groups/{group}"),
             Some(&lead_token),
+            None,
+        )
+        .await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/groups/{group}"),
+            Some(&owner),
             None,
         )
         .await;
@@ -15905,9 +15915,10 @@ async fn category_overrides() {
     h.cleanup().await;
 }
 
-/// A channel manager shut out of a category by its overrides can neither
-/// delete or rename it nor move channels into or out of it: each would
-/// remove or apply overrides they could not set themselves.
+/// A category a channel manager cannot see does not exist for them. One
+/// whose overrides they could not set or clear they cannot delete, or move
+/// channels into or out of, though they may add new channels to it. Deleting
+/// a group needs seeing and managing each of its categories and channels.
 #[tokio::test]
 #[ignore = "requires a dedicated PostgreSQL test database"]
 async fn category_overrides_bind_channel_managers() {
@@ -15997,76 +16008,129 @@ async fn category_overrides_bind_channel_managers() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let staff_overrides = || {
+    let category_overrides = |category: &str| {
         let pool = h.pool.clone();
-        let staff = Uuid::parse_str(&staff).unwrap();
+        let category = Uuid::parse_str(category).unwrap();
         async move {
             sqlx::query_scalar::<_, i64>(
                 "SELECT count(*) FROM permission_overrides WHERE category_id = $1",
             )
-            .bind(staff)
+            .bind(category)
             .fetch_one(&pool)
             .await
             .unwrap()
         }
     };
 
-    // Deleting the category would drop its override and show its channels.
-    let (status, body) = call(
-        Method::DELETE,
-        format!("{base}/categories/{staff}"),
-        &moderator,
-        None,
-    )
-    .await;
-    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
-    assert_eq!(staff_overrides().await, 1);
+    // A category hidden from the moderator does not exist for them, as a
+    // hidden channel does not: no renaming, deleting, or putting channels in.
+    for (method, path, body) in [
+        (
+            Method::PUT,
+            format!("{base}/categories/{staff}"),
+            Some(json!({ "name": "Renamed" })),
+        ),
+        (Method::DELETE, format!("{base}/categories/{staff}"), None),
+        (
+            Method::POST,
+            format!("{base}/channels"),
+            Some(json!({ "type": "text", "name": "sneak", "categoryId": staff })),
+        ),
+        (
+            Method::PUT,
+            format!("{base}/channels/{lobby}"),
+            Some(json!({ "name": "lobby", "categoryId": staff })),
+        ),
+        // Desk is shown to everyone, its category is not.
+        (
+            Method::POST,
+            format!("{base}/channels/{desk}/clone"),
+            Some(json!({})),
+        ),
+        (
+            Method::PUT,
+            format!("{base}/channels/{desk}"),
+            Some(json!({ "name": "desk", "categoryId": null })),
+        ),
+    ] {
+        let (status, body) = call(method, path.clone(), &moderator, body).await;
+        assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    }
+    assert_eq!(category_overrides(&staff).await, 1);
 
-    // Moving a channel out of it would show the channel to everyone.
-    let (status, body) = call(
-        Method::PUT,
-        format!("{base}/channels/{desk}"),
-        &moderator,
-        Some(json!({ "name": "desk", "categoryId": null })),
-    )
-    .await;
-    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
-    // Editing it in place stays allowed.
-    let (status, body) = call(
-        Method::PUT,
-        format!("{base}/channels/{desk}"),
-        &moderator,
-        Some(json!({ "name": "front-desk", "categoryId": staff })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-
-    // Moving, creating or copying a channel into it applies an override the
-    // moderator could not set there.
-    let (status, body) = call(
+    // Guarded is visible, but its override touches a permission the moderator
+    // lacks, so they could not set or clear it.
+    let (status, guarded) = call(
         Method::POST,
-        format!("{base}/channels/{desk}/clone"),
-        &moderator,
-        Some(json!({})),
+        format!("{base}/categories"),
+        &owner,
+        Some(json!({ "name": "Guarded" })),
     )
     .await;
-    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
-    let (status, body) = call(
+    assert_eq!(status, StatusCode::CREATED, "{guarded}");
+    let guarded = guarded["id"].as_str().unwrap().to_owned();
+    let (status, _) = call(
         Method::PUT,
-        format!("{base}/channels/{lobby}"),
-        &moderator,
-        Some(json!({ "name": "lobby", "categoryId": staff })),
+        format!("{base}/categories/{guarded}/overrides"),
+        &owner,
+        Some(json!({ "roleId": everyone, "deny": ["voice.moderate"] })),
     )
     .await;
-    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let post = channel("post", Some(&guarded)).await;
+    // Deleting it would drop the override; moving an existing channel in or
+    // out would apply or remove it there.
+    for (method, path, body) in [
+        (Method::DELETE, format!("{base}/categories/{guarded}"), None),
+        (
+            Method::PUT,
+            format!("{base}/channels/{lobby}"),
+            Some(json!({ "name": "lobby", "categoryId": guarded })),
+        ),
+        (
+            Method::PUT,
+            format!("{base}/channels/{post}"),
+            Some(json!({ "name": "post", "categoryId": null })),
+        ),
+    ] {
+        let (status, body) = call(method, path.clone(), &moderator, body).await;
+        assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    }
+    assert_eq!(category_overrides(&guarded).await, 1);
+    // A new channel there exposes nothing: creating, copying, renaming and
+    // editing in place are fine.
     let (status, body) = call(
         Method::POST,
         format!("{base}/channels"),
         &moderator,
-        Some(json!({ "type": "text", "name": "sneak", "categoryId": staff })),
+        Some(json!({ "type": "text", "name": "fresh", "categoryId": guarded })),
     )
     .await;
-    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        Method::POST,
+        format!("{base}/channels/{post}/clone"),
+        &moderator,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/channels/{post}"),
+        &moderator,
+        Some(json!({ "name": "front-post", "categoryId": guarded })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/categories/{guarded}"),
+        &moderator,
+        Some(json!({ "name": "Still Guarded" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 
     // A category whose overrides the moderator could set is theirs to use.
     let (status, open) = call(
@@ -16103,10 +16167,11 @@ async fn category_overrides_bind_channel_managers() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 
-    // Where the category takes channels.manage away, renaming it is refused.
+    // Where a visible category takes channels.manage away, renaming it is
+    // refused.
     let (status, _) = call(
         Method::PUT,
-        format!("{base}/categories/{staff}/overrides"),
+        format!("{base}/categories/{guarded}/overrides"),
         &owner,
         Some(json!({ "roleId": mods, "deny": ["channels.manage"] })),
     )
@@ -16114,12 +16179,101 @@ async fn category_overrides_bind_channel_managers() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, body) = call(
         Method::PUT,
-        format!("{base}/categories/{staff}"),
+        format!("{base}/categories/{guarded}"),
         &moderator,
         Some(json!({ "name": "Renamed" })),
     )
     .await;
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+
+    // Deleting a group deletes its categories and channels: the moderator
+    // must see and manage each of them.
+    let group = |name: &'static str| {
+        let fetch = call(
+            Method::POST,
+            format!("{base}/groups"),
+            &owner,
+            Some(json!({ "name": name })),
+        );
+        async move {
+            let (status, body) = fetch.await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let in_group = |kind: &'static str, group: &str, mut body: Value| {
+        body["groupId"] = json!(group);
+        let fetch = call(Method::POST, format!("{base}/{kind}"), &owner, Some(body));
+        async move {
+            let (status, body) = fetch.await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let delete_group = |group: &str| {
+        call(
+            Method::DELETE,
+            format!("{base}/groups/{group}"),
+            &moderator,
+            None,
+        )
+    };
+    let hidden_group = group("Hidden Ops").await;
+    let vault = in_group("categories", &hidden_group, json!({ "name": "Vault" })).await;
+    in_group(
+        "channels",
+        &hidden_group,
+        json!({ "type": "text", "name": "plans", "categoryId": vault }),
+    )
+    .await;
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/categories/{vault}/overrides"),
+        &owner,
+        Some(json!({ "roleId": everyone, "deny": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = delete_group(&hidden_group).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
+    let locked_group = group("Locked Ops").await;
+    let locked = in_group(
+        "channels",
+        &locked_group,
+        json!({ "type": "text", "name": "locked" }),
+    )
+    .await;
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/channels/{locked}/overrides"),
+        &owner,
+        Some(json!({ "roleId": mods, "deny": ["channels.manage"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = delete_group(&locked_group).await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    let groups_left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM community_groups WHERE id = ANY($1)")
+            .bind(
+                [&hidden_group, &locked_group]
+                    .map(|group| Uuid::parse_str(group).unwrap())
+                    .to_vec(),
+            )
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(groups_left, 2);
+    let open_group = group("Open Ops").await;
+    in_group("categories", &open_group, json!({ "name": "Desk" })).await;
+    in_group(
+        "channels",
+        &open_group,
+        json!({ "type": "text", "name": "chatter" }),
+    )
+    .await;
+    let (status, body) = delete_group(&open_group).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     h.cleanup().await;
 }
 

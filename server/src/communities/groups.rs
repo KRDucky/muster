@@ -179,8 +179,8 @@ pub(super) async fn update(
 }
 
 /// `DELETE /api/v1/communities/{id}/groups/{group_id}`: needs
-/// `channels.manage` community-wide. Deletes the group's categories, channels
-/// and overrides. A group that still has roles cannot be deleted: delete them
+/// `channels.manage` community-wide and in each of the group's categories
+/// and channels, which it deletes with their overrides. A group that still has roles cannot be deleted: delete them
 /// first, under the role rules.
 pub(super) async fn remove(
     State(state): State<AppState>,
@@ -211,6 +211,32 @@ pub(super) async fn remove(
                 "Delete the group's roles before the group",
             ));
         }
+    }
+    // Its categories and channels go with it: each must be one the caller
+    // could delete (`404` for one they cannot see).
+    let places: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT id, true FROM channel_categories WHERE community_id = $1 AND group_id = $2
+         UNION ALL
+         SELECT id, false FROM channels WHERE community_id = $1 AND group_id = $2",
+    )
+    .bind(id)
+    .bind(group_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (place, is_category) in places {
+        let scope = if is_category {
+            Scope::Category(place)
+        } else {
+            Scope::Channel(place)
+        };
+        permissions::check_in(
+            &mut tx,
+            id,
+            user.user_id,
+            scope,
+            Need::Permission(Permission::ChannelsManage),
+        )
+        .await?;
     }
     sqlx::query("DELETE FROM community_groups WHERE community_id = $1 AND id = $2")
         .bind(id)

@@ -162,9 +162,28 @@ pub(super) async fn create_category(
     Ok((StatusCode::CREATED, Json(category)))
 }
 
-/// Channels moving from category `from` to `to` lose the overrides of one
-/// and gain those of the other: `403` unless the caller manages channels in
-/// each and could clear each of its overrides. `404` for a missing category.
+/// `channels.manage` in `category`, which there includes seeing it (`404`
+/// otherwise): enough to add a new channel to it.
+async fn require_manage(
+    conn: &mut PgConnection,
+    community: Uuid,
+    user: Uuid,
+    category: Uuid,
+) -> ApiResult<permissions::Membership> {
+    permissions::check_in(
+        conn,
+        community,
+        user,
+        Scope::Category(category),
+        Need::Permission(Permission::ChannelsManage),
+    )
+    .await
+}
+
+/// Existing channels moving from category `from` to `to` lose the overrides
+/// of one and gain those of the other, exposing their content: `403` unless
+/// the caller manages channels in each and could clear each of its
+/// overrides.
 async fn require_move(
     conn: &mut PgConnection,
     community: Uuid,
@@ -176,14 +195,7 @@ async fn require_move(
         return Ok(());
     }
     for category in [from, to].into_iter().flatten() {
-        let me = permissions::check_in(
-            conn,
-            community,
-            user,
-            Scope::Category(category),
-            Need::Permission(Permission::ChannelsManage),
-        )
-        .await?;
+        let me = require_manage(conn, community, user, category).await?;
         require_clearable(conn, &me, Scope::Category(category)).await?;
     }
     Ok(())
@@ -421,7 +433,9 @@ pub(super) async fn create(
     )
     .await?;
     validate_details(&mut tx, id, input.group_id, &mut input.details).await?;
-    require_move(&mut tx, id, user.user_id, None, input.details.category_id).await?;
+    if let Some(category) = input.details.category_id {
+        require_manage(&mut tx, id, user.user_id, category).await?;
+    }
     ensure_channel_room(&mut tx, id).await?;
     let details = &input.details;
     let channel: Channel = sqlx::query_as(concat!(
@@ -491,7 +505,9 @@ pub(super) async fn clone(
         archived: false,
     };
     validate_details(&mut tx, id, source.group_id, &mut details).await?;
-    require_move(&mut tx, id, user.user_id, None, details.category_id).await?;
+    if let Some(category) = details.category_id {
+        require_manage(&mut tx, id, user.user_id, category).await?;
+    }
     ensure_channel_room(&mut tx, id).await?;
     let channel: Channel = sqlx::query_as(concat!(
         "INSERT INTO channels (id, community_id, group_id, category_id, type, name, topic,

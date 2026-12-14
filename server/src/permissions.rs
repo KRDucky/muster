@@ -431,9 +431,9 @@ pub async fn check_shared(
 /// transaction, authorization and the change it guards see the same roles
 /// and overrides: two moderators cannot demote each other concurrently.
 ///
-/// Non-members, missing communities, groups and channels, and channels the
-/// member cannot view, are all `404`, so their existence does not leak.
-/// Members lacking the need get `403`.
+/// Non-members, missing communities, groups, categories and channels, and
+/// categories and channels the member cannot view, are all `404`, so their
+/// existence does not leak. Members lacking the need get `403`.
 pub async fn check_in(
     conn: &mut PgConnection,
     community: Uuid,
@@ -533,7 +533,8 @@ async fn decide(
             }
         }
     };
-    let channel = place.channel;
+    // Channels and categories the member cannot view do not exist for them.
+    let hidden_place = place.channel.is_some() || place.category.is_some();
     let membership = Membership {
         community_id: community,
         user_id: user,
@@ -544,7 +545,7 @@ async fn decide(
         granted: grants.resolve(place),
         grants,
     };
-    if channel.is_some() && !membership.has(Permission::ChannelsView) {
+    if hidden_place && !membership.has(Permission::ChannelsView) {
         return Err(ApiError::not_found());
     }
     if suspended && need != Need::View {

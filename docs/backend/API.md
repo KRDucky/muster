@@ -797,16 +797,19 @@ Messages, and Notifications).
 replaces `name`, `topic`, `categoryId`, `position` and `archived`. A channel's
 category must be in the channel's group. `GET …/channels` lists only channels
 the caller can view, by position; a channel they cannot view is `404`, like a
-missing one. Creating, editing and deleting needs `channels.manage` where the
-object lives: in the group for groups, community-wide (or in the group) for a
-new category or channel, in the category for a category, and in the channel
-for a channel. A channel entering or leaving a category (created in one,
-moved by `categoryId`, copied into one) and deleting a category also need
-`channels.manage` in that category and that the caller could clear each of
-its overrides (see Overrides; `403` otherwise), since the channels gain or
-lose them. Deleting a category keeps its channels; deleting a
-group deletes its categories and channels and is refused (`409`) while it
-still has roles. Limits: 50 groups, 200 categories, 500 channels.
+missing one, and so is a category they cannot view (`channels.view` there)
+for anything addressed to it. Creating, editing and deleting needs
+`channels.manage` where the object lives: in the group for groups,
+community-wide (or in the group) for a new category or channel, in the
+category for a category, and in the channel for a channel. A new or copied
+channel in a category also needs `channels.manage` in that category. An
+existing channel moving into or out of a category (`categoryId`), and
+deleting a category, also need that the caller could clear each of the
+category's overrides (see Overrides; `403` otherwise), since its channels
+gain or lose them. Deleting a category keeps its channels; deleting a group
+deletes its categories and channels, so it needs `channels.manage` in each
+of them (`404` for one the caller cannot see), and is refused (`409`) while
+it still has roles. Limits: 50 groups, 200 categories, 500 channels.
 
 **Icons.** A community and each of its groups may have a custom icon:
 `PUT …/icon` or `PUT …/groups/{groupId}/icon` with the image as the request
@@ -864,8 +867,8 @@ topic and position, unarchived, with copies of its overrides. Its content
 defaults to `<source name> copy`, shortened to fit 80 characters. Needs
 `channels.manage` where the source is, and each copied override must be one
 the copier could set (a role below theirs or a member they outrank, and every
-permission it touches; `403` otherwise), as must each override of its
-category; a channel you cannot see is `404`.
+permission it touches; `403` otherwise), and `channels.manage` in its
+category; a channel or category you cannot see is `404`.
 `201` with the channel; audited as `channel.clone`.
 
 **Overrides.** `GET`, `PUT …/groups/{groupId}/overrides`,
