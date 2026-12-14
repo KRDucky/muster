@@ -77,5 +77,12 @@ describe('message markup', () => {
     expect([...box.querySelectorAll('.mu-mention')].map((m) => m.textContent)).toEqual(['@bob', '@ash']);
   });
 
+  it('does not make a glued @name a mention when an emote follows it', () => {
+    const box = document.createElement('div');
+    box.innerHTML = renderMessage('**hi**@bob:o7:', 'markdown', opts);
+    expect(box.querySelector('.mu-mention')).toBeNull();
+    expect(box.querySelector('img.mu-emote')).toBeTruthy();
+  });
+
   it('detects mentions of the current user', () => { expect(mentionsMe('hey @kestrel', 'kestrel')).toBe(true); expect(mentionsMe('kestrel', 'kestrel')).toBe(false); });
 });

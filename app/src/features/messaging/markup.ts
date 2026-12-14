@@ -48,13 +48,15 @@ function decorate(html: string, { meHandle, emotes }: { meHandle: string; emotes
     const parts = `${glued ? '_' : ' '}${text.data}`.split(/(:\w+:|(?<=^|\s)@\w+)/);
     parts[0] = parts[0]!.slice(1);
     if (parts.length === 1) continue;
-    const pieces = parts.map((part) => {
-      if (/^@\w+$/.test(part)) {
+    // Odd parts are the matches; even parts are plain text between them, whatever they look like.
+    const pieces = parts.map((part, i) => {
+      if (i % 2 === 0) return document.createTextNode(part);
+      if (part.startsWith('@')) {
         const mention = Object.assign(document.createElement('span'), { className: 'mu-mention', textContent: part });
         mention.dataset.me = String(part.slice(1).toLowerCase() === meHandle);
         return mention;
       }
-      const src = /^:\w+:$/.test(part) ? emotes.get(part.slice(1, -1)) : undefined;
+      const src = emotes.get(part.slice(1, -1));
       if (!src || !src.startsWith('data:image/')) return document.createTextNode(part);
       return Object.assign(document.createElement('img'), { className: 'mu-emote', src, alt: part, title: part });
     });
