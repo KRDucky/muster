@@ -1,5 +1,8 @@
-import { beforeEach, describe, expect, it } from 'vitest';
-import { draftKey, hasUnsavedDocuments, resolveDocumentSource, useDocumentDrafts } from './documentDraftStore';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const stored = new Map<string, string>();
+vi.mock('@/services/container', () => ({ desktop: () => ({ storage: { get: async (k: string) => stored.get(k) ?? null, set: async (k: string, v: string) => { stored.set(k, v); }, remove: async (k: string) => { stored.delete(k); } } }) }));
+const { draftKey, hasUnsavedDocuments, resolveDocumentSource, useDocumentDrafts } = await import('./documentDraftStore');
 
 /** Signed in on every server as the draft's own author. */
 const anyone = (owner: string) => owner;
@@ -78,25 +81,21 @@ describe('unsaved document guard', () => {
     s.dropDoc('https://a.example|d1');
     expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([draftKey('https://a.example|u1', 'https://a.example|d10')]);
   });
-  it('deleting a page drops its draft from before drafts had owners too', () => {
-    useDocumentDrafts.setState({ drafts: { 'https://a.example|d1': { markdown: 'old', baseRevision: 2, updatedAt: '' } } });
-    useDocumentDrafts.getState().dropDoc('https://a.example|d1');
-    expect(useDocumentDrafts.getState().drafts).toEqual({});
-  });
-  it('counts unsaved text from before drafts had owners', () => {
-    useDocumentDrafts.setState({ drafts: { 'https://a.example|d1': { markdown: 'old work', baseRevision: 2, updatedAt: '' } } });
-    expect(hasUnsavedDocuments(() => 'https://a.example|u1')).toBe(true);
-  });
   it("counts a draft when it can't tell who is signed in on its server: better a needless warning than lost work", () => {
     useDocumentDrafts.getState().setDraft(draftKey('https://a.example|u1', 'https://a.example|d1'), 'mine', 2, 'old');
     expect(hasUnsavedDocuments(() => undefined)).toBe(true);
   });
-  it('clearing my draft never touches a draft from before owners', () => {
-    const doc = 'https://a.example|d1';
-    const mine = draftKey('https://a.example|u1', doc);
-    useDocumentDrafts.setState({ drafts: { [doc]: { markdown: 'old work', baseRevision: 1, updatedAt: '' } } });
-    useDocumentDrafts.getState().setDraft(mine, 'new work', 2);
-    useDocumentDrafts.getState().clearDraft(mine);
-    expect(useDocumentDrafts.getState().drafts).toEqual({ [doc]: { markdown: 'old work', baseRevision: 1, updatedAt: '' } });
+  it('deletes drafts from before owners on load, from memory and from storage: nobody knows whose they are', async () => {
+    const mine = draftKey('https://a.example|u1', 'https://a.example|d1');
+    const kept = { markdown: 'mine', baseRevision: 2, updatedAt: '' };
+    const legacy = { markdown: "someone's", baseRevision: 2, updatedAt: '' };
+    stored.set('muster.documentDrafts.v1', JSON.stringify({ state: { drafts: { [mine]: kept, 'https://a.example|d1': legacy, 'page:https://a.example|r1': legacy } }, version: 1 }));
+    await useDocumentDrafts.persist.rehydrate();
+    expect(useDocumentDrafts.getState().drafts).toEqual({ [mine]: kept });
+    await vi.waitFor(() => expect(Object.keys(JSON.parse(stored.get('muster.documentDrafts.v1')!).state.drafts)).toEqual([mine]));
+  });
+  it('never counts a draft without an owner', () => {
+    useDocumentDrafts.setState({ drafts: { 'https://a.example|d1': { markdown: 'old work', baseRevision: 2, updatedAt: '' } } });
+    expect(hasUnsavedDocuments(() => 'https://a.example|u1')).toBe(false);
   });
 });

@@ -134,28 +134,14 @@ describe('welcome and rules pages', () => {
     await waitFor(() => expect(screen.queryByLabelText('Page text')).toBeNull());
   });
 
-  it('offers a page edit from before the update; Open it edits it as mine on the revision it was written against', async () => {
+  it('never shows a manager an edit without an owner from before the update', async () => {
     perms = ['channels.manage'];
-    useDocumentDrafts.setState({ drafts: { [`page:${R}`]: { markdown: 'Old rules work', baseRevision: 1, updatedAt: '' } } });
+    useDocumentDrafts.setState({ drafts: { [`page:${R}`]: { markdown: "Someone's old rules", baseRevision: 3, updatedAt: '' } } });
     show();
-    expect(await screen.findByText("There's an unsaved draft of this page from before the update.")).toBeTruthy();
-    expect(screen.queryByLabelText('Page text')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Open it' }));
-    expect(((await screen.findByLabelText('Page text')) as HTMLTextAreaElement).value).toBe('Old rules work');
-    expect(useDocumentDrafts.getState().drafts).toEqual({ [draftKey(ME, `page:${R}`)]: expect.objectContaining({ markdown: 'Old rules work', baseRevision: 1 }) });
-    expect(screen.queryByText("There's an unsaved draft of this page from before the update.")).toBeNull();
-    // Saving goes through the server's revision check, so the page's later edits are never overwritten unseen.
-    fireEvent.click(screen.getByRole('button', { name: 'Save page' }));
-    await waitFor(() => expect(pages.savePage).toHaveBeenCalledWith(R, 'Old rules work', 1));
-  });
-
-  it('drops a page edit from before the update only when I choose Discard it', async () => {
-    perms = ['channels.manage'];
-    useDocumentDrafts.setState({ drafts: { [`page:${R}`]: { markdown: 'Old rules work', baseRevision: 1, updatedAt: '' } } });
-    show();
-    fireEvent.click(await screen.findByRole('button', { name: 'Discard it' }));
-    expect(useDocumentDrafts.getState().drafts).toEqual({});
-    expect(screen.queryByText("There's an unsaved draft of this page from before the update.")).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit page' }));
+    expect((screen.getByLabelText('Page text') as HTMLTextAreaElement).value).toBe('# Rules\n\n1. Be kind');
+    expect(screen.queryByText(/Someone's old rules/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Open it' })).toBeNull();
   });
 
   it('keeps an unsaved page edit across a remount, and asks before Cancel drops it', async () => {

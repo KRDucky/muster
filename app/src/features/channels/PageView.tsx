@@ -11,7 +11,6 @@ import { problemOf } from '@/lib/problem';
 import { ApiError } from '@/services/http/client';
 import { Button, Row, Section } from '@/components/ui/primitives';
 import { draftKey, useDocumentDrafts } from '@/stores/documentDraftStore';
-import { OldDraftNotice } from '@/features/documents/OldDraftNotice';
 import { QueryState, StateMessage } from '@/components/ui/QueryState';
 
 const md = new MarkdownIt({ html: false, linkify: true });
@@ -28,20 +27,10 @@ function ChannelPage({ channel }: { channel: Channel }) {
   const canManage = can(useMyPermissions(channel.communityId).data, 'channels.manage');
   const qc = useQueryClient();
   // An unsaved edit lives in the persisted draft store, like a document's: a reload or closed panel keeps it.
-  // Mine only: another account's owned edit on this device is never shown or saved. None until I am known.
+  // Mine only: another account's edit on this device is never shown or saved. None until I am known.
   const me = useMeFor(channel.id).data?.id;
   const key = me ? draftKey(me, `page:${channel.id}`) : null;
   const draft = useDocumentDrafts((st) => (key ? st.drafts[key] : undefined));
-  // An edit from before drafts had owners (keyed by the page alone): offered while I have none of my own.
-  const oldKey = `page:${channel.id}`;
-  const oldDraft = useDocumentDrafts((st) => (key && !draft ? st.drafts[oldKey] : undefined));
-  /** The old edit becomes mine on the revision it was written against: a page changed since then is a conflict on save. */
-  const openOldDraft = () => {
-    if (!oldDraft || !key) return;
-    useDocumentDrafts.getState().setDraft(key, oldDraft.markdown, oldDraft.baseRevision, oldDraft.base);
-    useDocumentDrafts.getState().clearDraft(oldKey);
-    setOpen(true);
-  };
   // Open without a draft until the text differs from the page: opening the editor alone leaves nothing unsaved.
   const [open, setOpen] = useState(false);
   // No editor while I am not known: what I typed could not be kept. My draft comes back with me.
@@ -85,7 +74,6 @@ function ChannelPage({ channel }: { channel: Channel }) {
         {(page) => (
           <div style={{ maxWidth: 760, display: 'grid', gap: 12 }}>
             {problem && <p role="alert" className="mu-error-text">{problem}</p>}
-            {oldDraft && canManage && <OldDraftNotice onOpen={openOldDraft} onDiscard={() => useDocumentDrafts.getState().clearDraft(oldKey)} />}
             {editing ? (
               <>
                 <textarea className="mu-input mu-mono" aria-label="Page text" spellCheck rows={18} value={editing.text} onChange={(e) => setEditing({ ...editing, text: e.target.value })} />

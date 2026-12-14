@@ -95,7 +95,7 @@ export function Tree({ nodes, current, channelId }: { nodes: DocumentNode[]; cur
   const render = (parent: string | null, depth: number): JSX.Element[] => nodes.filter((n) => parentOf(n) === parent).flatMap((n) => [
     <div key={n.id} data-depth={depth}>
       <Row indent={depth * 14} selected={n.id === current} onClick={() => selectDoc(n.id, channelId)} leading={nodes.some((c) => parentOf(c) === n.id) ? <Folder size={15} aria-hidden /> : <FileText size={15} aria-hidden />}
-        title={n.title} trailing={me && (drafts[draftKey(me, n.id)] ?? drafts[n.id]) ? <span className="mu-tag" style={{ color: 'var(--mu-warn)' }}>Unsaved</span> : n.status === 'draft' ? <span className="mu-tag">Draft</span> : null} />
+        title={n.title} trailing={me && drafts[draftKey(me, n.id)] ? <span className="mu-tag" style={{ color: 'var(--mu-warn)' }}>Unsaved</span> : n.status === 'draft' ? <span className="mu-tag">Draft</span> : null} />
     </div>,
     ...render(n.id, depth + 1),
   ]);

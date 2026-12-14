@@ -8,8 +8,8 @@ import { bridgeStorage } from './storage';
  * closing a panel, changing workspace or restarting never loses work. A draft is cleared
  * only by a successful save or an explicit discard (or its page being deleted).
  * Each belongs to the account that wrote it (`draftKey`): signing out keeps it for that account's
- * return, and another account on this device never sees, saves or counts it. A draft from before drafts had
- * owners is keyed by the page alone; the page offers it (`OldDraftNotice`) and only Open it or Discard it moves it.
+ * return, and another account on this device never sees, saves or counts it. Drafts from before drafts had
+ * owners (keyed by the page alone) are deleted on load: nobody can tell whose they are.
  */
 export interface DocumentDraft {
   markdown: string; baseRevision: number; updatedAt: string;
@@ -39,8 +39,12 @@ export const useDocumentDrafts = create<DocumentDraftState>()(persist((set, get)
     set({ drafts: { ...get().drafts, [key]: { markdown, baseRevision, updatedAt: new Date().toISOString(), base } } });
   },
   clearDraft: (key) => { const { [key]: _done, ...rest } = get().drafts; set({ drafts: rest }); },
-  dropDoc: (docId) => set({ drafts: Object.fromEntries(Object.entries(get().drafts).filter(([key]) => key !== docId && !key.endsWith(`>${docId}`))) }),
-}), { name: 'muster.documentDrafts.v1', version: 1, storage: createJSONStorage(() => bridgeStorage) }));
+  dropDoc: (docId) => set({ drafts: Object.fromEntries(Object.entries(get().drafts).filter(([key]) => !key.endsWith(`>${docId}`))) }),
+}), {
+  name: 'muster.documentDrafts.v1', version: 2, storage: createJSONStorage(() => bridgeStorage),
+  // Version 1 could hold drafts without an owner: they go, from storage too.
+  migrate: (state) => ({ drafts: Object.fromEntries(Object.entries((state as Partial<DocumentDraftState>)?.drafts ?? {}).filter(([key]) => ownerOf(key) !== undefined)) }) as DocumentDraftState,
+}));
 
 export type DocumentSource =
   | { kind: 'server'; markdown: string; revision: number }
@@ -58,13 +62,14 @@ export function resolveDocumentSource(server: { markdown: string; revision: numb
 
 /**
  * Whether closing would lose work: a draft that differs from its base and is mine (`signedInAs(owner)` is who is
- * signed in on that draft's server), has no owner (from before owners), or whose server account is unknown now.
- * Only another account's drafts are left out.
+ * signed in on that draft's server), or whose server account is unknown now. Another account's drafts, and any
+ * without an owner, are left out.
  */
 export const hasUnsavedDocuments = (signedInAs: (owner: Id) => Id | undefined) =>
   Object.entries(useDocumentDrafts.getState().drafts).some(([key, d]) => {
     if (d.markdown === d.base) return false;
     const owner = ownerOf(key);
-    const current = owner === undefined ? undefined : signedInAs(owner);
-    return owner === undefined || current === undefined || current === owner;
+    if (owner === undefined) return false;
+    const current = signedInAs(owner);
+    return current === undefined || current === owner;
   });

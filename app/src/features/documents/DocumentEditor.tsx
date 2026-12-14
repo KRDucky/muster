@@ -14,7 +14,6 @@ import { Button, IconButton, Segmented } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
 import { draftKey, resolveDocumentSource, useDocumentDrafts } from '@/stores/documentDraftStore';
 import { documentExtensions } from './editorExtensions';
-import { OldDraftNotice } from './OldDraftNotice';
 import { docLinkTarget, md, selectDoc } from './documents';
 
 type Mode = 'rich' | 'markdown' | 'split';
@@ -29,15 +28,12 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   const query = useDocContent(docId);
   const qc = useQueryClient();
   const toast = useUi((s) => s.toast);
-  // My drafts only: another account's owned draft on this device is never shown, saved or counted. None until I am known.
+  // My drafts only: another account's on this device is never shown, saved or counted. None until I am known.
   const me = useMeFor(docId).data?.id;
   const key = me ? draftKey(me, docId) : null;
   const keyRef = useRef(key);
   keyRef.current = key;
   const draft = useDocumentDrafts((s) => (key ? s.drafts[key] : undefined));
-  // A draft from before drafts had owners (keyed by the document alone): nobody knows who wrote it, so whoever is
-  // signed in is offered it while they have none of their own. It loads only on Open it; Discard it drops it.
-  const oldDraft = useDocumentDrafts((s) => (key && !draft ? s.drafts[docId] : undefined));
   const { setDraft, clearDraft } = useDocumentDrafts.getState();
   const [mode, setMode] = useState<Mode>('rich');
   const [source, setSource] = useState('');
@@ -132,15 +128,6 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
     if (key) clearDraft(key);
     if (query.data && editor) { baseRevision.current = query.data.revision; editor.commands.setContent(query.data.markdown, { contentType: 'markdown', emitUpdate: false }); setSource(query.data.markdown); }
   };
-  /** The old draft becomes mine on the revision it was written against: a document changed since then is a conflict. */
-  const openOldDraft = () => {
-    if (!oldDraft || !key || !editor) return;
-    baseRevision.current = oldDraft.baseRevision;
-    setDraft(key, oldDraft.markdown, oldDraft.baseRevision, oldDraft.base);
-    clearDraft(docId);
-    editor.commands.setContent(oldDraft.markdown, { contentType: 'markdown', emitUpdate: false });
-    setSource(oldDraft.markdown);
-  };
   // Only into an editor holding my text: before that nothing inserted could be kept.
   const importBbcode = () => { if (!ready || !key) return; const text = window.prompt('Paste BBCode'); if (text && editor) editor.commands.insertContent(sanitize(bbobHTML(text, presetHTML5()))); };
   const tooLong = source.length > 100_000;
@@ -181,7 +168,6 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
             {node?.status !== 'published' && <Button variant="primary" disabled={saving || tooLong || resolved?.kind === 'conflict'} onClick={() => void save(true)}>Publish</Button>}
           </div>
           {(problem || tooLong) && <p role="alert" className="mu-error-text" style={{ padding: '6px 10px', fontSize: 12, borderBottom: '1px solid var(--mu-line)' }}>{tooLong ? 'Too long: at most 100 000 characters' : problem}</p>}
-          {oldDraft && ready && <OldDraftNotice onOpen={openOldDraft} onDiscard={() => clearDraft(docId)} />}
           {resolved?.kind === 'conflict' && (
             <div role="alert" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', padding: '6px 10px', borderBottom: '1px solid var(--mu-line)', background: 'oklch(0.8 0.12 80 / 0.12)', fontSize: 12 }}>
               <span style={{ flex: 1 }}>Someone saved revision {resolved.serverRevision} while you were editing revision {resolved.revision}. Your changes are kept as a draft.</span>
