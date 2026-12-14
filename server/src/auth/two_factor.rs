@@ -26,7 +26,7 @@ use uuid::Uuid;
 use super::{
     Authenticated,
     account::{Reauthenticated, reauthenticate},
-    limits::record_account_failure,
+    limits::account_attempt,
     revoke_all_sessions,
 };
 use crate::{
@@ -287,8 +287,9 @@ async fn enable(
     if is_enabled(&mut tx, session.user_id).await? {
         return Err(already_enabled());
     }
+    let attempt = account_attempt(&username).ok_or_else(ApiError::rate_limited)?;
     if !verify(&mut tx, session.user_id, &input.code, true).await? {
-        record_account_failure(&username);
+        attempt.failed();
         return Err(incorrect_code());
     }
     sqlx::query("UPDATE user_totp SET enabled_at = now() WHERE user_id = $1")
@@ -317,8 +318,9 @@ async fn disable(
     if !is_enabled(&mut tx, session.user_id).await? {
         return Err(not_enabled());
     }
+    let attempt = account_attempt(&username).ok_or_else(ApiError::rate_limited)?;
     if !verify(&mut tx, session.user_id, &input.code, false).await? {
-        record_account_failure(&username);
+        attempt.failed();
         return Err(incorrect_code());
     }
     remove_all(&mut tx, session.user_id).await?;
@@ -338,8 +340,9 @@ async fn regenerate(
     if !is_enabled(&mut tx, session.user_id).await? {
         return Err(not_enabled());
     }
+    let attempt = account_attempt(&username).ok_or_else(ApiError::rate_limited)?;
     if !verify(&mut tx, session.user_id, &input.code, false).await? {
-        record_account_failure(&username);
+        attempt.failed();
         return Err(incorrect_code());
     }
     let recovery_codes = new_recovery_codes(&mut tx, session.user_id).await?;

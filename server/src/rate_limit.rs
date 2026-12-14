@@ -67,11 +67,6 @@ impl<K: Hash + Eq> FixedWindow<K> {
         }
     }
 
-    /// Whether `key` is still under its limit, without counting anything.
-    pub fn allows(&mut self, key: &K) -> bool {
-        self.count(key) < self.limit
-    }
-
     /// Counts one event for `key`. Returns `false`, counting nothing, when the
     /// key is at its limit or a new key would exceed `MAX_KEYS`.
     pub fn hit(&mut self, key: K) -> bool {
@@ -145,9 +140,14 @@ impl<K: Hash + Eq> Limiter<K> {
         self.lock().hit(key)
     }
 
-    /// Whether `key` is still under the limit, counting nothing.
-    pub fn allows(&self, key: &K) -> bool {
-        self.lock().allows(key)
+    /// `FixedWindow::take` under the lock.
+    pub fn take(&self, key: K) -> Option<Instant> {
+        self.lock().take(key)
+    }
+
+    /// `FixedWindow::refund` under the lock.
+    pub fn refund(&self, key: &K, window: Instant) {
+        self.lock().refund(key, window);
     }
 }
 
@@ -213,7 +213,6 @@ mod tests {
         .join()
         .unwrap_err();
         assert!(LIMITER.window_counts.get().unwrap().is_poisoned());
-        assert!(LIMITER.allows(&1));
         assert!(LIMITER.hit(1));
         assert!(!LIMITER.hit(1), "the count from before the panic is kept");
         assert!(LIMITER.hit(2));
@@ -223,10 +222,8 @@ mod tests {
     fn limit_and_window_reset() {
         let mut limiter = FixedWindow::new(3, WINDOW);
         for _ in 0..3 {
-            assert!(limiter.allows(&"a"));
             assert!(limiter.hit("a"));
         }
-        assert!(!limiter.allows(&"a"));
         assert!(!limiter.hit("a"));
         assert!(limiter.hit("b"), "keys are independent");
         limiter.counts.get_mut("a").unwrap().0 -= WINDOW;
