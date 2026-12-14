@@ -16,7 +16,7 @@ const MINE = () => draftKey(ME, DOC);
 const mine = () => ME;
 const node: DocumentNode = { id: DOC, spaceId: `${A}|d1`, parentId: null, title: 'Comms', status: 'draft', revision: 2, updatedAt: '2026-12-10T00:00:00Z', publishedAt: null };
 const documents = {
-  getContent: vi.fn(async () => ({ id: DOC, markdown: 'Old text', revision: 2 })),
+  getContent: vi.fn(async (_id: string) => ({ id: DOC, markdown: 'Old text', revision: 2 })),
   save: vi.fn(async (_id: string, markdown: string) => ({ id: DOC, markdown, revision: 3 })),
   publish: vi.fn(async () => ({ ...node, status: 'published' as const })),
   listTree: vi.fn(async () => [node]),
