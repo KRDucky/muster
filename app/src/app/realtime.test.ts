@@ -88,6 +88,18 @@ describe('bindRealtime', () => {
     expect(qc.getQueryData([...qk.notifications, 'newest'])).toEqual([{ id: `${B}|n2` }]);
   });
 
+  it("drops the signed-out server's people from user lists that mix servers", () => {
+    const qc = new QueryClient();
+    const A = 'https://z.example';
+    const B = 'https://b.example';
+    const mixed = qk.users([`${B}|u9`, `${A}|u1`]);
+    expect(mixed[1].startsWith(B)).toBe(true); // the key names B first
+    qc.setQueryData(mixed, [{ id: `${A}|u1`, displayName: 'Alice' }, { id: `${B}|u9`, displayName: 'Bea' }]);
+    bindRealtime(qc);
+    serverChanged(A, 'signed-out');
+    expect(qc.getQueryData(mixed)).toEqual([{ id: `${B}|u9`, displayName: 'Bea' }]);
+  });
+
   it("drops alice's identity, settings and her part of the merged lists when she signs out", () => {
     const qc = new QueryClient();
     const A = 'https://a.example';
