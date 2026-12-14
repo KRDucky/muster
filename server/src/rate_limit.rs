@@ -82,8 +82,10 @@ impl<K: Hash + Eq> FixedWindow<K> {
         if count >= self.limit {
             return None;
         }
+        let window = self.window;
         let entry = self.counts.entry(key).or_insert((Instant::now(), 0));
-        if count == 0 {
+        // Only an ended window restarts: a refund down to zero keeps it.
+        if entry.0.elapsed() >= window {
             *entry = (Instant::now(), 0);
         }
         entry.1 += 1;
@@ -174,6 +176,19 @@ mod tests {
             limiter.hit(1),
             "an event of the current window is given back"
         );
+    }
+
+    /// Refunding a key down to zero keeps its window: the next event counts
+    /// in that same window, so the key is free again when it ends.
+    #[test]
+    fn a_refund_to_zero_keeps_the_window() {
+        let mut limiter = FixedWindow::new(1, Duration::from_millis(100));
+        let window = limiter.take(1).unwrap();
+        limiter.refund(&1, window);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(limiter.take(1), Some(window), "counted in the same window");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(limiter.hit(1), "free again once that window ended");
     }
 
     /// A panic while a limiter is locked must not refuse (or panic) every
