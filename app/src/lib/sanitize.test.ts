@@ -15,6 +15,14 @@ describe('sanitize', () => {
     expect(a?.getAttribute('rel')).toBe('noopener noreferrer');
   });
 
+  it('treats links inside SVG the same way', () => {
+    const box = document.createElement('div');
+    box.innerHTML = sanitize('<svg><a href="https://evil.example"><text>x</text></a></svg>');
+    const a = box.querySelector('svg a');
+    expect(a?.getAttribute('target')).toBe('_blank');
+    expect(a?.getAttribute('rel')).toBe('noopener noreferrer');
+  });
+
   it('applies to message links too', () => {
     const a = link(renderMessage('[docs](https://a.example)', 'markdown', { meHandle: 'me', emotes: new Map() }));
     expect(a?.getAttribute('target')).toBe('_blank');
