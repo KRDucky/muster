@@ -141,7 +141,8 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
     editor.commands.setContent(oldDraft.markdown, { contentType: 'markdown', emitUpdate: false });
     setSource(oldDraft.markdown);
   };
-  const importBbcode = () => { const text = window.prompt('Paste BBCode'); if (text && editor) editor.commands.insertContent(sanitize(bbobHTML(text, presetHTML5()))); };
+  // Only into an editor holding my text: before that nothing inserted could be kept.
+  const importBbcode = () => { if (!ready || !key) return; const text = window.prompt('Paste BBCode'); if (text && editor) editor.commands.insertContent(sanitize(bbobHTML(text, presetHTML5()))); };
   const tooLong = source.length > 100_000;
   const preview = useMemo(() => sanitize(md.render(source)), [source]);
 
@@ -167,8 +168,8 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
           <div role="toolbar" aria-label="Formatting" style={{ display: 'flex', flexWrap: 'wrap', gap: 2, alignItems: 'center', padding: '6px 10px', borderBottom: '1px solid var(--mu-line)' }}>
             <Segmented label="Editor mode" value={mode} onChange={(m) => { if (m === 'rich' && mode !== 'rich') editor.commands.setContent(source, { contentType: 'markdown', emitUpdate: false }); setMode(m); }} options={[{ value: 'rich', label: 'Rich text' }, { value: 'markdown', label: 'Markdown' }, { value: 'split', label: 'Split preview' }]} />
             <span style={{ width: 8 }} />
-            {mode === 'rich' && tools.map(([Icon, label, run]) => <IconButton key={label} icon={Icon} label={label} onClick={run} />)}
-            {mode === 'rich' && <Button variant="ghost" onClick={importBbcode}>Import BBCode</Button>}
+            {mode === 'rich' && tools.map(([Icon, label, run]) => <IconButton key={label} icon={Icon} label={label} disabled={!ready} onClick={run} />)}
+            {mode === 'rich' && <Button variant="ghost" disabled={!ready} onClick={importBbcode}>Import BBCode</Button>}
             <span style={{ flex: 1 }} />
             <span className="mu-tag" style={{ color: node?.status === 'draft' || dirty ? 'var(--mu-warn)' : 'var(--mu-ok)' }}>{dirty ? 'Unsaved changes' : node?.status === 'draft' ? 'Draft' : 'Published'}</span>
             {dirty && <Button variant="ghost" onClick={() => { if (window.confirm('Discard your unsaved changes to this document?')) discardDraft(); }}>Discard</Button>}

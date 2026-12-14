@@ -114,6 +114,18 @@ describe('document editor', () => {
     expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).readOnly).toBe(true);
   });
 
+  it('offers no import or formatting before I am known, so nothing inserted is lost', async () => {
+    me = 'never';
+    const ask = vi.spyOn(window, 'prompt').mockReturnValue('[b]hi[/b]');
+    show();
+    const imp = (await screen.findByRole('button', { name: 'Import BBCode' })) as HTMLButtonElement;
+    expect(imp.disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Bold' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(imp);
+    expect(ask).not.toHaveBeenCalled();
+    ask.mockRestore();
+  });
+
   it('saving my draft keeps a draft from before the update, then offers it with no conflict; Open it loads it as mine on its own revision', async () => {
     const old = { markdown: 'Old work', baseRevision: 1, updatedAt: '' };
     useDocumentDrafts.setState({ drafts: { [DOC]: old } });
