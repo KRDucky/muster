@@ -17,6 +17,8 @@ export interface AppContainer { services: Services; media: MediaService; desktop
 let container: AppContainer | null = null;
 /** The init in flight, so concurrent callers share it (and its listeners). */
 let pending: Promise<AppContainer> | null = null;
+/** The link-failure subscription: made once, kept across a failed start, retried only if it failed. */
+let linkWatch: Promise<unknown> | null = null;
 
 /** Mock services, browser HTTP, or the Rust transport. Desktop HTTP never uses webview fetch. */
 export function servicesForMode(
@@ -56,7 +58,12 @@ export function initContainer(): Promise<AppContainer> {
     // Desktop sockets go through the Rust loop, like its HTTP.
     const listen = native ? (await import('@tauri-apps/api/event')).listen : undefined;
     const openLink = invoke && listen ? tauriLink((command, args) => invoke(command, args), listen) : undefined;
-    if (listen) void watchLinkFailures(listen);
+    if (listen) {
+      linkWatch ??= watchLinkFailures(listen).catch((error: unknown) => {
+        linkWatch = null;
+        console.warn('Could not watch for failed link opens', error);
+      });
+    }
     const desktop = native ? await createTauriBridge() : browserBridge;
     const services = servicesForMode(
       import.meta.env.VITE_API_MODE,

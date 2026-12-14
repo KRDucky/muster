@@ -86,4 +86,42 @@ describe('container init', () => {
     expect(second).toBe(first);
     expect(listen.mock.calls.filter(([event]) => event === 'desktop-link-open-failed')).toHaveLength(1);
   });
+
+  it('reveals bug: a retry after a failed start registers the link-failure listener again', async () => {
+    vi.resetModules();
+    const listen = vi.fn(async (_event: string) => () => {});
+    vi.doMock('@tauri-apps/api/event', () => ({ listen }));
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+    let fail = true;
+    vi.doMock('./desktop/tauriBridge', async () => {
+      const { browserBridge } = await import('./desktop/browserBridge');
+      return { isTauri: () => true, createTauriBridge: async () => { if (fail) throw new Error('no window'); return browserBridge; } };
+    });
+    const { initContainer: init } = await import('./container');
+    await expect(init()).rejects.toThrow('no window');
+    fail = false;
+    await init();
+    expect(listen.mock.calls.filter(([event]) => event === 'desktop-link-open-failed')).toHaveLength(1);
+  });
+
+  it('reveals bug: a failed link-failure subscription is an unhandled rejection', async () => {
+    vi.resetModules();
+    const listen = vi.fn(async (event: string) => { if (event === 'desktop-link-open-failed') throw new Error('no events'); return () => {}; });
+    vi.doMock('@tauri-apps/api/event', () => ({ listen }));
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+    vi.doMock('./desktop/tauriBridge', async () => {
+      const { browserBridge } = await import('./desktop/browserBridge');
+      return { isTauri: () => true, createTauriBridge: async () => browserBridge };
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { initContainer: init } = await import('./container');
+      await init();
+      // Vitest fails the run on an unhandled rejection; the failure is reported instead.
+      await new Promise((r) => setTimeout(r, 0));
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
