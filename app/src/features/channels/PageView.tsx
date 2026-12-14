@@ -46,11 +46,12 @@ function ChannelPage({ channel }: { channel: Channel }) {
   const [open, setOpen] = useState(false);
   // No editor while I am not known: what I typed could not be kept. My draft comes back with me.
   const editing = !key ? null : draft ? { text: draft.markdown, base: draft.baseRevision } : open && query.data ? { text: query.data.markdown, base: query.data.revision } : null;
-  const setEditing = (e: { text: string; base: number } | null) => {
+  /** `baseText`: the text of revision `base` when it is not the page loaded here (a conflict's newer revision). */
+  const setEditing = (e: { text: string; base: number; baseText?: string } | null) => {
     const { setDraft, clearDraft } = useDocumentDrafts.getState();
     setOpen(!!e);
     if (!key) return;
-    if (e && !(e.text === query.data?.markdown && e.base === query.data.revision)) setDraft(key, e.text, e.base, query.data?.markdown);
+    if (e && !(e.text === query.data?.markdown && e.base === query.data.revision)) setDraft(key, e.text, e.base, e.baseText ?? (e.base === query.data?.revision ? query.data.markdown : undefined));
     else clearDraft(key);
   };
   const [theirs, setTheirs] = useState<string | null>(null);
@@ -67,7 +68,7 @@ function ChannelPage({ channel }: { channel: Channel }) {
       if (e instanceof ApiError && e.code === 'revision_conflict') {
         // Their change is on the server now: saving again replaces it knowingly, Cancel shows it.
         const latest = await services().pages.getPage(channel.id).catch(() => null);
-        setEditing({ text: editing.text, base: latest?.revision ?? editing.base });
+        setEditing(latest ? { text: editing.text, base: latest.revision, baseText: latest.markdown } : editing);
         setTheirs(latest?.markdown ?? null);
         setProblem('Someone changed this page; your text is kept. Compare with their version, then save again to replace it.');
       } else setProblem(problemOf(e));

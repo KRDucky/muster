@@ -182,5 +182,7 @@ describe('welcome and rules pages', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Show their version' }));
     expect(await screen.findByText('Their rules')).toBeTruthy();
     expect((screen.getByLabelText('Page text') as HTMLTextAreaElement).value).toBe('Mine');
+    // My draft now builds on their revision, text and number together.
+    expect(useDocumentDrafts.getState().drafts[draftKey(ME, `page:${R}`)]).toMatchObject({ markdown: 'Mine', baseRevision: 4, base: 'Their rules' });
   });
 });
