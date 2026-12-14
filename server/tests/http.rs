@@ -11295,6 +11295,106 @@ async fn media_gallery() {
     h.cleanup().await;
 }
 
+/// Occurrences are generated from the listed window, not from the event's
+/// start: an old daily event costs the same as a new one.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn event_occurrences_scale_with_the_window() {
+    let _serial = serial().await;
+    let h = Harness::new([127, 0, 2, 202]).await;
+    let local = |starts: &'static str,
+                 tz: &'static str,
+                 frequency: &'static str,
+                 step: i32,
+                 from: &'static str,
+                 to: &'static str| {
+        let pool = h.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT to_char(at AT TIME ZONE $2, 'YYYY-MM-DD HH24:MI')
+                 FROM muster_event_occurrences($1::timestamptz, $2, $3, $4, NULL, NULL, 60,
+                                               $5::timestamptz, $6::timestamptz) AS at",
+            )
+            .bind(starts)
+            .bind(tz)
+            .bind(frequency)
+            .bind(step)
+            .bind(from)
+            .bind(to)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    // Exactly the occurrences in the window, in local time across daylight
+    // saving, which starts in Chicago in that week.
+    assert_eq!(
+        local(
+            "1900-01-01 18:00 America/Chicago",
+            "America/Chicago",
+            "daily",
+            1,
+            "2199-03-07T12:00:00Z",
+            "2199-03-14T12:00:00Z"
+        )
+        .await,
+        [
+            "2199-03-07 18:00",
+            "2199-03-08 18:00",
+            "2199-03-09 18:00",
+            "2199-03-10 18:00",
+            "2199-03-11 18:00",
+            "2199-03-12 18:00",
+            "2199-03-13 18:00",
+        ]
+    );
+    assert_eq!(
+        local(
+            "1900-01-02 09:00 UTC",
+            "UTC",
+            "weekly",
+            2,
+            "2199-06-01T00:00:00Z",
+            "2199-07-01T00:00:00Z"
+        )
+        .await
+        .len(),
+        2
+    );
+    // Monthly on the 31st falls on the last day of shorter months.
+    assert_eq!(
+        local(
+            "1900-01-31 18:00 America/Chicago",
+            "America/Chicago",
+            "monthly",
+            1,
+            "2199-02-01T12:00:00Z",
+            "2199-05-01T12:00:00Z"
+        )
+        .await,
+        ["2199-02-28 18:00", "2199-03-31 18:00", "2199-04-30 18:00"]
+    );
+    // Fifty daily series from year 1 listed in year 9000: generating from
+    // each start would take millions of rows, far past the timeout.
+    let mut tx = h.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL statement_timeout = '2s'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM generate_series(1, 50) AS n,
+             muster_event_occurrences('0001-01-01T18:00:00Z'::timestamptz + n * interval '1 minute',
+                                      'America/Chicago', 'daily', 1, NULL, NULL, 60,
+                                      '9000-01-01T00:00:00Z', '9000-01-08T00:00:00Z')",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(count, 50 * 7);
+    tx.rollback().await.unwrap();
+    h.cleanup().await;
+}
+
 #[tokio::test]
 #[ignore = "requires a dedicated PostgreSQL test database"]
 async fn calendar_events() {
