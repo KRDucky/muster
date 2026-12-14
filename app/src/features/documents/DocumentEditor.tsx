@@ -29,13 +29,14 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   const query = useDocContent(docId);
   const qc = useQueryClient();
   const toast = useUi((s) => s.toast);
-  // My drafts only: another account's on this device is never shown, saved or counted. None until I am known.
+  // My drafts only: another account's owned draft on this device is never shown, saved or counted. None until I am known.
   const me = useMeFor(docId).data?.id;
   const key = me ? draftKey(me, docId) : null;
   const keyRef = useRef(key);
   keyRef.current = key;
   const draft = useDocumentDrafts((s) => (key ? s.drafts[key] : undefined));
-  // A draft from before drafts had owners (keyed by the document alone): offered while I have none of my own.
+  // A draft from before drafts had owners (keyed by the document alone): nobody knows who wrote it, so whoever is
+  // signed in is offered it while they have none of their own. It loads only on Open it; Discard it drops it.
   const oldDraft = useDocumentDrafts((s) => (key && !draft ? s.drafts[docId] : undefined));
   const { setDraft, clearDraft } = useDocumentDrafts.getState();
   const [mode, setMode] = useState<Mode>('rich');

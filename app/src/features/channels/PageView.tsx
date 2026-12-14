@@ -28,7 +28,7 @@ function ChannelPage({ channel }: { channel: Channel }) {
   const canManage = can(useMyPermissions(channel.communityId).data, 'channels.manage');
   const qc = useQueryClient();
   // An unsaved edit lives in the persisted draft store, like a document's: a reload or closed panel keeps it.
-  // Mine only: another account's edit on this device is never shown or saved. None until I am known.
+  // Mine only: another account's owned edit on this device is never shown or saved. None until I am known.
   const me = useMeFor(channel.id).data?.id;
   const key = me ? draftKey(me, `page:${channel.id}`) : null;
   const draft = useDocumentDrafts((st) => (key ? st.drafts[key] : undefined));
