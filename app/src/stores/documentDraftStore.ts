@@ -8,7 +8,8 @@ import { bridgeStorage } from './storage';
  * closing a panel, changing workspace or restarting never loses work. A draft is cleared
  * only by a successful save or an explicit discard (or its page being deleted).
  * Each belongs to the account that wrote it (`draftKey`): signing out keeps it for that account's
- * return, and another account on this device never sees, saves or counts it.
+ * return, and another account on this device never sees, saves or counts it. A draft from before drafts had
+ * owners is keyed by the page alone; the page offers it (`OldDraftNotice`) and only Open it or Discard it moves it.
  */
 export interface DocumentDraft {
   markdown: string; baseRevision: number; updatedAt: string;
@@ -27,25 +28,13 @@ export interface DocumentDraftState {
   clearDraft(key: string): void;
   /** A deleted page's drafts, every account's: they can never be saved now. */
   dropDoc(docId: Id): void;
-  /** A draft from before drafts had owners (keyed by the page alone) goes to the first account that opens the page. */
-  adopt(owner: Id, docId: Id): void;
 }
 
 export const useDocumentDrafts = create<DocumentDraftState>()(persist((set, get) => ({
   drafts: {},
   setDraft: (key, markdown, baseRevision, base) => set({ drafts: { ...get().drafts, [key]: { markdown, baseRevision, updatedAt: new Date().toISOString(), base } } }),
-  clearDraft: (key) => {
-    const { [key]: _done, ...rest } = get().drafts;
-    // An older draft from before owners, kept aside while I had my own, is offered next instead of lost.
-    const docId = ownerOf(key) === undefined ? undefined : key.slice(key.indexOf('>') + 1);
-    const { [docId ?? '']: waiting, ...others } = rest;
-    set({ drafts: docId && waiting ? { ...others, [key]: waiting } : rest });
-  },
+  clearDraft: (key) => { const { [key]: _done, ...rest } = get().drafts; set({ drafts: rest }); },
   dropDoc: (docId) => set({ drafts: Object.fromEntries(Object.entries(get().drafts).filter(([key]) => key !== docId && !key.endsWith(`>${docId}`))) }),
-  adopt: (owner, docId) => {
-    const { [docId]: old, ...rest } = get().drafts;
-    if (old && !rest[draftKey(owner, docId)]) set({ drafts: { ...rest, [draftKey(owner, docId)]: old } });
-  },
 }), { name: 'muster.documentDrafts.v1', version: 1, storage: createJSONStorage(() => bridgeStorage) }));
 
 export type DocumentSource =

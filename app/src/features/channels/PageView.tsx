@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import MarkdownIt from 'markdown-it';
 import { sanitize } from '@/lib/sanitize';
@@ -11,6 +11,7 @@ import { problemOf } from '@/lib/problem';
 import { ApiError } from '@/services/http/client';
 import { Button, Row, Section } from '@/components/ui/primitives';
 import { draftKey, useDocumentDrafts } from '@/stores/documentDraftStore';
+import { OldDraftNotice } from '@/features/documents/OldDraftNotice';
 import { QueryState, StateMessage } from '@/components/ui/QueryState';
 
 const md = new MarkdownIt({ html: false, linkify: true });
@@ -30,9 +31,17 @@ function ChannelPage({ channel }: { channel: Channel }) {
   // Mine only: another account's edit on this device is never shown or saved. None until I am known.
   const me = useMeFor(channel.id).data?.id;
   const key = me ? draftKey(me, `page:${channel.id}`) : null;
-  // An edit from before drafts had owners (keyed by the page alone) is shown as mine, then adopted.
-  const draft = useDocumentDrafts((st) => (key ? st.drafts[key] ?? st.drafts[`page:${channel.id}`] : undefined));
-  useEffect(() => { if (me) useDocumentDrafts.getState().adopt(me, `page:${channel.id}`); }, [me, channel.id]);
+  const draft = useDocumentDrafts((st) => (key ? st.drafts[key] : undefined));
+  // An edit from before drafts had owners (keyed by the page alone): offered while I have none of my own.
+  const oldKey = `page:${channel.id}`;
+  const oldDraft = useDocumentDrafts((st) => (key && !draft ? st.drafts[oldKey] : undefined));
+  /** The old edit becomes mine on the current revision, so the next save is an ordinary save of its text. */
+  const openOldDraft = () => {
+    if (!oldDraft || !key || !query.data) return;
+    useDocumentDrafts.getState().setDraft(key, oldDraft.markdown, query.data.revision, query.data.markdown);
+    useDocumentDrafts.getState().clearDraft(oldKey);
+    setOpen(true);
+  };
   // Open without a draft until the text differs from the page: opening the editor alone leaves nothing unsaved.
   const [open, setOpen] = useState(false);
   // No editor while I am not known: what I typed could not be kept. My draft comes back with me.
@@ -75,6 +84,7 @@ function ChannelPage({ channel }: { channel: Channel }) {
         {(page) => (
           <div style={{ maxWidth: 760, display: 'grid', gap: 12 }}>
             {problem && <p role="alert" className="mu-error-text">{problem}</p>}
+            {oldDraft && canManage && <OldDraftNotice onOpen={openOldDraft} onDiscard={() => useDocumentDrafts.getState().clearDraft(oldKey)} />}
             {editing ? (
               <>
                 <textarea className="mu-input mu-mono" aria-label="Page text" spellCheck rows={18} value={editing.text} onChange={(e) => setEditing({ ...editing, text: e.target.value })} />

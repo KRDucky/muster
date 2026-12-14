@@ -87,12 +87,35 @@ describe('document editor', () => {
     expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).readOnly).toBe(true);
   });
 
-  it('opens a draft from before drafts had owners as mine', async () => {
-    useDocumentDrafts.setState({ drafts: { [DOC]: { markdown: 'Old work', baseRevision: 2, updatedAt: '' } } });
+  it('saving my draft keeps a draft from before the update, then offers it with no conflict; Open it loads it as mine', async () => {
+    const old = { markdown: 'Old work', baseRevision: 1, updatedAt: '' };
+    useDocumentDrafts.setState({ drafts: { [DOC]: old } });
+    useDocumentDrafts.getState().setDraft(MINE(), 'New text', 2, 'Old text');
     show();
     fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('New text'));
+    expect(screen.queryByText("There's an unsaved draft of this page from before the update.")).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(documents.save).toHaveBeenCalledWith(DOC, 'New text', 2, undefined));
+    expect(await screen.findByText("There's an unsaved draft of this page from before the update.")).toBeTruthy();
+    expect(useDocumentDrafts.getState().drafts[DOC]).toEqual(old);
+    expect(screen.queryByText(/Someone saved revision/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Open it' }));
     await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Old work'));
-    await waitFor(() => expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([MINE()]));
+    expect(useDocumentDrafts.getState().drafts).toEqual({ [MINE()]: expect.objectContaining({ markdown: 'Old work', baseRevision: 3 }) });
+    expect(screen.queryByText(/Someone saved revision/)).toBeNull();
+    expect(screen.queryByText("There's an unsaved draft of this page from before the update.")).toBeNull();
+  });
+
+  it('drops a draft from before the update only when I choose Discard it', async () => {
+    useDocumentDrafts.setState({ drafts: { [DOC]: { markdown: 'Old work', baseRevision: 1, updatedAt: '' } } });
+    show();
+    expect(await screen.findByText("There's an unsaved draft of this page from before the update.")).toBeTruthy();
+    fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));
+    expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Old text');
+    fireEvent.click(screen.getByRole('button', { name: 'Discard it' }));
+    expect(useDocumentDrafts.getState().drafts).toEqual({});
+    expect(screen.queryByText("There's an unsaved draft of this page from before the update.")).toBeNull();
   });
 
   it('refuses a note over 200 characters before sending', async () => {

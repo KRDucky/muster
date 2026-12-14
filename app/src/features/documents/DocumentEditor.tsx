@@ -14,6 +14,7 @@ import { Button, IconButton, Segmented } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
 import { draftKey, resolveDocumentSource, useDocumentDrafts } from '@/stores/documentDraftStore';
 import { documentExtensions } from './editorExtensions';
+import { OldDraftNotice } from './OldDraftNotice';
 import { docLinkTarget, md, selectDoc } from './documents';
 
 type Mode = 'rich' | 'markdown' | 'split';
@@ -33,9 +34,9 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   const key = me ? draftKey(me, docId) : null;
   const keyRef = useRef(key);
   keyRef.current = key;
-  // A draft from before drafts had owners (keyed by the document alone) is shown as mine, then adopted.
-  const draft = useDocumentDrafts((s) => (key ? s.drafts[key] ?? s.drafts[docId] : undefined));
-  useEffect(() => { if (me) useDocumentDrafts.getState().adopt(me, docId); }, [me, docId]);
+  const draft = useDocumentDrafts((s) => (key ? s.drafts[key] : undefined));
+  // A draft from before drafts had owners (keyed by the document alone): offered while I have none of my own.
+  const oldDraft = useDocumentDrafts((s) => (key && !draft ? s.drafts[docId] : undefined));
   const { setDraft, clearDraft } = useDocumentDrafts.getState();
   const [mode, setMode] = useState<Mode>('rich');
   const [source, setSource] = useState('');
@@ -129,6 +130,15 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
     if (key) clearDraft(key);
     if (query.data && editor) { baseRevision.current = query.data.revision; editor.commands.setContent(query.data.markdown, { contentType: 'markdown', emitUpdate: false }); setSource(query.data.markdown); }
   };
+  /** The old draft becomes mine on the current revision, so the next save is an ordinary save of its text. */
+  const openOldDraft = () => {
+    if (!oldDraft || !key || !query.data || !editor) return;
+    baseRevision.current = query.data.revision;
+    setDraft(key, oldDraft.markdown, query.data.revision, query.data.markdown);
+    clearDraft(docId);
+    editor.commands.setContent(oldDraft.markdown, { contentType: 'markdown', emitUpdate: false });
+    setSource(oldDraft.markdown);
+  };
   const importBbcode = () => { const text = window.prompt('Paste BBCode'); if (text && editor) editor.commands.insertContent(sanitize(bbobHTML(text, presetHTML5()))); };
   const tooLong = source.length > 100_000;
   const preview = useMemo(() => sanitize(md.render(source)), [source]);
@@ -168,6 +178,7 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
             {node?.status !== 'published' && <Button variant="primary" disabled={saving || tooLong || resolved?.kind === 'conflict'} onClick={() => void save(true)}>Publish</Button>}
           </div>
           {(problem || tooLong) && <p role="alert" className="mu-error-text" style={{ padding: '6px 10px', fontSize: 12, borderBottom: '1px solid var(--mu-line)' }}>{tooLong ? 'Too long: at most 100 000 characters' : problem}</p>}
+          {oldDraft && ready && <OldDraftNotice onOpen={openOldDraft} onDiscard={() => clearDraft(docId)} />}
           {resolved?.kind === 'conflict' && (
             <div role="alert" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', padding: '6px 10px', borderBottom: '1px solid var(--mu-line)', background: 'oklch(0.8 0.12 80 / 0.12)', fontSize: 12 }}>
               <span style={{ flex: 1 }}>Someone saved revision {resolved.serverRevision} while you were editing revision {resolved.revision}. Your changes are kept as a draft.</span>

@@ -65,13 +65,6 @@ describe('unsaved document guard', () => {
     s.dropDoc('https://a.example|d1');
     expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([draftKey('https://a.example|u1', 'https://a.example|d10')]);
   });
-  it('a draft from before drafts had owners goes to the first account that opens its page, once', () => {
-    const doc = 'https://a.example|d1';
-    useDocumentDrafts.setState({ drafts: { [doc]: { markdown: 'old work', baseRevision: 2, updatedAt: '' } } });
-    useDocumentDrafts.getState().adopt('https://a.example|u1', doc);
-    useDocumentDrafts.getState().adopt('https://a.example|u2', doc);
-    expect(useDocumentDrafts.getState().drafts).toEqual({ [draftKey('https://a.example|u1', doc)]: { markdown: 'old work', baseRevision: 2, updatedAt: '' } });
-  });
   it('deleting a page drops its draft from before drafts had owners too', () => {
     useDocumentDrafts.setState({ drafts: { 'https://a.example|d1': { markdown: 'old', baseRevision: 2, updatedAt: '' } } });
     useDocumentDrafts.getState().dropDoc('https://a.example|d1');
@@ -85,14 +78,12 @@ describe('unsaved document guard', () => {
     useDocumentDrafts.getState().setDraft(draftKey('https://a.example|u1', 'https://a.example|d1'), 'mine', 2, 'old');
     expect(hasUnsavedDocuments(() => undefined)).toBe(true);
   });
-  it('keeps an older draft from before owners when I already have one, and offers it once mine is saved or discarded', () => {
+  it('clearing my draft never touches a draft from before owners', () => {
     const doc = 'https://a.example|d1';
     const mine = draftKey('https://a.example|u1', doc);
     useDocumentDrafts.setState({ drafts: { [doc]: { markdown: 'old work', baseRevision: 1, updatedAt: '' } } });
     useDocumentDrafts.getState().setDraft(mine, 'new work', 2);
-    useDocumentDrafts.getState().adopt('https://a.example|u1', doc);
-    expect(useDocumentDrafts.getState().drafts[mine]?.markdown).toBe('new work');
     useDocumentDrafts.getState().clearDraft(mine);
-    expect(useDocumentDrafts.getState().drafts).toEqual({ [mine]: { markdown: 'old work', baseRevision: 1, updatedAt: '' } });
+    expect(useDocumentDrafts.getState().drafts).toEqual({ [doc]: { markdown: 'old work', baseRevision: 1, updatedAt: '' } });
   });
 });

@@ -134,12 +134,25 @@ describe('welcome and rules pages', () => {
     await waitFor(() => expect(screen.queryByLabelText('Page text')).toBeNull());
   });
 
-  it('opens a page edit from before drafts had owners as mine', async () => {
+  it('offers a page edit from before the update; Open it edits it as mine on the current revision', async () => {
     perms = ['channels.manage'];
-    useDocumentDrafts.setState({ drafts: { [`page:${R}`]: { markdown: 'Old rules work', baseRevision: 3, updatedAt: '' } } });
+    useDocumentDrafts.setState({ drafts: { [`page:${R}`]: { markdown: 'Old rules work', baseRevision: 1, updatedAt: '' } } });
     show();
+    expect(await screen.findByText("There's an unsaved draft of this page from before the update.")).toBeTruthy();
+    expect(screen.queryByLabelText('Page text')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Open it' }));
     expect(((await screen.findByLabelText('Page text')) as HTMLTextAreaElement).value).toBe('Old rules work');
-    await waitFor(() => expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([draftKey(ME, `page:${R}`)]));
+    expect(useDocumentDrafts.getState().drafts).toEqual({ [draftKey(ME, `page:${R}`)]: expect.objectContaining({ markdown: 'Old rules work', baseRevision: 3 }) });
+    expect(screen.queryByText("There's an unsaved draft of this page from before the update.")).toBeNull();
+  });
+
+  it('drops a page edit from before the update only when I choose Discard it', async () => {
+    perms = ['channels.manage'];
+    useDocumentDrafts.setState({ drafts: { [`page:${R}`]: { markdown: 'Old rules work', baseRevision: 1, updatedAt: '' } } });
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Discard it' }));
+    expect(useDocumentDrafts.getState().drafts).toEqual({});
+    expect(screen.queryByText("There's an unsaved draft of this page from before the update.")).toBeNull();
   });
 
   it('keeps an unsaved page edit across a remount, and asks before Cancel drops it', async () => {
