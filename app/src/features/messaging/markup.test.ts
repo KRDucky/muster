@@ -46,5 +46,28 @@ describe('message markup', () => {
     expect(renderMessage('<img src=x onerror=alert(1)>', 'markdown', opts)).not.toContain('<img');
     expect(renderMessage('[url=javascript:alert(1)]x[/url]', 'bbcode', opts)).not.toContain('javascript:');
   });
+  it('leaves a mention inside a link title alone: the link still works', () => {
+    const box = document.createElement('div');
+    box.innerHTML = renderMessage('[docs](https://a.example "ask @bob")', 'markdown', opts);
+    const a = box.querySelector('a');
+    expect(a?.getAttribute('href')).toBe('https://a.example');
+    expect(a?.getAttribute('title')).toBe('ask @bob');
+    expect(a?.textContent).toBe('docs');
+    expect(box.querySelector('.mu-mention')).toBeNull();
+  });
+
+  it('does not highlight a mention inside inline code', () => {
+    const box = document.createElement('div');
+    box.innerHTML = renderMessage('`ping @bob`', 'markdown', opts);
+    expect(box.querySelector('code')?.textContent).toBe('ping @bob');
+    expect(box.querySelector('.mu-mention')).toBeNull();
+  });
+
+  it('still highlights a mention in plain text, and marks mine', () => {
+    const box = document.createElement('div');
+    box.innerHTML = renderMessage('hi @bob and @Kestrel', 'markdown', { ...opts, emotes: new Map() });
+    expect([...box.querySelectorAll('.mu-mention')].map((m) => [m.textContent, m.getAttribute('data-me')])).toEqual([['@bob', 'false'], ['@Kestrel', 'true']]);
+  });
+
   it('detects mentions of the current user', () => { expect(mentionsMe('hey @kestrel', 'kestrel')).toBe(true); expect(mentionsMe('kestrel', 'kestrel')).toBe(false); });
 });

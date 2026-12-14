@@ -23,26 +23,29 @@ const semanticPreset = presetHTML5.extend((tags) => ({
 
 export function renderMessage(body: string, markup: MessageMarkup, opts: { meHandle: string; emotes: ReadonlyMap<string, string> }): string {
   const html = markup === 'bbcode' ? bbobHTML(escapeHtml(body), semanticPreset()) : md.renderInline(body);
-  const decorated = html
-    .replace(/(^|\s)@(\w+)/g, (_m, pre: string, name: string) => `${pre}<span class="mu-mention" data-me="${name.toLowerCase() === opts.meHandle}">@${name}</span>`);
-  const safe = sanitize(decorated, { ALLOWED_TAGS: ['b', 'strong', 'i', 'em', 'u', 's', 'code', 'a', 'span', 'br', 'blockquote', 'ul', 'ol', 'li'], ALLOWED_ATTR: ['href', 'class', 'title', 'data-me', 'target', 'rel'] });
-  return opts.emotes.size ? withEmotes(safe, opts.emotes) : safe;
+  const safe = sanitize(html, { ALLOWED_TAGS: ['b', 'strong', 'i', 'em', 'u', 's', 'code', 'a', 'span', 'br', 'blockquote', 'ul', 'ol', 'li'], ALLOWED_ATTR: ['href', 'class', 'title'] });
+  return opts.emotes.size || safe.includes('@') ? decorate(safe, opts) : safe;
 }
 
 /**
- * Replaces `:name:` in the visible text (never in links, code or attributes) with the community's
- * emote picture. Runs on sanitised HTML; the pictures are data URLs the client made itself.
+ * Turns `@name` into a mention and `:name:` into the community's emote picture, in the visible text only
+ * (never in links, code or attributes). Runs on sanitised HTML; the pictures are data URLs the client made itself.
  */
-function withEmotes(html: string, emotes: ReadonlyMap<string, string>): string {
+function decorate(html: string, { meHandle, emotes }: { meHandle: string; emotes: ReadonlyMap<string, string> }): string {
   const box = document.createElement('template');
   box.innerHTML = html;
   const walker = document.createTreeWalker(box.content, NodeFilter.SHOW_TEXT);
   const texts: Text[] = [];
   for (let n = walker.nextNode(); n; n = walker.nextNode()) if (!n.parentElement?.closest('a, code')) texts.push(n as Text);
   for (const text of texts) {
-    const parts = text.data.split(/(:\w+:)/);
+    const parts = text.data.split(/(:\w+:|(?<=^|\s)@\w+)/);
     if (parts.length === 1) continue;
     const pieces = parts.map((part) => {
+      if (/^@\w+$/.test(part)) {
+        const mention = Object.assign(document.createElement('span'), { className: 'mu-mention', textContent: part });
+        mention.dataset.me = String(part.slice(1).toLowerCase() === meHandle);
+        return mention;
+      }
       const src = /^:\w+:$/.test(part) ? emotes.get(part.slice(1, -1)) : undefined;
       if (!src || !src.startsWith('data:image/')) return document.createTextNode(part);
       return Object.assign(document.createElement('img'), { className: 'mu-emote', src, alt: part, title: part });
