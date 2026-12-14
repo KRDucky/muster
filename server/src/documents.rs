@@ -12,7 +12,7 @@
 //! refused (`409 revision_conflict`) if someone saved since, so no edit is
 //! silently lost.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{
     Router,
@@ -870,12 +870,12 @@ static SAVES: Limiter<Uuid> = Limiter::new(SAVE_LIMIT, SAVE_WINDOW);
 /// Given back when dropped, unless `keep` is called once the revision is
 /// committed: a save that fails uses up nothing, and saves sent at once
 /// cannot together pass the limit.
-struct SaveSlot(Option<Uuid>);
+struct SaveSlot(Option<(Uuid, Instant)>);
 
 impl SaveSlot {
     fn reserve(author: Uuid) -> Option<Self> {
-        let taken = SAVES.hit(author);
-        taken.then(|| Self(Some(author)))
+        let window = SAVES.lock().take(author)?;
+        Some(Self(Some((author, window))))
     }
 
     fn keep(mut self) {
@@ -885,8 +885,8 @@ impl SaveSlot {
 
 impl Drop for SaveSlot {
     fn drop(&mut self) {
-        if let Some(author) = self.0.take() {
-            SAVES.lock().refund(&author);
+        if let Some((author, window)) = self.0.take() {
+            SAVES.lock().refund(&author, window);
         }
     }
 }

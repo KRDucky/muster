@@ -65,29 +65,37 @@ impl<K: Hash + Eq> FixedWindow<K> {
     /// Counts one event for `key`. Returns `false`, counting nothing, when the
     /// key is at its limit or a new key would exceed `MAX_KEYS`.
     pub fn hit(&mut self, key: K) -> bool {
+        self.take(key).is_some()
+    }
+
+    /// `hit`, returning when the window the event was counted in started:
+    /// what `refund` needs.
+    pub fn take(&mut self, key: K) -> Option<Instant> {
         self.sweep(false);
         if !self.counts.contains_key(&key) && self.counts.len() >= MAX_KEYS {
             self.sweep(true);
             if self.counts.len() >= MAX_KEYS {
-                return false;
+                return None;
             }
         }
         let count = self.count(&key);
         if count >= self.limit {
-            return false;
+            return None;
         }
         let entry = self.counts.entry(key).or_insert((Instant::now(), 0));
         if count == 0 {
             *entry = (Instant::now(), 0);
         }
         entry.1 += 1;
-        true
+        Some(entry.0)
     }
 
-    /// Takes back one event counted for `key` in its current window.
-    pub fn refund(&mut self, key: &K) {
+    /// Takes back one event `take` counted for `key` in the window that
+    /// started at `window`.
+    pub fn refund(&mut self, key: &K, window: Instant) {
         if self.count(key) > 0
-            && let Some((_, count)) = self.counts.get_mut(key)
+            && let Some((started, count)) = self.counts.get_mut(key)
+            && *started == window
         {
             *count -= 1;
         }
@@ -149,6 +157,24 @@ mod tests {
     use super::*;
 
     const WINDOW: Duration = Duration::from_secs(60);
+
+    /// A refund takes back only an event of the window it was taken in:
+    /// once that window has ended, the next window's count is left alone.
+    #[test]
+    fn a_refund_never_reaches_into_a_newer_window() {
+        let mut limiter = FixedWindow::new(1, Duration::from_millis(50));
+        let old = limiter.take(1).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        let new = limiter.take(1).expect("a new window");
+        assert_ne!(old, new);
+        limiter.refund(&1, old);
+        assert!(!limiter.hit(1), "the new window's event still counts");
+        limiter.refund(&1, new);
+        assert!(
+            limiter.hit(1),
+            "an event of the current window is given back"
+        );
+    }
 
     /// A panic while a limiter is locked must not refuse (or panic) every
     /// later request: its counts are still used.
