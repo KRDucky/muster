@@ -277,13 +277,13 @@ pub(crate) async fn discard(storage: &Operator, key: &str) {
 /// Bytes `sniff` looks at.
 const HEAD: usize = 12;
 
-/// `ftyp` major brands that are not video: HEIF/HEIC/AVIF still images and
-/// image sequences, Canon raw and JPEG XL. 3GP (`3g..`) is refused too; it
+/// `ftyp` major brands that are not video: HEIF/HEIC/AVIF and AVC-coded HEIF
+/// still images and image sequences, Canon raw and JPEG XL. 3GP (`3g..`) is refused too; it
 /// rarely plays. Every other ISO media brand (MP4, QuickTime, M4A, M4B, F4V,
 /// ...) plays in a video element.
-const IMAGE_BRANDS: [[u8; 4]; 16] = [
+const IMAGE_BRANDS: [[u8; 4]; 18] = [
     *b"heic", *b"heix", *b"hevc", *b"hevx", *b"heim", *b"heis", *b"hevm", *b"hevs", *b"mif1",
-    *b"mif2", *b"msf1", *b"avif", *b"avis", *b"avio", *b"crx ", *b"jxl ",
+    *b"mif2", *b"msf1", *b"avif", *b"avis", *b"avio", *b"avci", *b"avcs", *b"crx ", *b"jxl ",
 ];
 
 /// The content type and kind of a file, from its first bytes. Only formats
@@ -544,6 +544,8 @@ mod tests {
             b"\0\0\0\x18ftypmsf1",
             b"\0\0\0\x18ftypavis",
             b"\0\0\0\x18ftypcrx ",
+            b"\0\0\0\x18ftypavci",
+            b"\0\0\0\x18ftypavcs",
             b"\0\0\0\x18ftyp",
         ] {
             assert_eq!(sniff(other), ("application/octet-stream", "file"));

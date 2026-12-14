@@ -1788,7 +1788,7 @@ uploader: PNG, JPEG, GIF and WebP are `image`; WebM and ISO media files
 (`video/mp4`), served inline, except image and 3GP brands; everything else
 is a `file`, including SVG, HTML, 3GP (`3g..`) and the image brands `heic`,
 `heix`, `hevc`, `hevx`, `heim`, `heis`, `hevm`, `hevs`, `mif1`, `mif2`,
-`msf1`, `avif`, `avis`, `avio`, `crx ` and `jxl `. A `file` is
+`msf1`, `avif`, `avis`, `avio`, `avci`, `avcs`, `crx ` and `jxl `. A `file` is
 served as `application/octet-stream` with `Content-Disposition: attachment`.
 Every download is `nosniff` with `Content-Security-Policy: default-src 'none'; sandbox`.
 
