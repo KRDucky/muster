@@ -315,75 +315,153 @@ impl Harness {
         (status, headers, body)
     }
 
-    async fn cleanup(self) {
-        // Instance settings are instance-wide; restore the defaults.
-        sqlx::query(
-            "UPDATE instance_settings SET registration_policy = 'invite', name = 'Muster',
-             description = '', accent_color = NULL, language = 'en', tags = '{}',
-             public_listing = false, show_member_count = false, steam_sign_in = false,
-             interconnect_policy = 'disabled'",
-        )
-        .execute(&self.pool)
-        .await
-        .unwrap();
-        sqlx::query("DELETE FROM instance_keys")
-            .execute(&self.pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "DELETE FROM admin_audit WHERE target_id IN
-             (SELECT id FROM instance_invites WHERE created_by = ANY($1))",
-        )
-        .bind(&self.users)
-        .execute(&self.pool)
-        .await
-        .unwrap();
-        sqlx::query("DELETE FROM users WHERE invite_id IN (SELECT id FROM instance_invites WHERE created_by = ANY($1))")
-            .bind(&self.users)
-            .execute(&self.pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM instance_invites WHERE created_by = ANY($1)")
-            .bind(&self.users)
-            .execute(&self.pool)
-            .await
-            .unwrap();
-        // Owners cannot be deleted while they own a community.
-        sqlx::query(
-            "DELETE FROM admin_audit WHERE target_id IN
-             (SELECT id FROM communities WHERE owner_id = ANY($1))",
-        )
-        .bind(&self.users)
-        .execute(&self.pool)
-        .await
-        .unwrap();
-        sqlx::query("DELETE FROM communities WHERE owner_id = ANY($1)")
-            .bind(&self.users)
-            .execute(&self.pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM address_bans WHERE created_by = ANY($1)")
-            .bind(&self.users)
-            .execute(&self.pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM admin_audit WHERE actor_id = ANY($1) OR target_id = ANY($1)")
-            .bind(&self.users)
-            .execute(&self.pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM users WHERE id = ANY($1)")
-            .bind(&self.users)
-            .execute(&self.pool)
-            .await
-            .unwrap();
+    async fn cleanup(mut self) {
+        purge(&self.pool, &self.users).await;
+        self.users.clear();
     }
+}
+
+/// A test that panics midway still removes what it made, so that later tests
+/// (those that need a server without communities, say) do not trip over it.
+impl Drop for Harness {
+    fn drop(&mut self) {
+        if self.users.is_empty() || !std::thread::panicking() {
+            return;
+        }
+        let users = std::mem::take(&mut self.users);
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        // The test's runtime is unwinding: clean up from a runtime of our own.
+        let _ = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let pool = PgPoolOptions::new()
+                        .max_connections(1)
+                        // A lock the panicking test still holds must not hang us.
+                        .after_connect(|conn, _| {
+                            Box::pin(async move {
+                                sqlx::Executor::execute(conn, "SET lock_timeout = '10s'").await?;
+                                Ok(())
+                            })
+                        })
+                        .connect(&url)
+                        .await
+                        .unwrap();
+                    purge(&pool, &users).await;
+                });
+        })
+        .join();
+    }
+}
+
+/// Removes `users` and what they made, and restores the instance defaults.
+async fn purge(pool: &PgPool, users: &[Uuid]) {
+    // Instance settings are instance-wide; restore the defaults.
+    sqlx::query(
+        "UPDATE instance_settings SET registration_policy = 'invite', name = 'Muster',
+         description = '', accent_color = NULL, language = 'en', tags = '{}',
+         public_listing = false, show_member_count = false, steam_sign_in = false,
+         interconnect_policy = 'disabled'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM instance_keys")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM admin_audit WHERE target_id IN
+         (SELECT id FROM instance_invites WHERE created_by = ANY($1))",
+    )
+    .bind(users)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM users WHERE invite_id IN (SELECT id FROM instance_invites WHERE created_by = ANY($1))")
+        .bind(users)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM instance_invites WHERE created_by = ANY($1)")
+        .bind(users)
+        .execute(pool)
+        .await
+        .unwrap();
+    // Owners cannot be deleted while they own a community.
+    sqlx::query(
+        "DELETE FROM admin_audit WHERE target_id IN
+         (SELECT id FROM communities WHERE owner_id = ANY($1))",
+    )
+    .bind(users)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM communities WHERE owner_id = ANY($1)")
+        .bind(users)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM address_bans WHERE created_by = ANY($1)")
+        .bind(users)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM admin_audit WHERE actor_id = ANY($1) OR target_id = ANY($1)")
+        .bind(users)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind(users)
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 fn assert_error(status: StatusCode, body: &Value, expected: StatusCode, code: &str) {
     assert_eq!(status, expected, "{body}");
     assert_eq!(body["code"], code, "{body}");
     assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()));
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn a_test_that_panics_still_cleans_up() {
+    let _serial = serial().await;
+    let made = Arc::new(std::sync::Mutex::new(None));
+    let seen = made.clone();
+    let failed = tokio::spawn(async move {
+        let mut h = Harness::new([127, 0, 1, 204]).await;
+        let (user, name) = h.account("panicky", false).await;
+        let token = h.login(&name).await;
+        let id = community(&h, &token, "Left Behind").await;
+        *seen.lock().unwrap() = Some((user, Uuid::parse_str(&id).unwrap()));
+        panic!("a test failing midway");
+    })
+    .await;
+    assert!(failed.unwrap_err().is_panic());
+    let (user, id) = made.lock().unwrap().unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let left: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM users WHERE id = $1),
+                (SELECT count(*) FROM communities WHERE id = $2)",
+    )
+    .bind(user)
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    if left != (0, 0) {
+        purge(&pool, &[user]).await;
+    }
+    assert_eq!(left, (0, 0));
 }
 
 #[tokio::test]
