@@ -106,7 +106,8 @@ impl Passes {
         let mut running = Running(Some((self.clone(), community)));
         Some(tokio::spawn(async move {
             loop {
-                if let Err(error) = tokio::spawn(pass()).await {
+                let mut current = AbortOnDrop(tokio::spawn(pass()));
+                if let Err(error) = (&mut current.0).await {
                     tracing::error!(%community, %error, "voice routing pass panicked");
                 }
                 if !passes.again(community) {
@@ -115,6 +116,16 @@ impl Passes {
                 }
             }
         }))
+    }
+}
+
+/// A pass, ended with the task awaiting it, so a cancelled task never
+/// leaves its pass running beside the next one.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -219,24 +230,42 @@ mod tests {
     /// request still gets its pass.
     #[tokio::test]
     async fn cancelled_passes_leave_the_community_idle() {
-        use std::sync::Arc;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        /// Counts a pass as running until it is dropped.
+        struct InFlight(Arc<AtomicUsize>);
+        impl Drop for InFlight {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         let passes = Passes::default();
         let one = uuid::Uuid::now_v7();
         let started = Arc::new(tokio::sync::Notify::new());
-        let runner = {
-            let started = started.clone();
-            passes.start(one, move || {
-                let started = started.clone();
+        let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let pass = {
+            let (started, running, most) = (started.clone(), running.clone(), most.clone());
+            move || {
+                let (started, running, most) = (started.clone(), running.clone(), most.clone());
                 async move {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    let _in_flight = InFlight(running);
                     started.notify_one();
                     std::future::pending::<()>().await;
                 }
-            })
-        }
-        .expect("idle: started");
+            }
+        };
+        let runner = passes.start(one, pass.clone()).expect("idle: started");
         started.notified().await;
         runner.abort();
         let _ = runner.await;
-        assert!(passes.ask(one), "a later request runs");
+        // A later request runs, and never beside the cancelled pass.
+        let again = passes.start(one, pass).expect("a later request runs");
+        started.notified().await;
+        assert_eq!(most.load(Ordering::SeqCst), 1, "two passes ran at once");
+        again.abort();
     }
 }

@@ -17,7 +17,9 @@
 //! voice channel only. Sending a camera needs `voice.video` there, and a
 //! screen or its sound `voice.share` (`may_send`); every pass checks again
 //! and takes down what its sender may no longer send. Screen sound follows
-//! `voice.speak`, the mute and the deafen as speech does.
+//! the same right as the microphone in that channel (`voice.speak` in a
+//! voice channel, `stream.live` on a stage), the mute and the deafen as
+//! speech does.
 //!
 //! A community's routing is worked out again whenever it may have changed:
 //! a join, leave or move, a transport or producer appearing or going, and

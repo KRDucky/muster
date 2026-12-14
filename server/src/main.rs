@@ -54,13 +54,6 @@ async fn main() -> Result<()> {
         db.clone(),
         storage.clone(),
     ));
-    let media = match config.media.clone() {
-        Some(settings) => Some(Arc::new(
-            muster_server::media::Media::start(settings).await?,
-        )),
-        None => None,
-    };
-    let media_died = media.clone();
     let mut state = AppState::new(db, storage, instance_id, config.trusted_proxies.clone())
         .await?
         .with_public_url(config.public_url.clone())
@@ -75,8 +68,7 @@ async fn main() -> Result<()> {
                 Some(web)
             }
             None => None,
-        })
-        .with_media(media);
+        });
     if config.outbound_allow_local {
         tracing::warn!(
             "MUSTER_OUTBOUND_ALLOW_LOCAL is on: http:// and private addresses can be requested. \
@@ -84,6 +76,15 @@ async fn main() -> Result<()> {
         );
         state = state.with_local_outbound()?;
     }
+    // The media workers start last, so a failed setup never starts them.
+    let media = match config.media.clone() {
+        Some(settings) => Some(Arc::new(
+            muster_server::media::Media::start(settings).await?,
+        )),
+        None => None,
+    };
+    let media_died = media.clone();
+    let state = state.with_media(media);
     tokio::spawn(muster_server::webhooks::deliver::run(state.clone()));
     tokio::spawn(muster_server::announce::run(
         state.clone(),
