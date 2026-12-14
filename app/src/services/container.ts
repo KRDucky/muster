@@ -15,6 +15,8 @@ import { useUi } from '@/stores/uiStore';
 export interface AppContainer { services: Services; media: MediaService; desktop: DesktopBridge }
 
 let container: AppContainer | null = null;
+/** The init in flight, so concurrent callers share it (and its listeners). */
+let pending: Promise<AppContainer> | null = null;
 
 /** Mock services, browser HTTP, or the Rust transport. Desktop HTTP never uses webview fetch. */
 export function servicesForMode(
@@ -46,24 +48,27 @@ export function watchLinkFailures(listen: Listen, toast: (text: string) => void 
   return listen('desktop-link-open-failed', () => toast("Couldn't open the link in your browser."));
 }
 
-export async function initContainer(): Promise<AppContainer> {
-  if (container) return container;
-  const native = isTauri();
-  const invoke = native ? (await import('@tauri-apps/api/core')).invoke : undefined;
-  // Desktop sockets go through the Rust loop, like its HTTP.
-  const listen = native ? (await import('@tauri-apps/api/event')).listen : undefined;
-  const openLink = invoke && listen ? tauriLink((command, args) => invoke(command, args), listen) : undefined;
-  if (listen) void watchLinkFailures(listen);
-  const desktop = native ? await createTauriBridge() : browserBridge;
-  const services = servicesForMode(
-    import.meta.env.VITE_API_MODE,
-    native,
-    invoke ? (command, args) => invoke(command, args) : undefined,
-    { storage: desktop.storage, secrets: desktop.secrets, primaryOrigin: primaryOrigin(native), autoConnect: true, openLink, onLeftOut: (list, origins) => useLeftOut.getState().set(list, origins) },
-  );
-  const media = createMockMediaService(() => ['rook', 'ash', 'dagny', 'mako']);
-  container = { services, media, desktop };
-  return container;
+export function initContainer(): Promise<AppContainer> {
+  if (container) return Promise.resolve(container);
+  pending ??= (async (): Promise<AppContainer> => {
+    const native = isTauri();
+    const invoke = native ? (await import('@tauri-apps/api/core')).invoke : undefined;
+    // Desktop sockets go through the Rust loop, like its HTTP.
+    const listen = native ? (await import('@tauri-apps/api/event')).listen : undefined;
+    const openLink = invoke && listen ? tauriLink((command, args) => invoke(command, args), listen) : undefined;
+    if (listen) void watchLinkFailures(listen);
+    const desktop = native ? await createTauriBridge() : browserBridge;
+    const services = servicesForMode(
+      import.meta.env.VITE_API_MODE,
+      native,
+      invoke ? (command, args) => invoke(command, args) : undefined,
+      { storage: desktop.storage, secrets: desktop.secrets, primaryOrigin: primaryOrigin(native), autoConnect: true, openLink, onLeftOut: (list, origins) => useLeftOut.getState().set(list, origins) },
+    );
+    const media = createMockMediaService(() => ['rook', 'ash', 'dagny', 'mako']);
+    container = { services, media, desktop };
+    return container;
+  })().finally(() => { pending = null; });
+  return pending;
 }
 
 export function getContainer(): AppContainer {

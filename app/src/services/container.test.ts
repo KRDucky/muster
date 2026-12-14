@@ -63,3 +63,27 @@ describe('desktop link opens', () => {
     expect(toast).toHaveBeenCalledWith("Couldn't open the link in your browser.");
   });
 });
+
+describe('container init', () => {
+  afterEach(() => {
+    vi.doUnmock('@tauri-apps/api/event');
+    vi.doUnmock('@tauri-apps/api/core');
+    vi.doUnmock('./desktop/tauriBridge');
+    vi.resetModules();
+  });
+
+  it('reveals bug: two concurrent inits register the link-failure listener twice', async () => {
+    vi.resetModules();
+    const listen = vi.fn(async (_event: string) => () => {});
+    vi.doMock('@tauri-apps/api/event', () => ({ listen }));
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+    vi.doMock('./desktop/tauriBridge', async () => {
+      const { browserBridge } = await import('./desktop/browserBridge');
+      return { isTauri: () => true, createTauriBridge: async () => browserBridge };
+    });
+    const { initContainer: init } = await import('./container');
+    const [first, second] = await Promise.all([init(), init()]);
+    expect(second).toBe(first);
+    expect(listen.mock.calls.filter(([event]) => event === 'desktop-link-open-failed')).toHaveLength(1);
+  });
+});

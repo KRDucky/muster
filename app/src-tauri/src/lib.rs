@@ -75,12 +75,9 @@ pub fn run() {
                         && allowed()
                         && tauri_plugin_opener::open_url(url.as_str(), None::<&str>).is_err()
                     {
-                        // Fixed text: the URL or error may carry tokens.
+                        // Fixed text, no payload: the URL or error may carry tokens.
                         eprintln!("muster: could not open a link in the system browser");
-                        let _ = handle.emit(
-                            "desktop-link-open-failed",
-                            serde_json::json!({ "url": url.as_str() }),
-                        );
+                        let _ = handle.emit("desktop-link-open-failed", ());
                     }
                     NewWindowResponse::Deny
                 })
