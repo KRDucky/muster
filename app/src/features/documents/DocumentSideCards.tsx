@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import DOMPurify from 'dompurify';
+import { sanitize } from '@/lib/sanitize';
 import { services } from '@/services/container';
 import { qk, useDocComments, useDocContent, useDocTree, useMeFor, useRevision, useRevisions, useUsers } from '@/hooks/queries';
 import { problemOf } from '@/lib/problem';
@@ -31,7 +31,7 @@ export function DocumentHistory({ docId, canEdit }: { docId: string; canEdit: bo
     return (
       <div className="mu-panel-scroll" style={{ padding: '10px 22px' }}>
         <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 8 }}><Button variant="ghost" onClick={() => setViewing(null)}>Back to history</Button><strong>Revision {viewing}</strong></div>
-        <QueryState query={shown}>{(r) => <article className="mu-prose" style={{ maxWidth: 760 }} dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(md.render(r.markdown)) }} />}</QueryState>
+        <QueryState query={shown}>{(r) => <article className="mu-prose" style={{ maxWidth: 760 }} dangerouslySetInnerHTML={{ __html: sanitize(md.render(r.markdown)) }} />}</QueryState>
       </div>
     );
   }

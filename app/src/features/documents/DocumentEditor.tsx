@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { EditorContent, useEditor, type Editor } from '@tiptap/react';
-import DOMPurify from 'dompurify';
+import { sanitize } from '@/lib/sanitize';
 import bbobHTML from '@bbob/html';
 import presetHTML5 from '@bbob/preset-html5';
 import { Bold, Code2, Heading1, Heading2, ImagePlus, Italic, Link2, List, Quote, Table2, Video as YoutubeIcon } from 'lucide-react';
@@ -110,9 +110,9 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
     clearDraft(docId);
     if (query.data && editor) { baseRevision.current = query.data.revision; editor.commands.setContent(query.data.markdown, { contentType: 'markdown', emitUpdate: false }); setSource(query.data.markdown); }
   };
-  const importBbcode = () => { const text = window.prompt('Paste BBCode'); if (text && editor) editor.commands.insertContent(DOMPurify.sanitize(bbobHTML(text, presetHTML5()))); };
+  const importBbcode = () => { const text = window.prompt('Paste BBCode'); if (text && editor) editor.commands.insertContent(sanitize(bbobHTML(text, presetHTML5()))); };
   const tooLong = source.length > 100_000;
-  const preview = useMemo(() => DOMPurify.sanitize(md.render(source)), [source]);
+  const preview = useMemo(() => sanitize(md.render(source)), [source]);
 
   if (!editor) return null;
   const tools: [typeof Bold, string, () => void][] = [
@@ -172,5 +172,5 @@ const getMd = (ed: Editor): string => ed.getMarkdown();
 /** A rendered document, for readers. */
 export function DocumentReader({ docId }: { docId: string }) {
   const query = useDocContent(docId);
-  return <div className="mu-panel-scroll" style={{ padding: '16px 22px' }}><QueryState query={query} isEmpty={(c) => !c.markdown} empty={{ title: 'This page is empty', body: 'Nothing has been written here yet.' }}>{(c) => <article className="mu-prose" style={{ maxWidth: 760 }} dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(md.render(c.markdown)) }} />}</QueryState></div>;
+  return <div className="mu-panel-scroll" style={{ padding: '16px 22px' }}><QueryState query={query} isEmpty={(c) => !c.markdown} empty={{ title: 'This page is empty', body: 'Nothing has been written here yet.' }}>{(c) => <article className="mu-prose" style={{ maxWidth: 760 }} dangerouslySetInnerHTML={{ __html: sanitize(md.render(c.markdown)) }} />}</QueryState></div>;
 }

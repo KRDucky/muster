@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import MarkdownIt from 'markdown-it';
-import DOMPurify from 'dompurify';
+import { sanitize } from '@/lib/sanitize';
 import { Check } from 'lucide-react';
 import type { Channel } from '@/types/models';
 import { services } from '@/services/container';
@@ -73,13 +73,13 @@ function ChannelPage({ channel }: { channel: Channel }) {
                     setEditing(null); setProblem(null); setTheirs(null); setShowTheirs(false);
                   }}>Cancel</Button>
                 </div>
-                {showTheirs && theirs !== null && <section aria-label="Their version" style={{ border: '1px solid var(--mu-line)', borderRadius: 6, padding: 10 }}><article className="mu-prose" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(md.render(theirs)) }} /></section>}
+                {showTheirs && theirs !== null && <section aria-label="Their version" style={{ border: '1px solid var(--mu-line)', borderRadius: 6, padding: 10 }}><article className="mu-prose" dangerouslySetInnerHTML={{ __html: sanitize(md.render(theirs)) }} /></section>}
               </>
             ) : (
               <>
                 {canManage && <div><Button onClick={() => setEditing({ text: page.markdown, base: page.revision })}>{page.revision ? 'Edit page' : 'Write page'}</Button></div>}
                 {page.revision === 0 || !page.markdown ? <StateMessage title="Nothing here yet" body={canManage ? 'Write this page with Write page.' : 'Moderators have not written this page yet.'} />
-                  : <article className="mu-prose" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(md.render(page.markdown)) }} />}
+                  : <article className="mu-prose" dangerouslySetInnerHTML={{ __html: sanitize(md.render(page.markdown)) }} />}
               </>
             )}
             {channel.type === 'rules' && page.revision > 0 && !editing && (

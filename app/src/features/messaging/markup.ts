@@ -1,5 +1,5 @@
 import MarkdownIt from 'markdown-it';
-import DOMPurify from 'dompurify';
+import { sanitize } from '@/lib/sanitize';
 import bbobHTML from '@bbob/html';
 import presetHTML5 from '@bbob/preset-html5';
 import type { MessageMarkup } from '@/types/models';
@@ -25,7 +25,7 @@ export function renderMessage(body: string, markup: MessageMarkup, opts: { meHan
   const html = markup === 'bbcode' ? bbobHTML(escapeHtml(body), semanticPreset()) : md.renderInline(body);
   const decorated = html
     .replace(/(^|\s)@(\w+)/g, (_m, pre: string, name: string) => `${pre}<span class="mu-mention" data-me="${name.toLowerCase() === opts.meHandle}">@${name}</span>`);
-  const safe = DOMPurify.sanitize(decorated, { ALLOWED_TAGS: ['b', 'strong', 'i', 'em', 'u', 's', 'code', 'a', 'span', 'br', 'blockquote', 'ul', 'ol', 'li'], ALLOWED_ATTR: ['href', 'class', 'title', 'data-me', 'target', 'rel'] });
+  const safe = sanitize(decorated, { ALLOWED_TAGS: ['b', 'strong', 'i', 'em', 'u', 's', 'code', 'a', 'span', 'br', 'blockquote', 'ul', 'ol', 'li'], ALLOWED_ATTR: ['href', 'class', 'title', 'data-me', 'target', 'rel'] });
   return opts.emotes.size ? withEmotes(safe, opts.emotes) : safe;
 }
 
