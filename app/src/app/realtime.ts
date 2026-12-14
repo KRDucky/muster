@@ -47,7 +47,7 @@ export function bindRealtime(qc: QueryClient): () => void {
     void qc.invalidateQueries({ queryKey: qk.me() });
     // What lists come from that server changed: signed-in servers are asked, others left out.
     void qc.invalidateQueries({ queryKey: qk.communities });
-    for (const key of ['groups', 'channels', 'channel', 'members']) void qc.invalidateQueries({ queryKey: [key] });
+    for (const key of ['groups', 'channels', 'channel', 'members', 'users']) void qc.invalidateQueries({ queryKey: [key] });
     // Conversations and notifications are merged across servers: that server's part changed too.
     void qc.invalidateQueries({ queryKey: qk.dms });
     void qc.invalidateQueries({ queryKey: qk.notifications });
