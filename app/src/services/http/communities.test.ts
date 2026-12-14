@@ -476,6 +476,29 @@ describe('direct messages and members', () => {
     expect((await identity.getUsers([tag(A, 'u2')]))[0]).toMatchObject({ displayName: 'Robert', handle: 'bob' });
   });
 
+  it('keeps nothing from a read in flight when the session ends, and never hands it to the next account', async () => {
+    const listeners: ((origin: string, state: string) => void)[] = [];
+    const servers = { list: async () => [], subscribe: (cb: (origin: string, state: string) => void) => { listeners.push(cb); return () => undefined; } } as unknown as ServerConnectionService;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => { release = r; });
+    let reads = 0;
+    const { api } = fakeApi({ [A]: {
+      'GET /auth/me': me('u1'), 'GET /communities': page([]),
+      'GET /direct-channels': () => (++reads === 1 ? gate.then(() => page([dm('d2', 'u2', 'Bob')])) : page([])),
+    } });
+    const identity = createIdentity(api, undefined, servers);
+    const communities = createCommunities(api, identity.directory, servers, vi.fn());
+    const before = communities.listDirectChannels();
+    await Promise.resolve();
+    listeners.forEach((l) => l(A, 'signed-out'));
+    const after = communities.listDirectChannels();
+    release();
+    await before;
+    expect(await after).toEqual([]);
+    expect(identity.directory.get(tag(A, 'u2'))).toBeUndefined();
+    await expect(communities.getChannel(tag(A, 'd2'))).rejects.toMatchObject({ code: 'not_found' });
+  });
+
   it('labels nobody when it cannot tell which participant I am', async () => {
     const { communities, identity } = setup({ [A]: { 'GET /auth/me': new Error('down'), 'GET /direct-channels': page([dm('d2', 'u2', 'Bob')]) } });
     expect((await communities.listDirectChannels()).map((c) => c.name)).toEqual(['Bob']);

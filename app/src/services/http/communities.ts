@@ -90,10 +90,20 @@ export function createCommunities(
 ) {
   const channelCache = new Map<Id, Channel>();
   const myIds = new Map<string, Promise<string | undefined>>();
-  // A session change on a server may be another account: forget who I am there, and what I could see.
+  /** Each server's session count: a read started in an earlier session keeps nothing it learns. */
+  const sessions = new Map<string, number>();
+  const begin = (origin: string) => {
+    const session = sessions.get(origin) ?? 0;
+    return { since: directory.version(), current: () => (sessions.get(origin) ?? 0) === session };
+  };
+  // A session change on a server may be another account: forget who I am there, what I could see, and the
+  // reads still running for the last session (nobody joins them now).
   servers.subscribe((origin) => {
+    sessions.set(origin, (sessions.get(origin) ?? 0) + 1);
     myIds.delete(origin);
     for (const id of channelCache.keys()) if (id.startsWith(`${origin}|`)) channelCache.delete(id);
+    directReads.delete(origin);
+    for (const id of channelReads.keys()) if (id.startsWith(`${origin}|`)) channelReads.delete(id);
   });
 
   const all = <T>(origin: string, path: `/${string}`, keep: (v: unknown) => v is T) =>
@@ -106,7 +116,8 @@ export function createCommunities(
   const myId = (origin: string) => {
     let id = myIds.get(origin);
     if (!id) {
-      id = api.call<WireUser>(origin, '/auth/me').then((u) => u.id, () => { myIds.delete(origin); return undefined; });
+      const asked: Promise<string | undefined> = api.call<WireUser>(origin, '/auth/me').then((u) => u.id, () => { if (myIds.get(origin) === asked) myIds.delete(origin); return undefined; });
+      id = asked;
       myIds.set(origin, id);
     }
     return id;
@@ -121,7 +132,8 @@ export function createCommunities(
   const shared = <T>(reads: Map<string, Promise<T>>, key: string, read: () => Promise<T>): Promise<T> => {
     let running = reads.get(key);
     if (!running) {
-      running = read().finally(() => reads.delete(key));
+      const started: Promise<T> = read().finally(() => { if (reads.get(key) === started) reads.delete(key); });
+      running = started;
       reads.set(key, running);
     }
     return running;
@@ -132,11 +144,14 @@ export function createCommunities(
   /** A community's channels: its groups and its channel list load together and read them once. */
   const channelsOf = (communityId: Id) => shared(channelReads, communityId, async () => {
     const { origin, id } = untag(communityId);
+    const read = begin(origin);
     const wire = await all(origin, `/communities/${id}/channels`, isChannel);
     const channels = wire.map((w) => toChannel(origin, communityId, w)).filter((c): c is Channel => c !== null);
     // A channel the list no longer has was deleted (or hidden from me): forget it.
-    for (const [cid, c] of channelCache) if (c.communityId === communityId) channelCache.delete(cid);
-    channels.forEach((c) => channelCache.set(c.id, c));
+    if (read.current()) {
+      for (const [cid, c] of channelCache) if (c.communityId === communityId) channelCache.delete(cid);
+      channels.forEach((c) => channelCache.set(c.id, c));
+    }
     return { origin, wire: wire.filter((w) => channels.some((c) => c.id === tag(origin, w.id))), channels };
   });
 
@@ -145,21 +160,22 @@ export function createCommunities(
    * renames). The list has no username, so a handle already known is kept. Without my own id there
    * is no telling who "the other" is, so nobody is named.
    */
-  function toDirect(origin: string, w: WireDirect, me: string | undefined): Channel {
+  function toDirect(origin: string, w: WireDirect, me: string | undefined, read: ReturnType<typeof begin>): Channel {
     const other = me === undefined ? undefined : w.participantIds.find((p) => p !== me);
-    if (other) directory.put(origin, { id: other, username: '', displayName: w.name });
+    if (other) directory.put(origin, { id: other, username: '', displayName: w.name }, undefined, read.since);
     const channel: Channel = {
       id: tag(origin, w.id), type: 'dm', name: w.name, topic: '', communityId: null, groupId: null, categoryId: null, archived: false,
       unreadCount: w.unreadCount, mentionCount: w.mentionCount, participantIds: w.participantIds.map((p) => tag(origin, p)),
     };
-    channelCache.set(channel.id, channel);
+    if (read.current()) channelCache.set(channel.id, channel);
     return channel;
   }
 
   /** One server's conversations; parallel channel lookups share one read. */
   const directOn = (origin: string) => shared(directReads, origin, async () => {
+    const read = begin(origin);
     const [list, me] = await Promise.all([all(origin, '/direct-channels', isDirect), myId(origin)]);
-    return list.map((w) => toDirect(origin, w, me));
+    return list.map((w) => toDirect(origin, w, me, read));
   });
 
   const live = {
@@ -173,13 +189,14 @@ export function createCommunities(
 
     async getGroups(communityId: Id): Promise<GameGroup[]> {
       const { origin, id } = untag(communityId);
+      const { since } = begin(origin);
       const [groups, categories, { wire }, members] = await Promise.all([
         all(origin, `/communities/${id}/groups`, isGroup),
         all(origin, `/communities/${id}/categories`, isCategory),
         channelsOf(communityId),
         all(origin, `/communities/${id}/members`, isMember),
       ]);
-      members.forEach((m) => directory.put(origin, { id: m.userId, username: m.username, displayName: m.displayName }));
+      members.forEach((m) => directory.put(origin, { id: m.userId, username: m.username, displayName: m.displayName }, undefined, since));
       const wide = `${communityId}#community`;
       return [
         { id: wide, communityId, name: 'Community', game: null, categories: categoriesOf(origin, wide, null, categories, wire) },
@@ -201,9 +218,10 @@ export function createCommunities(
 
     async openDirect(serverId: Id, userId: Id): Promise<Channel> {
       if (untag(userId).origin !== serverId) throw new ApiError('invalid_id', 'This person is on another server.');
+      const read = begin(serverId);
       const wire = await api.call<unknown>(serverId, '/direct-channels', { method: 'POST', body: { userId: untag(userId).id } });
       if (!isDirect(wire)) throw unexpected();
-      return toDirect(serverId, wire, await myId(serverId));
+      return toDirect(serverId, wire, await myId(serverId), read);
     },
 
     async listMembers(communityId: Id): Promise<User[]> {
@@ -316,6 +334,7 @@ export function createCommunities(
     },
     async createChannel(communityId: Id, input: NewChannelInput): Promise<Channel> {
       const { origin, id } = untag(communityId);
+      const read = begin(origin);
       const groupId = wireRef(communityId, input.groupId);
       const categoryId = wireRef(communityId, input.categoryId);
       const siblings = (await all(origin, `/communities/${id}/channels`, isChannel)).filter((c) => c.groupId === groupId && c.categoryId === categoryId);
@@ -324,12 +343,13 @@ export function createCommunities(
       });
       const channel = isChannel(created) ? toChannel(origin, communityId, created) : null;
       if (!channel) throw unexpected();
-      channelCache.set(channel.id, channel);
+      if (read.current()) channelCache.set(channel.id, channel);
       return channel;
     },
 
     async updateChannel(communityId: Id, channelId: Id, patch: ChannelPatch): Promise<Channel> {
       const origin = sameServer(communityId, channelId);
+      const read = begin(origin);
       const path = `/communities/${untag(communityId).id}/channels/${untag(channelId).id}` as const;
       // PUT replaces every editable field: start from what the server has now.
       const current = await api.call<unknown>(origin, path);
@@ -344,7 +364,7 @@ export function createCommunities(
       const updated = await api.call<unknown>(origin, path, { method: 'PUT', body });
       const channel = isChannel(updated) ? toChannel(origin, communityId, updated) : null;
       if (!channel) throw unexpected();
-      channelCache.set(channel.id, channel);
+      if (read.current()) channelCache.set(channel.id, channel);
       return channel;
     },
 
@@ -356,6 +376,7 @@ export function createCommunities(
 
     async createCategory(communityId: Id, input: { name: string; groupId: Id | null }): Promise<Category> {
       const { origin, id } = untag(communityId);
+      const read = begin(origin);
       const groupId = wireRef(communityId, input.groupId);
       const siblings = (await all(origin, `/communities/${id}/categories`, isCategory)).filter((c) => c.groupId === groupId);
       const created = await api.call<unknown>(origin, `/communities/${id}/categories`, {

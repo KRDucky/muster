@@ -88,6 +88,19 @@ describe('identity per server', () => {
     expect(identity.directory.put(A, { id: 'u7', username: 'g', displayName: 'G' }).presence).toBe('offline');
   });
 
+  it('drops a who-am-I answer that was in flight when the session ended', async () => {
+    let answer: (u: object) => void = () => undefined;
+    const call = vi.fn(() => new Promise((resolve) => { answer = resolve; }));
+    const api: ServerApi = { call: call as ServerApi['call'], signedIn: () => [A], unreachable: () => [] };
+    let changed: (origin: string, state: ServerConnectionState) => void = () => undefined;
+    const identity = createIdentity(api, undefined, { subscribe: (cb: typeof changed) => { changed = cb; return () => undefined; } } as unknown as ServerConnectionService);
+    const asked = identity.me(A);
+    changed(A, 'signed-out');
+    answer(kestrel);
+    await asked.catch(() => undefined);
+    expect(identity.directory.get(tag(A, 'u1'))).toBeUndefined();
+  });
+
   it('keeps the presence a realtime event reports', async () => {
     const { api } = fakeApi([A], {});
     let push: (e: RealtimeEvent) => void = () => undefined;

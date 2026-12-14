@@ -11,11 +11,12 @@ export interface WireUser { id: string; username: string; displayName: string }
 export interface UserDirectory {
   /**
    * Records or refreshes someone; an empty username or no presence keeps what was known. A presence read in a
-   * snapshot started at `since` (see `version`) never overwrites a realtime change that arrived after that.
+   * snapshot started at `since` (see `version`) never overwrites a realtime change that arrived after that,
+   * and a read started before that server's session ended records nobody.
    */
   put(origin: string, wire: WireUser, presence?: User['presence'], since?: number): User;
   get(id: Id): User | undefined;
-  /** Counts presence events: take it before reading a snapshot. */
+  /** Counts presence events and ended sessions: take it before reading a snapshot. */
   version(): number;
 }
 
@@ -34,6 +35,9 @@ export function createIdentity(api: ServerApi, realtime?: RealtimeService, serve
   /** The latest presence event per user, numbered in arrival order. */
   const events = new Map<Id, { presence: User['presence']; at: number }>();
   let version = 0;
+  /** When each server's session last ended, on the `version` count: reads started before it are stale. */
+  const ended = new Map<string, number>();
+  const stale = (origin: string, since: number | undefined) => since !== undefined && since < (ended.get(origin) ?? 0);
   const directory: UserDirectory = {
     put(origin, wire, given, since) {
       const id = tag(origin, wire.id);
@@ -45,7 +49,7 @@ export function createIdentity(api: ServerApi, realtime?: RealtimeService, serve
         // Without a presence here: what I knew, else an event that came before I first recorded them.
         presence: presence ?? known?.presence ?? event?.presence ?? 'offline', activity: known?.activity ?? null,
       };
-      users.set(user.id, user);
+      if (!stale(origin, since)) users.set(user.id, user);
       return user;
     },
     get: (id) => users.get(id),
@@ -60,6 +64,7 @@ export function createIdentity(api: ServerApi, realtime?: RealtimeService, serve
   // The account is gone (same trigger as the query cache purge): so is everyone that account saw there.
   servers?.subscribe((origin, state) => {
     if (state !== 'signed-out' && state !== 'pending-approval') return;
+    ended.set(origin, ++version);
     for (const map of [users, events]) for (const id of [...map.keys()]) if (id.startsWith(`${origin}|`)) map.delete(id);
   });
 
@@ -71,7 +76,10 @@ export function createIdentity(api: ServerApi, realtime?: RealtimeService, serve
       // Never ask a server without a session: the 401 would end its session again and notify again.
       if (!origin || !api.signedIn().includes(origin)) throw new ApiError('unauthorized', 'Sign in to a server to continue.');
       // Presence arrives with the realtime `ready` frame (PR 3); a signed-in user is online meanwhile.
-      return directory.put(origin, await api.call<WireUser>(origin, '/auth/me'), 'online');
+      const since = version;
+      const wire = await api.call<WireUser>(origin, '/auth/me');
+      if (stale(origin, since)) throw new ApiError('unauthorized', 'Sign in to a server to continue.');
+      return directory.put(origin, wire, 'online', since);
     },
     async getUsers(ids) {
       // Plain ids come from mock data (e.g. a hard-coded friends list): there is nobody to show.
