@@ -22,6 +22,10 @@ describe('unsaved document guard', () => {
     expect(useDocumentDrafts.getState().drafts[key]!.base).toBeUndefined();
   });
 
+  it('treats a draft equal to the text it started from as no draft, even after the server moved on', () => {
+    expect(resolveDocumentSource({ markdown: 'theirs', revision: 5 }, { markdown: 'start', baseRevision: 3, updatedAt: '', base: 'start' })).toEqual({ kind: 'server', markdown: 'theirs', revision: 5 });
+  });
+
   it('restores a draft based on the current revision', () => {
     expect(resolveDocumentSource(server, draft('# Comms\n\nedit', 14))).toMatchObject({ kind: 'draft', markdown: '# Comms\n\nedit' });
   });

@@ -50,7 +50,8 @@ export type DocumentSource =
 
 /** Decides what the editor shows. Pure, so the guard is unit-tested. */
 export function resolveDocumentSource(server: { markdown: string; revision: number }, draft: DocumentDraft | undefined): DocumentSource {
-  if (!draft || draft.markdown === server.markdown) return { kind: 'server', markdown: server.markdown, revision: server.revision };
+  // A draft back at the text it started from holds nothing: no conflict even if the server moved on.
+  if (!draft || draft.markdown === server.markdown || draft.markdown === draft.base) return { kind: 'server', markdown: server.markdown, revision: server.revision };
   if (draft.baseRevision === server.revision) return { kind: 'draft', markdown: draft.markdown, revision: server.revision };
   return { kind: 'conflict', markdown: draft.markdown, revision: draft.baseRevision, serverRevision: server.revision };
 }
