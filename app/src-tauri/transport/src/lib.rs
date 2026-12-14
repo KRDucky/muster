@@ -218,7 +218,7 @@ const EMBED_HOSTS: &[&str] = &[
 pub enum Navigation {
     /// Load it in the app window.
     Allow,
-    /// Hand it to the system browser or mail client.
+    /// Hand it to the system browser or mail client (new windows only).
     OpenExternally,
     /// Do nothing.
     Block,
@@ -229,12 +229,13 @@ const EXTERNAL_SCHEMES: &[&str] = &["http", "https", "mailto"];
 
 /// A navigation in the app window: only the app, its blob downloads and the stream
 /// players load there. The window has no address bar, so an outside page would pass
-/// for the app; outside web and mail links go to the system instead.
+/// for the app. Never `OpenExternally`: WebKitGTK and WKWebView also ask about
+/// iframe loads and redirects, which must not open browser tabs on their own.
 pub fn navigation_decision(url: &str, dev_url: Option<&str>) -> Navigation {
     if is_app_navigation(url, dev_url, true) {
         Navigation::Allow
     } else {
-        external_or_block(url)
+        Navigation::Block
     }
 }
 
@@ -286,12 +287,36 @@ fn is_app_navigation(url: &str, dev_url: Option<&str>, embeds: bool) -> bool {
 }
 
 /// The wait before reconnecting after a drop: the minimum again when that
-/// connection had reached `ready`, otherwise the current (growing) backoff.
-pub fn reconnect_wait(backoff: Duration, reached_ready: bool) -> Duration {
-    if reached_ready {
+/// connection had stayed ready for at least the longest backoff, otherwise the
+/// current (growing) one, so a server that closes right after `ready` is not hammered.
+pub fn reconnect_wait(backoff: Duration, ready_for: Duration) -> Duration {
+    if ready_for >= MAX_RECONNECT_BACKOFF {
         MIN_RECONNECT_BACKOFF
     } else {
         backoff
+    }
+}
+
+/// Shortest gap between two URLs handed to the system browser.
+pub const MIN_OPEN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Drops an external open that comes less than `MIN_OPEN_INTERVAL` after the
+/// last one, so a page cannot flood the desktop with browser tabs.
+#[derive(Default)]
+pub struct OpenThrottle {
+    last: Option<std::time::Instant>,
+}
+
+impl OpenThrottle {
+    pub fn try_open(&mut self, now: std::time::Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < MIN_OPEN_INTERVAL)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
     }
 }
 
@@ -508,7 +533,9 @@ mod tests {
     }
 
     #[test]
-    fn reveals_bug_outside_links_do_nothing_instead_of_opening_the_browser() {
+    fn reveals_bug_only_new_windows_open_outside_links() {
+        // Navigations also fire for iframes and redirects (WebKitGTK, WKWebView),
+        // so they never open anything; only target=_blank / window.open does.
         use Navigation::{Allow, Block, OpenExternally};
         let dev = Some("http://localhost:1420/");
         let cases = [
@@ -519,24 +546,20 @@ mod tests {
             ("blob:http://tauri.localhost/6f1c2e9a", Allow, Block),
             ("about:blank", Allow, Block),
             ("https://player.twitch.tv/?channel=x", Allow, OpenExternally),
-            ("https://evil.example/login", OpenExternally, OpenExternally),
-            ("http://example.com/", OpenExternally, OpenExternally),
+            ("https://evil.example/login", Block, OpenExternally),
+            ("http://example.com/", Block, OpenExternally),
             (
                 "http://tauri.localhost.evil.example/",
-                OpenExternally,
+                Block,
                 OpenExternally,
             ),
             (
                 "http://tauri.localhost@evil.example/",
-                OpenExternally,
-                OpenExternally,
-            ),
-            (
-                "http://tauri.localhost:8080/",
-                OpenExternally,
+                Block,
                 OpenExternally,
             ),
-            ("mailto:someone@example.com", OpenExternally, OpenExternally),
+            ("http://tauri.localhost:8080/", Block, OpenExternally),
+            ("mailto:someone@example.com", Block, OpenExternally),
             ("javascript:alert(1)", Block, Block),
             ("data:text/html,<h1>sign in</h1>", Block, Block),
             ("file:///etc/passwd", Block, Block),
@@ -559,12 +582,33 @@ mod tests {
     fn reveals_bug_reconnect_backoff_resets_after_a_ready_connection() {
         // After many failed attempts the backoff sits at the cap.
         assert_eq!(
-            reconnect_wait(MAX_RECONNECT_BACKOFF, true),
+            reconnect_wait(MAX_RECONNECT_BACKOFF, MAX_RECONNECT_BACKOFF * 2),
             MIN_RECONNECT_BACKOFF
         );
         assert_eq!(
-            reconnect_wait(MAX_RECONNECT_BACKOFF, false),
+            reconnect_wait(MAX_RECONNECT_BACKOFF, Duration::ZERO),
             MAX_RECONNECT_BACKOFF
         );
+    }
+
+    #[test]
+    fn reveals_bug_server_that_closes_right_after_ready_gets_a_storm() {
+        let backoff = Duration::from_secs(4);
+        assert_eq!(reconnect_wait(backoff, Duration::from_millis(100)), backoff);
+        assert_eq!(
+            reconnect_wait(backoff, Duration::from_secs(60)),
+            MIN_RECONNECT_BACKOFF
+        );
+    }
+
+    #[test]
+    fn reveals_bug_external_opens_are_not_rate_limited() {
+        let start = std::time::Instant::now();
+        let mut throttle = OpenThrottle::default();
+        assert!(throttle.try_open(start));
+        assert!(!throttle.try_open(start + Duration::from_millis(300)));
+        assert!(!throttle.try_open(start + Duration::from_millis(999)));
+        assert!(throttle.try_open(start + Duration::from_secs(1)));
+        assert!(!throttle.try_open(start + Duration::from_millis(1500)));
     }
 }

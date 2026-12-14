@@ -1,7 +1,7 @@
 {
   "identifier": "default",
   "description": "The main window: window controls, window-state, and the app commands for the keychain, transport and tray.",
-  "windows": ["*"],
+  "windows": ["main"],
   "permissions": [
     "core:default",
     "core:window:allow-minimize",

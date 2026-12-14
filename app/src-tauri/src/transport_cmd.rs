@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -204,10 +204,11 @@ impl SocketEvents for AppHandle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PumpOutcome {
     ExplicitClose,
-    /// `ready` is whether this connection had authenticated, so the caller
+    /// `ready_for` is how long this connection had been authenticated (zero if
+    /// it never was), so the caller can start the backoff over after a good run.
     /// can start the backoff over.
     UnexpectedDrop {
-        ready: bool,
+        ready_for: Duration,
     },
 }
 
@@ -341,9 +342,9 @@ async fn run_socket_loop<E>(
                 events.emit_state(id, "disconnected");
                 break;
             }
-            PumpOutcome::UnexpectedDrop { ready } => {
+            PumpOutcome::UnexpectedDrop { ready_for } => {
                 events.emit_state(id, "reconnecting");
-                let wait = reconnect_wait(backoff, ready);
+                let wait = reconnect_wait(backoff, ready_for);
                 if wait_for_reconnect(commands, wait).await {
                     events.emit_state(id, "disconnected");
                     break;
@@ -391,7 +392,9 @@ where
         Ok((stream, _)) => stream,
         Err(_) => {
             events.emit_close(id, 1006, "");
-            return PumpOutcome::UnexpectedDrop { ready: false };
+            return PumpOutcome::UnexpectedDrop {
+                ready_for: Duration::ZERO,
+            };
         }
     };
     let (write, read) = stream.split();
@@ -416,16 +419,18 @@ where
     let auth_frame = auth_frame(token);
     if write.send(Message::Text(auth_frame.into())).await.is_err() {
         events.emit_close(id, 1006, "");
-        return PumpOutcome::UnexpectedDrop { ready: false };
+        return PumpOutcome::UnexpectedDrop {
+            ready_for: Duration::ZERO,
+        };
     }
-    let mut authenticated = false;
+    let mut ready_at: Option<Instant> = None;
     loop {
         tokio::select! {
             incoming = read.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        if !authenticated && is_ready_frame(text.as_str()) {
-                            authenticated = true;
+                        if ready_at.is_none() && is_ready_frame(text.as_str()) {
+                            ready_at = Some(Instant::now());
                             events.emit_state(id, "authenticated");
                         }
                         events.emit_message(id, text.as_str());
@@ -433,9 +438,7 @@ where
                     Some(Ok(Message::Binary(bytes))) => {
                         if bytes.len() > MAX_FRAME_BYTES {
                             events.emit_close(id, 1009, "frame too large");
-                            return PumpOutcome::UnexpectedDrop {
-                ready: authenticated,
-            };
+                            return PumpOutcome::UnexpectedDrop { ready_for: ready_for(ready_at) };
                         }
                         let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
                         events.emit_binary(id, &encoded);
@@ -443,9 +446,7 @@ where
                     Some(Ok(Message::Ping(payload))) => {
                         if write.send(Message::Pong(payload)).await.is_err() {
                             events.emit_close(id, 1006, "");
-                            return PumpOutcome::UnexpectedDrop {
-                ready: authenticated,
-            };
+                            return PumpOutcome::UnexpectedDrop { ready_for: ready_for(ready_at) };
                         }
                     }
                     Some(Ok(Message::Close(frame))) => {
@@ -453,16 +454,12 @@ where
                             .map(|frame| (u16::from(frame.code), frame.reason.to_string()))
                             .unwrap_or((1000, String::new()));
                         events.emit_close(id, code, &reason);
-                        return PumpOutcome::UnexpectedDrop {
-                ready: authenticated,
-            };
+                        return PumpOutcome::UnexpectedDrop { ready_for: ready_for(ready_at) };
                     }
                     Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
                     Some(Err(_)) | None => {
                         events.emit_close(id, 1006, "");
-                        return PumpOutcome::UnexpectedDrop {
-                ready: authenticated,
-            };
+                        return PumpOutcome::UnexpectedDrop { ready_for: ready_for(ready_at) };
                     }
                 }
             }
@@ -471,9 +468,7 @@ where
                     Some(SocketCommand::Send(text)) => {
                         if write.send(Message::Text(text.into())).await.is_err() {
                             events.emit_close(id, 1006, "");
-                            return PumpOutcome::UnexpectedDrop {
-                ready: authenticated,
-            };
+                            return PumpOutcome::UnexpectedDrop { ready_for: ready_for(ready_at) };
                         }
                     }
                     Some(SocketCommand::Close) | None => {
@@ -485,6 +480,10 @@ where
             }
         }
     }
+}
+
+fn ready_for(ready_at: Option<Instant>) -> Duration {
+    ready_at.map_or(Duration::ZERO, |at| at.elapsed())
 }
 
 fn is_ready_frame(text: &str) -> bool {
@@ -505,7 +504,7 @@ mod tests {
         auth_frame, is_ready_frame, pump_split, PumpOutcome, SocketCommand, SocketEvents,
         SocketRegistry,
     };
-    use futures_util::{Sink, Stream};
+    use futures_util::{FutureExt, Sink, Stream, StreamExt};
     use std::collections::VecDeque;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
@@ -760,12 +759,14 @@ mod tests {
     async fn reveals_bug_drop_after_ready_is_reported_for_backoff_reset() {
         let events = EventLog::default();
         let sink = RecordingSink::ok();
-        let stream = ScriptedStream::with_frames(vec![
-            Ok(Message::Text(
-                "{\"type\":\"ready\",\"userId\":\"u1\"}".into(),
-            )),
-            Err(mock_error()),
-        ]);
+        // Ready, then the connection drops 50 ms later.
+        let ready = Message::Text("{\"type\":\"ready\",\"userId\":\"u1\"}".into());
+        let drop_later = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Err(mock_error())
+        };
+        let stream =
+            Box::pin(futures_util::stream::iter([Ok(ready)]).chain(drop_later.into_stream()));
         let (_tx, rx) = mpsc::unbounded_channel();
         let mut rx = rx;
 
@@ -777,7 +778,13 @@ mod tests {
             .await
             .expect("pump task timed out")
             .expect("pump task panicked");
-        assert_eq!(outcome, PumpOutcome::UnexpectedDrop { ready: true });
+        let PumpOutcome::UnexpectedDrop { ready_for } = outcome else {
+            panic!("expected a drop, got {outcome:?}");
+        };
+        assert!(
+            ready_for >= Duration::from_millis(50),
+            "ready for {ready_for:?}"
+        );
     }
 
     #[tokio::test]
@@ -797,7 +804,12 @@ mod tests {
             .await
             .expect("pump task timed out")
             .expect("pump task panicked");
-        assert_eq!(outcome, PumpOutcome::UnexpectedDrop { ready: false });
+        assert_eq!(
+            outcome,
+            PumpOutcome::UnexpectedDrop {
+                ready_for: Duration::ZERO
+            }
+        );
         assert_eq!(
             events_out.closes(),
             vec![("server-1".to_owned(), 1006, String::new())]
@@ -823,7 +835,12 @@ mod tests {
             .await
             .expect("pump task timed out")
             .expect("pump task panicked");
-        assert_eq!(outcome, PumpOutcome::UnexpectedDrop { ready: false });
+        assert_eq!(
+            outcome,
+            PumpOutcome::UnexpectedDrop {
+                ready_for: Duration::ZERO
+            }
+        );
         assert_eq!(
             events_out.closes(),
             vec![("server-1".to_owned(), 1006, String::new())]

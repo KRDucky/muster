@@ -6,18 +6,12 @@ mod secrets;
 mod transport_cmd;
 mod tray;
 
-use muster_transport::{navigation_decision, new_window_decision, Navigation};
+use std::sync::Mutex;
+use std::time::Instant;
+
+use muster_transport::{navigation_decision, new_window_decision, Navigation, OpenThrottle};
 use tauri::webview::NewWindowResponse;
 use tauri::{Url, WebviewWindowBuilder};
-
-/// Hands `url` to the system browser or mail client when the decision says so.
-/// Returns whether the app window may load it.
-fn follow(decision: Navigation, url: &Url) -> bool {
-    if decision == Navigation::OpenExternally {
-        let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
-    }
-    decision == Navigation::Allow
-}
 
 pub fn run() {
     tauri::Builder::default()
@@ -25,8 +19,9 @@ pub fn run() {
         .setup(|app| {
             // The main window is built here ("create": false in tauri.conf.json)
             // because only a window builder takes a new-window handler. The window
-            // has no address bar, so it only ever shows the app; outside links
-            // (clicked or target=_blank) open in the system browser.
+            // has no address bar, so it only ever shows the app. Navigations (which
+            // also fire for iframes and redirects) never open anything; outside
+            // target=_blank / window.open links open in the system browser.
             let dev_url = app
                 .config()
                 .build
@@ -34,6 +29,7 @@ pub fn run() {
                 .clone()
                 .filter(|_| tauri::is_dev());
             let dev_url_new = dev_url.clone();
+            let throttle = Mutex::new(OpenThrottle::default());
             let config = app
                 .config()
                 .app
@@ -44,11 +40,19 @@ pub fn run() {
             WebviewWindowBuilder::from_config(app.handle(), config)?
                 .on_navigation(move |url| {
                     let dev_url = dev_url.as_ref().map(Url::as_str);
-                    follow(navigation_decision(url.as_str(), dev_url), url)
+                    navigation_decision(url.as_str(), dev_url) == Navigation::Allow
                 })
                 .on_new_window(move |url, _features| {
                     let dev_url = dev_url_new.as_ref().map(Url::as_str);
-                    follow(new_window_decision(url.as_str(), dev_url), &url);
+                    let open =
+                        new_window_decision(url.as_str(), dev_url) == Navigation::OpenExternally;
+                    if open
+                        && throttle
+                            .lock()
+                            .is_ok_and(|mut t| t.try_open(Instant::now()))
+                    {
+                        let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
+                    }
                     NewWindowResponse::Deny
                 })
                 .build()?;
