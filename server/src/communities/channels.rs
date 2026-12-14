@@ -253,6 +253,7 @@ pub(super) async fn remove_category(
     )
     .await?;
     tx.commit().await?;
+    crate::voice::nudge(&state);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -614,6 +615,7 @@ pub(super) async fn update(
     )
     .await?;
     tx.commit().await?;
+    crate::voice::nudge(&state);
     Ok(Json(channel))
 }
 
@@ -647,6 +649,7 @@ pub(super) async fn remove(
     )
     .await?;
     tx.commit().await?;
+    crate::voice::nudge(&state);
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -645,6 +645,7 @@ async fn transfer(
     )
     .await?;
     tx.commit().await?;
+    crate::voice::nudge(&state);
     Ok(StatusCode::NO_CONTENT)
 }
 

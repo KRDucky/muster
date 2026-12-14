@@ -199,5 +199,6 @@ async fn transfer(
     audit::record(&mut tx, actor, id, "community.owner.transfer").await?;
     record(&mut tx, id, actor, "owner.transfer", Some(input.user_id)).await?;
     tx.commit().await?;
+    crate::voice::nudge(&state);
     Ok(StatusCode::NO_CONTENT)
 }

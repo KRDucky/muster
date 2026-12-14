@@ -21509,6 +21509,275 @@ async fn voice_consumers_follow_visibility() {
     h.cleanup().await;
 }
 
+/// Deleting a category or a group, moving or deleting a channel, and handing
+/// over ownership reach voice at once, not at the next regular pass.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_follows_structure_changes_at_once() {
+    use muster_server::voice;
+    let _serial = serial().await;
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
+    let mut h = Harness::build_with([127, 0, 1, 202], "", None, move |state| {
+        state.with_media(Some(media))
+    })
+    .await;
+    let (_, admin) = h.account("vsc_admin", true).await;
+    let admin = h.login(&admin).await;
+    let (owner_id, owner) = h.account("vsc_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Voice Structure").await;
+    let base = format!("/api/v1/communities/{id}");
+    let mut people = vec![(owner_id, owner.clone())];
+    for name in ["vsc_alice", "vsc_bob"] {
+        let (user, token) = h.account(name, false).await;
+        let token = h.login(&token).await;
+        let (_, _, invite) = h
+            .call(
+                Method::POST,
+                &format!("{base}/invites"),
+                Some(&owner),
+                Some(json!({ "maxUses": 1 })),
+            )
+            .await;
+        let (status, _, body) = h
+            .call(
+                Method::POST,
+                "/api/v1/communities/join",
+                Some(&token),
+                Some(json!({ "code": invite["code"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        people.push((user, token));
+    }
+    let [owner, alice, bob] = [0, 1, 2].map(|i| people[i].clone());
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let made = |path: String, body: Value| {
+        let fetch = call(Method::POST, path, &owner.1, Some(body));
+        async move {
+            let (status, body) = fetch.await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let everyone = role_id(&roles(&h, &owner.1, &id).await, "everyone");
+    let hide = |category: String| {
+        let fetch = call(
+            Method::PUT,
+            format!("{base}/categories/{category}/overrides"),
+            &owner.1,
+            Some(json!({ "roleId": everyone, "deny": ["channels.view"] })),
+        );
+        async move { assert_eq!(fetch.await.0, StatusCode::NO_CONTENT) }
+    };
+    let hidden = made(format!("{base}/categories"), json!({ "name": "Hidden" })).await;
+    hide(hidden.clone()).await;
+    let lobby = made(
+        format!("{base}/channels"),
+        json!({ "type": "voice", "name": "Lobby" }),
+    )
+    .await;
+    let ops = made(
+        format!("{base}/channels"),
+        json!({ "type": "voice", "name": "Ops", "categoryId": hidden }),
+    )
+    .await;
+    let (status, _) = call(
+        Method::PUT,
+        format!("{base}/channels/{ops}/overrides"),
+        &owner.1,
+        Some(json!({ "userId": alice.0, "allow": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let group = made(format!("{base}/groups"), json!({ "name": "Squad" })).await;
+    let squad = made(
+        format!("{base}/channels"),
+        json!({ "type": "voice", "name": "Squad", "groupId": group }),
+    )
+    .await;
+    let join = |who: &(Uuid, String), channel: &str| {
+        let fetch = call(
+            Method::POST,
+            format!("/api/v1/voice/channels/{channel}/join"),
+            &who.1,
+            None,
+        );
+        async move {
+            let (status, body) = fetch.await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    join(&owner, &squad).await;
+    join(&alice, &ops).await;
+    join(&bob, &lobby).await;
+    rig.connect(&id, people.iter().map(|(user, _)| *user)).await;
+    rig.publish(&id, people.iter().map(|(user, _)| *user)).await;
+    let community_id = Uuid::parse_str(&id).unwrap();
+    let consumers_of = |listener: Uuid| {
+        let media = rig.media.clone();
+        async move {
+            let mut speakers: Vec<Uuid> = media
+                .consumers(community_id, listener)
+                .await
+                .into_iter()
+                .map(|(speaker, _, _, _)| speaker)
+                .collect();
+            speakers.sort();
+            speakers
+        }
+    };
+    let sorted = |mut users: Vec<Uuid>| {
+        users.sort();
+        users
+    };
+    // Well inside the regular pass (15 s).
+    let soon = |listener: Uuid, expected: Vec<Uuid>| {
+        let consumers_of = &consumers_of;
+        async move {
+            let mut seen = Vec::new();
+            for _ in 0..30 {
+                seen = consumers_of(listener).await;
+                if seen == expected {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            panic!("{listener} consumes {seen:?}, expected {expected:?}");
+        }
+    };
+    let task = tokio::spawn(voice::run(h.state.clone()));
+    soon(bob.0, vec![owner.0]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // Deleting the category shows Ops, and Alice in it, to Bob.
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/categories/{hidden}"),
+        &owner.1,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    soon(bob.0, sorted(vec![owner.0, alice.0])).await;
+
+    // Deleting the group takes Squad, and the owner, out of voice.
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/groups/{group}"),
+        &owner.1,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    soon(bob.0, vec![alice.0]).await;
+
+    // Moving Ops into a hidden category hides Alice from Bob again.
+    let again = made(format!("{base}/categories"), json!({ "name": "Again" })).await;
+    hide(again.clone()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/channels/{ops}"),
+        &owner.1,
+        Some(json!({ "name": "Ops", "categoryId": again })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    soon(bob.0, vec![]).await;
+
+    // Deleting Lobby takes Bob out of voice: Alice stops receiving him.
+    soon(alice.0, vec![bob.0]).await;
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/channels/{lobby}"),
+        &owner.1,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    soon(alice.0, vec![]).await;
+
+    // Handing over ownership disconnects a previous owner without
+    // voice.connect: by the owner, then by an instance administrator.
+    let voice_role = made(
+        format!("{base}/roles"),
+        json!({ "name": "Voice", "permissions": ["voice.connect"] }),
+    )
+    .await;
+    for user in [alice.0, bob.0] {
+        let (status, _) = call(
+            Method::PUT,
+            format!("{base}/members/{user}/roles/{voice_role}"),
+            &owner.1,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let (status, body) = call(
+        Method::PUT,
+        format!("{base}/roles/{everyone}"),
+        &owner.1,
+        Some(json!({ "name": "everyone", "permissions": ["channels.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(rig.take_removed().await.is_empty());
+    let removed_soon = |expected: Uuid| {
+        let rig = &rig;
+        let expected = vec![(id.clone(), expected.to_string())];
+        async move {
+            let mut seen = Vec::new();
+            for _ in 0..30 {
+                seen.extend(rig.take_removed().await);
+                if seen == expected {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            panic!("removed {seen:?}, expected {expected:?}");
+        }
+    };
+    let (status, body) = call(
+        Method::POST,
+        format!("{base}/owner"),
+        &owner.1,
+        Some(json!({ "userId": alice.0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    removed_soon(owner.0).await;
+    let (status, _) = call(
+        Method::DELETE,
+        format!("{base}/members/{}/roles/{voice_role}", alice.0),
+        &alice.1,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (status, body) = call(
+        Method::POST,
+        format!("/api/v1/admin/communities/{id}/owner"),
+        &admin,
+        Some(json!({ "userId": bob.0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    removed_soon(alice.0).await;
+    task.abort();
+    h.cleanup().await;
+}
+
 /// Cameras and screen shares: sending one needs `voice.video` or
 /// `voice.share` in the sender's voice channel, checked when it starts and
 /// on every routing pass; the others in that channel receive it, nobody

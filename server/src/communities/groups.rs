@@ -219,5 +219,6 @@ pub(super) async fn remove(
         .await?;
     record(&mut tx, id, user.user_id, "group.delete", Some(group_id)).await?;
     tx.commit().await?;
+    crate::voice::nudge(&state);
     Ok(StatusCode::NO_CONTENT)
 }
