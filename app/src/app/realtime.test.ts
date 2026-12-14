@@ -93,7 +93,7 @@ describe('bindRealtime', () => {
     const A = 'https://z.example';
     const B = 'https://b.example';
     const mixed = qk.users([`${B}|u9`, `${A}|u1`]);
-    expect(mixed[1].startsWith(B)).toBe(true); // the key names B first
+    expect(mixed[1]).toBe(`${B}|u9,${A}|u1`); // the key names B first
     qc.setQueryData(mixed, [{ id: `${A}|u1`, displayName: 'Alice' }, { id: `${B}|u9`, displayName: 'Bea' }]);
     bindRealtime(qc);
     serverChanged(A, 'signed-out');
