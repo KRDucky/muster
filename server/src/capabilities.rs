@@ -78,7 +78,7 @@ pub struct Capabilities {
     features: Vec<&'static str>,
     /// Name, description and accent colour, for branding before sign-in.
     instance: instance::Identity,
-    /// `open`, `invite`, `application` or `closed`; see `POST /api/v1/auth/register`.
+    /// `open`, `invite` or `application`; see `POST /api/v1/auth/register`.
     registration: registration::Policy,
     /// Sign-in methods besides passwords that the administrator turned on.
     sign_in: steam::Methods,

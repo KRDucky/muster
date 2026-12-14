@@ -389,9 +389,6 @@ async fn register(
     Json(input): Json<TicketRegister>,
 ) -> ApiResult<(StatusCode, Json<SteamRegistered>)> {
     require_enabled(&state).await?;
-    if registration::policy(&state.db).await? == registration::Policy::Closed {
-        return Err(registration::registration_closed());
-    }
     if !allow_registration(client) {
         return Err(ApiError::rate_limited());
     }

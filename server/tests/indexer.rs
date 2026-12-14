@@ -220,7 +220,7 @@ async fn instance() -> (String, PgPool) {
 
 async fn reset_instance_settings(pool: &PgPool) {
     sqlx::query(
-        "UPDATE instance_settings SET registration_policy = 'closed', name = 'Muster',
+        "UPDATE instance_settings SET registration_policy = 'invite', name = 'Muster',
          description = '', accent_color = NULL, language = 'en', tags = '{}',
          public_listing = false, show_member_count = false",
     )

@@ -318,7 +318,7 @@ impl Harness {
     async fn cleanup(self) {
         // Instance settings are instance-wide; restore the defaults.
         sqlx::query(
-            "UPDATE instance_settings SET registration_policy = 'closed', name = 'Muster',
+            "UPDATE instance_settings SET registration_policy = 'invite', name = 'Muster',
              description = '', accent_color = NULL, language = 'en', tags = '{}',
              public_listing = false, show_member_count = false, steam_sign_in = false,
              interconnect_policy = 'disabled'",
@@ -1686,20 +1686,24 @@ async fn registration_policies_and_invites() {
         format!("198.51.100.{client}")
     };
 
-    // Closed (the default): nobody can register, invite or not.
-    h.set_policy(&token, "closed").await;
+    // Invite only is the default; there is no closed policy any more.
     let (_, _, caps) = h.call(Method::GET, "/api/capabilities", None, None).await;
-    assert_eq!(caps["registration"], "closed");
+    assert_eq!(caps["registration"], "invite");
     assert!(
         caps["features"]
             .as_array()
             .unwrap()
             .contains(&json!("auth.register"))
     );
-    let (status, body) = h
-        .register(&next_client(), signup(&unique("reg"), None))
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            "/api/v1/admin/registration",
+            Some(&token),
+            Some(json!({ "policy": "closed" })),
+        )
         .await;
-    assert_error(status, &body, StatusCode::FORBIDDEN, "registration_closed");
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
 
     // Only administrators manage the policy and invites.
     let (status, _, body) = h
@@ -2457,7 +2461,7 @@ async fn instance_settings_and_public_manifest() {
             "version"
         ]
     );
-    assert_eq!(manifest["registration"], "closed");
+    assert_eq!(manifest["registration"], "invite");
     assert_eq!(manifest["instanceId"], h.instance_id.to_string());
 
     // Recruiting communities are published with their games and size;
@@ -5197,7 +5201,8 @@ async fn steam_sign_in() {
             register(&ticket, "steam_player"),
         )
         .await;
-    assert_error(status, &body, StatusCode::FORBIDDEN, "registration_closed");
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["inviteCode"].is_string(), "{body}");
 
     // Registering under an open policy signs in at once, with no password.
     h.set_policy(&admin_token, "open").await;
@@ -5643,7 +5648,8 @@ async fn identity_keys() {
             register(&signed_a, &username),
         )
         .await;
-    assert_error(status, &body, StatusCode::FORBIDDEN, "registration_closed");
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["inviteCode"].is_string(), "{body}");
     h.set_policy(&admin_token, "open").await;
     let (status, body) = h
         .call_from(
@@ -23631,19 +23637,30 @@ async fn community_invite_registers_an_active_member() {
 
 #[tokio::test]
 #[ignore = "requires a dedicated PostgreSQL test database"]
-async fn community_invite_cannot_pass_closed_registration() {
+async fn a_fresh_server_lets_community_invites_in() {
     let _serial = serial().await;
     let mut h = Harness::behind([127, 0, 9, 2], "127.0.0.0/8").await;
+    // A new instance starts invite only: an invite always gets in.
+    let default: String = sqlx::query_scalar(
+        "SELECT column_default FROM information_schema.columns
+         WHERE table_name = 'instance_settings' AND column_name = 'registration_policy'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!(default.contains("'invite'"), "{default}");
     let (_, admin) = h.account("ci_admin", true).await;
     let token = h.login(&admin).await;
-    let id = community(&h, &token, "Closed Wing").await;
+    let id = community(&h, &token, "Fresh Wing").await;
     let (code, invite) = community_invite(&h, &token, &id, 10).await;
-    h.set_policy(&token, "closed").await;
     let (status, body) = h
         .register("127.0.9.20", signup(&unique("ci_new"), Some(&code)))
         .await;
-    assert_error(status, &body, StatusCode::FORBIDDEN, "registration_closed");
-    assert_eq!(invite_uses(&h, invite).await, 0);
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["status"], "active", "{body}");
+    assert_eq!(body["joinedCommunityId"], id.as_str(), "{body}");
+    assert!(is_member(&h, &id, body["id"].as_str().unwrap()).await);
+    assert_eq!(invite_uses(&h, invite).await, 1);
     h.cleanup().await;
 }
 
