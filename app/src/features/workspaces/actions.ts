@@ -1,4 +1,4 @@
-import type { DockviewApi } from 'dockview';
+import type { DockviewApi } from 'dockview-react';
 import type { ChannelType, Id } from '@/types/models';
 import type { ModuleId, ModuleParams, ShellView } from '@/types/workspace';
 import { services } from '@/services/container';

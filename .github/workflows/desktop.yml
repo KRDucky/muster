@@ -1,0 +1,74 @@
+name: Desktop CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - app/src-tauri/**
+      - app/package.json
+      - app/package-lock.json
+      - scripts/make-icon.py
+      - .github/workflows/desktop.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - app/src-tauri/**
+      - app/package.json
+      - app/package-lock.json
+      - scripts/make-icon.py
+      - .github/workflows/desktop.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A PR shares one group per branch and cancels superseded runs. Each push
+  # has a group of its own (its commit), so no queued run is ever replaced.
+  group: desktop-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  desktop:
+    name: Desktop transport tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: app/src-tauri
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      # rustup ships on the runner image: no third-party action, nothing mutable to pin.
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component clippy && rustup default 1.100.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+      # The transport crate has no system dependencies.
+      - name: Transport crate tests
+        run: cargo test --locked -p muster-transport
+      - name: Transport crate lints
+        run: cargo clippy --locked -p muster-transport --all-targets -- -D warnings
+      # The desktop crate (transport_cmd.rs tests) links WebKitGTK and D-Bus on Linux.
+      - name: Install Tauri system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libdbus-1-dev python3-pil
+      # The icons are generated, not committed (app/src-tauri/.gitignore); the build embeds them.
+      - name: Generate the app icons
+        working-directory: app
+        run: |
+          npm ci --no-audit --no-fund
+          python3 ../scripts/make-icon.py "$RUNNER_TEMP/muster-icon.png"
+          npx tauri icon "$RUNNER_TEMP/muster-icon.png"
+      - name: Desktop crate tests
+        run: cargo test --locked -p muster-desktop --lib
+      - name: Desktop crate lints
+        run: cargo clippy --locked -p muster-desktop --all-targets -- -D warnings

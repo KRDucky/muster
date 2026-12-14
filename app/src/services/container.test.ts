@@ -52,3 +52,76 @@ describe('desktop HTTP transport', () => {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
+
+describe('desktop link opens', () => {
+  it('reveals bug: a link the system browser could not open shows nothing', async () => {
+    const { watchLinkFailures } = await import('./container');
+    const handlers: Record<string, () => void> = {};
+    const toast = vi.fn();
+    await watchLinkFailures(async (event, handler) => { handlers[event] = handler as () => void; return () => {}; }, toast);
+    handlers['desktop-link-open-failed']?.();
+    expect(toast).toHaveBeenCalledWith("Couldn't open the link in your browser.");
+  });
+});
+
+describe('container init', () => {
+  afterEach(() => {
+    vi.doUnmock('@tauri-apps/api/event');
+    vi.doUnmock('@tauri-apps/api/core');
+    vi.doUnmock('./desktop/tauriBridge');
+    vi.resetModules();
+  });
+
+  it('reveals bug: two concurrent inits register the link-failure listener twice', async () => {
+    vi.resetModules();
+    const listen = vi.fn(async (_event: string) => () => {});
+    vi.doMock('@tauri-apps/api/event', () => ({ listen }));
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+    vi.doMock('./desktop/tauriBridge', async () => {
+      const { browserBridge } = await import('./desktop/browserBridge');
+      return { isTauri: () => true, createTauriBridge: async () => browserBridge };
+    });
+    const { initContainer: init } = await import('./container');
+    const [first, second] = await Promise.all([init(), init()]);
+    expect(second).toBe(first);
+    expect(listen.mock.calls.filter(([event]) => event === 'desktop-link-open-failed')).toHaveLength(1);
+  });
+
+  it('reveals bug: a retry after a failed start registers the link-failure listener again', async () => {
+    vi.resetModules();
+    const listen = vi.fn(async (_event: string) => () => {});
+    vi.doMock('@tauri-apps/api/event', () => ({ listen }));
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+    let fail = true;
+    vi.doMock('./desktop/tauriBridge', async () => {
+      const { browserBridge } = await import('./desktop/browserBridge');
+      return { isTauri: () => true, createTauriBridge: async () => { if (fail) throw new Error('no window'); return browserBridge; } };
+    });
+    const { initContainer: init } = await import('./container');
+    await expect(init()).rejects.toThrow('no window');
+    fail = false;
+    await init();
+    expect(listen.mock.calls.filter(([event]) => event === 'desktop-link-open-failed')).toHaveLength(1);
+  });
+
+  it('reveals bug: a failed link-failure subscription is an unhandled rejection', async () => {
+    vi.resetModules();
+    const listen = vi.fn(async (event: string) => { if (event === 'desktop-link-open-failed') throw new Error('no events'); return () => {}; });
+    vi.doMock('@tauri-apps/api/event', () => ({ listen }));
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+    vi.doMock('./desktop/tauriBridge', async () => {
+      const { browserBridge } = await import('./desktop/browserBridge');
+      return { isTauri: () => true, createTauriBridge: async () => browserBridge };
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { initContainer: init } = await import('./container');
+      await init();
+      // Vitest fails the run on an unhandled rejection; the failure is reported instead.
+      await new Promise((r) => setTimeout(r, 0));
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});

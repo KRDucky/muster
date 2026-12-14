@@ -11,8 +11,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: frontend-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A PR shares one group per branch and cancels superseded runs. Each push
+  # has a group of its own (its commit), so no queued run is ever replaced.
+  group: frontend-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   validate:

@@ -5,7 +5,7 @@ Licenses as published by each project at the time of writing; verify with `npx l
 | Package | Purpose | License |
 | --- | --- | --- |
 | react, react-dom | UI | MIT |
-| dockview, dockview-react | Docking layout (core / React bindings, v8) | MIT |
+| dockview-react | Docking layout (React bindings, v8; brings in dockview core) | MIT |
 | @radix-ui/react-* (dialog, dropdown-menu, popover, switch, tabs, tooltip) | Accessible primitives | MIT |
 | cmdk | Command palette | MIT |
 | zustand | Client state | MIT |

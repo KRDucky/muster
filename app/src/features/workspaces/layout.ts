@@ -1,4 +1,4 @@
-import type { DockviewApi, DockviewGroupPanel } from 'dockview';
+import type { DockviewApi, DockviewGroupPanel } from 'dockview-react';
 import type { ModuleId, ModuleParams, WorkspacePreset } from '@/types/workspace';
 import { getModule } from './modules';
 
