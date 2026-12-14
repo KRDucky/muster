@@ -245,6 +245,14 @@ pub fn navigation_decision(
     }
 }
 
+/// Whether the main frame, having started to load `main_frame_url`, must be sent
+/// back to the app. The page-load hook reports the main frame only, so unlike
+/// `navigation_decision` it can refuse the stream players on every platform
+/// without touching their iframes.
+pub fn returns_to_app(main_frame_url: &str, dev_url: Option<&str>) -> bool {
+    !is_app_navigation(main_frame_url, dev_url, false)
+}
+
 /// A new window (`target=_blank`, `window.open`). The shell never opens one; outside
 /// web and mail links go to the system, and the app's own pages are ignored.
 pub fn new_window_decision(url: &str, dev_url: Option<&str>) -> Navigation {
@@ -599,6 +607,29 @@ mod tests {
             reconnect_wait(MAX_RECONNECT_BACKOFF, Duration::ZERO),
             MAX_RECONNECT_BACKOFF
         );
+    }
+
+    #[test]
+    fn reveals_bug_main_window_stays_on_a_player_page_on_macos_and_linux() {
+        let dev = Some("http://localhost:1420/");
+        for url in [
+            "https://player.twitch.tv/?channel=x",
+            "https://www.youtube-nocookie.com/embed/abc",
+            "https://player.kick.com/x",
+            "https://evil.example/login",
+            "http://localhost:1421/",
+        ] {
+            assert!(returns_to_app(url, dev), "main frame on {url} must go back");
+        }
+        for url in [
+            "tauri://localhost/",
+            "http://tauri.localhost/index.html",
+            "http://localhost:1420/",
+            "about:blank",
+        ] {
+            assert!(!returns_to_app(url, dev), "main frame on {url} is the app");
+        }
+        assert!(returns_to_app("http://localhost:1420/", None));
     }
 
     #[test]

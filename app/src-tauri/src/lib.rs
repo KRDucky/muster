@@ -9,9 +9,11 @@ mod tray;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use muster_transport::{navigation_decision, new_window_decision, Navigation, OpenThrottle};
-use tauri::webview::NewWindowResponse;
-use tauri::{Url, WebviewWindowBuilder};
+use muster_transport::{
+    navigation_decision, new_window_decision, returns_to_app, Navigation, OpenThrottle,
+};
+use tauri::webview::{NewWindowResponse, PageLoadEvent};
+use tauri::{Emitter, Url, WebviewWindowBuilder};
 
 /// Whether wry's navigation hook also reports iframe loads (WebKitGTK and WKWebView
 /// do, with only the URL; WebView2 reports main-frame navigations only).
@@ -25,7 +27,9 @@ pub fn run() {
             // because only a window builder takes a new-window handler. The window
             // has no address bar, so it only ever shows the app. Navigations (which
             // also fire for iframes and redirects) never open anything; outside
-            // target=_blank / window.open links open in the system browser.
+            // target=_blank / window.open links open in the system browser. The
+            // page-load hook sees the main frame only, so a main frame that still
+            // ends up on another page (a stream player on macOS/Linux) goes back.
             let dev_url = app
                 .config()
                 .build
@@ -33,7 +37,18 @@ pub fn run() {
                 .clone()
                 .filter(|_| tauri::is_dev());
             let dev_url_new = dev_url.clone();
+            let dev_url_load = dev_url.clone();
+            // Where the bundled app is served (tauri.conf.json: no useHttpsScheme).
+            let app_url = dev_url.clone().unwrap_or_else(|| {
+                let bundled = if cfg!(windows) {
+                    "http://tauri.localhost/"
+                } else {
+                    "tauri://localhost/"
+                };
+                Url::parse(bundled).expect("app url")
+            });
             let throttle = Mutex::new(OpenThrottle::default());
+            let handle = app.handle().clone();
             let config = app
                 .config()
                 .app
@@ -51,14 +66,32 @@ pub fn run() {
                     let dev_url = dev_url_new.as_ref().map(Url::as_str);
                     let open =
                         new_window_decision(url.as_str(), dev_url) == Navigation::OpenExternally;
-                    if open
-                        && throttle
+                    let allowed = || {
+                        throttle
                             .lock()
                             .is_ok_and(|mut t| t.try_open(Instant::now()))
+                    };
+                    if open
+                        && allowed()
+                        && tauri_plugin_opener::open_url(url.as_str(), None::<&str>).is_err()
                     {
-                        let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
+                        // Fixed text: the URL or error may carry tokens.
+                        eprintln!("muster: could not open a link in the system browser");
+                        let _ = handle.emit(
+                            "desktop-link-open-failed",
+                            serde_json::json!({ "url": url.as_str() }),
+                        );
                     }
                     NewWindowResponse::Deny
+                })
+                .on_page_load(move |window, payload| {
+                    let dev_url = dev_url_load.as_ref().map(Url::as_str);
+                    if payload.event() == PageLoadEvent::Started
+                        && returns_to_app(payload.url().as_str(), dev_url)
+                        && window.navigate(app_url.clone()).is_err()
+                    {
+                        eprintln!("muster: could not return the window to the app");
+                    }
                 })
                 .build()?;
             Ok(())
