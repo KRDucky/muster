@@ -1962,8 +1962,9 @@ account and nobody else sees them. An event is a series:
   not both. Monthly events on the 29th–31st fall on the last day of shorter
   months.
 - Limits: title 1–200 characters on one line; description up to 4000;
-  location up to 200, one line; `start` and `recurrence.until` from 1900
-  to the end of 2199; `durationMinutes` 1–10080;
+  location up to 200, one line; `start` and `recurrence.until` between
+  1900 and 2199 (checked when they are set or changed); `durationMinutes`
+  1–10080;
   `participantLimit` 1–10000 or `null`.
 
 Endpoints:

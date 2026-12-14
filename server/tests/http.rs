@@ -11463,7 +11463,7 @@ async fn calendar_events() {
     ] {
         assert!(body["fields"][field].is_string(), "{field}: {body}");
     }
-    // Dates stay between 1900 and 2200.
+    // Dates stay between 1900 and 2199.
     for (start, until) in [
         ("0002-01-01T00:00:00Z", "2026-12-01T00:00:00Z"),
         ("9989-01-01T00:00:00Z", "9999-12-01T00:00:00Z"),
@@ -11485,8 +11485,45 @@ async fn calendar_events() {
         } else {
             "start"
         };
-        assert!(body["fields"][field].is_string(), "{start}: {body}");
+        assert_eq!(
+            body["fields"][field], "Between 1900 and 2199",
+            "{start}: {body}"
+        );
     }
+    // Only a change of the dates checks their range: an event stored before
+    // the range existed can still be renamed.
+    let (status, old) = call(
+        Method::POST,
+        events_in(&ops),
+        &host,
+        Some(json!({ "title": "Old", "start": "1950-01-01T00:00:00Z", "durationMinutes": 60, "timeZone": "UTC" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{old}");
+    let old_id: Uuid = old["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("UPDATE events SET starts_at = '1850-01-01T00:00:00Z' WHERE id = $1")
+        .bind(old_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, body) = call(
+        Method::PATCH,
+        event(&old["id"]),
+        &host,
+        Some(json!({ "title": "Older" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        Method::PATCH,
+        event(&old["id"]),
+        &host,
+        Some(json!({ "start": "1850-01-02T00:00:00Z" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    let (status, _) = call(Method::DELETE, event(&old["id"]), &host, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
     // Weekly at 19:00 Chicago time, before and after daylight saving ends.
     let (status, page) = list(

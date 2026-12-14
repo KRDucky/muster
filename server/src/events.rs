@@ -214,8 +214,9 @@ impl Fields {
     }
 
     /// `400 validation_failed` naming every bad field. The time zone is
-    /// checked against PostgreSQL's database.
-    async fn validate(mut self, conn: &mut PgConnection) -> ApiResult<Self> {
+    /// checked against PostgreSQL's database; the dates' range only when
+    /// `dates` changed, so events stored before it can still be edited.
+    async fn validate(mut self, conn: &mut PgConnection, dates: bool) -> ApiResult<Self> {
         self.title = self.title.trim().to_owned();
         self.location = self.location.trim().to_owned();
         let mut problems: Vec<(&str, &str)> = Vec::new();
@@ -239,9 +240,9 @@ impl Fields {
         }
         // Far-off dates make listing and export expand occurrences for
         // centuries.
-        let in_range = |at: OffsetDateTime| (1900..2200).contains(&at.year());
+        let in_range = |at: OffsetDateTime| !dates || (1900..2200).contains(&at.year());
         if !in_range(self.start) {
-            problems.push(("start", "Between 1900 and 2200"));
+            problems.push(("start", "Between 1900 and 2199"));
         }
         if !(1..=MAX_DURATION_MINUTES).contains(&self.duration_minutes) {
             problems.push(("durationMinutes", "1 to 10080 minutes"));
@@ -262,7 +263,7 @@ impl Fields {
             if rule.until.is_some_and(|until| until < self.start) {
                 problems.push(("recurrence.until", "Not before the start"));
             } else if rule.until.is_some_and(|until| !in_range(until)) {
-                problems.push(("recurrence.until", "Between 1900 and 2200"));
+                problems.push(("recurrence.until", "Between 1900 and 2199"));
             }
             if !(1..=MAX_COUNT).contains(&rule.count.unwrap_or(1)) {
                 problems.push(("recurrence.count", "1 to 1000"));
@@ -385,7 +386,7 @@ async fn create_in_channel(
     )
     .await?;
     space.ensure_open(&mut tx).await?;
-    let fields = Fields::from(input).validate(&mut tx).await?;
+    let fields = Fields::from(input).validate(&mut tx, true).await?;
     let event = insert(&mut tx, Some(id), None, session.user_id, &fields).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(event)))
@@ -399,7 +400,7 @@ async fn create_personal(
     Json(input): Json<NewEvent>,
 ) -> ApiResult<(StatusCode, Json<Event>)> {
     let mut tx = state.db.begin().await?;
-    let fields = Fields::from(input).validate(&mut tx).await?;
+    let fields = Fields::from(input).validate(&mut tx, true).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('events:' || $1::text, 0))")
         .bind(session.user_id)
         .execute(&mut *tx)
@@ -532,6 +533,7 @@ async fn update(
     let opened = open(&mut tx, id, session.user_id, true).await?;
     ensure_changeable(&mut tx, &opened).await?;
     let mut fields = Fields::from_row(&opened.row);
+    let dates = change.start.is_some() || change.recurrence.is_some();
     if let Some(title) = change.title {
         fields.title = title;
     }
@@ -556,7 +558,7 @@ async fn update(
     if let Some(limit) = change.participant_limit {
         fields.participant_limit = limit;
     }
-    let fields = fields.validate(&mut tx).await?;
+    let fields = fields.validate(&mut tx, dates).await?;
     let before = places(&mut tx, id, opened.row.participant_limit, None).await?;
     let rule = fields.recurrence.as_ref();
     sqlx::query(
