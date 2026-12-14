@@ -4,10 +4,10 @@ import type { RealtimeEvent } from '@/services/types';
 import { qk } from '@/hooks/queries';
 
 let push: (e: RealtimeEvent) => void = () => undefined;
-let serverChanged: (serverId: string) => void = () => undefined;
+let serverChanged: (serverId: string, state?: string) => void = () => undefined;
 vi.mock('@/services/container', () => ({
   services: () => ({
-    servers: { subscribe: (cb: (serverId: string) => void) => { serverChanged = cb; return () => undefined; } },
+    servers: { subscribe: (cb: (serverId: string, state?: string) => void) => { serverChanged = cb; return () => undefined; } },
     realtime: { subscribe: (listener: (e: RealtimeEvent) => void) => { push = listener; return () => undefined; } },
   }),
 }));
@@ -44,6 +44,21 @@ describe('bindRealtime', () => {
     expect(keys).toContainEqual(qk.me('https://a.example'));
     expect(keys).toContainEqual(qk.me());
     expect(keys).not.toContainEqual(['me']);
+  });
+
+  it('drops every cached answer from a server once its session ends, and keeps other servers\' answers', () => {
+    const qc = new QueryClient();
+    const A = 'https://a.example';
+    qc.setQueryData(qk.messages(`${A}|dm1`), { pages: [], pageParams: [] });
+    qc.setQueryData(qk.channel(`${A}|dm1`), { id: `${A}|dm1` });
+    qc.setQueryData(qk.permissions(`${A}|k1`), ['manage_channels']);
+    qc.setQueryData(qk.users([`${A}|u1`]), [{ id: `${A}|u1` }]);
+    qc.setQueryData(qk.messages('https://b.example|c1'), { pages: [], pageParams: [] });
+    bindRealtime(qc);
+    serverChanged(A, 'authenticated');
+    expect(qc.getQueryData(qk.messages(`${A}|dm1`))).toBeDefined();
+    serverChanged(A, 'signed-out');
+    expect(qc.getQueryCache().findAll().map((q) => q.queryKey)).toEqual([qk.messages('https://b.example|c1')]);
   });
 
   it('reloads the community lists when a server signs in or out', () => {

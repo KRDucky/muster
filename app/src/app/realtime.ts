@@ -1,9 +1,10 @@
-import type { InfiniteData, QueryClient } from '@tanstack/react-query';
+import type { InfiniteData, Query, QueryClient } from '@tanstack/react-query';
 import type { Channel, ForumPost, ForumThread, Id, Message } from '@/types/models';
 import type { Page } from '@/services/types';
 import { services } from '@/services/container';
 import { qk } from '@/hooks/queries';
 import { useTyping } from '@/stores/typingStore';
+import { isUsable } from '@/stores/serverStore';
 
 type MessagePages = InfiniteData<Page<Message>, string | undefined>;
 
@@ -21,7 +22,15 @@ type ThreadData = { thread: ForumThread; posts: ForumPost[] };
 /** Maps server push events onto the query cache. Production: WebSocket from the Rust backend. */
 export function bindRealtime(qc: QueryClient): () => void {
   // A server signing in, out or ending its session changes who "me" is on that server only.
-  const offServers = services().servers.subscribe((serverId) => {
+  const offServers = services().servers.subscribe((serverId, state) => {
+    // Signed out (or gone): nothing that server told the old account stays in memory or on screen. Open panels
+    // are reset (they show the server's state, not the old data); the rest is dropped. `connecting` is a recheck
+    // of the same session, not a change of account.
+    if (!isUsable(state) && state !== 'connecting') {
+      const fromServer = { predicate: (q: Query) => JSON.stringify(q.queryKey).includes(`${serverId}|`) };
+      void qc.resetQueries(fromServer).catch(() => undefined);
+      qc.removeQueries({ ...fromServer, type: 'inactive' });
+    }
     void qc.invalidateQueries({ queryKey: qk.account(serverId) });
     void qc.invalidateQueries({ queryKey: qk.sessions(serverId) });
     void qc.invalidateQueries({ queryKey: qk.me(serverId) });
