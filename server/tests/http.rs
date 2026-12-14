@@ -12200,6 +12200,49 @@ async fn event_rsvps() {
     )
     .await;
     assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    // Whoever can no longer see the calendar keeps a place they are
+    // promoted to but is not told: the note would show the event's title.
+    let later = "2030-01-19T17:30:00Z";
+    for token in [ben, cat] {
+        let (status, body) = call(
+            Method::PUT,
+            rsvp.clone(),
+            token,
+            Some(json!({ "occurrence": later, "status": "going" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{ops}/overrides"),
+            Some(&owner),
+            Some(json!({ "userId": id_of(cat), "deny": ["channels.view"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    // Listing hides notes about hidden channels; the live push does not,
+    // so count what was stored.
+    let stored = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM notifications WHERE user_id = $1 AND kind = 'event'",
+        )
+        .bind(id_of(cat).parse::<Uuid>().unwrap())
+        .fetch_one(&h.pool)
+    };
+    let cat_notes = stored().await.unwrap();
+    let (status, _) = call(
+        Method::PUT,
+        rsvp.clone(),
+        ben,
+        Some(json!({ "occurrence": later, "status": "declined" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, line) = call(Method::GET, roster_of(later), &owner, None).await;
+    assert_eq!(line["going"], ids(&[cat]));
+    assert_eq!(stored().await.unwrap(), cat_notes);
     // Archived calendars take no answers.
     sqlx::query("UPDATE channels SET archived = true WHERE id = $1")
         .bind(ops.parse::<Uuid>().unwrap())

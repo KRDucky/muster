@@ -845,7 +845,7 @@ async fn places(
 }
 
 /// Notifies members who have a place `after` a change but did not `before`,
-/// other than `actor`. Community events only.
+/// other than `actor`, who can view the calendar. Community events only.
 async fn notify_promoted(
     conn: &mut PgConnection,
     row: &Row,
@@ -854,7 +854,7 @@ async fn notify_promoted(
     after: &BTreeMap<OffsetDateTime, Vec<Uuid>>,
     actor: Option<Uuid>,
 ) -> Result<Vec<(Uuid, notifications::Notification)>, sqlx::Error> {
-    let Some(channel) = row.channel_id else {
+    let (Some(channel), Some(community)) = (row.channel_id, row.community_id) else {
         return Ok(Vec::new());
     };
     let mut sent = Vec::new();
@@ -865,6 +865,12 @@ async fn notify_promoted(
             .copied()
             .filter(|user| Some(*user) != actor && had.is_none_or(|had| !had.contains(user)))
             .collect();
+        // Only those who can still see the calendar: the note names the event.
+        let promoted = if promoted.is_empty() {
+            promoted
+        } else {
+            permissions::channel_viewers(conn, community, channel, &promoted).await?
+        };
         if !promoted.is_empty() {
             sent.extend(
                 notifications::notify_event_place(conn, &promoted, channel, row.id, *at, title)
