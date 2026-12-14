@@ -129,6 +129,37 @@ describe('administration', () => {
       expect(screen.queryByRole('checkbox', { name: /Edit the community's name/ })).toBeNull();
     });
 
+    it('keeps both of two quick permission changes', async () => {
+      await open('Officer');
+      fireEvent.click(await screen.findByRole('checkbox', { name: /Add reactions to messages/ }));
+      fireEvent.click(screen.getByRole('checkbox', { name: /Send messages in text channels/ }));
+      await waitFor(async () => {
+        const officer = (await services().administration.listRoles('vgc')).find((r) => r.id === 'officer');
+        expect(officer?.permissions).toEqual(expect.arrayContaining(['messages.react', 'messages.send', 'channels.manage']));
+      }, { timeout: 5000 }); // two saves, one after the other, each a read and a write
+    });
+
+    it("moving a role keeps another admin's change made since the list loaded", async () => {
+      await open('SC · Pilot');
+      const pilot = (await services().administration.listRoles('vgc')).find((r) => r.id === 'sc-pilot')!;
+      // Another admin renames it; this screen still shows the old name.
+      await services().administration.updateRole('vgc', 'sc-pilot', { name: 'Wingman', color: pilot.color, permissions: pilot.permissions, position: pilot.position });
+      fireEvent.click(screen.getByRole('button', { name: 'Move SC · Pilot up' }));
+      await waitFor(async () => {
+        const after = (await services().administration.listRoles('vgc')).find((r) => r.id === 'sc-pilot');
+        expect(after).toMatchObject({ name: 'Wingman', position: 2 });
+      });
+    });
+
+    it('says the permission list is loading, and offers a retry when it fails', async () => {
+      const list = vi.spyOn(services().administration, 'listPermissions').mockRejectedValueOnce(new ApiError('unavailable', 'Server unreachable', 503));
+      await open('Officer');
+      expect(await screen.findByText(/Couldn't load the permissions/)).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(await screen.findByRole('checkbox', { name: /Add reactions to messages/ })).toBeTruthy();
+      expect(list).toHaveBeenCalledTimes(2);
+    });
+
     it("shows the server's refusal to save", async () => {
       vi.spyOn(services().administration, 'updateRole').mockRejectedValue(new ApiError('forbidden', 'You do not have permission to do that', 403));
       await open('Officer');

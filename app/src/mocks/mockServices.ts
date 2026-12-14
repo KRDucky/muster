@@ -38,10 +38,16 @@ const placeholderSvg = (label: string) => `<svg xmlns="http://www.w3.org/2000/sv
 
 export function createMockServices(): Services {
   const db = structuredClone({ ...d, ...srv });
+  /** A role name as the server takes it (roles.rs `validate`): trimmed, 1 to 40 characters on one line. */
+  const roleName = (name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed || [...trimmed].length > 40 || /[\u0000-\u001f\u007f]/.test(trimmed)) invalid({ name: 'Must be 1 to 40 characters without control characters' });
+    return trimmed;
+  };
   /** A new role just above the default one, as the server makes it. */
   function addRole(communityId: Id, input: { name: string; color: string; permissions: string[]; groupId: Id | null }): Role {
     for (const r of db.roles) if (r.communityId === communityId && r.position >= 1) r.position += 1;
-    const role: Role = { id: nextId('r'), communityId, groupId: input.groupId, name: input.name, color: /^#[0-9a-f]{6}$/i.test(input.color) ? input.color : 'var(--mu-text-2)', position: 1, memberCount: 0, permissions: input.permissions };
+    const role: Role = { id: nextId('r'), communityId, groupId: input.groupId, name: input.name, color: /^#[0-9a-f]{6}$/i.test(input.color) ? input.color : 'var(--mu-text-2)', position: 1, memberCount: 0, permissions: [...input.permissions] };
     db.roles.push(role);
     return role;
   }
@@ -580,15 +586,15 @@ export function createMockServices(): Services {
     administration: {
       listRoles: (cid) => call('admin', () => db.roles.filter((r) => r.communityId === cid).sort((a, b) => b.position - a.position)),
       listPermissions: () => call('admin', () => PERMISSIONS),
-      createRole: (cid, input) => call('admin', () => addRole(cid, { name: input.name.trim(), color: input.color, permissions: input.permissions, groupId: input.groupId ?? null })),
+      createRole: (cid, input) => call('admin', () => addRole(cid, { name: roleName(input.name), color: input.color, permissions: input.permissions, groupId: input.groupId ?? null })),
       cloneRole: (cid, id) => call('admin', () => {
         const source = db.roles.find((r) => r.communityId === cid && r.id === id) ?? notFound('Role');
-        return addRole(cid, { name: `${source.name} copy`, color: source.color, permissions: [...source.permissions], groupId: source.groupId });
+        return addRole(cid, { name: roleName(`${source.name.slice(0, 35).trimEnd()} copy`), color: source.color, permissions: [...source.permissions], groupId: source.groupId });
       }),
       updateRole: (cid, id, input) => call('admin', () => {
         const mine = db.roles.filter((r) => r.communityId === cid);
         const role = mine.find((r) => r.id === id) ?? notFound('Role');
-        if (!input.name.trim()) invalid({ name: 'Must be 1 to 40 characters without control characters' });
+        const name = roleName(input.name);
         const highest = Math.max(...mine.map((r) => r.position));
         if (role.isDefault ? input.position !== 0 : input.position < 1 || input.position > highest) invalid({ position: 'Must be between 1 and the highest role position' });
         // As the server: the roles in between shift by one.
@@ -597,7 +603,7 @@ export function createMockServices(): Services {
           if (input.position > role.position && r.position > role.position && r.position <= input.position) r.position -= 1;
           if (input.position < role.position && r.position >= input.position && r.position < role.position) r.position += 1;
         }
-        Object.assign(role, { name: input.name.trim(), color: /^#[0-9a-f]{6}$/i.test(input.color) ? input.color : role.color, permissions: input.permissions, position: input.position });
+        Object.assign(role, { name, color: /^#[0-9a-f]{6}$/i.test(input.color) ? input.color : role.color, permissions: [...input.permissions], position: input.position });
         return role;
       }),
       deleteRole: (cid, id) => call('admin', () => { db.roles = db.roles.filter((r) => !(r.communityId === cid && r.id === id)); }),

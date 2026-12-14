@@ -829,29 +829,17 @@ mod tests {
 
     /// The web client's role editor reads `GET /permissions`; its mock mode
     /// uses app/src/mocks/permissions.json, which must say the same.
-    #[test]
-    fn the_web_clients_mock_catalogue_matches() {
+    #[tokio::test]
+    async fn the_web_clients_mock_catalogue_matches() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../app/src/mocks/permissions.json"
         );
         let mock: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).expect(path)).unwrap();
-        let served: Vec<serde_json::Value> = Permission::ALL
-            .iter()
-            .map(|p| {
-                serde_json::json!({
-                    "name": p.name(),
-                    "description": p.description(),
-                    "channelScoped": p.channel_scoped(),
-                })
-            })
-            .collect();
-        assert_eq!(
-            serde_json::Value::Array(served),
-            mock,
-            "update app/src/mocks/permissions.json"
-        );
+        // What GET /api/v1/permissions answers, serialized as it is served.
+        let served = serde_json::to_value(catalog().await.0).unwrap();
+        assert_eq!(served, mock, "update app/src/mocks/permissions.json");
     }
 
     fn set(permissions: &[Permission]) -> HashSet<Permission> {
