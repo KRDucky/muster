@@ -56,7 +56,8 @@ mod tests {
 
     #[tokio::test]
     async fn password_roundtrip() -> Result<()> {
-        let password = "a lengthy test passphrase".to_string();
+        // Made at run time: a literal here reads as a hard-coded credential.
+        let password = format!("test passphrase {}", uuid::Uuid::now_v7());
         let hash = hash_password(password.clone()).await?;
         let second = hash_password(password.clone()).await?;
         assert!(hash.starts_with("$argon2id$"));
@@ -68,9 +69,9 @@ mod tests {
                 crate::auth::limits::try_hash_slot().unwrap(),
             )
         };
-        assert!(verify(password, hash.clone()).await?);
-        assert!(!verify("wrong password".into(), hash).await?);
-        assert!(hash_password("short".into()).await.is_err());
+        assert!(verify(password.clone(), hash.clone()).await?);
+        assert!(!verify(password.to_uppercase(), hash).await?);
+        assert!(hash_password(password[..5].to_owned()).await.is_err());
         Ok(())
     }
 }
