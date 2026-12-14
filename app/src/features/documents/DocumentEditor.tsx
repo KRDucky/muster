@@ -55,6 +55,8 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   useEffect(() => setNote(''), [key]);
 
   const onLocalEdit = (markdown: string) => {
+    // Until this document's (or account's) text and base revision are loaded, the editor still holds the last one.
+    if (appliedKey.current !== keyRef.current) return;
     setSource(markdown);
     if (baseRevision.current === null || !keyRef.current) return;
     // The server text of the revision the draft builds on, so a draft changed back to it holds nothing unsaved.

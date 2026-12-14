@@ -6,6 +6,7 @@ import type { DocumentNode } from '@/types/models';
 import { ApiError } from '@/services/http/client';
 import { qk } from '@/hooks/queries';
 import { act } from '@testing-library/react';
+import { useLayoutEffect } from 'react';
 import { draftKey, hasUnsavedDocuments, useDocumentDrafts } from '@/stores/documentDraftStore';
 
 const A = 'https://a.example';
@@ -201,6 +202,27 @@ describe('document editor', () => {
     await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Other draft'));
     expect(note().value).toBe('');
     vi.mocked(window.confirm).mockRestore();
+  });
+
+  it('ignores edits after a document switch until the new document is loaded', async () => {
+    const OTHER = `${A}|p2`;
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(qk.doc(OTHER), { id: OTHER, markdown: 'Their text', revision: 7 });
+    documents.getContent.mockImplementation(async (id: string) => (id === OTHER ? { id: OTHER, markdown: 'Their text', revision: 7 } : { id: DOC, markdown: 'Old text', revision: 2 }));
+    // Types the moment the switch is on screen: after React commits it, before the editor's effects load it.
+    function TypeOnSwitch({ docId }: { docId: string }) {
+      useLayoutEffect(() => {
+        if (docId === OTHER) fireEvent.change(screen.getByLabelText('Markdown source'), { target: { value: 'Typed in the gap' } });
+      }, [docId]);
+      return null;
+    }
+    const at = (docId: string) => <QueryClientProvider client={client}><Tooltip.Provider><DocumentEditor docId={docId} node={{ ...node, id: docId }} /><TypeOnSwitch docId={docId} /></Tooltip.Provider></QueryClientProvider>;
+    const view = render(at(DOC));
+    fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Old text'));
+    view.rerender(at(OTHER));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Their text'));
+    expect(useDocumentDrafts.getState().drafts[draftKey(ME, OTHER)]).toBeUndefined();
   });
 
   it('refuses a note over 200 characters before sending', async () => {
