@@ -277,12 +277,13 @@ pub(crate) async fn discard(storage: &Operator, key: &str) {
 /// Bytes `sniff` looks at.
 const HEAD: usize = 12;
 
-/// `ftyp` major brands browsers play in a video element: MP4 video, iPhone
-/// H.264 QuickTime and M4A audio. HEIC/HEIF/AVIF photos and 3GP are not
-/// among them.
-const MP4_BRANDS: [[u8; 4]; 14] = [
-    *b"isom", *b"iso2", *b"iso4", *b"iso5", *b"iso6", *b"mp41", *b"mp42", *b"avc1", *b"dash",
-    *b"M4V ", *b"M4VP", *b"MSNV", *b"qt  ", *b"M4A ",
+/// `ftyp` major brands that are not video: HEIF/HEIC/AVIF still images and
+/// image sequences, Canon raw and JPEG XL. 3GP (`3g..`) is refused too; it
+/// rarely plays. Every other ISO media brand (MP4, QuickTime, M4A, M4B, F4V,
+/// ...) plays in a video element.
+const IMAGE_BRANDS: [[u8; 4]; 16] = [
+    *b"heic", *b"heix", *b"hevc", *b"hevx", *b"heim", *b"heis", *b"hevm", *b"hevs", *b"mif1",
+    *b"mif2", *b"msf1", *b"avif", *b"avis", *b"avio", *b"crx ", *b"jxl ",
 ];
 
 /// The content type and kind of a file, from its first bytes. Only formats
@@ -308,9 +309,9 @@ fn sniff(head: &[u8]) -> (&'static str, &'static str) {
             b'P',
             ..,
         ] => ("image/webp", "image"),
-        // An `ftyp` box names its brand: only those in `MP4_BRANDS`.
+        // An `ftyp` box names its brand: media unless an image or 3GP.
         [_, _, _, _, b'f', b't', b'y', b'p', a, b, c, d, ..]
-            if MP4_BRANDS.contains(&[*a, *b, *c, *d]) =>
+            if !IMAGE_BRANDS.contains(&[*a, *b, *c, *d]) && [*a, *b] != *b"3g" =>
         {
             ("video/mp4", "video")
         }
@@ -521,6 +522,10 @@ mod tests {
         // iPhone H.264 MOV and M4A audio play in a video element.
         assert_eq!(sniff(b"\0\0\0\x14ftypqt  "), ("video/mp4", "video"));
         assert_eq!(sniff(b"\0\0\0\x1cftypM4A "), ("video/mp4", "video"));
+        // Any other ISO media brand is still media.
+        assert_eq!(sniff(b"\0\0\0\x1cftypiso3"), ("video/mp4", "video"));
+        assert_eq!(sniff(b"\0\0\0\x1cftypM4B "), ("video/mp4", "video"));
+        assert_eq!(sniff(b"\0\0\0\x1cftypf4v "), ("video/mp4", "video"));
         assert_eq!(sniff(b"\x1A\x45\xDF\xA3"), ("video/webm", "video"));
         for other in [
             &b"<svg xmlns='http://www.w3.org/2000/svg'>"[..],
@@ -534,6 +539,11 @@ mod tests {
             b"\0\0\0\x18ftypmif1",
             b"\0\0\0\x1cftypavif",
             b"\0\0\0\x18ftyp3gp4",
+            b"\0\0\0\x18ftyp3g2a",
+            b"\0\0\0\x18ftypheix",
+            b"\0\0\0\x18ftypmsf1",
+            b"\0\0\0\x18ftypavis",
+            b"\0\0\0\x18ftypcrx ",
             b"\0\0\0\x18ftyp",
         ] {
             assert_eq!(sniff(other), ("application/octet-stream", "file"));

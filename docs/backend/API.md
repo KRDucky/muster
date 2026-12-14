@@ -1783,11 +1783,12 @@ channel can. Deleting the message deletes its files.
 route. One `Range` (`bytes=a-b`, `a-`, `-n`) is honoured with `206`, for
 seeking in videos; an unsatisfiable one is `416`. `kind` and the served
 `Content-Type` come from the file's bytes, never from its name or the
-uploader: PNG, JPEG, GIF and WebP are `image`; WebM and files whose `ftyp`
-brand is `isom`, `iso2`, `iso4`–`iso6`, `mp41`, `mp42`, `avc1`, `dash`,
-`M4V `, `M4VP`, `MSNV`, `qt  ` (QuickTime) or `M4A ` are `video`
-(`video/mp4`), served inline; everything else (SVG, HTML, HEIC/HEIF/AVIF
-photos and 3GP included) is a `file`,
+uploader: PNG, JPEG, GIF and WebP are `image`; WebM and ISO media files
+(an `ftyp` box: MP4, QuickTime, M4A, M4B, F4V, ...) are `video`
+(`video/mp4`), served inline, except image and 3GP brands; everything else
+is a `file`, including SVG, HTML, 3GP (`3g..`) and the image brands `heic`,
+`heix`, `hevc`, `hevx`, `heim`, `heis`, `hevm`, `hevs`, `mif1`, `mif2`,
+`msf1`, `avif`, `avis`, `avio`, `crx ` and `jxl `. A `file` is
 served as `application/octet-stream` with `Content-Disposition: attachment`.
 Every download is `nosniff` with `Content-Security-Policy: default-src 'none'; sandbox`.
 
