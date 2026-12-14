@@ -493,10 +493,41 @@ describe('direct messages and members', () => {
     listeners.forEach((l) => l(A, 'signed-out'));
     const after = communities.listDirectChannels();
     release();
-    await before;
+    // The old account's list is never returned either.
+    expect(await before.catch(() => [])).toEqual([]);
     expect(await after).toEqual([]);
     expect(identity.directory.get(tag(A, 'u2'))).toBeUndefined();
     await expect(communities.getChannel(tag(A, 'd2'))).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  it('never returns a read that was in flight when the session ended; a reconnect is no new session', async () => {
+    const listeners: ((origin: string, state: string) => void)[] = [];
+    const servers = { list: async () => [], subscribe: (cb: (origin: string, state: string) => void) => { listeners.push(cb); return () => undefined; } } as unknown as ServerConnectionService;
+    let release: () => void = () => undefined;
+    const { api } = fakeApi({ [A]: { 'GET /communities/k1/channels': () => new Promise((r) => { release = () => r(page([channel('c1')])); }) } });
+    const identity = createIdentity(api, undefined, servers);
+    const communities = createCommunities(api, identity.directory, servers, vi.fn());
+    const across = communities.getChannels(tag(A, 'k1'));
+    await Promise.resolve();
+    listeners.forEach((l) => l(A, 'unreachable'));
+    listeners.forEach((l) => l(A, 'authenticated'));
+    release();
+    expect((await across).map((c) => c.id)).toEqual([tag(A, 'c1')]);
+    const ended = communities.getChannels(tag(A, 'k1'));
+    await Promise.resolve();
+    listeners.forEach((l) => l(A, 'signed-out'));
+    release();
+    await expect(ended).rejects.toMatchObject({ code: 'unauthorized' });
+  });
+
+  it('lists members when the presence reply is not a list', async () => {
+    for (const reply of [null, { items: null }, { items: 'x' }]) {
+      const { communities } = setup({ [A]: {
+        'GET /communities/k1/members': page([{ userId: 'u2', username: 'bob', displayName: 'Bob' }]),
+        'GET /communities/k1/presence': reply,
+      } });
+      expect((await communities.listMembers(tag(A, 'k1'))).map((u) => u.displayName)).toEqual(['Bob']);
+    }
   });
 
   it('labels nobody when it cannot tell which participant I am', async () => {

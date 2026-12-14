@@ -90,18 +90,26 @@ export function createCommunities(
 ) {
   const channelCache = new Map<Id, Channel>();
   const myIds = new Map<string, Promise<string | undefined>>();
-  /** Each server's session count: a read started in an earlier session keeps nothing it learns. */
+  /**
+   * Each server's session count, moved on when its account goes (signed out, session ended, awaiting approval):
+   * a read started in an earlier session keeps and returns nothing (`fresh`). A reconnect is the same session.
+   */
   const sessions = new Map<string, number>();
   const begin = (origin: string) => {
     const session = sessions.get(origin) ?? 0;
     return { since: directory.version(), current: () => (sessions.get(origin) ?? 0) === session };
   };
-  // A session change on a server may be another account: forget who I am there, what I could see, and the
-  // reads still running for the last session (nobody joins them now).
-  servers.subscribe((origin) => {
-    sessions.set(origin, (sessions.get(origin) ?? 0) + 1);
+  const fresh = <T>(read: ReturnType<typeof begin>, value: T): T => {
+    if (!read.current()) throw new ApiError('unauthorized', 'Sign in to a server to continue.');
+    return value;
+  };
+  // A session change on a server may be another account: forget who I am there and what I could see. When the
+  // account goes, so do the reads still running for it (nobody joins them now).
+  servers.subscribe((origin, state) => {
     myIds.delete(origin);
     for (const id of channelCache.keys()) if (id.startsWith(`${origin}|`)) channelCache.delete(id);
+    if (state !== 'signed-out' && state !== 'pending-approval') return;
+    sessions.set(origin, (sessions.get(origin) ?? 0) + 1);
     directReads.delete(origin);
     for (const id of channelReads.keys()) if (id.startsWith(`${origin}|`)) channelReads.delete(id);
   });
@@ -152,7 +160,7 @@ export function createCommunities(
       for (const [cid, c] of channelCache) if (c.communityId === communityId) channelCache.delete(cid);
       channels.forEach((c) => channelCache.set(c.id, c));
     }
-    return { origin, wire: wire.filter((w) => channels.some((c) => c.id === tag(origin, w.id))), channels };
+    return fresh(read, { origin, wire: wire.filter((w) => channels.some((c) => c.id === tag(origin, w.id))), channels });
   });
 
   /**
@@ -175,7 +183,7 @@ export function createCommunities(
   const directOn = (origin: string) => shared(directReads, origin, async () => {
     const read = begin(origin);
     const [list, me] = await Promise.all([all(origin, '/direct-channels', isDirect), myId(origin)]);
-    return list.map((w) => toDirect(origin, w, me, read));
+    return fresh(read, list.map((w) => toDirect(origin, w, me, read)));
   });
 
   const live = {
@@ -189,14 +197,14 @@ export function createCommunities(
 
     async getGroups(communityId: Id): Promise<GameGroup[]> {
       const { origin, id } = untag(communityId);
-      const { since } = begin(origin);
+      const read = begin(origin);
       const [groups, categories, { wire }, members] = await Promise.all([
         all(origin, `/communities/${id}/groups`, isGroup),
         all(origin, `/communities/${id}/categories`, isCategory),
         channelsOf(communityId),
         all(origin, `/communities/${id}/members`, isMember),
       ]);
-      members.forEach((m) => directory.put(origin, { id: m.userId, username: m.username, displayName: m.displayName }, undefined, since));
+      fresh(read, members).forEach((m) => directory.put(origin, { id: m.userId, username: m.username, displayName: m.displayName }, undefined, read.since));
       const wide = `${communityId}#community`;
       return [
         { id: wide, communityId, name: 'Community', game: null, categories: categoriesOf(origin, wide, null, categories, wire) },
@@ -221,19 +229,20 @@ export function createCommunities(
       const read = begin(serverId);
       const wire = await api.call<unknown>(serverId, '/direct-channels', { method: 'POST', body: { userId: untag(userId).id } });
       if (!isDirect(wire)) throw unexpected();
-      return toDirect(serverId, wire, await myId(serverId), read);
+      return fresh(read, toDirect(serverId, wire, await myId(serverId), read));
     },
 
     async listMembers(communityId: Id): Promise<User[]> {
       const { origin, id } = untag(communityId);
       // Who is not offline (API.md "Presence"); events keep it current. Without it, what was known stays.
-      const since = directory.version();
+      const read = begin(origin);
       const [members, present] = await Promise.all([
         all(origin, `/communities/${id}/members`, isMember),
-        api.call<{ items?: { userId: string; presence: User['presence'] }[] }>(origin, `/communities/${id}/presence`).then((r) => r.items, () => undefined),
+        // Anything but a list of entries is no presence (what was known stays).
+        api.call<unknown>(origin, `/communities/${id}/presence`).then((r) => (isRec(r) && Array.isArray(r.items) ? r.items.filter(isRec) : undefined), () => undefined),
       ]);
-      const presence = present && new Map(present.map((p) => [p.userId, p.presence]));
-      return members.map((m) => directory.put(origin, { id: m.userId, username: m.username, displayName: m.displayName }, presence && (presence.get(m.userId) ?? 'offline'), since));
+      const presence = present && new Map(present.map((p) => [p.userId, p.presence as User['presence']]));
+      return fresh(read, members).map((m) => directory.put(origin, { id: m.userId, username: m.username, displayName: m.displayName }, presence && (presence.get(m.userId) ?? 'offline'), read.since));
     },
 
     async getMyPermissions(communityId: Id): Promise<string[]> {
@@ -344,7 +353,7 @@ export function createCommunities(
       const channel = isChannel(created) ? toChannel(origin, communityId, created) : null;
       if (!channel) throw unexpected();
       if (read.current()) channelCache.set(channel.id, channel);
-      return channel;
+      return fresh(read, channel);
     },
 
     async updateChannel(communityId: Id, channelId: Id, patch: ChannelPatch): Promise<Channel> {
@@ -365,7 +374,7 @@ export function createCommunities(
       const channel = isChannel(updated) ? toChannel(origin, communityId, updated) : null;
       if (!channel) throw unexpected();
       if (read.current()) channelCache.set(channel.id, channel);
-      return channel;
+      return fresh(read, channel);
     },
 
     async deleteChannel(communityId: Id, channelId: Id) {
