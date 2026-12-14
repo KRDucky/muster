@@ -228,6 +228,24 @@ describe('chat', () => {
     expect(markRead).toHaveBeenCalledTimes(2);
   });
 
+  it('sends a waiting read when I leave the channel while the tab is hidden', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(<QueryClientProvider client={client}><Tooltip.Provider><ChatView channel={channel} /></Tooltip.Provider></QueryClientProvider>);
+    await screen.findByText('body m1');
+    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
+    messaging.listMessages.mockResolvedValue(page([msg('m2'), msg('m1')]));
+    await act(() => client.invalidateQueries());
+    await screen.findByText('body m2');
+    const state = vi.spyOn(document, 'visibilityState', 'get');
+    state.mockReturnValue('hidden');
+    try {
+      await new Promise((r) => setTimeout(r, 1200));
+      expect(markRead).toHaveBeenCalledTimes(1);
+      view.unmount();
+      expect(markRead).toHaveBeenCalledTimes(2);
+    } finally { state.mockRestore(); }
+  });
+
   it('sends no waiting read when I leave because I signed out', async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const view = render(<QueryClientProvider client={client}><Tooltip.Provider><ChatView channel={channel} /></Tooltip.Provider></QueryClientProvider>);

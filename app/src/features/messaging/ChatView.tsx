@@ -116,21 +116,22 @@ export function ChatView({ channel }: { channel: Channel }) {
   const readFailed = useRef<string | null>(null);
   // At most one read per second while a busy channel scrolls; a trailing one marks the last message.
   const lastRead = useRef(0);
-  const trailingRead = useRef<{ timer: ReturnType<typeof setTimeout>; send: () => void } | null>(null);
+  const trailingRead = useRef<{ timer: ReturnType<typeof setTimeout>; send: (leaving?: boolean) => void } | null>(null);
   // Leaving the channel sends a read still waiting, so the last message seen is marked; not when its server
   // signed me out (the gate closing unmounts the chat), which would only fail.
   useEffect(() => () => {
     if (!trailingRead.current) return;
     clearTimeout(trailingRead.current.timer);
     const origin = originOf(channel.id);
-    if (!origin || isUsable(services().servers.state(origin))) trailingRead.current.send();
+    if (!origin || isUsable(services().servers.state(origin))) trailingRead.current.send(true);
   }, [channel.id]);
   useEffect(() => {
     if (!newestId) return undefined;
-    const send = () => {
+    const send = (leaving = false) => {
+      // The server marks its newest message: never while hidden, when it may be one I have not seen. The read
+      // stays waiting: seeing the tab again or leaving the channel sends it.
+      if (!leaving && document.visibilityState === 'hidden') return;
       trailingRead.current = null;
-      // The server marks its newest message: never while hidden, when it may be one I have not seen.
-      if (document.visibilityState === 'hidden') return;
       lastRead.current = Date.now();
       services().communities.markRead(channel.id).then(() => { readFailed.current = null; }, (error: unknown) => {
         if (readFailed.current === channel.id) return;
