@@ -11838,6 +11838,15 @@ async fn calendar_events() {
     )
     .await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    // Stopping repetition sets no date, so it is not range-checked either.
+    let (status, body) = call(
+        Method::PATCH,
+        event(&old["id"]),
+        &host,
+        Some(json!({ "recurrence": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "stopping repetition: {body}");
     let (status, _) = call(Method::DELETE, event(&old["id"]), &host, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
@@ -12482,7 +12491,23 @@ async fn event_rsvps() {
     assert_eq!(roster().await["maybe"], json!([]));
 
     // Raising the limit promotes the waitlist; lowering it sends the last
-    // in back to wait.
+    // in back to wait. Ben also waits at two later weeks: one change tells
+    // him once, not once per occurrence.
+    let later_weeks = ["2030-01-12T18:00:00Z", "2030-01-19T18:00:00Z"];
+    let answer_at = |token: &str, at: &str, status: Value| {
+        call(
+            Method::PUT,
+            rsvp.clone(),
+            token,
+            Some(json!({ "occurrence": at, "status": status })),
+        )
+    };
+    for at in later_weeks {
+        for token in [ann, cat, ben] {
+            let (status, body) = answer_at(token, at, json!("going")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    }
     let event_path = format!("/api/v1/events/{}", op["id"].as_str().unwrap());
     let (status, _) = call(
         Method::PATCH,
@@ -12492,7 +12517,13 @@ async fn event_rsvps() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(event_notes(ben).await.len(), 1);
+    assert_eq!(event_notes(ben).await.len(), 1, "one note for one change");
+    for at in later_weeks {
+        for token in [ann, cat, ben] {
+            let (status, body) = answer_at(token, at, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    }
     assert_eq!(roster().await["going"], ids(&[cat, dan, ben]));
     let (status, _) = call(
         Method::PATCH,

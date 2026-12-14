@@ -115,18 +115,19 @@ pub(crate) async fn reauthenticate(
     .await?
     // Steam- or key-only: a field error too, not a 401 that signs out.
     .ok_or_else(|| ApiError::validation([("currentPassword", "This account has no password")]))?;
-    let attempt = account_attempt(&username).ok_or_else(ApiError::rate_limited)?;
+    // A busy server refuses before counting: that is no failed check.
     let permit = try_hash_slot().ok_or_else(busy)?;
+    let attempt = account_attempt(&username).ok_or_else(ApiError::rate_limited)?;
     let verified = verify_with_slot(password, password_hash.clone(), permit)
         .await
         .map_err(ApiError::internal)?;
     if !verified {
-        attempt.failed();
         return Err(ApiError::validation([(
             "currentPassword",
             "Incorrect password",
         )]));
     }
+    attempt.passed();
     Ok(Reauthenticated {
         username,
         password_hash,

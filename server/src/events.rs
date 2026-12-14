@@ -533,7 +533,8 @@ async fn update(
     let opened = open(&mut tx, id, session.user_id, true).await?;
     ensure_changeable(&mut tx, &opened).await?;
     let mut fields = Fields::from_row(&opened.row);
-    let dates = change.start.is_some() || change.recurrence.is_some();
+    // Clearing the recurrence (`null`) sets no date, so it is not checked.
+    let dates = change.start.is_some() || matches!(change.recurrence, Some(Some(_)));
     if let Some(title) = change.title {
         fields.title = title;
     }
@@ -871,8 +872,11 @@ async fn notify_promoted(
     }
     let viewers = permissions::channel_viewers(conn, community, channel, &everyone).await?;
     let mut sent = Vec::new();
+    // One note per member per change, at the earliest occurrence they were
+    // promoted at (`promoted` is in time order), not one per occurrence.
+    let mut told = std::collections::HashSet::new();
     for (at, mut users) in promoted {
-        users.retain(|user| viewers.contains(user));
+        users.retain(|user| viewers.contains(user) && told.insert(*user));
         if !users.is_empty() {
             sent.extend(
                 notifications::notify_event_place(conn, &users, channel, row.id, at, title).await?,

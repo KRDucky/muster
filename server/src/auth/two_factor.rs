@@ -289,9 +289,9 @@ async fn enable(
     }
     let attempt = account_attempt(&username).ok_or_else(ApiError::rate_limited)?;
     if !verify(&mut tx, session.user_id, &input.code, true).await? {
-        attempt.failed();
         return Err(incorrect_code());
     }
+    attempt.passed();
     sqlx::query("UPDATE user_totp SET enabled_at = now() WHERE user_id = $1")
         .bind(session.user_id)
         .execute(&mut *tx)
@@ -320,9 +320,9 @@ async fn disable(
     }
     let attempt = account_attempt(&username).ok_or_else(ApiError::rate_limited)?;
     if !verify(&mut tx, session.user_id, &input.code, false).await? {
-        attempt.failed();
         return Err(incorrect_code());
     }
+    attempt.passed();
     remove_all(&mut tx, session.user_id).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
@@ -342,9 +342,9 @@ async fn regenerate(
     }
     let attempt = account_attempt(&username).ok_or_else(ApiError::rate_limited)?;
     if !verify(&mut tx, session.user_id, &input.code, false).await? {
-        attempt.failed();
         return Err(incorrect_code());
     }
+    attempt.passed();
     let recovery_codes = new_recovery_codes(&mut tx, session.user_id).await?;
     tx.commit().await?;
     Ok(Json(RecoveryCodes { recovery_codes }))

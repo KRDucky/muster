@@ -2001,7 +2001,8 @@ recurrence, RSVP limits and XP/levels"). When a place frees up (someone
 changes their answer or leaves the community, or the limit is raised), the
 next in line has it at once. A member promoted by an answer change or a
 limit change gets an `event` notification if they can still view the
-calendar. Lowering the limit sends the
+calendar: one per change, for the earliest occurrence they were promoted
+at. Lowering the limit sends the
 latest to answer back to wait; choosing `going` again keeps one's place,
 choosing something else and then `going` goes to the back.
 

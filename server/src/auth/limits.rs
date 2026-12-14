@@ -46,13 +46,13 @@ static ACCOUNT_FAILURES: Limiter<String> = Limiter::new(ACCOUNT_FAILURE_LIMIT, A
 
 /// One credential check against an account (a normalized username),
 /// counted as a failure before the password or code is checked, so checks
-/// in flight at once can never pass the limit. Dropped without `failed`,
-/// the count is given back.
+/// in flight at once can never pass the limit. Only `passed` gives the
+/// count back: a check that ends any other way (a failure, an error, a
+/// panic) stays counted.
 #[must_use]
 pub struct AccountAttempt {
     account: String,
     window: Instant,
-    failed: bool,
 }
 
 /// Starts a credential check against `account`; `None` means refuse it.
@@ -61,22 +61,13 @@ pub fn account_attempt(account: &str) -> Option<AccountAttempt> {
     Some(AccountAttempt {
         account: account.to_owned(),
         window,
-        failed: false,
     })
 }
 
 impl AccountAttempt {
-    /// The check failed: it stays counted.
-    pub fn failed(mut self) {
-        self.failed = true;
-    }
-}
-
-impl Drop for AccountAttempt {
-    fn drop(&mut self) {
-        if !self.failed {
-            ACCOUNT_FAILURES.refund(&self.account, self.window);
-        }
+    /// The check passed: its count is given back.
+    pub fn passed(self) {
+        ACCOUNT_FAILURES.refund(&self.account, self.window);
     }
 }
 
@@ -111,14 +102,24 @@ mod account_tests {
             passed <= ACCOUNT_FAILURE_LIMIT as usize,
             "{passed} checks passed"
         );
-        let mut in_flight = in_flight.into_iter();
-        drop(in_flight.next());
-        let again = account_attempt(account).expect("a check that did not fail is given back");
-        in_flight.for_each(AccountAttempt::failed);
-        again.failed();
+        drop(in_flight);
         assert!(
             account_attempt(account).is_none(),
-            "failed checks stay counted"
+            "the checks stay counted"
+        );
+    }
+
+    /// A check that ends without passing (a failure, an error, a panic)
+    /// stays counted: the limit fails closed.
+    #[test]
+    fn a_check_that_never_passed_stays_counted() {
+        let account = "unpassed-checks-test";
+        for _ in 0..ACCOUNT_FAILURE_LIMIT {
+            drop(account_attempt(account).expect("under the limit"));
+        }
+        assert!(
+            account_attempt(account).is_none(),
+            "checks that ended without passing stay counted"
         );
     }
 }
