@@ -33,9 +33,31 @@ const STEAM_TEST_ORIGIN: &str = "https://muster.test";
 
 /// Password hashing is capped at four concurrent workers; running these tests
 /// one at a time keeps them from tripping that limit.
+///
+/// Each test starts from a clean database: one that panicked never cleaned
+/// up, so every account, and what hangs off them, is cleared first. (Not
+/// per harness: some tests build a second one midway.)
 async fn serial() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::const_new(());
-    LOCK.lock().await
+    let guard = LOCK.lock().await;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+        .await
+        .expect("database");
+    db::initialize(&pool).await.expect("migrations");
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(database.ends_with("_test"), "not a test database");
+    let leftovers: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM users")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    purge(&pool, &leftovers).await;
+    pool.close().await;
+    guard
 }
 
 struct Harness {
