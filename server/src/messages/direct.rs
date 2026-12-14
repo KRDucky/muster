@@ -8,10 +8,7 @@
 //! off. Either may write while they still share one; the conversation stays
 //! readable after.
 
-use std::{
-    sync::{Mutex, OnceLock},
-    time::Duration,
-};
+use std::time::Duration;
 
 use axum::{Router, extract::State, http::StatusCode, routing::get};
 use serde::{Deserialize, Serialize};
@@ -23,7 +20,7 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Page, PageQuery, Query},
     auth::Authenticated,
-    rate_limit::FixedWindow,
+    rate_limit::Limiter,
 };
 
 /// New conversations one account may start per `START_WINDOW`.
@@ -230,11 +227,8 @@ async fn start(
 }
 
 fn allow_start(user: Uuid) -> bool {
-    static LIMITER: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
-    LIMITER
-        .get_or_init(|| Mutex::new(FixedWindow::new(START_LIMIT, START_WINDOW)))
-        .lock()
-        .is_ok_and(|mut limiter| limiter.hit(user))
+    static LIMITER: Limiter<Uuid> = Limiter::new(START_LIMIT, START_WINDOW);
+    LIMITER.hit(user)
 }
 
 #[derive(Serialize, Deserialize)]

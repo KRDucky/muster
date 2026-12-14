@@ -8,10 +8,7 @@
 //! have their own per-file limit and no quota (Weft decision "Upload limits
 //! and storage quotas").
 
-use std::{
-    sync::{Mutex, OnceLock},
-    time::Duration,
-};
+use std::time::Duration;
 
 use axum::{
     Router,
@@ -32,7 +29,7 @@ use crate::{
     auth::Authenticated,
     files, metadata,
     permissions::Need,
-    rate_limit::FixedWindow,
+    rate_limit::Limiter,
 };
 
 /// Attachments per message.
@@ -160,11 +157,8 @@ pub(super) struct Attachment {
 }
 
 fn allow_upload(user: Uuid) -> bool {
-    static LIMITER: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
-    LIMITER
-        .get_or_init(|| Mutex::new(FixedWindow::new(UPLOAD_LIMIT, UPLOAD_WINDOW)))
-        .lock()
-        .is_ok_and(|mut limiter| limiter.hit(user))
+    static LIMITER: Limiter<Uuid> = Limiter::new(UPLOAD_LIMIT, UPLOAD_WINDOW);
+    LIMITER.hit(user)
 }
 
 #[derive(Deserialize)]

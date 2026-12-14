@@ -6,6 +6,7 @@ use std::{
     collections::HashMap,
     hash::Hash,
     net::IpAddr,
+    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -27,7 +28,8 @@ pub struct FixedWindow<K> {
 }
 
 impl<K: Hash + Eq> FixedWindow<K> {
-    pub fn new(limit: u32, window: Duration) -> Self {
+    /// Only through `Limiter`, which shares it safely.
+    fn new(limit: u32, window: Duration) -> Self {
         Self {
             limit,
             window,
@@ -92,6 +94,43 @@ impl<K: Hash + Eq> FixedWindow<K> {
     }
 }
 
+/// A `FixedWindow` shared by every request, made on first use: the one way
+/// to hold one, as `static LIMITER: Limiter<Uuid> = Limiter::new(..)`.
+/// A panic while it was locked leaves its counts valid, so a poisoned lock
+/// is used rather than refusing (or panicking) until restart.
+pub struct Limiter<K> {
+    limit: u32,
+    window: Duration,
+    window_counts: OnceLock<Mutex<FixedWindow<K>>>,
+}
+
+impl<K: Hash + Eq> Limiter<K> {
+    pub const fn new(limit: u32, window: Duration) -> Self {
+        Self {
+            limit,
+            window,
+            window_counts: OnceLock::new(),
+        }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, FixedWindow<K>> {
+        self.window_counts
+            .get_or_init(|| Mutex::new(FixedWindow::new(self.limit, self.window)))
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts one event for `key`; `false`, counting nothing, at the limit.
+    pub fn hit(&self, key: K) -> bool {
+        self.lock().hit(key)
+    }
+
+    /// Whether `key` is still under the limit, counting nothing.
+    pub fn allows(&self, key: &K) -> bool {
+        self.lock().allows(key)
+    }
+}
+
 /// Groups addresses the way they are allocated: one IPv4 address, or one
 /// IPv6 /64, which a single subscriber normally controls entirely.
 pub fn client_bucket(ip: IpAddr) -> IpAddr {
@@ -110,6 +149,25 @@ mod tests {
     use super::*;
 
     const WINDOW: Duration = Duration::from_secs(60);
+
+    /// A panic while a limiter is locked must not refuse (or panic) every
+    /// later request: its counts are still used.
+    #[test]
+    fn a_poisoned_limiter_still_counts() {
+        static LIMITER: Limiter<u32> = Limiter::new(2, WINDOW);
+        assert!(LIMITER.hit(1));
+        std::thread::spawn(|| {
+            let _held = LIMITER.lock();
+            panic!("poisoning the limiter");
+        })
+        .join()
+        .unwrap_err();
+        assert!(LIMITER.window_counts.get().unwrap().is_poisoned());
+        assert!(LIMITER.allows(&1));
+        assert!(LIMITER.hit(1));
+        assert!(!LIMITER.hit(1), "the count from before the panic is kept");
+        assert!(LIMITER.hit(2));
+    }
 
     #[test]
     fn limit_and_window_reset() {

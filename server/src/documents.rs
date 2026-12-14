@@ -12,10 +12,7 @@
 //! refused (`409 revision_conflict`) if someone saved since, so no edit is
 //! silently lost.
 
-use std::{
-    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
-    time::Duration,
-};
+use std::time::Duration;
 
 use axum::{
     Router,
@@ -34,7 +31,7 @@ use crate::{
     auth::Authenticated,
     communities, metadata,
     permissions::{self, Need, Permission, Scope},
-    rate_limit::FixedWindow,
+    rate_limit::Limiter,
 };
 
 const MAX_TITLE: usize = 120;
@@ -867,15 +864,7 @@ macro_rules! comment_columns {
     };
 }
 
-fn save_mutex() -> &'static Mutex<FixedWindow<Uuid>> {
-    static LIMITER: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
-    LIMITER.get_or_init(|| Mutex::new(FixedWindow::new(SAVE_LIMIT, SAVE_WINDOW)))
-}
-
-/// The counts stay valid if a holder panicked, so a poisoned lock is used.
-fn save_limiter() -> MutexGuard<'static, FixedWindow<Uuid>> {
-    save_mutex().lock().unwrap_or_else(PoisonError::into_inner)
-}
+static SAVES: Limiter<Uuid> = Limiter::new(SAVE_LIMIT, SAVE_WINDOW);
 
 /// One of `author`'s `SAVE_LIMIT` saves, taken before a revision is stored.
 /// Given back when dropped, unless `keep` is called once the revision is
@@ -885,7 +874,7 @@ struct SaveSlot(Option<Uuid>);
 
 impl SaveSlot {
     fn reserve(author: Uuid) -> Option<Self> {
-        let taken = save_limiter().hit(author);
+        let taken = SAVES.hit(author);
         taken.then(|| Self(Some(author)))
     }
 
@@ -897,17 +886,14 @@ impl SaveSlot {
 impl Drop for SaveSlot {
     fn drop(&mut self) {
         if let Some(author) = self.0.take() {
-            save_limiter().refund(&author);
+            SAVES.lock().refund(&author);
         }
     }
 }
 
 fn allow_comment(user: Uuid) -> bool {
-    static LIMITER: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
-    LIMITER
-        .get_or_init(|| Mutex::new(FixedWindow::new(COMMENT_LIMIT, COMMENT_WINDOW)))
-        .lock()
-        .is_ok_and(|mut limiter| limiter.hit(user))
+    static LIMITER: Limiter<Uuid> = Limiter::new(COMMENT_LIMIT, COMMENT_WINDOW);
+    LIMITER.hit(user)
 }
 
 /// `GET /api/v1/documents/{id}/comments?cursor&limit`: oldest first.
@@ -1086,24 +1072,6 @@ mod tests {
         }
         for _ in 0..SAVE_LIMIT {
             SaveSlot::reserve(author).expect("under the limit").keep();
-        }
-        assert!(SaveSlot::reserve(author).is_none());
-    }
-
-    #[test]
-    fn a_poisoned_save_limiter_still_counts() {
-        std::thread::spawn(|| {
-            let _held = save_mutex().lock();
-            panic!("poisoning the save limiter");
-        })
-        .join()
-        .unwrap_err();
-        assert!(save_mutex().is_poisoned());
-        let author = Uuid::now_v7();
-        for _ in 0..SAVE_LIMIT {
-            SaveSlot::reserve(author)
-                .expect("a poisoned limiter still allows")
-                .keep();
         }
         assert!(SaveSlot::reserve(author).is_none());
     }

@@ -5,7 +5,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -19,7 +19,7 @@ use crate::{
     api::{ApiError, ApiResult, Path},
     auth::Authenticated,
     permissions::Need,
-    rate_limit::FixedWindow,
+    rate_limit::Limiter,
 };
 
 /// At most one `typing.started` per member and channel in this window;
@@ -57,7 +57,7 @@ pub(super) async fn typing(
     session: Authenticated,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    static CALLS: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
+    static CALLS: Limiter<Uuid> = Limiter::new(CALL_LIMIT, CALL_WINDOW);
     static SHOWN: OnceLock<Mutex<LastShown>> = OnceLock::new();
 
     let mut tx = state.db.begin().await?;
@@ -67,17 +67,15 @@ pub(super) async fn typing(
     }
     access.ensure_open(&mut tx).await?;
     tx.commit().await?;
-    let call_allowed = CALLS
-        .get_or_init(|| Mutex::new(FixedWindow::new(CALL_LIMIT, CALL_WINDOW)))
-        .lock()
-        .is_ok_and(|mut calls| calls.hit(session.user_id));
-    if !call_allowed {
+    if !CALLS.hit(session.user_id) {
         return Err(ApiError::rate_limited());
     }
+    // Like a `Limiter`: a panic while it was locked leaves it valid.
     let show = SHOWN
         .get_or_init(Mutex::default)
         .lock()
-        .is_ok_and(|mut shown| shown.show((session.user_id, id), Instant::now()));
+        .unwrap_or_else(PoisonError::into_inner)
+        .show((session.user_id, id), Instant::now());
     if show {
         let mut viewers = access.audience(&state).await;
         viewers.retain(|viewer| *viewer != session.user_id);

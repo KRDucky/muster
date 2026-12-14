@@ -15,7 +15,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -37,7 +37,7 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Path},
     auth::Authenticated,
-    rate_limit::FixedWindow,
+    rate_limit::Limiter,
     realtime::Hub,
 };
 
@@ -317,17 +317,8 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/account/calls", get(settings).put(set_settings))
 }
 
-fn limited(name: &'static str, limit: u32, user: Uuid) -> ApiResult<()> {
-    static WINDOWS: OnceLock<Mutex<HashMap<&'static str, FixedWindow<Uuid>>>> = OnceLock::new();
-    let allowed = WINDOWS
-        .get_or_init(Mutex::default)
-        .lock()
-        .is_ok_and(|mut windows| {
-            windows
-                .entry(name)
-                .or_insert_with(|| FixedWindow::new(limit, WINDOW))
-                .hit(user)
-        });
+fn limited(limiter: &Limiter<Uuid>, user: Uuid) -> ApiResult<()> {
+    let allowed = limiter.hit(user);
     if allowed {
         Ok(())
     } else {
@@ -342,7 +333,8 @@ async fn start(
     Path(channel): Path<Uuid>,
 ) -> ApiResult<(StatusCode, Json<Call>)> {
     let user = session.user_id;
-    limited("start", START_LIMIT, user)?;
+    static STARTS: Limiter<Uuid> = Limiter::new(START_LIMIT, WINDOW);
+    limited(&STARTS, user)?;
     // Held until the call rings: leaving or a ban takes the communities'
     // lock exclusively, so none can commit between the check and the ring.
     let mut tx = state.db.begin().await?;
@@ -447,7 +439,8 @@ async fn signal(
     Json(input): Json<Signal>,
 ) -> ApiResult<StatusCode> {
     let user = session.user_id;
-    limited("signal", SIGNAL_LIMIT, user)?;
+    static SIGNALS: Limiter<Uuid> = Limiter::new(SIGNAL_LIMIT, WINDOW);
+    limited(&SIGNALS, user)?;
     if !input.data.is_object() || input.data.to_string().len() > SIGNAL_MAX {
         return Err(ApiError::invalid_request(
             "data must be a JSON object of at most 16 KiB",
