@@ -1314,11 +1314,14 @@ same parameters); every body uses camelCase.
   `direction` is `send` or `recv`; a receiving transport needs the client's
   `rtpCapabilities` and a sending one takes none (`400` otherwise). A member
   has at most one of each per community: creating another replaces it, and
-  closes what ran on the old one. A transport whose ICE has not connected
-  within 30 seconds is closed. A member's transports in every community
+  closes what ran on the old one. A member's transports in every community
   are closed once they have had no realtime socket for 10 seconds (a
-  client gone without leaving); a page reload keeps them.
+  client gone without leaving); a page reload keeps them, and so does an
+  OBS stream (below).
 - `POST /api/v1/media/transports/{id}/connect` `{ dtlsParameters }` → `204`.
+  From then on the transport is closed if its ICE has not connected within
+  15 seconds, or is lost and not regained within 15 seconds. One never
+  connected is kept.
   Needs `voice.connect` again; `400` `media_rejected` when mediasoup refuses
   the parameters (for example a second connect).
 - `POST /api/v1/media/transports/{id}/produce` `{ kind, source, rtpParameters }`
@@ -1419,6 +1422,7 @@ Off, the key endpoint answers `403` `ingest_disabled`.
 A stream also ends when its member loses `voice.share` or leaves voice (on
 the next routing pass), loses `voice.connect`, or its client vanishes
 without `DELETE` (DTLS closed, or ICE consent lapsing after 30 seconds).
+Closing the app does not end it.
 
 ## Voice — In progress (Backend 12)
 

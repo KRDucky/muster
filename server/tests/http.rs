@@ -19708,38 +19708,68 @@ async fn voice_media_ends_with_the_last_socket() {
     h.cleanup().await;
 }
 
-/// A member transport whose client never completes ICE is closed after a
-/// while rather than kept for good.
+/// A transport whose client sent its DTLS parameters but never completed
+/// ICE is closed after a while; one created and not yet connected (a
+/// listener nobody speaks to yet, mediasoup-client connecting lazily) is
+/// kept.
 #[tokio::test]
 #[ignore = "requires PostgreSQL (DATABASE_URL)"]
-async fn voice_closes_transports_never_connected() {
-    use muster_server::media::{Direction, close_unless_connected};
+async fn voice_closes_transports_ice_never_connects() {
     let _serial = serial().await;
     let rig = Rig::start().await;
     let media = rig.media.clone();
-    let h = Harness::build_with([127, 0, 1, 119], "", None, move |state| {
+    let mut h = Harness::build_with([127, 0, 1, 119], "", None, move |state| {
         state.with_media(Some(media))
     })
     .await;
-    let community_id = Uuid::now_v7();
-    let user = Uuid::now_v7();
-    let transport = rig
-        .media
-        .create_transport(community_id, user, Direction::Send, None)
-        .await
-        .unwrap();
-    close_unless_connected(
-        &h.state,
-        &transport,
-        community_id,
-        user,
-        std::time::Duration::from_millis(200),
+    let (_, owner) = h.account("vice_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Voice ICE").await;
+    let post = |path: &str, body: Value| {
+        let (h, token, path) = (&h, owner.clone(), path.to_owned());
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&token), Some(body)).await;
+            (status, body)
+        }
+    };
+    let (status, rtp) = post("/api/v1/media/capabilities", json!({ "communityId": id })).await;
+    assert_eq!(status, StatusCode::OK, "{rtp}");
+    let (status, recv) = post(
+        "/api/v1/media/transports",
+        json!({ "communityId": id, "direction": "recv", "rtpCapabilities": rtp }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{recv}");
+    let (status, send) = post(
+        "/api/v1/media/transports",
+        json!({ "communityId": id, "direction": "send" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{send}");
+    let send_path = format!("/api/v1/media/transports/{}", send["id"].as_str().unwrap());
+    let recv_path = format!("/api/v1/media/transports/{}", recv["id"].as_str().unwrap());
+    let dtls = json!({
+        "dtlsParameters": {
+            "role": "client",
+            "fingerprints": [{ "algorithm": "sha-256", "value":
+                "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99" }]
+        }
+    });
+    let (status, body) = post(&format!("{send_path}/connect"), dtls).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    // Past the server's ICE grace (15 seconds).
+    tokio::time::sleep(std::time::Duration::from_secs(17)).await;
+    let (status, _, _) = h.call(Method::DELETE, &recv_path, Some(&owner), None).await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "an unconnected transport is kept"
     );
-    drop(transport);
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-    assert!(
-        !rig.media.members(community_id).await.contains(&user),
-        "a transport that never connected is kept"
+    let (status, _, _) = h.call(Method::DELETE, &send_path, Some(&owner), None).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a connect without ICE is closed"
     );
     h.cleanup().await;
 }

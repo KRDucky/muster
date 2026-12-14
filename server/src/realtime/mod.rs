@@ -90,6 +90,8 @@ struct Connection {
 #[derive(Default)]
 pub struct Hub {
     connections: Mutex<HashMap<Uuid, Vec<Connection>>>,
+    /// Each user's newest connection id (`epoch`).
+    epochs: Mutex<HashMap<Uuid, u64>>,
     next_id: AtomicU64,
     /// The newest presence announcement started for each user; older ones
     /// that finish later are dropped, so the last event a client sees
@@ -107,6 +109,10 @@ impl Hub {
         if entry.len() >= MAX_CONNECTIONS_PER_USER {
             return None;
         }
+        self.epochs
+            .lock()
+            .expect("hub lock")
+            .insert(user, connection.id);
         entry.push(connection);
         Some(entry.len() == 1)
     }
@@ -124,6 +130,17 @@ impl Hub {
         } else {
             false
         }
+    }
+
+    /// Changes whenever `user` gets a new connection, so a timer started
+    /// when they left can tell they came back meanwhile.
+    pub(crate) fn epoch(&self, user: Uuid) -> u64 {
+        self.epochs
+            .lock()
+            .expect("hub lock")
+            .get(&user)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Whether the user has any open connection.
@@ -308,7 +325,7 @@ async fn run(state: AppState, mut socket: WebSocket) {
 
     if hub.unregister(user, id) {
         presence::announce(&state, user, false).await;
-        end_media_unless_back(&state, user);
+        end_media_unless_back(&state, user, hub.epoch(user));
     }
 }
 
@@ -316,10 +333,11 @@ async fn run(state: AppState, mut socket: WebSocket) {
 /// page reload's new socket comes well within it.
 const MEDIA_GRACE: Duration = Duration::from_secs(10);
 
-/// Closes `user`'s media in every community unless a socket of theirs
-/// comes back within `MEDIA_GRACE`: a client gone without leaving (sleep,
+/// Closes `user`'s media from the app (not a WHIP stream) in every
+/// community unless a socket of theirs comes back within `MEDIA_GRACE`
+/// (`epoch` is theirs as they left): a client gone without leaving (sleep,
 /// crash, lost network) would otherwise stay in voice for good.
-fn end_media_unless_back(state: &AppState, user: Uuid) {
+fn end_media_unless_back(state: &AppState, user: Uuid, epoch: u64) {
     if state.voice.is_none() {
         return;
     }
@@ -327,12 +345,14 @@ fn end_media_unless_back(state: &AppState, user: Uuid) {
     tokio::spawn(async move {
         tokio::time::sleep(MEDIA_GRACE).await;
         let Some(media) = state.media() else { return };
-        if state.realtime.is_connected(user) {
-            return;
-        }
+        // Back meanwhile, even if gone again (that leave has its own timer).
+        let back = || state.realtime.epoch(user) != epoch || state.realtime.is_connected(user);
         let mut ended = false;
         for community in media.communities().await {
-            if media.close_member(community, user).await {
+            if back() {
+                break;
+            }
+            if media.close_app(community, user).await {
                 tracing::info!(%community, %user, "media ended: no socket left");
                 crate::voice::resync(&state, community);
                 ended = true;
@@ -484,6 +504,23 @@ mod tests {
         assert!(!hub.unregister(user, a_id));
         assert!(hub.unregister(user, b_id));
         assert!(!hub.is_connected(user));
+    }
+
+    #[test]
+    fn a_return_changes_the_epoch() {
+        let hub = Hub::default();
+        let user = Uuid::now_v7();
+        let (a, _qa, _) = connection(&hub, Uuid::now_v7());
+        let a_id = a.id;
+        hub.register(user, a);
+        assert!(hub.unregister(user, a_id));
+        let gone = hub.epoch(user);
+        let (b, _qb, _) = connection(&hub, Uuid::now_v7());
+        let b_id = b.id;
+        hub.register(user, b);
+        assert_ne!(hub.epoch(user), gone, "a return is seen");
+        assert!(hub.unregister(user, b_id));
+        assert_ne!(hub.epoch(user), gone, "even once they left again");
     }
 
     #[test]

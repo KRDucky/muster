@@ -1537,6 +1537,49 @@ mod tests {
         }
     }
 
+    /// Closing the app's transports (its last socket gone) leaves a WHIP
+    /// stream running.
+    #[tokio::test]
+    async fn closing_the_app_keeps_the_stream() {
+        let engine = engine().await;
+        let (community, alice) = (Uuid::now_v7(), Uuid::now_v7());
+        let offer = Offer::parse(FFMPEG).unwrap();
+        let _stream = engine
+            .ingest(community, alice, &offer, false)
+            .await
+            .unwrap();
+        drop(
+            engine
+                .plain_transport(community, alice, Some("127.0.0.1:9".parse().unwrap()))
+                .await
+                .unwrap(),
+        );
+        assert!(engine.close_app(community, alice).await);
+        let mut sending = engine.senders(community).await;
+        sending.sort();
+        assert_eq!(
+            sending,
+            [(alice, Source::Screen), (alice, Source::ScreenAudio)]
+        );
+        assert!(!engine.close_app(community, alice).await, "nothing left");
+    }
+
+    /// A stream the engine refuses for a newcomer leaves no empty room.
+    #[tokio::test]
+    async fn a_refused_stream_leaves_no_room() {
+        let engine = engine().await;
+        let community = Uuid::now_v7();
+        // One SSRC in both sections: mediasoup refuses the second producer.
+        let clash = Offer::parse(&FFMPEG.replace("879687757", "879687758")).unwrap();
+        assert!(
+            engine
+                .ingest(community, Uuid::now_v7(), &clash, false)
+                .await
+                .is_err()
+        );
+        assert!(!engine.communities().await.contains(&community));
+    }
+
     /// The engine's side: a WHIP stream is the member's screen and its
     /// sound, on a transport of its own. A new one replaces it; ending it
     /// takes both down; it cannot start while the member shares a screen

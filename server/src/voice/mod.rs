@@ -89,6 +89,34 @@ impl Passes {
     }
 }
 
+/// Held while a community's passes run: if one panics, the community is
+/// freed, so later requests start passes again.
+struct Turn<'a> {
+    passes: &'a Passes,
+    community: uuid::Uuid,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.passes
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.community);
+        }
+    }
+}
+
+impl Passes {
+    fn turn(&self, community: uuid::Uuid) -> Turn<'_> {
+        Turn {
+            passes: self,
+            community,
+        }
+    }
+}
+
 pub use rooms::{reconcile, reconcile_with, run};
 pub use routing::sync;
 pub(crate) use routing::{may_send, resync};
@@ -136,5 +164,18 @@ mod tests {
         // Idle again.
         assert!(passes.ask(one));
         assert!(!passes.again(two));
+    }
+
+    #[test]
+    fn a_panicking_pass_frees_its_community() {
+        let passes = Passes::default();
+        let one = uuid::Uuid::now_v7();
+        assert!(passes.ask(one));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _turn = passes.turn(one);
+            panic!("pass failed");
+        }));
+        assert!(panicked.is_err());
+        assert!(passes.ask(one), "requests start passes again");
     }
 }

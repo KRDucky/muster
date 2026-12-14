@@ -54,6 +54,13 @@ async fn main() -> Result<()> {
         db.clone(),
         storage.clone(),
     ));
+    let media = match config.media.clone() {
+        Some(settings) => Some(Arc::new(
+            muster_server::media::Media::start(settings).await?,
+        )),
+        None => None,
+    };
+    let media_died = media.clone();
     let mut state = AppState::new(db, storage, instance_id, config.trusted_proxies.clone())
         .await?
         .with_public_url(config.public_url.clone())
@@ -69,12 +76,7 @@ async fn main() -> Result<()> {
             }
             None => None,
         })
-        .with_media(match config.media.clone() {
-            Some(settings) => Some(Arc::new(
-                muster_server::media::Media::start(settings).await?,
-            )),
-            None => None,
-        });
+        .with_media(media);
     if config.outbound_allow_local {
         tracing::warn!(
             "MUSTER_OUTBOUND_ALLOW_LOCAL is on: http:// and private addresses can be requested. \
@@ -100,14 +102,33 @@ async fn main() -> Result<()> {
         "Muster server started"
     );
 
+    let died = Arc::new(std::sync::atomic::AtomicBool::new(false));
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(muster_server::shutdown_signal())
+    .with_graceful_shutdown({
+        let died = died.clone();
+        async move {
+            tokio::select! {
+                () = muster_server::shutdown_signal() => {}
+                () = async {
+                    match &media_died {
+                        Some(media) => media.died().await,
+                        None => std::future::pending().await,
+                    }
+                } => died.store(true, std::sync::atomic::Ordering::SeqCst),
+            }
+        }
+    })
     .await?;
 
     tracing::info!("Muster server stopped");
+    // Exits with an error, so systemd or Docker's restart policy restarts
+    // the server with working voice.
+    if died.load(std::sync::atomic::Ordering::SeqCst) {
+        anyhow::bail!("A media worker died");
+    }
 
     Ok(())
 }

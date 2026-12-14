@@ -25,7 +25,11 @@ use std::{
     net::{IpAddr, SocketAddr},
     num::{NonZeroU8, NonZeroU32},
     ops::RangeInclusive,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -585,6 +589,8 @@ pub struct Media {
     /// Keeps the workers' threads alive.
     _manager: WorkerManager,
     workers: Vec<Worker>,
+    /// Told when a worker dies (`died`).
+    died: Arc<tokio::sync::Notify>,
     next: AtomicUsize,
     rooms: Mutex<Rooms>,
 }
@@ -601,6 +607,7 @@ impl Media {
     /// Starts `settings.workers` workers.
     pub async fn start(settings: Settings) -> Result<Self> {
         let manager = WorkerManager::new();
+        let died = Arc::new(tokio::sync::Notify::new());
         let mut workers = Vec::with_capacity(settings.workers);
         for _ in 0..settings.workers {
             let mut worker_settings = WorkerSettings::default();
@@ -610,11 +617,12 @@ impl Media {
                 .await
                 .context("Failed to start a media worker")?;
             worker
-                .on_dead(|result| {
-                    // Voice cannot recover in-process: exit, so the service
-                    // manager (systemd, Docker's restart policy) restarts us.
-                    tracing::error!(?result, "Media worker died; exiting");
-                    std::process::exit(1);
+                .on_dead({
+                    let died = died.clone();
+                    move |result| {
+                        tracing::error!(?result, "Media worker died");
+                        died.notify_one();
+                    }
                 })
                 .detach();
             workers.push(worker);
@@ -624,9 +632,17 @@ impl Media {
             settings,
             _manager: manager,
             workers,
+            died,
             next: AtomicUsize::new(0),
             rooms: Mutex::new(Rooms::default()),
         })
+    }
+
+    /// Resolves once a worker has died. Voice cannot recover in-process,
+    /// so the server shuts down and exits with an error for its service
+    /// manager to restart it.
+    pub async fn died(&self) {
+        self.died.notified().await;
     }
 
     /// `ok` while every worker runs.
@@ -991,9 +1007,7 @@ impl Media {
             .iter()
             .any(|planned| peer.producers.contains_key(&planned.source))
         {
-            if peer.is_empty() {
-                room.peers.remove(&user);
-            }
+            rooms.tidy(community, user);
             return Err(ApiError::conflict(
                 "A screen is already being shared from the app",
             ));
@@ -1029,19 +1043,17 @@ impl Media {
             ApiResult::Ok((transport, producers))
         }
         .await;
+        let (transport, producers) = match made {
+            Ok(made) => made,
+            Err(error) => {
+                rooms.tidy(community, user);
+                return Err(error);
+            }
+        };
         let peer = room.peers.entry(user).or_insert_with(|| Peer {
             router,
             ..Peer::default()
         });
-        let (transport, producers) = match made {
-            Ok(made) => made,
-            Err(error) => {
-                if peer.is_empty() {
-                    room.peers.remove(&user);
-                }
-                return Err(error);
-            }
-        };
         let sources = producers.iter().map(|(source, _)| *source).collect();
         peer.producers.extend(producers);
         peer.ingest = Some(Ingest {
@@ -1293,6 +1305,32 @@ impl Media {
         if room.peers.is_empty() {
             rooms.by_community.remove(&community);
         }
+        true
+    }
+
+    /// Closes `user`'s own transports in `community`, with what runs on
+    /// them, keeping a WHIP stream. `false` when they had none.
+    pub async fn close_app(&self, community: Uuid, user: Uuid) -> bool {
+        let mut rooms = self.rooms.lock().await;
+        let rooms = &mut *rooms;
+        let Some(peer) = rooms
+            .by_community
+            .get_mut(&community)
+            .and_then(|room| room.peers.get_mut(&user))
+        else {
+            return false;
+        };
+        if peer.transports.is_empty() {
+            return false;
+        }
+        for (_, transport) in peer.transports.drain() {
+            rooms.owners.remove(&transport.id());
+        }
+        let ingest = peer.ingest.as_ref().map(|i| i.sources.clone());
+        peer.producers
+            .retain(|source, _| ingest.as_ref().is_some_and(|i| i.contains(source)));
+        peer.consumers.clear();
+        rooms.tidy(community, user);
         true
     }
 
@@ -1622,32 +1660,53 @@ pub struct Consumed {
     pub rtp_parameters: RtpParameters,
 }
 
-/// Closes `user`'s `transport` in `community` unless its client has
-/// connected ICE within `after`.
-pub fn close_unless_connected(
-    state: &AppState,
-    transport: &WebRtcTransport,
-    community: Uuid,
-    user: Uuid,
-    after: std::time::Duration,
-) {
+/// Whether ICE, checked a grace after the client connected or lost it,
+/// has stalled.
+fn stalled(ice: mediasoup::types::data_structures::IceState) -> bool {
+    use mediasoup::types::data_structures::IceState;
+    // ICE-lite never goes back to `New`.
+    matches!(ice, IceState::New | IceState::Disconnected)
+}
+
+/// Closes `user`'s `transport` `after` from now if its ICE has stalled.
+fn close_if_stalled(state: &AppState, transport: &WebRtcTransport, user: Uuid, after: Duration) {
     // Weak: a transport closed or replaced meanwhile is not kept open.
     let (weak, id, state) = (transport.downgrade(), transport.id(), state.clone());
     tokio::spawn(async move {
         tokio::time::sleep(after).await;
-        // ICE never goes back to `New`, so this is one that never connected.
-        if weak.upgrade().is_none_or(|transport| {
-            transport.ice_state() != mediasoup::types::data_structures::IceState::New
-        }) {
+        if !weak
+            .upgrade()
+            .is_some_and(|transport| stalled(transport.ice_state()))
+        {
             return;
         }
         if let Some(media) = state.media()
-            && media.close_transport(id, user).await.is_ok()
+            && let Ok(community) = media.close_transport(id, user).await
         {
-            tracing::info!(%community, %user, "closed a transport ICE never connected");
+            tracing::info!(%community, %user, "closed a transport whose ICE stalled");
             crate::voice::resync(&state, community);
         }
     });
+}
+
+/// Watches `user`'s `transport` once its client connects it: closed when
+/// ICE has not connected `ICE_GRACE` later, or was lost and not regained
+/// within `ICE_GRACE`. A transport never connected is left alone: clients
+/// connect one only when they first send or receive on it.
+fn watch_ice(state: &AppState, transport: &WebRtcTransport, user: Uuid) {
+    close_if_stalled(state, transport, user, ICE_GRACE);
+    let (weak, state) = (transport.downgrade(), state.clone());
+    let runtime = tokio::runtime::Handle::current();
+    transport
+        .on_ice_state_change(move |ice| {
+            if ice == mediasoup::types::data_structures::IceState::Disconnected
+                && let Some(transport) = weak.upgrade()
+            {
+                let _runtime = runtime.enter();
+                close_if_stalled(&state, &transport, user, ICE_GRACE);
+            }
+        })
+        .detach();
 }
 
 /// One pass: closes the transports, with their producers and consumers, of
@@ -1812,8 +1871,9 @@ struct TransportDescriptor {
     dtls_parameters: DtlsParameters,
 }
 
-/// How long a client has to connect a new transport's ICE.
-const ICE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a member transport may go without ICE once its client has
+/// connected it (`watch_ice`).
+const ICE_GRACE: Duration = Duration::from_secs(15);
 
 /// `POST /api/v1/media/transports` `{ communityId, direction,
 /// rtpCapabilities? }`: a WebRTC transport, replacing the member's previous
@@ -1847,13 +1907,6 @@ async fn create_transport(
             input.rtp_capabilities,
         )
         .await?;
-    close_unless_connected(
-        &state,
-        &transport,
-        input.community_id,
-        session.user_id,
-        ICE_DEADLINE,
-    );
     // A new receiving transport gets consumers; a new sending one ends the
     // old one's microphone.
     crate::voice::resync(&state, input.community_id);
@@ -1911,6 +1964,7 @@ async fn connect(
         })
         .await
         .map_err(media_rejected)?;
+    watch_ice(&state, &transport, session.user_id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2836,6 +2890,18 @@ mod tests {
                 .status(),
             StatusCode::NOT_FOUND
         );
+    }
+
+    /// ICE that never connected (ICE-lite never goes back to `New`) or
+    /// was lost and not regained has stalled; a connection that came back
+    /// has not.
+    #[test]
+    fn ice_stalls() {
+        use mediasoup::types::data_structures::IceState;
+        assert!(stalled(IceState::New));
+        assert!(stalled(IceState::Disconnected));
+        assert!(!stalled(IceState::Connected));
+        assert!(!stalled(IceState::Completed));
     }
 
     /// A listener cut off after a failed pause, with nothing else left in
