@@ -2181,6 +2181,41 @@ async fn enrol(h: &Harness, token: &str) -> (String, Vec<String>) {
     (secret, codes)
 }
 
+/// A malformed code is refused without waiting for the account, which
+/// another request may hold.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn a_malformed_second_factor_does_not_wait_for_the_account() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 2, 205]).await;
+    let (id, member) = h.account("malformed", false).await;
+    let token = h.login(&member).await;
+    enrol(&h, &token).await;
+    let mut other = h.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let body = json!({ "username": member, "password": PASSWORD, "twoFactorCode": "not a code" });
+    let login = h.send(
+        Request::post("/api/v1/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    );
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(5), login).await;
+    other.rollback().await.unwrap();
+    let (status, _, body) = answered.expect("waited for the account lock");
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_second_factor",
+    );
+    h.cleanup().await;
+}
+
 /// Every sign-in locks the account before its TOTP row. Here another
 /// transaction holds the account and then wants the TOTP row, as key and
 /// Steam sign-in do: a password sign-in that took the TOTP row first would

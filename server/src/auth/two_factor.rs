@@ -107,13 +107,18 @@ pub(crate) async fn verify(
     input: &str,
     pending: bool,
 ) -> ApiResult<bool> {
+    let code = classify(input);
+    // What can never match is refused without waiting for the account.
+    if matches!(code, Code::Malformed) || (pending && matches!(code, Code::Recovery(_))) {
+        return Ok(false);
+    }
     // Lock order: the account, then its TOTP row, as every sign-in path
     // takes them; the other order can deadlock with key or Steam sign-in.
     sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
         .bind(user_id)
         .execute(&mut **tx)
         .await?;
-    match classify(input) {
+    match code {
         Code::Totp(code) => {
             let row: Option<(Vec<u8>, Option<i64>, String)> = sqlx::query_as(
                 "SELECT t.secret, t.last_used_step, u.username
