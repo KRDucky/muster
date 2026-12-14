@@ -396,8 +396,10 @@ servers that were closed became `invite`. To stop newcomers, stop making invites
   is pending). Approve returns `{ status: "active", joinedCommunityId? }`: when
   the server has exactly one active community, the account also becomes a
   member of it (`member.joined` webhook `via: approval`), unless banned from it.
-  Deny returns `{ status: "disabled" }`. The account update (`status`) still
-  works too. An account cannot be moved back to `pending`.
+  Deny returns `{ status: "disabled" }`. The account update cannot decide:
+  a `status` other than `pending` for a pending account is
+  `validation_failed` on `status` ("Use Approve or Deny"), and an account
+  cannot be moved back to `pending`.
 
 ### Identity keys
 

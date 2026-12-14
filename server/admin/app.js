@@ -324,7 +324,7 @@ function openEdit(account) {
   byId("edit-application").textContent = account.applicationMessage === null || account.applicationMessage === undefined
     ? "" : "Application message: " + (account.applicationMessage || "(none)");
   byId("edit-application").hidden = account.applicationMessage === null || account.applicationMessage === undefined;
-  byId("edit-status").disabled = account.isInstanceAdmin;
+  byId("edit-status").disabled = account.isInstanceAdmin || account.status === "pending"; // pending: Approve or Deny
   byId("reset-form").hidden = account.isInstanceAdmin;
   byId("reset-form").reset();
   byId("edit-panel").hidden = false;

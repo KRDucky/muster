@@ -1973,7 +1973,8 @@ async fn registration_policies_and_invites() {
         )
         .await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
-    let (status, _, _) = h
+    // Editing cannot approve: only Approve admits to the community.
+    let (status, _, body) = h
         .call(
             Method::PATCH,
             &format!("/api/v1/admin/users/{applicant_id}"),
@@ -1981,7 +1982,26 @@ async fn registration_policies_and_invites() {
             Some(json!({ "displayName": "Approved", "email": null, "status": "active" })),
         )
         .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert_eq!(body["fields"]["status"], "Use Approve or Deny", "{body}");
+    let (status, _, body) = h
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/admin/users/{applicant_id}"),
+            Some(&token),
+            Some(json!({ "displayName": "Approved", "email": null, "status": "pending" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/admin/users/{applicant_id}/approve"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     h.login(&applicant).await;
     let (status, _, body) = h
         .call(
