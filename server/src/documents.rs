@@ -12,10 +12,7 @@
 //! refused (`409 revision_conflict`) if someone saved since, so no edit is
 //! silently lost.
 
-use std::{
-    sync::{Mutex, OnceLock},
-    time::Duration,
-};
+use std::time::{Duration, Instant};
 
 use axum::{
     Router,
@@ -34,7 +31,7 @@ use crate::{
     auth::Authenticated,
     communities, metadata,
     permissions::{self, Need, Permission, Scope},
-    rate_limit::FixedWindow,
+    rate_limit::Limiter,
 };
 
 const MAX_TITLE: usize = 120;
@@ -48,6 +45,9 @@ const MAX_DOCUMENTS: i64 = 1000;
 /// Comments one account may post per `COMMENT_WINDOW`.
 const COMMENT_LIMIT: u32 = 20;
 const COMMENT_WINDOW: Duration = Duration::from_secs(60);
+/// Revisions (saves and restores) one account may store per `SAVE_WINDOW`.
+const SAVE_LIMIT: u32 = 30;
+const SAVE_WINDOW: Duration = Duration::from_secs(60);
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -497,22 +497,9 @@ async fn show(
 struct DocumentChange {
     title: Option<String>,
     /// `null` moves it to the top level.
-    #[serde(default, with = "double_option")]
+    #[serde(default, deserialize_with = "crate::api::double_option")]
     parent_id: Option<Option<Uuid>>,
     status: Option<String>,
-}
-
-/// Tells an absent field (`None`) from an explicit `null` (`Some(None)`).
-mod double_option {
-    use serde::{Deserialize, Deserializer};
-
-    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-    where
-        D: Deserializer<'de>,
-        T: Deserialize<'de>,
-    {
-        Option::<T>::deserialize(deserializer).map(Some)
-    }
 }
 
 /// `PATCH /api/v1/documents/{id}` `{ title?, parentId?, status? }`: editors.
@@ -664,7 +651,9 @@ fn revision_conflict(current: i32) -> ApiError {
     )
 }
 
-/// Sets the document's text as a new revision, under the document lock.
+/// Sets the document's text as a new revision, under the document lock;
+/// `None` if it is the text already there. Each stored revision is a full
+/// copy, so `author` may store `SAVE_LIMIT` per `SAVE_WINDOW` (`429`).
 async fn new_revision(
     conn: &mut PgConnection,
     id: Uuid,
@@ -672,7 +661,18 @@ async fn new_revision(
     markdown: &str,
     author: Uuid,
     note: &str,
-) -> ApiResult<Content> {
+) -> ApiResult<Option<(Content, SaveSlot)>> {
+    let unchanged: bool = sqlx::query_scalar("SELECT markdown = $2 FROM documents WHERE id = $1")
+        .bind(id)
+        .bind(markdown)
+        .fetch_one(&mut *conn)
+        .await?;
+    if unchanged {
+        return Ok(None);
+    }
+    let Some(slot) = SaveSlot::reserve(author) else {
+        return Err(ApiError::rate_limited());
+    };
     let revision = current + 1;
     sqlx::query(
         "UPDATE documents SET markdown = $2, revision = $3, updated_at = now() WHERE id = $1",
@@ -683,12 +683,12 @@ async fn new_revision(
     .execute(&mut *conn)
     .await?;
     record_revision(conn, id, revision, markdown, author, note).await?;
-    load_content(conn, id).await
+    Ok(Some((load_content(conn, id).await?, slot)))
 }
 
 /// `PUT /api/v1/documents/{id}/content` `{ markdown, baseRevision, note? }`:
 /// editors. `409 revision_conflict` unless `baseRevision` is the current
-/// revision.
+/// revision. Saving the current text stores no revision.
 async fn save(
     State(state): State<AppState>,
     session: Authenticated,
@@ -713,7 +713,7 @@ async fn save(
     if input.base_revision != current {
         return Err(revision_conflict(current));
     }
-    let content = new_revision(
+    let Some((content, slot)) = new_revision(
         &mut tx,
         id,
         current,
@@ -721,10 +721,14 @@ async fn save(
         session.user_id,
         &input.note,
     )
-    .await?;
+    .await?
+    else {
+        return Ok(Json(load_content(&mut tx, id).await?));
+    };
     communities::levels::award_activity(&mut tx, space.membership.community_id, session.user_id)
         .await?;
     tx.commit().await?;
+    slot.keep();
     Ok(Json(content))
 }
 
@@ -808,7 +812,7 @@ async fn revision(
 
 /// `POST /api/v1/documents/{id}/revisions/{revision}/restore`: editors.
 /// Saves that revision's text as a new revision; history is never
-/// rewritten.
+/// rewritten. Restoring the current text stores nothing.
 async fn restore(
     State(state): State<AppState>,
     session: Authenticated,
@@ -828,8 +832,13 @@ async fn restore(
     .await?
     .ok_or_else(ApiError::not_found)?;
     let note = format!("Restored revision {revision}");
-    let content = new_revision(&mut tx, id, current, &markdown, session.user_id, &note).await?;
+    let Some((content, slot)) =
+        new_revision(&mut tx, id, current, &markdown, session.user_id, &note).await?
+    else {
+        return Ok(Json(load_content(&mut tx, id).await?));
+    };
     tx.commit().await?;
+    slot.keep();
     Ok(Json(content))
 }
 
@@ -855,12 +864,36 @@ macro_rules! comment_columns {
     };
 }
 
+static SAVES: Limiter<Uuid> = Limiter::new(SAVE_LIMIT, SAVE_WINDOW);
+
+/// One of `author`'s `SAVE_LIMIT` saves, taken before a revision is stored.
+/// Given back when dropped, unless `keep` is called once the revision is
+/// committed: a save that fails uses up nothing, and saves sent at once
+/// cannot together pass the limit.
+struct SaveSlot(Option<(Uuid, Instant)>);
+
+impl SaveSlot {
+    fn reserve(author: Uuid) -> Option<Self> {
+        let window = SAVES.lock().take(author)?;
+        Some(Self(Some((author, window))))
+    }
+
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for SaveSlot {
+    fn drop(&mut self) {
+        if let Some((author, window)) = self.0.take() {
+            SAVES.lock().refund(&author, window);
+        }
+    }
+}
+
 fn allow_comment(user: Uuid) -> bool {
-    static LIMITER: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
-    LIMITER
-        .get_or_init(|| Mutex::new(FixedWindow::new(COMMENT_LIMIT, COMMENT_WINDOW)))
-        .lock()
-        .is_ok_and(|mut limiter| limiter.hit(user))
+    static LIMITER: Limiter<Uuid> = Limiter::new(COMMENT_LIMIT, COMMENT_WINDOW);
+    LIMITER.hit(user)
 }
 
 /// `GET /api/v1/documents/{id}/comments?cursor&limit`: oldest first.
@@ -1025,4 +1058,21 @@ async fn delete_comment(
         .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_slots_are_given_back_unless_kept() {
+        let author = Uuid::now_v7();
+        for _ in 0..SAVE_LIMIT * 2 {
+            drop(SaveSlot::reserve(author).expect("a dropped slot is given back"));
+        }
+        for _ in 0..SAVE_LIMIT {
+            SaveSlot::reserve(author).expect("under the limit").keep();
+        }
+        assert!(SaveSlot::reserve(author).is_none());
+    }
 }

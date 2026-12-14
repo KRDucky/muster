@@ -188,6 +188,10 @@ pub(super) async fn update(
             "Only accounts awaiting approval can stay pending",
         )]));
     }
+    // Approving also admits to the community: only `approve` does that.
+    if old_status == "pending" && input.status != "pending" {
+        return Err(ApiError::validation([("status", "Use Approve or Deny")]));
+    }
     sqlx::query(
         "UPDATE users SET display_name = $2, email = $3, status = $4, updated_at = now()
          WHERE id = $1",

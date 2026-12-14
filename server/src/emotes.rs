@@ -3,10 +3,7 @@
 //! renames and deletes them. Their bytes are stored like files (`files`)
 //! and count against the community's storage quota.
 
-use std::{
-    sync::{Mutex, OnceLock},
-    time::Duration,
-};
+use std::time::Duration;
 
 use axum::{
     Router,
@@ -27,7 +24,7 @@ use crate::{
     auth::Authenticated,
     communities, files,
     permissions::{self, Need, Permission, Scope},
-    rate_limit::FixedWindow,
+    rate_limit::Limiter,
 };
 
 /// Largest emote image, in bytes (also never above the instance's per-file
@@ -83,11 +80,8 @@ fn name_taken() -> ApiError {
 }
 
 fn allow_upload(user: Uuid) -> bool {
-    static LIMITER: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
-    LIMITER
-        .get_or_init(|| Mutex::new(FixedWindow::new(UPLOAD_LIMIT, UPLOAD_WINDOW)))
-        .lock()
-        .is_ok_and(|mut limiter| limiter.hit(user))
+    static LIMITER: Limiter<Uuid> = Limiter::new(UPLOAD_LIMIT, UPLOAD_WINDOW);
+    LIMITER.hit(user)
 }
 
 /// `GET /api/v1/communities/{id}/emotes`: every emote, by name.

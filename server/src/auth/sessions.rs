@@ -19,21 +19,9 @@ fn token_hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
-/// Trusted callers must authenticate the user before issuing a session.
-pub async fn issue_session(
-    pool: &PgPool,
-    user_id: Uuid,
-    user_agent: Option<&str>,
-    ip_address: Option<IpAddr>,
-) -> Result<String> {
-    let mut tx = pool.begin().await?;
-    let token = issue_session_in(&mut tx, user_id, user_agent, ip_address).await?;
-    tx.commit().await?;
-    Ok(token)
-}
-
-/// As `issue_session`, inside the caller's transaction, so a session and
+/// Issues a session inside the caller's transaction, so a session and
 /// whatever authenticated it (a spent ticket, a new account) commit together.
+/// Trusted callers must authenticate the user first.
 pub async fn issue_session_in(
     tx: &mut PgConnection,
     user_id: Uuid,
@@ -269,21 +257,28 @@ pub async fn run_session_cleanup(pool: PgPool) {
 mod tests {
     use super::*;
     use crate::auth::hash_password;
-    use crate::users::{self, NewUser};
     use sqlx::postgres::PgPoolOptions;
 
     async fn test_user(pool: &PgPool, prefix: &str) -> Result<Uuid> {
-        let suffix = Uuid::now_v7().simple().to_string();
-        let user = users::create(
-            pool,
-            &NewUser {
-                username: format!("{prefix}_{}", &suffix[20..]),
-                display_name: "Auth Test".into(),
-                email: None,
-            },
-        )
-        .await?;
-        Ok(user.id)
+        let id = Uuid::now_v7();
+        sqlx::query("INSERT INTO users (id, username, display_name) VALUES ($1, $2, 'Auth Test')")
+            .bind(id)
+            .bind(format!("{prefix}_{}", &id.simple().to_string()[20..]))
+            .execute(pool)
+            .await?;
+        Ok(id)
+    }
+
+    async fn issue_session(
+        pool: &PgPool,
+        user_id: Uuid,
+        user_agent: Option<&str>,
+        ip_address: Option<IpAddr>,
+    ) -> Result<String> {
+        let mut tx = pool.begin().await?;
+        let token = issue_session_in(&mut tx, user_id, user_agent, ip_address).await?;
+        tx.commit().await?;
+        Ok(token)
     }
 
     async fn add_credentials(pool: &PgPool, user_id: Uuid) -> Result<()> {

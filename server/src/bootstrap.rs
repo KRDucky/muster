@@ -26,13 +26,9 @@ fn read_credentials() -> Result<(String, String)> {
 
 async fn create_first_admin(pool: &PgPool, username: &str, password: String) -> Result<Uuid> {
     let username = username.trim().to_ascii_lowercase();
-    ensure!(
-        (3..=32).contains(&username.len())
-            && username
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'),
-        "Username must contain 3 to 32 lowercase letters, digits or underscores"
-    );
+    if let Some(problem) = crate::users::validate::username_problem(&username) {
+        anyhow::bail!("Username: {problem}");
+    }
     let hash = hash_password(password).await?;
     let mut tx = pool.begin().await?;
     sqlx::query("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE")

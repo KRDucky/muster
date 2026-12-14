@@ -29,7 +29,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Mutex, OnceLock},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -44,7 +44,7 @@ use crate::{
     api::{ApiError, ApiResult, Json},
     auth::Authenticated,
     permissions::Permission,
-    rate_limit::FixedWindow,
+    rate_limit::Limiter,
 };
 
 /// How long a transmission lasts without being renewed.
@@ -136,11 +136,8 @@ struct StartRequest {
 }
 
 fn limited(user: Uuid) -> ApiResult<()> {
-    static CALLS: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
-    let allowed = CALLS
-        .get_or_init(|| Mutex::new(FixedWindow::new(LIMIT, Duration::from_secs(60))))
-        .lock()
-        .is_ok_and(|mut calls| calls.hit(user));
+    static CALLS: Limiter<Uuid> = Limiter::new(LIMIT, Duration::from_secs(60));
+    let allowed = CALLS.hit(user);
     if allowed {
         Ok(())
     } else {

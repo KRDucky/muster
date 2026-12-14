@@ -22,11 +22,7 @@ mod webhooks;
 pub(crate) use access::direct_peer;
 pub(crate) use unread::unread_counts;
 
-use std::{
-    collections::HashMap,
-    sync::{Mutex, OnceLock},
-    time::Duration,
-};
+use std::{collections::HashMap, time::Duration};
 
 use axum::{
     Router,
@@ -46,7 +42,7 @@ use crate::{
     auth::Authenticated,
     communities, metadata, notifications,
     permissions::{Need, Permission},
-    rate_limit::FixedWindow,
+    rate_limit::Limiter,
 };
 use access::Access;
 
@@ -196,11 +192,8 @@ fn posting_permission(kind: &str) -> ApiResult<Permission> {
 }
 
 fn allow_send(user: Uuid) -> bool {
-    static LIMITER: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
-    LIMITER
-        .get_or_init(|| Mutex::new(FixedWindow::new(SEND_LIMIT, SEND_WINDOW)))
-        .lock()
-        .is_ok_and(|mut limiter| limiter.hit(user))
+    static LIMITER: Limiter<Uuid> = Limiter::new(SEND_LIMIT, SEND_WINDOW);
+    LIMITER.hit(user)
 }
 
 fn body_problem(body: &str) -> Option<&'static str> {
@@ -214,11 +207,8 @@ fn body_problem(body: &str) -> Option<&'static str> {
 }
 
 fn allow_react(user: Uuid) -> bool {
-    static LIMITER: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
-    LIMITER
-        .get_or_init(|| Mutex::new(FixedWindow::new(REACT_LIMIT, REACT_WINDOW)))
-        .lock()
-        .is_ok_and(|mut limiter| limiter.hit(user))
+    static LIMITER: Limiter<Uuid> = Limiter::new(REACT_LIMIT, REACT_WINDOW);
+    LIMITER.hit(user)
 }
 
 /// Sends `event` to the connected users who can view the channel now.

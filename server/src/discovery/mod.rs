@@ -37,7 +37,7 @@ use sqlx::{PgConnection, PgPool};
 use std::{
     env,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 use time::OffsetDateTime;
@@ -52,7 +52,7 @@ use crate::{
         key_cursor, parse_key_cursor,
     },
     config::parse_trusted_proxies,
-    rate_limit::{FixedWindow, client_bucket},
+    rate_limit::{Limiter, client_bucket},
 };
 use fetch::FetchError;
 
@@ -116,7 +116,7 @@ pub struct IndexerState {
     contact: Option<String>,
     trusted_proxies: Arc<[IpNet]>,
     fetch_slots: Arc<Semaphore>,
-    submissions: Arc<Mutex<FixedWindow<IpAddr>>>,
+    submissions: Arc<Limiter<IpAddr>>,
 }
 
 impl IndexerState {
@@ -128,10 +128,7 @@ impl IndexerState {
             contact: config.contact.clone(),
             trusted_proxies: config.trusted_proxies.clone().into(),
             fetch_slots: Arc::new(Semaphore::new(FETCH_SLOTS)),
-            submissions: Arc::new(Mutex::new(FixedWindow::new(
-                SUBMISSIONS_PER_CLIENT,
-                SUBMISSION_WINDOW,
-            ))),
+            submissions: Arc::new(Limiter::new(SUBMISSIONS_PER_CLIENT, SUBMISSION_WINDOW)),
         })
     }
 }
@@ -296,11 +293,7 @@ async fn register(
     ClientIp(client): ClientIp,
     Json(input): Json<Submission>,
 ) -> ApiResult<(StatusCode, Json<Entry>)> {
-    let allowed = state
-        .submissions
-        .lock()
-        .is_ok_and(|mut limiter| limiter.hit(client_bucket(client)));
-    if !allowed {
+    if !state.submissions.hit(client_bucket(client)) {
         return Err(ApiError::rate_limited());
     }
     let origin = Origin::parse(&input.url, state.allow_local)

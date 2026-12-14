@@ -5,10 +5,7 @@
 //! image type, the bytes count against the community's storage, and a
 //! replaced or removed icon's bytes are queued for deletion by the trigger.
 
-use std::{
-    sync::{Mutex, OnceLock},
-    time::Duration,
-};
+use std::time::Duration;
 
 use axum::{
     body::Body,
@@ -27,7 +24,7 @@ use crate::{
     auth::Authenticated,
     files,
     permissions::{self, Need, Permission, Scope},
-    rate_limit::FixedWindow,
+    rate_limit::Limiter,
 };
 
 /// The largest icon accepted: the emote limit.
@@ -37,11 +34,8 @@ const UPLOAD_LIMIT: u32 = 30;
 const UPLOAD_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 fn allow_upload(user: Uuid) -> bool {
-    static LIMITER: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
-    LIMITER
-        .get_or_init(|| Mutex::new(FixedWindow::new(UPLOAD_LIMIT, UPLOAD_WINDOW)))
-        .lock()
-        .is_ok_and(|mut limiter| limiter.hit(user))
+    static LIMITER: Limiter<Uuid> = Limiter::new(UPLOAD_LIMIT, UPLOAD_WINDOW);
+    LIMITER.hit(user)
 }
 
 #[derive(Serialize)]

@@ -26,7 +26,7 @@ use uuid::Uuid;
 use super::{
     Authenticated,
     account::{Reauthenticated, reauthenticate},
-    limits::record_account_failure,
+    limits::account_attempt,
     revoke_all_sessions,
 };
 use crate::{
@@ -107,7 +107,18 @@ pub(crate) async fn verify(
     input: &str,
     pending: bool,
 ) -> ApiResult<bool> {
-    match classify(input) {
+    let code = classify(input);
+    // What can never match is refused without waiting for the account.
+    if matches!(code, Code::Malformed) || (pending && matches!(code, Code::Recovery(_))) {
+        return Ok(false);
+    }
+    // Lock order: the account, then its TOTP row, as every sign-in path
+    // takes them; the other order can deadlock with key or Steam sign-in.
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    match code {
         Code::Totp(code) => {
             let row: Option<(Vec<u8>, Option<i64>, String)> = sqlx::query_as(
                 "SELECT t.secret, t.last_used_step, u.username
@@ -276,10 +287,11 @@ async fn enable(
     if is_enabled(&mut tx, session.user_id).await? {
         return Err(already_enabled());
     }
+    let attempt = account_attempt(&username).ok_or_else(ApiError::rate_limited)?;
     if !verify(&mut tx, session.user_id, &input.code, true).await? {
-        record_account_failure(&username);
         return Err(incorrect_code());
     }
+    attempt.passed();
     sqlx::query("UPDATE user_totp SET enabled_at = now() WHERE user_id = $1")
         .bind(session.user_id)
         .execute(&mut *tx)
@@ -306,10 +318,11 @@ async fn disable(
     if !is_enabled(&mut tx, session.user_id).await? {
         return Err(not_enabled());
     }
+    let attempt = account_attempt(&username).ok_or_else(ApiError::rate_limited)?;
     if !verify(&mut tx, session.user_id, &input.code, false).await? {
-        record_account_failure(&username);
         return Err(incorrect_code());
     }
+    attempt.passed();
     remove_all(&mut tx, session.user_id).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
@@ -327,10 +340,11 @@ async fn regenerate(
     if !is_enabled(&mut tx, session.user_id).await? {
         return Err(not_enabled());
     }
+    let attempt = account_attempt(&username).ok_or_else(ApiError::rate_limited)?;
     if !verify(&mut tx, session.user_id, &input.code, false).await? {
-        record_account_failure(&username);
         return Err(incorrect_code());
     }
+    attempt.passed();
     let recovery_codes = new_recovery_codes(&mut tx, session.user_id).await?;
     tx.commit().await?;
     Ok(Json(RecoveryCodes { recovery_codes }))

@@ -33,9 +33,31 @@ const STEAM_TEST_ORIGIN: &str = "https://muster.test";
 
 /// Password hashing is capped at four concurrent workers; running these tests
 /// one at a time keeps them from tripping that limit.
+///
+/// Each test starts from a clean database: one that panicked never cleaned
+/// up, so every account, and what hangs off them, is cleared first. (Not
+/// per harness: some tests build a second one midway.)
 async fn serial() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::const_new(());
-    LOCK.lock().await
+    let guard = LOCK.lock().await;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+        .await
+        .expect("database");
+    db::initialize(&pool).await.expect("migrations");
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(database.ends_with("_test"), "not a test database");
+    let leftovers: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM users")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    purge(&pool, &leftovers).await;
+    pool.close().await;
+    guard
 }
 
 struct Harness {
@@ -1973,7 +1995,8 @@ async fn registration_policies_and_invites() {
         )
         .await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
-    let (status, _, _) = h
+    // Editing cannot approve: only Approve admits to the community.
+    let (status, _, body) = h
         .call(
             Method::PATCH,
             &format!("/api/v1/admin/users/{applicant_id}"),
@@ -1981,7 +2004,26 @@ async fn registration_policies_and_invites() {
             Some(json!({ "displayName": "Approved", "email": null, "status": "active" })),
         )
         .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert_eq!(body["fields"]["status"], "Use Approve or Deny", "{body}");
+    let (status, _, body) = h
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/admin/users/{applicant_id}"),
+            Some(&token),
+            Some(json!({ "displayName": "Approved", "email": null, "status": "pending" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/admin/users/{applicant_id}/approve"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     h.login(&applicant).await;
     let (status, _, body) = h
         .call(
@@ -2137,6 +2179,101 @@ async fn enrol(h: &Harness, token: &str) -> (String, Vec<String>) {
         .map(|code| code.as_str().unwrap().to_owned())
         .collect();
     (secret, codes)
+}
+
+/// A malformed code is refused without waiting for the account, which
+/// another request may hold.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn a_malformed_second_factor_does_not_wait_for_the_account() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 2, 205]).await;
+    let (id, member) = h.account("malformed", false).await;
+    let token = h.login(&member).await;
+    enrol(&h, &token).await;
+    let mut other = h.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let body = json!({ "username": member, "password": PASSWORD, "twoFactorCode": "not a code" });
+    let login = h.send(
+        Request::post("/api/v1/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    );
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(5), login).await;
+    other.rollback().await.unwrap();
+    let (status, _, body) = answered.expect("waited for the account lock");
+    assert_error(
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "invalid_second_factor",
+    );
+    h.cleanup().await;
+}
+
+/// Every sign-in locks the account before its TOTP row. Here another
+/// transaction holds the account and then wants the TOTP row, as key and
+/// Steam sign-in do: a password sign-in that took the TOTP row first would
+/// deadlock with it.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn password_sign_in_locks_the_account_before_its_second_factor() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 2, 201]).await;
+    let (id, member) = h.account("lock_order", false).await;
+    let token = h.login(&member).await;
+    let (secret, _) = enrol(&h, &token).await;
+    sqlx::query("UPDATE user_totp SET last_used_step = NULL WHERE user_id = $1")
+        .bind(id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let mut other = h.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let body =
+        json!({ "username": member, "password": PASSWORD, "twoFactorCode": totp_code(&secret, 0) });
+    let login = h.send(
+        Request::post("/api/v1/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    );
+    let other_path = async {
+        // Wait until the sign-in is blocked on a lock.
+        for _ in 0..600 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let taken = sqlx::query("SELECT 1 FROM user_totp WHERE user_id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *other)
+            .await
+            .map(|_| ());
+        let _ = other.commit().await;
+        taken
+    };
+    let ((status, _, body), taken) = tokio::join!(login, other_path);
+    assert!(taken.is_ok(), "deadlock: {taken:?}");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    h.cleanup().await;
 }
 
 #[tokio::test]
@@ -5884,6 +6021,31 @@ async fn identity_keys() {
         .await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
     assert!(body["fields"]["currentPassword"].is_string());
+    // A password on an account without one is a field error, not a 401
+    // that would sign the client out.
+    for (path, body) in [
+        (
+            "/api/v1/account/keys",
+            json!({ "key": h.key_signed(&client(), &key_b).await, "label": "Laptop", "currentPassword": "guess" }),
+        ),
+        (
+            "/api/v1/auth/password",
+            json!({ "currentPassword": "guess", "newPassword": "a new passphrase here" }),
+        ),
+        (
+            "/api/v1/auth/2fa/totp/enable",
+            json!({ "currentPassword": "guess", "code": "000000" }),
+        ),
+    ] {
+        let (status, body) = h
+            .call_from(&client(), Method::POST, path, Some(&token), body)
+            .await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+        assert_eq!(
+            body["fields"]["currentPassword"], "This account has no password",
+            "{path}"
+        );
+    }
     let stranger = h.key_signed(&client(), &new_signing_key()).await;
     let new_b = h.key_signed(&client(), &key_b).await;
     let (status, body) = h
@@ -9944,6 +10106,286 @@ async fn community_emotes() {
     h.cleanup().await;
 }
 
+/// A save whose write fails stores nothing, so it uses up nothing.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn a_failed_document_save_uses_up_nothing() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 2, 204]).await;
+    let (_, owner) = h.account("df_owner", false).await;
+    let owner = h.login(&owner).await;
+    let unit = community(&h, &owner, "Failing Docs").await;
+    let (status, _, wiki) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/communities/{unit}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "documents", "name": "wiki" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{wiki}");
+    let (status, _, made) = h
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/channels/{}/documents",
+                wiki["id"].as_str().unwrap()
+            ),
+            Some(&owner),
+            Some(json!({ "title": "Orders", "markdown": "v0" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let content = format!("/api/v1/documents/{}/content", made["id"].as_str().unwrap());
+    // The database refuses revisions with this note: at the insert, or
+    // only at commit.
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION test_refuse_revision() RETURNS trigger
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let triggers = [
+        "CREATE TRIGGER test_refuse_revision BEFORE INSERT ON document_revisions
+         FOR EACH ROW WHEN (NEW.note = 'refuse me') EXECUTE FUNCTION test_refuse_revision()",
+        "CREATE CONSTRAINT TRIGGER test_refuse_revision AFTER INSERT ON document_revisions
+         DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW WHEN (NEW.note = 'refuse me') EXECUTE FUNCTION test_refuse_revision()",
+    ];
+    for attempt in 0..70 {
+        if attempt % 35 == 0 {
+            for statement in [
+                "DROP TRIGGER IF EXISTS test_refuse_revision ON document_revisions",
+                triggers[attempt / 35],
+            ] {
+                sqlx::query(statement).execute(&h.pool).await.unwrap();
+            }
+        }
+        let (status, _, body) = h
+            .call(
+                Method::PUT,
+                &content,
+                Some(&owner),
+                Some(json!({ "markdown": format!("v{attempt}x"), "baseRevision": 1, "note": "refuse me" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    }
+    for statement in [
+        "DROP TRIGGER test_refuse_revision ON document_revisions",
+        "DROP FUNCTION test_refuse_revision()",
+    ] {
+        sqlx::query(statement).execute(&h.pool).await.unwrap();
+    }
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &content,
+            Some(&owner),
+            Some(json!({ "markdown": "v1", "baseRevision": 1 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revision"], 2);
+    h.cleanup().await;
+}
+
+/// Saves sent at once cannot together store more than the limit.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn concurrent_document_saves_keep_to_the_limit() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 2, 206]).await;
+    let (_, owner) = h.account("dc_owner", false).await;
+    let owner = h.login(&owner).await;
+    let unit = community(&h, &owner, "Busy Docs").await;
+    let (status, _, wiki) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/communities/{unit}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "documents", "name": "wiki" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{wiki}");
+    let mut contents = Vec::new();
+    for n in 0..40 {
+        let (status, _, made) = h
+            .call(
+                Method::POST,
+                &format!(
+                    "/api/v1/channels/{}/documents",
+                    wiki["id"].as_str().unwrap()
+                ),
+                Some(&owner),
+                Some(json!({ "title": format!("Doc {n}"), "markdown": "v0" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        contents.push(format!(
+            "/api/v1/documents/{}/content",
+            made["id"].as_str().unwrap()
+        ));
+    }
+    // Each revision takes a while to store, so the saves overlap.
+    for statement in [
+        "CREATE OR REPLACE FUNCTION test_slow_revision() RETURNS trigger
+         LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.05); RETURN NEW; END $$",
+        "CREATE TRIGGER test_slow_revision BEFORE INSERT ON document_revisions
+         FOR EACH ROW EXECUTE FUNCTION test_slow_revision()",
+    ] {
+        sqlx::query(statement).execute(&h.pool).await.unwrap();
+    }
+    let saves = contents.iter().map(|content| {
+        h.call(
+            Method::PUT,
+            content,
+            Some(&owner),
+            Some(json!({ "markdown": "v1", "baseRevision": 1 })),
+        )
+    });
+    let statuses: Vec<StatusCode> = futures_util::future::join_all(saves)
+        .await
+        .into_iter()
+        .map(|(status, _, _)| status)
+        .collect();
+    for statement in [
+        "DROP TRIGGER test_slow_revision ON document_revisions",
+        "DROP FUNCTION test_slow_revision()",
+    ] {
+        sqlx::query(statement).execute(&h.pool).await.unwrap();
+    }
+    let stored = statuses.iter().filter(|s| **s == StatusCode::OK).count();
+    let refused = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert_eq!((stored, refused), (30, 10), "{statuses:?}");
+    h.cleanup().await;
+}
+
+/// Each stored revision is a full copy, so saving and restoring are
+/// limited per account; what stores nothing does not count.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn document_revisions_are_limited() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 2, 203]).await;
+    let (_, owner) = h.account("dl_owner", false).await;
+    let (_, reader) = h.account("dl_reader", false).await;
+    let owner = h.login(&owner).await;
+    let reader = h.login(&reader).await;
+    let unit = community(&h, &owner, "Limited Docs").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&reader),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, wiki) = h
+        .call(
+            Method::POST,
+            &format!("{base}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "documents", "name": "wiki" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{wiki}");
+    let (status, _, made) = h
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/channels/{}/documents",
+                wiki["id"].as_str().unwrap()
+            ),
+            Some(&owner),
+            Some(json!({ "title": "Orders", "markdown": "v0" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let document = format!("/api/v1/documents/{}", made["id"].as_str().unwrap());
+    // Published, so the reader sees it and is refused as a non-editor.
+    let (status, _, body) = h
+        .call(
+            Method::POST,
+            &format!("{document}/publish"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let save = |token: &str, markdown: String, base: i64| {
+        let (h, token, path) = (&h, token.to_owned(), format!("{document}/content"));
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::PUT,
+                    &path,
+                    Some(&token),
+                    Some(json!({ "markdown": markdown, "baseRevision": base })),
+                )
+                .await;
+            (status, body)
+        }
+    };
+    let restore = |revision: i64| {
+        let (h, owner, path) = (
+            &h,
+            owner.clone(),
+            format!("{document}/revisions/{revision}/restore"),
+        );
+        async move {
+            let (status, _, body) = h.call(Method::POST, &path, Some(&owner), None).await;
+            (status, body)
+        }
+    };
+    // Unchanged saves and restores, stale saves and refused saves store
+    // nothing and use up nothing.
+    for _ in 0..40 {
+        let (status, body) = save(&owner, "v0".into(), 1).await;
+        assert_eq!(body["revision"], 1, "{status} {body}");
+        let (status, body) = restore(1).await;
+        assert_eq!(body["revision"], 1, "{status} {body}");
+        let (status, body) = save(&owner, "stale".into(), 0).await;
+        assert_error(status, &body, StatusCode::CONFLICT, "revision_conflict");
+        let (status, body) = save(&reader, "mine".into(), 1).await;
+        assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    }
+    // Stored revisions, by saving or restoring, are limited.
+    let mut revision = 1;
+    let (status, body) = loop {
+        let (status, body) = if revision % 2 == 0 {
+            restore(1).await
+        } else {
+            save(&owner, format!("v{revision}"), revision).await
+        };
+        if status != StatusCode::OK || revision == 100 {
+            break (status, body);
+        }
+        revision += 1;
+        assert_eq!(body["revision"], revision, "{body}");
+    };
+    assert_error(status, &body, StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    assert_eq!(revision, 31, "30 revisions a minute");
+    // Revision 2 is not the current text, so restoring it would store one.
+    let (status, body) = restore(2).await;
+    assert_error(status, &body, StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    h.cleanup().await;
+}
+
 #[tokio::test]
 #[ignore = "requires a dedicated PostgreSQL test database"]
 async fn channel_documents() {
@@ -10175,6 +10617,16 @@ async fn channel_documents() {
     )
     .await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    // Saving what is already there stores nothing.
+    let (status, body) = call(
+        Method::PUT,
+        content.clone(),
+        &editor,
+        Some(json!({ "markdown": "# Hello", "baseRevision": 2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revision"], 2, "{body}");
 
     // History: newest first, in pages; restoring adds a revision.
     let revisions = format!("{}/revisions", doc(&handbook["id"]));
@@ -11059,6 +11511,106 @@ async fn media_gallery() {
     h.cleanup().await;
 }
 
+/// Occurrences are generated from the listed window, not from the event's
+/// start: an old daily event costs the same as a new one.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn event_occurrences_scale_with_the_window() {
+    let _serial = serial().await;
+    let h = Harness::new([127, 0, 2, 202]).await;
+    let local = |starts: &'static str,
+                 tz: &'static str,
+                 frequency: &'static str,
+                 step: i32,
+                 from: &'static str,
+                 to: &'static str| {
+        let pool = h.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT to_char(at AT TIME ZONE $2, 'YYYY-MM-DD HH24:MI')
+                 FROM muster_event_occurrences($1::timestamptz, $2, $3, $4, NULL, NULL, 60,
+                                               $5::timestamptz, $6::timestamptz) AS at",
+            )
+            .bind(starts)
+            .bind(tz)
+            .bind(frequency)
+            .bind(step)
+            .bind(from)
+            .bind(to)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    // Exactly the occurrences in the window, in local time across daylight
+    // saving, which starts in Chicago in that week.
+    assert_eq!(
+        local(
+            "1900-01-01 18:00 America/Chicago",
+            "America/Chicago",
+            "daily",
+            1,
+            "2199-03-07T12:00:00Z",
+            "2199-03-14T12:00:00Z"
+        )
+        .await,
+        [
+            "2199-03-07 18:00",
+            "2199-03-08 18:00",
+            "2199-03-09 18:00",
+            "2199-03-10 18:00",
+            "2199-03-11 18:00",
+            "2199-03-12 18:00",
+            "2199-03-13 18:00",
+        ]
+    );
+    assert_eq!(
+        local(
+            "1900-01-02 09:00 UTC",
+            "UTC",
+            "weekly",
+            2,
+            "2199-06-01T00:00:00Z",
+            "2199-07-01T00:00:00Z"
+        )
+        .await
+        .len(),
+        2
+    );
+    // Monthly on the 31st falls on the last day of shorter months.
+    assert_eq!(
+        local(
+            "1900-01-31 18:00 America/Chicago",
+            "America/Chicago",
+            "monthly",
+            1,
+            "2199-02-01T12:00:00Z",
+            "2199-05-01T12:00:00Z"
+        )
+        .await,
+        ["2199-02-28 18:00", "2199-03-31 18:00", "2199-04-30 18:00"]
+    );
+    // Fifty daily series from year 1 listed in year 9000: generating from
+    // each start would take millions of rows, far past the timeout.
+    let mut tx = h.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL statement_timeout = '2s'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM generate_series(1, 50) AS n,
+             muster_event_occurrences('0001-01-01T18:00:00Z'::timestamptz + n * interval '1 minute',
+                                      'America/Chicago', 'daily', 1, NULL, NULL, 60,
+                                      '9000-01-01T00:00:00Z', '9000-01-08T00:00:00Z')",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(count, 50 * 7);
+    tx.rollback().await.unwrap();
+    h.cleanup().await;
+}
+
 #[tokio::test]
 #[ignore = "requires a dedicated PostgreSQL test database"]
 async fn calendar_events() {
@@ -11227,6 +11779,76 @@ async fn calendar_events() {
     ] {
         assert!(body["fields"][field].is_string(), "{field}: {body}");
     }
+    // Dates stay between 1900 and 2199.
+    for (start, until) in [
+        ("0002-01-01T00:00:00Z", "2026-12-01T00:00:00Z"),
+        ("9989-01-01T00:00:00Z", "9999-12-01T00:00:00Z"),
+        ("2199-12-31T00:00:00Z", "2200-01-02T00:00:00Z"),
+    ] {
+        let (status, body) = call(
+            Method::POST,
+            events_in(&ops),
+            &host,
+            Some(json!({
+                "title": "Far", "start": start, "durationMinutes": 60, "timeZone": "UTC",
+                "recurrence": { "frequency": "daily", "until": until }
+            })),
+        )
+        .await;
+        assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+        let field = if start.starts_with("2199") {
+            "recurrence.until"
+        } else {
+            "start"
+        };
+        assert_eq!(
+            body["fields"][field], "Between 1900 and 2199",
+            "{start}: {body}"
+        );
+    }
+    // Only a change of the dates checks their range: an event stored before
+    // the range existed can still be renamed.
+    let (status, old) = call(
+        Method::POST,
+        events_in(&ops),
+        &host,
+        Some(json!({ "title": "Old", "start": "1950-01-01T00:00:00Z", "durationMinutes": 60, "timeZone": "UTC" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{old}");
+    let old_id: Uuid = old["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("UPDATE events SET starts_at = '1850-01-01T00:00:00Z' WHERE id = $1")
+        .bind(old_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, body) = call(
+        Method::PATCH,
+        event(&old["id"]),
+        &host,
+        Some(json!({ "title": "Older" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        Method::PATCH,
+        event(&old["id"]),
+        &host,
+        Some(json!({ "start": "1850-01-02T00:00:00Z" })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    // Stopping repetition sets no date, so it is not range-checked either.
+    let (status, body) = call(
+        Method::PATCH,
+        event(&old["id"]),
+        &host,
+        Some(json!({ "recurrence": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "stopping repetition: {body}");
+    let (status, _) = call(Method::DELETE, event(&old["id"]), &host, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
     // Weekly at 19:00 Chicago time, before and after daylight saving ends.
     let (status, page) = list(
@@ -11869,7 +12491,23 @@ async fn event_rsvps() {
     assert_eq!(roster().await["maybe"], json!([]));
 
     // Raising the limit promotes the waitlist; lowering it sends the last
-    // in back to wait.
+    // in back to wait. Ben also waits at two later weeks: one change tells
+    // him once, not once per occurrence.
+    let later_weeks = ["2030-01-12T18:00:00Z", "2030-01-19T18:00:00Z"];
+    let answer_at = |token: &str, at: &str, status: Value| {
+        call(
+            Method::PUT,
+            rsvp.clone(),
+            token,
+            Some(json!({ "occurrence": at, "status": status })),
+        )
+    };
+    for at in later_weeks {
+        for token in [ann, cat, ben] {
+            let (status, body) = answer_at(token, at, json!("going")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    }
     let event_path = format!("/api/v1/events/{}", op["id"].as_str().unwrap());
     let (status, _) = call(
         Method::PATCH,
@@ -11879,7 +12517,13 @@ async fn event_rsvps() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(event_notes(ben).await.len(), 1);
+    assert_eq!(event_notes(ben).await.len(), 1, "one note for one change");
+    for at in later_weeks {
+        for token in [ann, cat, ben] {
+            let (status, body) = answer_at(token, at, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    }
     assert_eq!(roster().await["going"], ids(&[cat, dan, ben]));
     let (status, _) = call(
         Method::PATCH,
@@ -12112,6 +12756,49 @@ async fn event_rsvps() {
     )
     .await;
     assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    // Whoever can no longer see the calendar keeps a place they are
+    // promoted to but is not told: the note would show the event's title.
+    let later = "2030-01-19T17:30:00Z";
+    for token in [ben, cat] {
+        let (status, body) = call(
+            Method::PUT,
+            rsvp.clone(),
+            token,
+            Some(json!({ "occurrence": later, "status": "going" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &format!("{base}/channels/{ops}/overrides"),
+            Some(&owner),
+            Some(json!({ "userId": id_of(cat), "deny": ["channels.view"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    // Listing hides notes about hidden channels; the live push does not,
+    // so count what was stored.
+    let stored = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM notifications WHERE user_id = $1 AND kind = 'event'",
+        )
+        .bind(id_of(cat).parse::<Uuid>().unwrap())
+        .fetch_one(&h.pool)
+    };
+    let cat_notes = stored().await.unwrap();
+    let (status, _) = call(
+        Method::PUT,
+        rsvp.clone(),
+        ben,
+        Some(json!({ "occurrence": later, "status": "declined" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, line) = call(Method::GET, roster_of(later), &owner, None).await;
+    assert_eq!(line["going"], ids(&[cat]));
+    assert_eq!(stored().await.unwrap(), cat_notes);
     // Archived calendars take no answers.
     sqlx::query("UPDATE channels SET archived = true WHERE id = $1")
         .bind(ops.parse::<Uuid>().unwrap())
@@ -19058,6 +19745,20 @@ async fn automations() {
             .await
             .contains(&Uuid::parse_str(&verified).unwrap())
     );
+    // Accepting the same revision again triggers nothing.
+    let (status, _) = call(
+        Method::POST,
+        format!("/api/v1/channels/{rules}/page/accept"),
+        &member,
+        Some(json!({ "revision": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        run_due(&h.state).await.unwrap(),
+        0,
+        "a re-accept is not an event"
+    );
 
     // An automation acts on its creator's authority: when they lose it, it
     // pauses and says why; a manager can turn it back on as their own.
@@ -19172,11 +19873,19 @@ async fn automations() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, saved) = call(
+        Method::PUT,
+        format!("/api/v1/channels/{rules}/page"),
+        &owner,
+        Some(json!({ "markdown": "Be excellent, always", "baseRevision": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
     let (status, _) = call(
         Method::POST,
         format!("/api/v1/channels/{rules}/page/accept"),
         &member,
-        Some(json!({ "revision": 1 })),
+        Some(json!({ "revision": 2 })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);

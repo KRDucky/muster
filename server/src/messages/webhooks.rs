@@ -8,10 +8,7 @@
 //! ignores fields it does not know, so tools that post to Discord webhooks
 //! work by changing the address.
 
-use std::{
-    sync::{Mutex, OnceLock},
-    time::Duration,
-};
+use std::time::Duration;
 
 use axum::{
     Router,
@@ -32,7 +29,7 @@ use crate::{
     communities::record,
     invite_code, metadata,
     permissions::{self, Need, Permission, Scope},
-    rate_limit::FixedWindow,
+    rate_limit::Limiter,
 };
 
 const MAX_NAME: usize = 80;
@@ -304,11 +301,8 @@ struct Post {
 }
 
 fn allow_post(webhook: Uuid) -> bool {
-    static LIMITER: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
-    LIMITER
-        .get_or_init(|| Mutex::new(FixedWindow::new(POST_LIMIT, POST_WINDOW)))
-        .lock()
-        .is_ok_and(|mut limiter| limiter.hit(webhook))
+    static LIMITER: Limiter<Uuid> = Limiter::new(POST_LIMIT, POST_WINDOW);
+    LIMITER.hit(webhook)
 }
 
 /// `POST /api/v1/webhooks/{id}/{token}`: posts a message as the webhook.

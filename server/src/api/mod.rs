@@ -26,6 +26,17 @@ where
     serde::Deserialize::deserialize(deserializer)
 }
 
+/// For `#[serde(default, deserialize_with = "crate::api::double_option")]`
+/// on an `Option<Option<T>>`: tells an absent field (`None`) from an
+/// explicit `null` (`Some(None)`).
+pub fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
 use axum::{
     extract::Request,
     http::{HeaderValue, header},

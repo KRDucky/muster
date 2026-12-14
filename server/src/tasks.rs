@@ -389,26 +389,13 @@ async fn open(conn: &mut PgConnection, id: Uuid, user: Uuid) -> ApiResult<Opened
 struct TaskChange {
     title: Option<String>,
     /// `null` unassigns.
-    #[serde(default, with = "double_option")]
+    #[serde(default, deserialize_with = "crate::api::double_option")]
     assignee_id: Option<Option<Uuid>>,
     /// `null` clears the due day.
     #[serde(default, deserialize_with = "due_change")]
     due: Option<Option<Date>>,
     priority: Option<String>,
     done: Option<bool>,
-}
-
-/// Tells an absent field (`None`) from an explicit `null` (`Some(None)`).
-mod double_option {
-    use serde::{Deserialize, Deserializer};
-
-    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-    where
-        D: Deserializer<'de>,
-        T: Deserialize<'de>,
-    {
-        Option::<T>::deserialize(deserializer).map(Some)
-    }
 }
 
 /// As `double_option`, for a `YYYY-MM-DD` day.

@@ -6,14 +6,13 @@
 //! concurrent password hashing.
 
 use std::{
-    hash::Hash,
     net::IpAddr,
-    sync::{Mutex, OnceLock},
-    time::Duration,
+    sync::OnceLock,
+    time::{Duration, Instant},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::rate_limit::{FixedWindow, client_bucket};
+use crate::rate_limit::{Limiter, client_bucket};
 
 /// Credential attempts per client per minute (login and password change).
 const CLIENT_LIMIT: u32 = 10;
@@ -31,59 +30,45 @@ const ACCOUNT_WINDOW: Duration = Duration::from_secs(15 * 60);
 const REGISTRATION_LIMIT: u32 = 5;
 const REGISTRATION_WINDOW: Duration = Duration::from_secs(60 * 60);
 
-fn with<K>(
-    lock: &'static OnceLock<Mutex<FixedWindow<K>>>,
-    limit: u32,
-    window: Duration,
-    f: impl FnOnce(&mut FixedWindow<K>) -> bool,
-) -> bool
-where
-    K: Hash + Eq + Send + 'static,
-{
-    lock.get_or_init(|| Mutex::new(FixedWindow::new(limit, window)))
-        .lock()
-        .is_ok_and(|mut limiter| f(&mut limiter))
-}
-
 /// Counts one credential attempt from `client`; `false` means refuse it.
 pub fn allow_credential_attempt(client: IpAddr) -> bool {
-    static LIMITER: OnceLock<Mutex<FixedWindow<IpAddr>>> = OnceLock::new();
-    with(&LIMITER, CLIENT_LIMIT, CLIENT_WINDOW, |limiter| {
-        limiter.hit(client_bucket(client))
-    })
+    static LIMITER: Limiter<IpAddr> = Limiter::new(CLIENT_LIMIT, CLIENT_WINDOW);
+    LIMITER.hit(client_bucket(client))
 }
 
 /// Counts one registration attempt from `client`; `false` means refuse it.
 pub fn allow_registration(client: IpAddr) -> bool {
-    static LIMITER: OnceLock<Mutex<FixedWindow<IpAddr>>> = OnceLock::new();
-    with(
-        &LIMITER,
-        REGISTRATION_LIMIT,
-        REGISTRATION_WINDOW,
-        |limiter| limiter.hit(client_bucket(client)),
-    )
+    static LIMITER: Limiter<IpAddr> = Limiter::new(REGISTRATION_LIMIT, REGISTRATION_WINDOW);
+    LIMITER.hit(client_bucket(client))
 }
 
-static ACCOUNT_FAILURES: OnceLock<Mutex<FixedWindow<String>>> = OnceLock::new();
+static ACCOUNT_FAILURES: Limiter<String> = Limiter::new(ACCOUNT_FAILURE_LIMIT, ACCOUNT_WINDOW);
 
-/// Whether `account` (a normalized username) may attempt another credential check.
-pub fn account_may_attempt(account: &str) -> bool {
-    with(
-        &ACCOUNT_FAILURES,
-        ACCOUNT_FAILURE_LIMIT,
-        ACCOUNT_WINDOW,
-        |limiter| limiter.allows(&account.to_owned()),
-    )
+/// One credential check against an account (a normalized username),
+/// counted as a failure before the password or code is checked, so checks
+/// in flight at once can never pass the limit. Only `passed` gives the
+/// count back: a check that ends any other way (a failure, an error, a
+/// panic) stays counted.
+#[must_use]
+pub struct AccountAttempt {
+    account: String,
+    window: Instant,
 }
 
-/// Records a failed credential check against `account`.
-pub fn record_account_failure(account: &str) {
-    with(
-        &ACCOUNT_FAILURES,
-        ACCOUNT_FAILURE_LIMIT,
-        ACCOUNT_WINDOW,
-        |limiter| limiter.hit(account.to_owned()),
-    );
+/// Starts a credential check against `account`; `None` means refuse it.
+pub fn account_attempt(account: &str) -> Option<AccountAttempt> {
+    let window = ACCOUNT_FAILURES.take(account.to_owned())?;
+    Some(AccountAttempt {
+        account: account.to_owned(),
+        window,
+    })
+}
+
+impl AccountAttempt {
+    /// The check passed: its count is given back.
+    pub fn passed(self) {
+        ACCOUNT_FAILURES.refund(&self.account, self.window);
+    }
 }
 
 pub fn try_hash_slot() -> Option<OwnedSemaphorePermit> {
@@ -98,8 +83,43 @@ pub fn try_hash_slot() -> Option<OwnedSemaphorePermit> {
 /// Public invite previews per client: like sign-in attempts, in a bucket of
 /// their own so previews never use up a client's sign-in attempts.
 pub fn allow_invite_preview(client: IpAddr) -> bool {
-    static LIMITER: OnceLock<Mutex<FixedWindow<IpAddr>>> = OnceLock::new();
-    with(&LIMITER, CLIENT_LIMIT, CLIENT_WINDOW, |limiter| {
-        limiter.hit(client_bucket(client))
-    })
+    static LIMITER: Limiter<IpAddr> = Limiter::new(CLIENT_LIMIT, CLIENT_WINDOW);
+    LIMITER.hit(client_bucket(client))
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+
+    /// Checks in flight at once must not pass the account's failure limit:
+    /// each one counts before its password or code is checked.
+    #[test]
+    fn parallel_checks_never_pass_the_account_limit() {
+        let account = "parallel-checks-test";
+        let in_flight: Vec<_> = (0..25).filter_map(|_| account_attempt(account)).collect();
+        let passed = in_flight.len();
+        assert!(
+            passed <= ACCOUNT_FAILURE_LIMIT as usize,
+            "{passed} checks passed"
+        );
+        drop(in_flight);
+        assert!(
+            account_attempt(account).is_none(),
+            "the checks stay counted"
+        );
+    }
+
+    /// A check that ends without passing (a failure, an error, a panic)
+    /// stays counted: the limit fails closed.
+    #[test]
+    fn a_check_that_never_passed_stays_counted() {
+        let account = "unpassed-checks-test";
+        for _ in 0..ACCOUNT_FAILURE_LIMIT {
+            drop(account_attempt(account).expect("under the limit"));
+        }
+        assert!(
+            account_attempt(account).is_none(),
+            "checks that ended without passing stay counted"
+        );
+    }
 }

@@ -10,9 +10,7 @@ use uuid::Uuid;
 
 use super::{
     Authenticated, BearerToken, SESSION_SECONDS, account, hash_password, issue_session_in,
-    limits::{
-        account_may_attempt, allow_credential_attempt, record_account_failure, try_hash_slot,
-    },
+    limits::{account_attempt, allow_credential_attempt, try_hash_slot},
     password::verify_with_slot,
     revoke_session, two_factor,
 };
@@ -92,11 +90,10 @@ async fn login(
     if username.len() > 32 || input.password.len() > 1024 {
         return Err(invalid_credentials());
     }
-    if !account_may_attempt(&username) {
-        return Err(ApiError::rate_limited());
-    }
+    // A busy server refuses before counting: that is no failed check.
     let permit = try_hash_slot()
         .ok_or_else(|| ApiError::unavailable("Server is busy; try again shortly"))?;
+    let attempt = account_attempt(&username).ok_or_else(ApiError::rate_limited)?;
     // Pending accounts are looked up so a correct password can be told it
     // awaits approval; suspended and disabled ones look like unknown accounts.
     let account = sqlx::query_as::<_, (Uuid, String, bool)>(
@@ -115,9 +112,9 @@ async fn login(
         .await
         .map_err(ApiError::internal)?;
     let Some((id, _, pending)) = account.filter(|_| verified) else {
-        record_account_failure(&username);
         return Err(invalid_credentials());
     };
+    attempt.passed();
     if pending {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -148,9 +145,7 @@ pub(crate) async fn second_factor(
     if !two_factor::is_enabled(tx, user_id).await? {
         return Ok(());
     }
-    if !account_may_attempt(username) {
-        return Err(ApiError::rate_limited());
-    }
+    // Asking for the code is no check: only a code sent counts.
     let Some(code) = code else {
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
@@ -158,14 +153,15 @@ pub(crate) async fn second_factor(
             "Enter the code from your authenticator app or a recovery code",
         ));
     };
+    let attempt = account_attempt(username).ok_or_else(ApiError::rate_limited)?;
     if !two_factor::verify(tx, user_id, code, false).await? {
-        record_account_failure(username);
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "invalid_second_factor",
             "Incorrect or already used code",
         ));
     }
+    attempt.passed();
     Ok(())
 }
 

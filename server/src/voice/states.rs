@@ -7,10 +7,7 @@
 //! community's voice room is taken out of their channel, a short grace
 //! after joining so a client can finish connecting.
 
-use std::{
-    sync::{Mutex, OnceLock},
-    time::Duration,
-};
+use std::time::Duration;
 
 use axum::{
     Router,
@@ -29,7 +26,7 @@ use crate::{
     api::{ApiError, ApiResult, Json, Path},
     auth::Authenticated,
     permissions::{self, Need, Permission, Scope},
-    rate_limit::FixedWindow,
+    rate_limit::Limiter,
 };
 
 /// Selects a voice state from the row set `$v` with its mute and deafen.
@@ -86,11 +83,8 @@ pub(super) struct VoiceState {
 }
 
 fn limited(user: Uuid) -> ApiResult<()> {
-    static CALLS: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
-    let allowed = CALLS
-        .get_or_init(|| Mutex::new(FixedWindow::new(LIMIT, WINDOW)))
-        .lock()
-        .is_ok_and(|mut calls| calls.hit(user));
+    static CALLS: Limiter<Uuid> = Limiter::new(LIMIT, WINDOW);
+    let allowed = CALLS.hit(user);
     if allowed {
         Ok(())
     } else {

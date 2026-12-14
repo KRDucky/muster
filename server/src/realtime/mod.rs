@@ -20,7 +20,7 @@ use std::{
     collections::HashMap,
     net::IpAddr,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -46,7 +46,7 @@ use crate::{
     AppState,
     api::{ApiError, ClientIp},
     auth::{Principal, resolve_session},
-    rate_limit::{FixedWindow, client_bucket},
+    rate_limit::{Limiter, client_bucket},
 };
 
 /// How long a client has to authenticate after connecting.
@@ -317,16 +317,8 @@ pub(crate) fn router() -> Router<AppState> {
 }
 
 fn allow_connect(client: IpAddr) -> bool {
-    static LIMITER: OnceLock<Mutex<FixedWindow<IpAddr>>> = OnceLock::new();
-    LIMITER
-        .get_or_init(|| {
-            Mutex::new(FixedWindow::new(
-                CONNECTS_PER_MINUTE,
-                Duration::from_secs(60),
-            ))
-        })
-        .lock()
-        .is_ok_and(|mut limiter| limiter.hit(client_bucket(client)))
+    static LIMITER: Limiter<IpAddr> = Limiter::new(CONNECTS_PER_MINUTE, Duration::from_secs(60));
+    LIMITER.hit(client_bucket(client))
 }
 
 /// `GET /api/v1/realtime`.

@@ -262,7 +262,7 @@ cookies), and `Access-Control-Allow-Private-Network` is never sent. Other paths
 | Device list | `GET /api/v1/auth/sessions` returns the caller's active sessions with `id`, `createdAt`, `lastUsedAt` (refreshed at most every 5 minutes), `expiresAt`, `userAgent` (as sent at sign-in, untrusted, ≤256 chars), `ipAddress` (client address at sign-in, after trusted-proxy resolution; may be `null`) and `current`. Always one page. |
 | Sign out a device | `DELETE /api/v1/auth/sessions/{id}`. Another account's session id returns `404`, like a missing one. |
 | Sign out everywhere else | `POST /api/v1/auth/sessions/revoke-others`. |
-| Password change | `POST /api/v1/auth/password` with `{ currentPassword, newPassword }`. Signs out every other session; the current one stays valid. A wrong current password is `validation_failed` on `currentPassword` (not `401`, which would make clients sign out). Shares login's rate limits, including the per-account failure budget. |
+| Password change | `POST /api/v1/auth/password` with `{ currentPassword, newPassword }`. Signs out every other session; the current one stays valid. A wrong current password, or none on an account without one (Steam or keys only: "This account has no password"), is `validation_failed` on `currentPassword` (not `401`, which would make clients sign out). Shares login's rate limits, including the per-account failure budget. |
 | Admin password reset | `POST /api/v1/admin/users/{id}/password` with `{ password }`. Signs out every session of the account and is audited. Refused with `admin_protected` for administrator accounts, including the caller's own: administrators change their password with the current one. |
 | Account status change | Suspending or disabling an account revokes all of its sessions immediately. |
 | Cleanup | Sessions that expired or were revoked more than a day ago are deleted hourly. |
@@ -340,7 +340,7 @@ There is no intermediate token to steal or expire.
   passwords. Enabling, disabling and regenerating also need the current
   password, so a stolen session cannot enrol an attacker's device.
 - Wrong `currentPassword` or `code` on those routes is `validation_failed` on
-  that field; doing them in the wrong state (enable twice, disable when off)
+  that field, as is `currentPassword` on an account without a password; doing them in the wrong state (enable twice, disable when off)
   is `409 conflict`.
 - **Limitation:** TOTP secrets are stored unencrypted in PostgreSQL, as is
   common for self-hosted services; anyone with database access can generate
@@ -396,8 +396,10 @@ servers that were closed became `invite`. To stop newcomers, stop making invites
   is pending). Approve returns `{ status: "active", joinedCommunityId? }`: when
   the server has exactly one active community, the account also becomes a
   member of it (`member.joined` webhook `via: approval`), unless banned from it.
-  Deny returns `{ status: "disabled" }`. The account update (`status`) still
-  works too. An account cannot be moved back to `pending`.
+  Deny returns `{ status: "disabled" }`. The account update cannot decide:
+  a `status` other than `pending` for a pending account is
+  `validation_failed` on `status` ("Use Approve or Deny"), and an account
+  cannot be moved back to `pending`.
 
 ### Identity keys
 
@@ -1781,8 +1783,12 @@ channel can. Deleting the message deletes its files.
 route. One `Range` (`bytes=a-b`, `a-`, `-n`) is honoured with `206`, for
 seeking in videos; an unsatisfiable one is `416`. `kind` and the served
 `Content-Type` come from the file's bytes, never from its name or the
-uploader: PNG, JPEG, GIF and WebP are `image`, MP4 and WebM are `video` and
-are served inline; everything else (SVG and HTML included) is a `file`,
+uploader: PNG, JPEG, GIF and WebP are `image`; WebM and ISO media files
+(an `ftyp` box: MP4, QuickTime, M4A, M4B, F4V, ...) are `video`
+(`video/mp4`), served inline, except image and 3GP brands; everything else
+is a `file`, including SVG, HTML, 3GP (`3g..`) and the image brands `heic`,
+`heix`, `hevc`, `hevx`, `heim`, `heis`, `hevm`, `hevs`, `mif1`, `mif2`,
+`msf1`, `avif`, `avis`, `avio`, `avci`, `avcs`, `crx ` and `jxl `. A `file` is
 served as `application/octet-stream` with `Content-Disposition: attachment`.
 Every download is `nosniff` with `Content-Security-Policy: default-src 'none'; sandbox`.
 
@@ -1872,12 +1878,17 @@ unarchived. Other channel types answer `409`.
 - `PUT /api/v1/documents/{id}/content` `{ markdown, baseRevision, note? }`
   → the new content. `baseRevision` must be the current revision, or the
   save is refused with `409 revision_conflict`, so no edit is lost: fetch,
-  merge and save again. `note` is at most 200 characters.
+  merge and save again. `note` is at most 200 characters. Saving the
+  current text stores no revision and returns the content as it is.
+- Each account may store 30 revisions a minute, by saving or restoring
+  (`429 rate_limited`). Only stored revisions count: saving or restoring
+  the current text, `409` conflicts and refused requests do not.
 - `GET /api/v1/documents/{id}/revisions?cursor&limit`: newest first,
   `{ revision, authorId, createdAt, note }`.
   `GET …/revisions/{revision}` adds its `markdown`.
 - `POST …/revisions/{revision}/restore`: saves that revision's text as a new
   revision (noted "Restored revision N"); history is never rewritten.
+  Restoring the current text stores nothing and returns the content.
 - `GET`, `POST /api/v1/documents/{id}/comments` `{ anchor?, body }`: oldest
   first; `anchor` (at most 200 characters) marks where in the text it
   refers to, as the client chooses; `body` 1–2000 characters. 20 comments
@@ -1918,8 +1929,9 @@ last accepted, or `null`.
   members): records that the caller accepted the rules at `revision`, which
   must be the current one (`409 revision_conflict` otherwise, so members
   accept what they read). After the rules change, `acceptedRevision` is
-  older than `revision`, for clients to ask again. Acceptance is recorded
-  only; it blocks nothing. Archived channels refuse it (`409`).
+  older than `revision`, for clients to ask again. Accepting the revision
+  already accepted changes nothing and emits no `rules.accepted` event.
+  Acceptance is recorded only; it blocks nothing. Archived channels refuse it (`409`).
 - `GET /api/v1/channels/{id}/page/acceptances?cursor&limit`
   (`channels.manage`, rules channels): current members' latest acceptances,
   `{ userId, revision, acceptedAt }`, by account id.
@@ -1951,7 +1963,9 @@ account and nobody else sees them. An event is a series:
   not both. Monthly events on the 29th–31st fall on the last day of shorter
   months.
 - Limits: title 1–200 characters on one line; description up to 4000;
-  location up to 200, one line; `durationMinutes` 1–10080;
+  location up to 200, one line; `start` and `recurrence.until` between
+  1900 and 2199 (checked when they are set or changed); `durationMinutes`
+  1–10080;
   `participantLimit` 1–10000 or `null`.
 
 Endpoints:
@@ -1986,7 +2000,9 @@ in, the rest wait in the order they chose it (Weft decision "Backend 08:
 recurrence, RSVP limits and XP/levels"). When a place frees up (someone
 changes their answer or leaves the community, or the limit is raised), the
 next in line has it at once. A member promoted by an answer change or a
-limit change gets an `event` notification. Lowering the limit sends the
+limit change gets an `event` notification if they can still view the
+calendar: one per change, for the earliest occurrence they were promoted
+at. Lowering the limit sends the
 latest to answer back to wait; choosing `going` again keeps one's place,
 choosing something else and then `going` goes to the back.
 

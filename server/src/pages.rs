@@ -187,7 +187,8 @@ struct Accept {
 /// `POST /api/v1/channels/{id}/page/accept` `{ revision }`: rules channels.
 /// Records that the caller accepted the rules at `revision`, which must be
 /// the current one (`409 revision_conflict` if they changed since it was
-/// read). Blocks nothing; moderators can list acceptances. Archived
+/// read). Accepting it again changes nothing. Blocks nothing; moderators
+/// can list acceptances. Archived
 /// channels refuse it, like every change there.
 async fn accept(
     State(state): State<AppState>,
@@ -205,15 +206,23 @@ async fn accept(
     if input.revision != current {
         return Err(revision_conflict(current));
     }
-    sqlx::query(
+    // Accepting the revision already accepted changes nothing and is not
+    // an event, so it cannot re-run automations.
+    let accepted = sqlx::query(
         "INSERT INTO rule_acceptances (channel_id, user_id, revision) VALUES ($1, $2, $3)
-         ON CONFLICT (channel_id, user_id) DO UPDATE SET revision = $3, accepted_at = now()",
+         ON CONFLICT (channel_id, user_id) DO UPDATE SET revision = $3, accepted_at = now()
+         WHERE rule_acceptances.revision IS DISTINCT FROM EXCLUDED.revision",
     )
     .bind(id)
     .bind(session.user_id)
     .bind(current)
     .execute(&mut *tx)
     .await?;
+    if accepted.rows_affected() == 0 {
+        let content = load(&mut tx, &space, session.user_id).await?;
+        tx.commit().await?;
+        return Ok(Json(content));
+    }
     let username: Option<String> = sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
         .bind(session.user_id)
         .fetch_optional(&mut *tx)
