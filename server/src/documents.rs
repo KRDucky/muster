@@ -500,22 +500,9 @@ async fn show(
 struct DocumentChange {
     title: Option<String>,
     /// `null` moves it to the top level.
-    #[serde(default, with = "double_option")]
+    #[serde(default, deserialize_with = "crate::api::double_option")]
     parent_id: Option<Option<Uuid>>,
     status: Option<String>,
-}
-
-/// Tells an absent field (`None`) from an explicit `null` (`Some(None)`).
-mod double_option {
-    use serde::{Deserialize, Deserializer};
-
-    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-    where
-        D: Deserializer<'de>,
-        T: Deserialize<'de>,
-    {
-        Option::<T>::deserialize(deserializer).map(Some)
-    }
 }
 
 /// `PATCH /api/v1/documents/{id}` `{ title?, parentId?, status? }`: editors.

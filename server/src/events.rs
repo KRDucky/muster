@@ -513,24 +513,11 @@ struct EventChange {
     duration_minutes: Option<i32>,
     time_zone: Option<String>,
     /// `null` stops it repeating.
-    #[serde(default, with = "double_option")]
+    #[serde(default, deserialize_with = "crate::api::double_option")]
     recurrence: Option<Option<Recurrence>>,
     /// `null` removes the limit.
-    #[serde(default, with = "double_option")]
+    #[serde(default, deserialize_with = "crate::api::double_option")]
     participant_limit: Option<Option<i32>>,
-}
-
-/// Tells an absent field (`None`) from an explicit `null` (`Some(None)`).
-mod double_option {
-    use serde::{Deserialize, Deserializer};
-
-    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-    where
-        D: Deserializer<'de>,
-        T: Deserialize<'de>,
-    {
-        Option::<T>::deserialize(deserializer).map(Some)
-    }
 }
 
 /// `PATCH /api/v1/events/{id}`: the host, `events.manage`, or the owner of

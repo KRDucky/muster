@@ -31,14 +31,6 @@ pub async fn hash_password(password: String) -> Result<String> {
     .await?
 }
 
-pub async fn verify_password(password: String, hash: String) -> Result<bool> {
-    if password.len() > 1024 {
-        return Ok(false);
-    }
-    let permit = super::limits::try_hash_slot().ok_or_else(|| anyhow!("Password workers busy"))?;
-    verify_with_slot(password, hash, permit).await
-}
-
 pub(super) async fn verify_with_slot(
     password: String,
     hash: String,
@@ -69,8 +61,15 @@ mod tests {
         let second = hash_password(password.clone()).await?;
         assert!(hash.starts_with("$argon2id$"));
         assert_ne!(hash, second);
-        assert!(verify_password(password, hash.clone()).await?);
-        assert!(!verify_password("wrong password".into(), hash).await?);
+        let verify = |password: String, hash: String| {
+            verify_with_slot(
+                password,
+                hash,
+                crate::auth::limits::try_hash_slot().unwrap(),
+            )
+        };
+        assert!(verify(password, hash.clone()).await?);
+        assert!(!verify("wrong password".into(), hash).await?);
         assert!(hash_password("short".into()).await.is_err());
         Ok(())
     }
