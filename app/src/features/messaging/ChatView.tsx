@@ -120,10 +120,13 @@ export function ChatView({ channel }: { channel: Channel }) {
   // Leaving the channel sends a read still waiting, so the last message seen is marked; not when its server
   // signed me out (the gate closing unmounts the chat), which would only fail.
   useEffect(() => () => {
-    if (!trailingRead.current) return;
-    clearTimeout(trailingRead.current.timer);
+    const waiting = trailingRead.current;
+    // Gone either way: a read skipped now must never go out for this channel later.
+    trailingRead.current = null;
+    if (!waiting) return;
+    clearTimeout(waiting.timer);
     const origin = originOf(channel.id);
-    if (!origin || isUsable(services().servers.state(origin))) trailingRead.current.send(true);
+    if (!origin || isUsable(services().servers.state(origin))) waiting.send(true);
   }, [channel.id]);
   useEffect(() => {
     if (!newestId) return undefined;

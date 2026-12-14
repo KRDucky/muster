@@ -278,6 +278,24 @@ describe('chat', () => {
     expect(markRead).toHaveBeenCalledTimes(1);
   });
 
+  it('forgets a read it skipped on leaving because I signed out, so leaving another channel later never sends it', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const at = (c: Channel) => <QueryClientProvider client={client}><Tooltip.Provider><ChatView channel={c} /></Tooltip.Provider></QueryClientProvider>;
+    const view = render(at(channel));
+    await screen.findByText('body m1');
+    await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
+    messaging.listMessages.mockResolvedValue(page([msg('m2'), msg('m1')]));
+    await act(() => client.invalidateQueries());
+    await screen.findByText('body m2');
+    serverState = 'signed-out';
+    messaging.listMessages.mockResolvedValue(page([]));
+    view.rerender(at({ ...channel, id: 'https://a.example|c2', name: 'other' }));
+    serverState = 'authenticated';
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    view.unmount();
+    expect(markRead.mock.calls.filter((c: unknown[]) => c[0] === CH)).toHaveLength(1);
+  });
+
   it('does not mark messages read that arrived while the tab went hidden, until it is seen again', async () => {
     const client = show();
     await screen.findByText('body m1');
