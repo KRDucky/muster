@@ -27,13 +27,19 @@ export interface DocumentDraftState {
   clearDraft(key: string): void;
   /** A deleted page's drafts, every account's: they can never be saved now. */
   dropDoc(docId: Id): void;
+  /** A draft from before drafts had owners (keyed by the page alone) goes to the first account that opens the page. */
+  adopt(owner: Id, docId: Id): void;
 }
 
 export const useDocumentDrafts = create<DocumentDraftState>()(persist((set, get) => ({
   drafts: {},
   setDraft: (key, markdown, baseRevision, base) => set({ drafts: { ...get().drafts, [key]: { markdown, baseRevision, updatedAt: new Date().toISOString(), base } } }),
   clearDraft: (key) => { const rest = { ...get().drafts }; delete rest[key]; set({ drafts: rest }); },
-  dropDoc: (docId) => set({ drafts: Object.fromEntries(Object.entries(get().drafts).filter(([key]) => !key.endsWith(`>${docId}`))) }),
+  dropDoc: (docId) => set({ drafts: Object.fromEntries(Object.entries(get().drafts).filter(([key]) => key !== docId && !key.endsWith(`>${docId}`))) }),
+  adopt: (owner, docId) => {
+    const { [docId]: old, ...rest } = get().drafts;
+    if (old && !rest[draftKey(owner, docId)]) set({ drafts: { ...rest, [draftKey(owner, docId)]: old } });
+  },
 }), { name: 'muster.documentDrafts.v1', version: 1, storage: createJSONStorage(() => bridgeStorage) }));
 
 export type DocumentSource =

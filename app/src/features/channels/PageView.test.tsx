@@ -23,7 +23,7 @@ vi.mock('@/services/container', () => ({
   services: () => ({
     pages,
     communities: { getMyPermissions: async () => perms },
-    identity: { me: async () => ({ id: me }), getUsers: async () => [{ id: BOB, displayName: 'Bob' }] },
+    identity: { me: () => (me === 'never' ? new Promise(() => undefined) : Promise.resolve({ id: me })), getUsers: async () => [{ id: BOB, displayName: 'Bob' }] },
   }),
   desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
 }));
@@ -113,6 +113,23 @@ describe('welcome and rules pages', () => {
     show();
     expect(await screen.findByRole('button', { name: 'Edit page' })).toBeTruthy();
     expect(screen.queryByLabelText('Page text')).toBeNull();
+  });
+
+  it('offers Edit page only once I am known, so nothing typed is lost', async () => {
+    perms = ['channels.manage'];
+    me = 'never';
+    show();
+    expect(await screen.findByRole('heading', { name: 'Rules' })).toBeTruthy();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByRole('button', { name: 'Edit page' })).toBeNull();
+  });
+
+  it('opens a page edit from before drafts had owners as mine', async () => {
+    perms = ['channels.manage'];
+    useDocumentDrafts.setState({ drafts: { [`page:${R}`]: { markdown: 'Old rules work', baseRevision: 3, updatedAt: '' } } });
+    show();
+    expect(((await screen.findByLabelText('Page text')) as HTMLTextAreaElement).value).toBe('Old rules work');
+    await waitFor(() => expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([draftKey(ME, `page:${R}`)]));
   });
 
   it('keeps an unsaved page edit across a remount, and asks before Cancel drops it', async () => {

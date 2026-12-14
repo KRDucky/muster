@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import MarkdownIt from 'markdown-it';
 import { sanitize } from '@/lib/sanitize';
@@ -30,7 +30,9 @@ function ChannelPage({ channel }: { channel: Channel }) {
   // Mine only: another account's edit on this device is never shown or saved. None until I am known.
   const me = useMeFor(channel.id).data?.id;
   const key = me ? draftKey(me, `page:${channel.id}`) : null;
-  const draft = useDocumentDrafts((st) => (key ? st.drafts[key] : undefined));
+  // An edit from before drafts had owners (keyed by the page alone) is shown as mine, then adopted.
+  const draft = useDocumentDrafts((st) => (key ? st.drafts[key] ?? st.drafts[`page:${channel.id}`] : undefined));
+  useEffect(() => { if (me) useDocumentDrafts.getState().adopt(me, `page:${channel.id}`); }, [me, channel.id]);
   // Open without a draft until the text differs from the page: opening the editor alone leaves nothing unsaved.
   const [open, setOpen] = useState(false);
   const editing = draft ? { text: draft.markdown, base: draft.baseRevision } : open && query.data ? { text: query.data.markdown, base: query.data.revision } : null;
@@ -87,7 +89,7 @@ function ChannelPage({ channel }: { channel: Channel }) {
               </>
             ) : (
               <>
-                {canManage && <div><Button onClick={() => setEditing({ text: page.markdown, base: page.revision })}>{page.revision ? 'Edit page' : 'Write page'}</Button></div>}
+                {canManage && key && <div><Button onClick={() => setEditing({ text: page.markdown, base: page.revision })}>{page.revision ? 'Edit page' : 'Write page'}</Button></div>}
                 {page.revision === 0 || !page.markdown ? <StateMessage title="Nothing here yet" body={canManage ? 'Write this page with Write page.' : 'Moderators have not written this page yet.'} />
                   : <article className="mu-prose" dangerouslySetInnerHTML={{ __html: sanitize(md.render(page.markdown)) }} />}
               </>

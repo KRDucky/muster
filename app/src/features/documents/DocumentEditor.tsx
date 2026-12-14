@@ -33,7 +33,9 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   const key = me ? draftKey(me, docId) : null;
   const keyRef = useRef(key);
   keyRef.current = key;
-  const draft = useDocumentDrafts((s) => (key ? s.drafts[key] : undefined));
+  // A draft from before drafts had owners (keyed by the document alone) is shown as mine, then adopted.
+  const draft = useDocumentDrafts((s) => (key ? s.drafts[key] ?? s.drafts[docId] : undefined));
+  useEffect(() => { if (me) useDocumentDrafts.getState().adopt(me, docId); }, [me, docId]);
   const { setDraft, clearDraft } = useDocumentDrafts.getState();
   const [mode, setMode] = useState<Mode>('rich');
   const [source, setSource] = useState('');
@@ -43,6 +45,9 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   const savePending = useRef(false);
   const baseRevision = useRef<number | null>(null);
   const appliedServerRevision = useRef<number | null>(null);
+  /** Whose text the editor holds: another account's means load again. Until then the editor is read-only. */
+  const appliedKey = useRef<string | null>(null);
+  const [ready, setReady] = useState(false);
   const dirty = !!draft;
   const noteId = useId();
 
@@ -57,6 +62,7 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   const editor = useEditor({
     extensions: documentExtensions(),
     content: '',
+    editable: false,
     onUpdate: ({ editor: ed }) => onLocalEdit(getMd(ed)),
     editorProps: {
       attributes: { class: 'mu-prose', 'aria-label': 'Document editor' },
@@ -68,13 +74,18 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
 
   // Apply server content once per server revision. Refetches of the same revision never touch the editor.
   useEffect(() => {
-    if (!query.data || !editor || !resolved || !key || appliedServerRevision.current === query.data.revision) return;
+    if (!key) { appliedKey.current = null; editor?.setEditable(false, false); setReady(false); return; }
+    if (!query.data || !editor || !resolved) return;
+    if (appliedKey.current !== key) { appliedKey.current = key; appliedServerRevision.current = null; }
+    if (appliedServerRevision.current === query.data.revision) return;
     const first = appliedServerRevision.current === null;
     appliedServerRevision.current = query.data.revision;
     if (resolved.kind === 'conflict' && !first) return; // keep what the user is editing; banner asks what to do
     baseRevision.current = resolved.revision;
     editor.commands.setContent(resolved.markdown, { contentType: 'markdown', emitUpdate: false });
+    editor.setEditable(true, false);
     setSource(resolved.markdown);
+    setReady(true);
   }, [query.data, editor, resolved, key]);
 
   const save = async (publish = false) => {
@@ -165,7 +176,7 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
             </div>
           )}
           <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
-            {mode !== 'rich' && <textarea aria-label="Markdown source" spellCheck={false} value={source} onChange={(e) => onLocalEdit(e.target.value)} style={{ flex: 1, minWidth: 0, border: 0, borderRight: '1px solid var(--mu-line)', resize: 'none', outline: 'none', padding: '16px 18px', background: 'var(--mu-bg-0)', fontFamily: 'var(--mu-font-mono)', fontSize: 12.5, lineHeight: 1.65 }} />}
+            {mode !== 'rich' && <textarea aria-label="Markdown source" spellCheck={false} readOnly={!ready} value={source} onChange={(e) => onLocalEdit(e.target.value)} style={{ flex: 1, minWidth: 0, border: 0, borderRight: '1px solid var(--mu-line)', resize: 'none', outline: 'none', padding: '16px 18px', background: 'var(--mu-bg-0)', fontFamily: 'var(--mu-font-mono)', fontSize: 12.5, lineHeight: 1.65 }} />}
             {mode === 'rich' && <div className="mu-panel-scroll"><EditorContent editor={editor} /></div>}
             {mode === 'split' && <div className="mu-panel-scroll mu-prose" dangerouslySetInnerHTML={{ __html: preview }} />}
           </div>

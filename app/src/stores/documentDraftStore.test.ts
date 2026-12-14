@@ -64,4 +64,16 @@ describe('unsaved document guard', () => {
     s.dropDoc('https://a.example|d1');
     expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([draftKey('https://a.example|u1', 'https://a.example|d10')]);
   });
+  it('a draft from before drafts had owners goes to the first account that opens its page, once', () => {
+    const doc = 'https://a.example|d1';
+    useDocumentDrafts.setState({ drafts: { [doc]: { markdown: 'old work', baseRevision: 2, updatedAt: '' } } });
+    useDocumentDrafts.getState().adopt('https://a.example|u1', doc);
+    useDocumentDrafts.getState().adopt('https://a.example|u2', doc);
+    expect(useDocumentDrafts.getState().drafts).toEqual({ [draftKey('https://a.example|u1', doc)]: { markdown: 'old work', baseRevision: 2, updatedAt: '' } });
+  });
+  it('deleting a page drops its draft from before drafts had owners too', () => {
+    useDocumentDrafts.setState({ drafts: { 'https://a.example|d1': { markdown: 'old', baseRevision: 2, updatedAt: '' } } });
+    useDocumentDrafts.getState().dropDoc('https://a.example|d1');
+    expect(useDocumentDrafts.getState().drafts).toEqual({});
+  });
 });

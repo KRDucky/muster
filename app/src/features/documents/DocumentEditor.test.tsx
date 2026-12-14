@@ -4,6 +4,8 @@ import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DocumentNode } from '@/types/models';
 import { ApiError } from '@/services/http/client';
+import { qk } from '@/hooks/queries';
+import { act } from '@testing-library/react';
 import { draftKey, hasUnsavedDocuments, useDocumentDrafts } from '@/stores/documentDraftStore';
 
 const A = 'https://a.example';
@@ -20,7 +22,7 @@ const documents = {
   listTree: vi.fn(async () => [node]),
   listRevisions: vi.fn(async () => []),
 };
-vi.mock('@/services/container', () => ({ services: () => ({ documents, identity: { me: async () => ({ id: me }) } }), desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }) }));
+vi.mock('@/services/container', () => ({ services: () => ({ documents, identity: { me: () => (me === 'never' ? new Promise(() => undefined) : Promise.resolve({ id: me })) } }), desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }) }));
 const { DocumentEditor } = await import('./DocumentEditor');
 const show = (client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) => render(<QueryClientProvider client={client}><Tooltip.Provider><DocumentEditor docId={DOC} node={node} /></Tooltip.Provider></QueryClientProvider>);
 const type = async (text: string) => {
@@ -65,6 +67,32 @@ describe('document editor', () => {
     await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Old text'));
     expect(screen.queryByText('Unsaved changes')).toBeNull();
     expect(hasUnsavedDocuments((owner) => owner === me)).toBe(false);
+  });
+
+  it("shows the new account's text when the account changes with the document open", async () => {
+    useDocumentDrafts.getState().setDraft(MINE(), "Alice's text", 2, 'Old text');
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    show(client);
+    fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe("Alice's text"));
+    act(() => client.setQueryData(qk.me(A), { id: `${A}|u2` }));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Old text'));
+  });
+
+  it('cannot be typed in before I am known, so nothing typed is lost', async () => {
+    me = 'never';
+    show();
+    expect((await screen.findByLabelText('Document editor')).getAttribute('contenteditable')).toBe('false');
+    fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));
+    expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).readOnly).toBe(true);
+  });
+
+  it('opens a draft from before drafts had owners as mine', async () => {
+    useDocumentDrafts.setState({ drafts: { [DOC]: { markdown: 'Old work', baseRevision: 2, updatedAt: '' } } });
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Old work'));
+    await waitFor(() => expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([MINE()]));
   });
 
   it('refuses a note over 200 characters before sending', async () => {
