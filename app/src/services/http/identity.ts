@@ -9,9 +9,14 @@ import { hostOf, originOf, tag, untag } from './scopedId';
 export interface WireUser { id: string; username: string; displayName: string }
 
 export interface UserDirectory {
-  /** Records or refreshes someone; an empty username or no presence keeps what was known. */
-  put(origin: string, wire: WireUser, presence?: User['presence']): User;
+  /**
+   * Records or refreshes someone; an empty username or no presence keeps what was known. A presence read in a
+   * snapshot started at `since` (see `version`) never overwrites a realtime change that arrived after that.
+   */
+  put(origin: string, wire: WireUser, presence?: User['presence'], since?: number): User;
   get(id: Id): User | undefined;
+  /** Counts presence events: take it before reading a snapshot. */
+  version(): number;
 }
 
 /** Someone this client has not seen: shown, never looked up (there is no lookup route). */
@@ -26,10 +31,15 @@ function unknown(id: Id): User {
  */
 export function createIdentity(api: ServerApi, realtime?: RealtimeService): IdentityService & { directory: UserDirectory } {
   const users = new Map<Id, User>();
+  /** The latest presence event per user, numbered in arrival order. */
+  const events = new Map<Id, { presence: User['presence']; at: number }>();
+  let version = 0;
   const directory: UserDirectory = {
-    put(origin, wire, presence) {
+    put(origin, wire, given, since) {
       const id = tag(origin, wire.id);
       const known = users.get(id);
+      const event = events.get(id);
+      const presence = given && since !== undefined && event && event.at > since ? event.presence : given;
       const user: User = {
         id, handle: wire.username || known?.handle || '', instanceHost: hostOf(origin), displayName: wire.displayName,
         presence: presence ?? known?.presence ?? 'offline', activity: known?.activity ?? null,
@@ -38,10 +48,13 @@ export function createIdentity(api: ServerApi, realtime?: RealtimeService): Iden
       return user;
     },
     get: (id) => users.get(id),
+    version: () => version,
   };
   realtime?.subscribe((e) => {
-    const known = e.type === 'presence.changed' ? users.get(e.userId) : undefined;
-    if (known && e.type === 'presence.changed') users.set(known.id, { ...known, presence: e.presence });
+    if (e.type !== 'presence.changed') return;
+    events.set(e.userId, { presence: e.presence, at: ++version });
+    const known = users.get(e.userId);
+    if (known) users.set(known.id, { ...known, presence: e.presence });
   });
 
   return {

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { ServerConnectionService } from '../types';
+import type { RealtimeEvent, ServerConnectionService } from '../types';
 import { createCommunities } from './communities';
 import { createIdentity } from './identity';
 import { originOf, tag } from './scopedId';
@@ -521,6 +521,19 @@ describe('direct messages and members', () => {
     await identity.me(A);
     const members = await communities.listMembers(tag(A, 'k1'));
     expect(members.map((m) => m.presence)).toEqual(['online', 'offline']);
+  });
+
+  it('keeps a presence change that arrives while the members list is being read', async () => {
+    let push: (e: RealtimeEvent) => void = () => undefined;
+    const { api } = fakeApi({ [A]: {
+      'GET /communities/k1/members': page([{ userId: 'u2', username: 'bob', displayName: 'Bob' }]),
+      // Bob comes online after the server took this snapshot, before it reached me.
+      'GET /communities/k1/presence': () => { push({ type: 'presence.changed', userId: tag(A, 'u2'), presence: 'online' }); return { items: [] }; },
+    } });
+    const identity = createIdentity(api, { subscribe: (l) => { push = l; return () => undefined; }, state: () => 'online' });
+    const communities = createCommunities(api, identity.directory, noServers, vi.fn());
+    const members = await communities.listMembers(tag(A, 'k1'));
+    expect(members.map((m) => m.presence)).toEqual(['online']);
   });
 
   it("seeds members' presence from the community's presence list", async () => {
