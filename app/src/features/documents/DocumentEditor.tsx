@@ -77,7 +77,8 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
 
   // Apply server content once per server revision. Refetches of the same revision never touch the editor.
   useEffect(() => {
-    if (!key) { appliedKey.current = null; editor?.setEditable(false, false); setReady(false); return; }
+    // Not known: nothing of the last account's text stays on screen, in any view.
+    if (!key) { appliedKey.current = null; editor?.setEditable(false, false); editor?.commands.setContent('', { emitUpdate: false }); setSource(''); setReady(false); return; }
     if (!query.data || !editor || !resolved) return;
     if (appliedKey.current !== key) { appliedKey.current = key; appliedServerRevision.current = null; }
     if (appliedServerRevision.current === query.data.revision) return;

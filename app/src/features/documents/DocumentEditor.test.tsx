@@ -81,6 +81,31 @@ describe('document editor', () => {
     await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Old text'));
   });
 
+  it('shows none of my draft once I am no longer known, in any view', async () => {
+    useDocumentDrafts.getState().setDraft(MINE(), "Alice's text", 2, 'Old text');
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    show(client);
+    fireEvent.click(await screen.findByRole('button', { name: 'Split preview' }));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe("Alice's text"));
+    me = 'never';
+    await act(async () => { void client.resetQueries({ queryKey: qk.me(A) }); });
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe(''));
+    expect(screen.queryByText(/Alice's text/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Rich text' }));
+    expect(screen.getByLabelText('Document editor').textContent).not.toContain("Alice's text");
+  });
+
+  it('clears my draft from the rich view once I am no longer known', async () => {
+    useDocumentDrafts.getState().setDraft(MINE(), "Alice's text", 2, 'Old text');
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    show(client);
+    await waitFor(() => expect(screen.getByLabelText('Document editor').textContent).toContain("Alice's text"));
+    me = 'never';
+    await act(async () => { void client.resetQueries({ queryKey: qk.me(A) }); });
+    await waitFor(() => expect(screen.getByLabelText('Document editor').getAttribute('contenteditable')).toBe('false'));
+    expect(screen.getByLabelText('Document editor').textContent).not.toContain("Alice's text");
+  });
+
   it('cannot be typed in before I am known, so nothing typed is lost', async () => {
     me = 'never';
     show();
