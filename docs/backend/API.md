@@ -1874,7 +1874,9 @@ unarchived. Other channel types answer `409`.
 - `PUT /api/v1/documents/{id}/content` `{ markdown, baseRevision, note? }`
   → the new content. `baseRevision` must be the current revision, or the
   save is refused with `409 revision_conflict`, so no edit is lost: fetch,
-  merge and save again. `note` is at most 200 characters.
+  merge and save again. `note` is at most 200 characters. Saving the
+  current text stores no revision and returns the content as it is. Each
+  account may save 30 times a minute (`429 rate_limited`).
 - `GET /api/v1/documents/{id}/revisions?cursor&limit`: newest first,
   `{ revision, authorId, createdAt, note }`.
   `GET …/revisions/{revision}` adds its `markdown`.

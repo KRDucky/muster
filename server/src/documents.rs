@@ -48,6 +48,9 @@ const MAX_DOCUMENTS: i64 = 1000;
 /// Comments one account may post per `COMMENT_WINDOW`.
 const COMMENT_LIMIT: u32 = 20;
 const COMMENT_WINDOW: Duration = Duration::from_secs(60);
+/// Saves one account may make per `SAVE_WINDOW`; each stores a full copy.
+const SAVE_LIMIT: u32 = 30;
+const SAVE_WINDOW: Duration = Duration::from_secs(60);
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -688,7 +691,8 @@ async fn new_revision(
 
 /// `PUT /api/v1/documents/{id}/content` `{ markdown, baseRevision, note? }`:
 /// editors. `409 revision_conflict` unless `baseRevision` is the current
-/// revision.
+/// revision. Saving the current text stores no revision; `429` past 30
+/// saves a minute.
 async fn save(
     State(state): State<AppState>,
     session: Authenticated,
@@ -705,6 +709,9 @@ async fn save(
     if !problems.is_empty() {
         return Err(ApiError::validation(problems));
     }
+    if !allow_save(session.user_id) {
+        return Err(ApiError::rate_limited());
+    }
     let mut tx = state.db.begin().await?;
     let space = open_document(&mut tx, id, session.user_id, Need::Active, Hold::Edit).await?;
     space.ensure_editor()?;
@@ -712,6 +719,14 @@ async fn save(
     let current = lock(&mut tx, id).await?;
     if input.base_revision != current {
         return Err(revision_conflict(current));
+    }
+    let unchanged: bool = sqlx::query_scalar("SELECT markdown = $2 FROM documents WHERE id = $1")
+        .bind(id)
+        .bind(&input.markdown)
+        .fetch_one(&mut *tx)
+        .await?;
+    if unchanged {
+        return Ok(Json(load_content(&mut tx, id).await?));
     }
     let content = new_revision(
         &mut tx,
@@ -853,6 +868,14 @@ macro_rules! comment_columns {
     () => {
         "id, author_id, anchor, body, created_at"
     };
+}
+
+fn allow_save(user: Uuid) -> bool {
+    static LIMITER: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
+    LIMITER
+        .get_or_init(|| Mutex::new(FixedWindow::new(SAVE_LIMIT, SAVE_WINDOW)))
+        .lock()
+        .is_ok_and(|mut limiter| limiter.hit(user))
 }
 
 fn allow_comment(user: Uuid) -> bool {

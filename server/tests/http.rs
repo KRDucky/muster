@@ -10220,6 +10220,24 @@ async fn channel_documents() {
     )
     .await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    // Saving what is already there stores nothing, and saves are limited.
+    let mut saves = 0;
+    let (status, body) = loop {
+        let (status, body) = call(
+            Method::PUT,
+            content.clone(),
+            &editor,
+            Some(json!({ "markdown": "# Hello", "baseRevision": 2 })),
+        )
+        .await;
+        if status != StatusCode::OK || saves == 100 {
+            break (status, body);
+        }
+        assert_eq!(body["revision"], 2, "{body}");
+        saves += 1;
+    };
+    assert_error(status, &body, StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    assert!(saves >= 10, "{saves}");
 
     // History: newest first, in pages; restoring adds a revision.
     let revisions = format!("{}/revisions", doc(&handbook["id"]));
@@ -10514,10 +10532,11 @@ async fn channel_documents() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
+    // The owner: the editor used up their saves above.
     let (status, body) = call(
         Method::PUT,
         content.clone(),
-        &editor,
+        &owner,
         Some(json!({ "markdown": "x", "baseRevision": 3 })),
     )
     .await;
