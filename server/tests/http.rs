@@ -10137,16 +10137,31 @@ async fn a_failed_document_save_uses_up_nothing() {
         .await;
     assert_eq!(status, StatusCode::CREATED, "{made}");
     let content = format!("/api/v1/documents/{}/content", made["id"].as_str().unwrap());
-    // The database refuses revisions with this note.
-    for statement in [
+    // The database refuses revisions with this note: at the insert, or
+    // only at commit.
+    sqlx::query(
         "CREATE OR REPLACE FUNCTION test_refuse_revision() RETURNS trigger
          LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$",
-        "CREATE OR REPLACE TRIGGER test_refuse_revision BEFORE INSERT ON document_revisions
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let triggers = [
+        "CREATE TRIGGER test_refuse_revision BEFORE INSERT ON document_revisions
          FOR EACH ROW WHEN (NEW.note = 'refuse me') EXECUTE FUNCTION test_refuse_revision()",
-    ] {
-        sqlx::query(statement).execute(&h.pool).await.unwrap();
-    }
-    for attempt in 0..35 {
+        "CREATE CONSTRAINT TRIGGER test_refuse_revision AFTER INSERT ON document_revisions
+         DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW WHEN (NEW.note = 'refuse me') EXECUTE FUNCTION test_refuse_revision()",
+    ];
+    for attempt in 0..70 {
+        if attempt % 35 == 0 {
+            for statement in [
+                "DROP TRIGGER IF EXISTS test_refuse_revision ON document_revisions",
+                triggers[attempt / 35],
+            ] {
+                sqlx::query(statement).execute(&h.pool).await.unwrap();
+            }
+        }
         let (status, _, body) = h
             .call(
                 Method::PUT,

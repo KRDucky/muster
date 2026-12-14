@@ -673,6 +673,13 @@ async fn new_revision(
     if unchanged {
         return Ok(None);
     }
+    // Counted by `count_save` once committed: what fails uses up nothing.
+    if !save_limiter()
+        .lock()
+        .is_ok_and(|mut limiter| limiter.allows(&author))
+    {
+        return Err(ApiError::rate_limited());
+    }
     let revision = current + 1;
     sqlx::query(
         "UPDATE documents SET markdown = $2, revision = $3, updated_at = now() WHERE id = $1",
@@ -683,11 +690,6 @@ async fn new_revision(
     .execute(&mut *conn)
     .await?;
     record_revision(conn, id, revision, markdown, author, note).await?;
-    // Charged only once the writes worked; past the limit the caller's
-    // transaction rolls them back.
-    if !allow_save(author) {
-        return Err(ApiError::rate_limited());
-    }
     load_content(conn, id).await.map(Some)
 }
 
@@ -733,6 +735,7 @@ async fn save(
     communities::levels::award_activity(&mut tx, space.membership.community_id, session.user_id)
         .await?;
     tx.commit().await?;
+    count_save(session.user_id);
     Ok(Json(content))
 }
 
@@ -842,6 +845,7 @@ async fn restore(
         return Ok(Json(load_content(&mut tx, id).await?));
     };
     tx.commit().await?;
+    count_save(session.user_id);
     Ok(Json(content))
 }
 
@@ -867,12 +871,16 @@ macro_rules! comment_columns {
     };
 }
 
-fn allow_save(user: Uuid) -> bool {
+fn save_limiter() -> &'static Mutex<FixedWindow<Uuid>> {
     static LIMITER: OnceLock<Mutex<FixedWindow<Uuid>>> = OnceLock::new();
-    LIMITER
-        .get_or_init(|| Mutex::new(FixedWindow::new(SAVE_LIMIT, SAVE_WINDOW)))
-        .lock()
-        .is_ok_and(|mut limiter| limiter.hit(user))
+    LIMITER.get_or_init(|| Mutex::new(FixedWindow::new(SAVE_LIMIT, SAVE_WINDOW)))
+}
+
+/// Counts a committed revision against `user`'s saves.
+fn count_save(user: Uuid) {
+    if let Ok(mut limiter) = save_limiter().lock() {
+        limiter.hit(user);
+    }
 }
 
 fn allow_comment(user: Uuid) -> bool {
