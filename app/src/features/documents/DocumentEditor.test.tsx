@@ -157,6 +157,16 @@ describe('document editor', () => {
     await waitFor(() => expect(documents.save).toHaveBeenLastCalledWith(OTHER, 'Other text', 5, 'My note'));
   });
 
+  it('cannot discard while a save is under way', async () => {
+    let finish: (v: { id: string; markdown: string; revision: number }) => void = () => undefined;
+    documents.save.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    show();
+    await type('New text');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect((screen.getByRole('button', { name: 'Discard' }) as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => { finish({ id: DOC, markdown: 'New text', revision: 3 }); });
+  });
+
   it('refuses a note over 200 characters before sending', async () => {
     show();
     await type('New text');

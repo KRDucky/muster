@@ -124,7 +124,9 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
     }
   };
   const keepDraft = () => { if (!query.data || !key) return; setProblem(null); baseRevision.current = query.data.revision; setDraft(key, source, query.data.revision, query.data.markdown); };
+  // Not while a save runs: it moves the base on, and the text shown must stay what it saves.
   const discardDraft = () => {
+    if (savePending.current) return;
     if (key) clearDraft(key);
     if (query.data && editor) { baseRevision.current = query.data.revision; editor.commands.setContent(query.data.markdown, { contentType: 'markdown', emitUpdate: false }); setSource(query.data.markdown); }
   };
@@ -159,7 +161,7 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
             {mode === 'rich' && <Button variant="ghost" disabled={!ready} onClick={importBbcode}>Import BBCode</Button>}
             <span style={{ flex: 1 }} />
             <span className="mu-tag" style={{ color: node?.status === 'draft' || dirty ? 'var(--mu-warn)' : 'var(--mu-ok)' }}>{dirty ? 'Unsaved changes' : node?.status === 'draft' ? 'Draft' : 'Published'}</span>
-            {dirty && <Button variant="ghost" onClick={() => { if (window.confirm('Discard your unsaved changes to this document?')) discardDraft(); }}>Discard</Button>}
+            {dirty && <Button variant="ghost" disabled={saving} onClick={() => { if (window.confirm('Discard your unsaved changes to this document?')) discardDraft(); }}>Discard</Button>}
             {/* Publishing unchanged text makes no revision, so there is nothing to note. */}
             <input className="mu-input" style={{ width: 170 }} aria-label="Note for this revision" placeholder={dirty ? 'Note (optional)' : 'Nothing changed'} value={dirty ? note : ''} disabled={!dirty}
               aria-describedby={dirty ? undefined : `${noteId}-unchanged`} title={dirty ? undefined : UNCHANGED} onChange={(e) => setNote(e.target.value)} />
@@ -172,7 +174,7 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
             <div role="alert" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', padding: '6px 10px', borderBottom: '1px solid var(--mu-line)', background: 'oklch(0.8 0.12 80 / 0.12)', fontSize: 12 }}>
               <span style={{ flex: 1 }}>Someone saved revision {resolved.serverRevision} while you were editing revision {resolved.revision}. Your changes are kept as a draft.</span>
               <Button onClick={keepDraft}>Keep my draft</Button>
-              <Button variant="danger" onClick={() => { if (window.confirm('Discard your draft and load the latest revision?')) discardDraft(); }}>Load latest</Button>
+              <Button variant="danger" disabled={saving} onClick={() => { if (window.confirm('Discard your draft and load the latest revision?')) discardDraft(); }}>Load latest</Button>
             </div>
           )}
           <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
