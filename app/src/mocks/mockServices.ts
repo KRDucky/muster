@@ -2,7 +2,10 @@ import type { AccountSession, IconTarget, Services, RealtimeEvent, ConnectionSta
 import type { Attachment, Availability, Category, Channel, Community, Id, DocumentComment, DocumentNode, DocumentRevisionContent, Emote, FormDefinition, FormResponse, GameGroup, Message, Poll, Role, TaskItem } from '@/types/models';
 import PERMISSIONS from './permissions.json';
 import { ApiError } from '@/services/http/client';
-import { isCompatible, type ServerConnectionState } from '@/types/capabilities';
+import type { ServerConnectionState } from '@/types/capabilities';
+
+/** Sample servers older than 0.8 stand in for one this client does not support. */
+const isCompatible = (version: string) => !/^0\.[0-7]\./.test(version);
 import * as d from './data';
 import * as srv from './serverData';
 import { PASSWORD_MIN, passwordLength } from '@/features/servers/authForms';

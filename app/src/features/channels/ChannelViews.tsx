@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Check, CheckSquare, LayoutList, Lock, LockOpen, Pencil, Pin, Plus, Reply, Square, Trash2, Upload } from 'lucide-react';
 import { openForumBoard } from '@/features/workspaces/actions';
 import MarkdownIt from 'markdown-it';
-import DOMPurify from 'dompurify';
+import { sanitize } from '@/lib/sanitize';
 import type { Channel, TaskItem } from '@/types/models';
 import { services } from '@/services/container';
 import { qk, useCommunities, useMedia, useMeFor, useMembers, useMessages, usePolls, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
@@ -22,7 +22,7 @@ import { formatDateTime } from '@/lib/dates';
 /** Purpose-built, non-chat channel views. Each takes the channel and reads via query hooks. */
 
 const md = new MarkdownIt({ html: false, linkify: true });
-const Prose = ({ markdown }: { markdown: string }) => <article className="mu-prose" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(md.render(markdown)) }} />;
+const Prose = ({ markdown }: { markdown: string }) => <article className="mu-prose" dangerouslySetInnerHTML={{ __html: sanitize(md.render(markdown)) }} />;
 
 export function AnnouncementView({ channel }: { channel: Channel }) {
   const query = useMessages(channel.id);

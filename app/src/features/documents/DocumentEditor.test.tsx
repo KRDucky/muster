@@ -4,19 +4,25 @@ import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DocumentNode } from '@/types/models';
 import { ApiError } from '@/services/http/client';
-import { useDocumentDrafts } from '@/stores/documentDraftStore';
+import { qk } from '@/hooks/queries';
+import { act } from '@testing-library/react';
+import { draftKey, hasUnsavedDocuments, useDocumentDrafts } from '@/stores/documentDraftStore';
 
 const A = 'https://a.example';
 const DOC = `${A}|p1`;
+const ME = `${A}|u1`;
+let me = ME;
+const MINE = () => draftKey(ME, DOC);
+const mine = () => ME;
 const node: DocumentNode = { id: DOC, spaceId: `${A}|d1`, parentId: null, title: 'Comms', status: 'draft', revision: 2, updatedAt: '2026-12-10T00:00:00Z', publishedAt: null };
 const documents = {
-  getContent: vi.fn(async () => ({ id: DOC, markdown: 'Old text', revision: 2 })),
+  getContent: vi.fn(async (_id: string) => ({ id: DOC, markdown: 'Old text', revision: 2 })),
   save: vi.fn(async (_id: string, markdown: string) => ({ id: DOC, markdown, revision: 3 })),
   publish: vi.fn(async () => ({ ...node, status: 'published' as const })),
   listTree: vi.fn(async () => [node]),
   listRevisions: vi.fn(async () => []),
 };
-vi.mock('@/services/container', () => ({ services: () => ({ documents }), desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }) }));
+vi.mock('@/services/container', () => ({ services: () => ({ documents, identity: { me: () => (me === 'never' ? new Promise(() => undefined) : Promise.resolve({ id: me })) } }), desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }) }));
 const { DocumentEditor } = await import('./DocumentEditor');
 const show = (client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) => render(<QueryClientProvider client={client}><Tooltip.Provider><DocumentEditor docId={DOC} node={node} /></Tooltip.Provider></QueryClientProvider>);
 const type = async (text: string) => {
@@ -26,7 +32,7 @@ const type = async (text: string) => {
   fireEvent.change(source, { target: { value: text } });
 };
 
-beforeEach(() => { vi.clearAllMocks(); useDocumentDrafts.setState({ drafts: {} }); documents.getContent.mockResolvedValue({ id: DOC, markdown: 'Old text', revision: 2 }); });
+beforeEach(() => { vi.clearAllMocks(); me = ME; useDocumentDrafts.setState({ drafts: {} }); documents.getContent.mockResolvedValue({ id: DOC, markdown: 'Old text', revision: 2 }); });
 
 describe('document editor', () => {
   it('saves on the revision it started from, with a note, and clears the draft', async () => {
@@ -35,7 +41,130 @@ describe('document editor', () => {
     fireEvent.change(screen.getByLabelText('Note for this revision'), { target: { value: 'Fixed nets' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(documents.save).toHaveBeenCalledWith(DOC, 'New text', 2, 'Fixed nets'));
-    await waitFor(() => expect(useDocumentDrafts.getState().drafts[DOC]).toBeUndefined());
+    await waitFor(() => expect(useDocumentDrafts.getState().drafts[MINE()]).toBeUndefined());
+  });
+
+  it('does not hold the window open once my text is back to the saved text', async () => {
+    show();
+    await type('New text');
+    expect(hasUnsavedDocuments(mine)).toBe(true);
+    fireEvent.change(screen.getByLabelText('Markdown source'), { target: { value: 'Old text' } });
+    expect(hasUnsavedDocuments(mine)).toBe(false);
+    expect(screen.queryByText('Unsaved changes')).toBeNull();
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('brings back my draft after I sign out and in again', async () => {
+    useDocumentDrafts.getState().setDraft(MINE(), 'My unsaved text', 2, 'Old text');
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('My unsaved text'));
+  });
+
+  it("never shows, saves or counts another account's draft", async () => {
+    useDocumentDrafts.getState().setDraft(MINE(), "Alice's unsaved text", 2, 'Old text');
+    me = `${A}|u2`;
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Old text'));
+    expect(screen.queryByText('Unsaved changes')).toBeNull();
+    expect(hasUnsavedDocuments(() => me)).toBe(false);
+  });
+
+  it("shows the new account's text when the account changes with the document open", async () => {
+    useDocumentDrafts.getState().setDraft(MINE(), "Alice's text", 2, 'Old text');
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    show(client);
+    fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe("Alice's text"));
+    act(() => client.setQueryData(qk.me(A), { id: `${A}|u2` }));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Old text'));
+  });
+
+  it('shows none of my draft once I am no longer known, in any view', async () => {
+    useDocumentDrafts.getState().setDraft(MINE(), "Alice's text", 2, 'Old text');
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    show(client);
+    fireEvent.click(await screen.findByRole('button', { name: 'Split preview' }));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe("Alice's text"));
+    me = 'never';
+    await act(async () => { void client.resetQueries({ queryKey: qk.me(A) }); });
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe(''));
+    expect(screen.queryByText(/Alice's text/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Rich text' }));
+    expect(screen.getByLabelText('Document editor').textContent).not.toContain("Alice's text");
+  });
+
+  it('clears my draft from the rich view once I am no longer known', async () => {
+    useDocumentDrafts.getState().setDraft(MINE(), "Alice's text", 2, 'Old text');
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    show(client);
+    await waitFor(() => expect(screen.getByLabelText('Document editor').textContent).toContain("Alice's text"));
+    me = 'never';
+    await act(async () => { void client.resetQueries({ queryKey: qk.me(A) }); });
+    await waitFor(() => expect(screen.getByLabelText('Document editor').getAttribute('contenteditable')).toBe('false'));
+    expect(screen.getByLabelText('Document editor').textContent).not.toContain("Alice's text");
+  });
+
+  it('cannot be typed in before I am known, so nothing typed is lost', async () => {
+    me = 'never';
+    show();
+    expect((await screen.findByLabelText('Document editor')).getAttribute('contenteditable')).toBe('false');
+    fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));
+    expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).readOnly).toBe(true);
+  });
+
+  it('offers no import or formatting before I am known, so nothing inserted is lost', async () => {
+    me = 'never';
+    const ask = vi.spyOn(window, 'prompt').mockReturnValue('[b]hi[/b]');
+    show();
+    const imp = (await screen.findByRole('button', { name: 'Import BBCode' })) as HTMLButtonElement;
+    expect(imp.disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Bold' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(imp);
+    expect(ask).not.toHaveBeenCalled();
+    ask.mockRestore();
+  });
+
+  it('never shows a draft without an owner from before the update', async () => {
+    useDocumentDrafts.setState({ drafts: { [DOC]: { markdown: "Someone's old work", baseRevision: 2, updatedAt: '' } } });
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Markdown' }));
+    await waitFor(() => expect((screen.getByLabelText('Markdown source') as HTMLTextAreaElement).value).toBe('Old text'));
+    expect(screen.queryByText(/Someone's old work/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Open it' })).toBeNull();
+    expect(hasUnsavedDocuments(mine)).toBe(false);
+  });
+
+  it("a save that finishes after I switch documents leaves the open document's revision and note alone", async () => {
+    const OTHER = `${A}|p2`;
+    documents.getContent.mockImplementation(async (id: string) => (id === OTHER ? { id: OTHER, markdown: 'Their text', revision: 5 } : { id: DOC, markdown: 'Old text', revision: 2 }));
+    let finish: (v: { id: string; markdown: string; revision: number }) => void = () => undefined;
+    documents.save.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const at = (docId: string) => <QueryClientProvider client={client}><Tooltip.Provider><DocumentEditor docId={docId} node={{ ...node, id: docId }} /></Tooltip.Provider></QueryClientProvider>;
+    const view = render(at(DOC));
+    await type('New text');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    view.rerender(at(OTHER));
+    const source = () => screen.getByLabelText('Markdown source') as HTMLTextAreaElement;
+    await waitFor(() => expect(source().value).toBe('Their text'));
+    fireEvent.change(source(), { target: { value: 'Other text' } });
+    fireEvent.change(screen.getByLabelText('Note for this revision'), { target: { value: 'My note' } });
+    await act(async () => { finish({ id: DOC, markdown: 'New text', revision: 9 }); });
+    expect(source().value).toBe('Other text');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(documents.save).toHaveBeenLastCalledWith(OTHER, 'Other text', 5, 'My note'));
+  });
+
+  it('cannot discard while a save is under way', async () => {
+    let finish: (v: { id: string; markdown: string; revision: number }) => void = () => undefined;
+    documents.save.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    show();
+    await type('New text');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect((screen.getByRole('button', { name: 'Discard' }) as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => { finish({ id: DOC, markdown: 'New text', revision: 3 }); });
   });
 
   it('refuses a note over 200 characters before sending', async () => {
@@ -54,7 +183,7 @@ describe('document editor', () => {
     documents.getContent.mockResolvedValue({ id: DOC, markdown: 'Theirs', revision: 3 });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect(await screen.findByText(/Someone saved revision 3 while you were editing revision 2/)).toBeTruthy();
-    expect(useDocumentDrafts.getState().drafts[DOC]?.markdown).toBe('Mine');
+    expect(useDocumentDrafts.getState().drafts[MINE()]?.markdown).toBe('Mine');
     expect(screen.getByRole('button', { name: 'Keep my draft' })).toBeTruthy();
   });
 

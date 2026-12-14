@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { services } from '@/services/container';
-import { connectionAction, isUsable } from './serverStore';
+import { connectionAction, isUsable, useServerConnections } from './serverStore';
+import { useDocumentDrafts } from './documentDraftStore';
 
 describe('per-server connection and authentication states', () => {
   it('starts each server in its own state', () => {
@@ -47,5 +48,11 @@ describe('per-server connection and authentication states', () => {
     expect(services().servers.state('opsnet')).toBe('pending-approval');
     expect(isUsable('pending-approval')).toBe(false);
     expect(isUsable('reconnecting')).toBe(true);
+  });
+  it('signing out keeps my unsaved drafts: only a save or a discard clears them', async () => {
+    useDocumentDrafts.setState({ drafts: {} });
+    useDocumentDrafts.getState().setDraft('opsnet|u1>opsnet|d1', 'mine', 1);
+    await useServerConnections.getState().signOut('opsnet');
+    expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual(['opsnet|u1>opsnet|d1']);
   });
 });

@@ -126,7 +126,7 @@ export function StreamChatPanel() {
   const live = useLive().data;
   const channelId = live?.find((s) => s.id === watching)?.channelId ?? 'general';
   const channel = useChannel(channelId);
-  return <QueryState query={channel}>{(c) => <ChatView channel={c} />}</QueryState>;
+  return <QueryState query={channel}>{(c) => <ChatView key={c.id} channel={c} />}</QueryState>;
 }
 
 export function ViewersPanel() {

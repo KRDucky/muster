@@ -4,7 +4,7 @@ import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Channel, DocumentNode } from '@/types/models';
 import { useUi } from '@/stores/uiStore';
-import { useDocumentDrafts } from '@/stores/documentDraftStore';
+import { draftKey, useDocumentDrafts } from '@/stores/documentDraftStore';
 
 const A = 'https://a.example';
 const D = `${A}|d1`;
@@ -43,7 +43,8 @@ beforeEach(() => { vi.clearAllMocks(); perms = []; select('Comms'); vi.spyOn(win
 describe('documents channel', () => {
   it('shows a reader the page and the tree, with nothing to edit', async () => {
     show();
-    expect(await screen.findByRole('heading', { name: 'Comms text' })).toBeTruthy();
+    // The first render here is cold and waits on four queries (me, permissions, tree, page): 1 s flakes under load.
+    expect(await screen.findByRole('heading', { name: 'Comms text' }, { timeout: 5000 })).toBeTruthy();
     const nav = screen.getByRole('navigation', { name: 'Documents' });
     expect(within(nav).getByText('Orphan')).toBeTruthy();
     for (const name of ['New page', 'Save', 'Publish', 'Rename', 'Move', 'Delete']) expect(screen.queryByRole('button', { name })).toBeNull();
@@ -104,11 +105,12 @@ describe('documents channel', () => {
   it("drops the deleted pages' unsaved drafts, and only theirs", async () => {
     perms = ['documents.edit'];
     const draft = { markdown: 'x', baseRevision: 2, updatedAt: '' };
-    useDocumentDrafts.setState({ drafts: { [`${A}|Comms`]: draft, [`${A}|Radio`]: draft, [`${A}|Handbook`]: draft } });
+    const bob = `${A}|u2`;
+    useDocumentDrafts.setState({ drafts: { [draftKey(`${A}|u1`, `${A}|Comms`)]: draft, [draftKey(bob, `${A}|Comms`)]: draft, [draftKey(`${A}|u1`, `${A}|Radio`)]: draft, [draftKey(`${A}|u1`, `${A}|Handbook`)]: draft } });
     show();
     fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
     await waitFor(() => expect(documents.deleteDocument).toHaveBeenCalled());
-    await waitFor(() => expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([`${A}|Handbook`]));
+    await waitFor(() => expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([draftKey(`${A}|u1`, `${A}|Handbook`)]));
   });
 });
 

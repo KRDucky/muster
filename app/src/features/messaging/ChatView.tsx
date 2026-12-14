@@ -5,6 +5,7 @@ import type { Attachment, Channel, Message } from '@/types/models';
 import { services } from '@/services/container';
 import { qk, searchText, useCapabilities, useMeFor, useMessageSearch, useMessages, useUsers } from '@/hooks/queries';
 import { originOf } from '@/services/http/scopedId';
+import { isUsable } from '@/stores/serverStore';
 import { offersFeature } from '@/types/capabilities';
 import { useTyping } from '@/stores/typingStore';
 import { ApiError } from '@/services/http/client';
@@ -47,6 +48,7 @@ function useDebounced<T>(value: T, ms: number): T {
 
 /** At most one "I am typing" call per this long (API.md "Typing"). */
 const TYPING_EVERY_MS = 3_000;
+const MARK_READ_EVERY_MS = 1_000;
 
 /** "Bob is typing…", "Ana and Bob are typing…", "Several people are typing…". */
 function typingLine(names: string[]): string | null {
@@ -112,16 +114,44 @@ export function ChatView({ channel }: { channel: Channel }) {
   const newestId = query.data?.items.at(-1)?.id;
   // A failure is said once per channel: every new message would otherwise repeat it.
   const readFailed = useRef<string | null>(null);
+  // At most one read per second while a busy channel scrolls; a trailing one marks the last message.
+  const lastRead = useRef(0);
+  const trailingRead = useRef<{ timer: ReturnType<typeof setTimeout>; send: (leaving?: boolean) => void } | null>(null);
+  // Leaving the channel sends a read still waiting, so the last message seen is marked; not when its server
+  // signed me out (the gate closing unmounts the chat), which would only fail.
+  useEffect(() => () => {
+    const waiting = trailingRead.current;
+    // Gone either way: a read skipped now must never go out for this channel later.
+    trailingRead.current = null;
+    if (!waiting) return;
+    clearTimeout(waiting.timer);
+    const origin = originOf(channel.id);
+    if (!origin || isUsable(services().servers.state(origin))) waiting.send(true);
+  }, [channel.id]);
   useEffect(() => {
     if (!newestId) return undefined;
-    const markRead = () => {
-      if (document.visibilityState === 'hidden') return;
+    const send = (leaving = false) => {
+      // The server marks its newest message: never while hidden, when it may be one I have not seen. The read
+      // stays waiting: seeing the tab again sends it, and so does leaving unless a message came while hidden.
+      if (!leaving && document.visibilityState === 'hidden') return;
+      trailingRead.current = null;
+      lastRead.current = Date.now();
       services().communities.markRead(channel.id).then(() => { readFailed.current = null; }, (error: unknown) => {
         if (readFailed.current === channel.id) return;
         readFailed.current = channel.id;
         useUi.getState().toast(`Couldn't mark #${channel.name} as read: ${error instanceof Error ? error.message : 'try again later'}`);
       });
     };
+    const markRead = () => {
+      if (document.visibilityState === 'hidden') return;
+      const wait = lastRead.current + MARK_READ_EVERY_MS - Date.now();
+      if (trailingRead.current) clearTimeout(trailingRead.current.timer);
+      if (wait <= 0) send();
+      else trailingRead.current = { timer: setTimeout(send, wait), send };
+    };
+    // A message arrived while hidden: a waiting read would mark it too (the server marks its newest), so it must
+    // not go on leaving; seeing the tab again marks what is then seen.
+    if (document.visibilityState === 'hidden' && trailingRead.current) { clearTimeout(trailingRead.current.timer); trailingRead.current = null; }
     markRead();
     document.addEventListener('visibilitychange', markRead);
     return () => document.removeEventListener('visibilitychange', markRead);

@@ -1,5 +1,5 @@
 import MarkdownIt from 'markdown-it';
-import DOMPurify from 'dompurify';
+import { sanitize } from '@/lib/sanitize';
 import bbobHTML from '@bbob/html';
 import presetHTML5 from '@bbob/preset-html5';
 import type { MessageMarkup } from '@/types/models';
@@ -23,27 +23,45 @@ const semanticPreset = presetHTML5.extend((tags) => ({
 
 export function renderMessage(body: string, markup: MessageMarkup, opts: { meHandle: string; emotes: ReadonlyMap<string, string> }): string {
   const html = markup === 'bbcode' ? bbobHTML(escapeHtml(body), semanticPreset()) : md.renderInline(body);
-  const decorated = html
-    .replace(/(^|\s)@(\w+)/g, (_m, pre: string, name: string) => `${pre}<span class="mu-mention" data-me="${name.toLowerCase() === opts.meHandle}">@${name}</span>`);
-  const safe = DOMPurify.sanitize(decorated, { ALLOWED_TAGS: ['b', 'strong', 'i', 'em', 'u', 's', 'code', 'a', 'span', 'br', 'blockquote', 'ul', 'ol', 'li'], ALLOWED_ATTR: ['href', 'class', 'title', 'data-me', 'target', 'rel'] });
-  return opts.emotes.size ? withEmotes(safe, opts.emotes) : safe;
+  const safe = sanitize(html, { ALLOWED_TAGS: ['b', 'strong', 'i', 'em', 'u', 's', 'code', 'a', 'span', 'br', 'blockquote', 'ul', 'ol', 'li'], ALLOWED_ATTR: ['href', 'class', 'title'] });
+  return opts.emotes.size || safe.includes('@') ? decorate(safe, opts) : safe;
 }
 
 /**
- * Replaces `:name:` in the visible text (never in links, code or attributes) with the community's
- * emote picture. Runs on sanitised HTML; the pictures are data URLs the client made itself.
+ * Turns `@name` into a mention and `:name:` into the community's emote picture, in the visible text only
+ * (never in links, code or attributes). Runs on sanitised HTML; the pictures are data URLs the client made itself.
  */
-function withEmotes(html: string, emotes: ReadonlyMap<string, string>): string {
+function decorate(html: string, { meHandle, emotes }: { meHandle: string; emotes: ReadonlyMap<string, string> }): string {
   const box = document.createElement('template');
   box.innerHTML = html;
-  const walker = document.createTreeWalker(box.content, NodeFilter.SHOW_TEXT);
-  const texts: Text[] = [];
-  for (let n = walker.nextNode(); n; n = walker.nextNode()) if (!n.parentElement?.closest('a, code')) texts.push(n as Text);
-  for (const text of texts) {
-    const parts = text.data.split(/(:\w+:)/);
+  const walker = document.createTreeWalker(box.content, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+  // Each text with the character before it in the message: `**hi**@bob` is not a mention.
+  // A line break or a block (quote, list item) starts a new word, like a space.
+  const texts: { text: Text; glued: boolean }[] = [];
+  let before = '';
+  let block: Element | null = null;
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (n instanceof Element) { if (n.nodeName === 'BR') before = ' '; continue; }
+    const inBlock = n.parentElement?.closest('blockquote, li') ?? null;
+    if (inBlock !== block) { before = ' '; block = inBlock; }
+    const data = (n as Text).data;
+    if (!n.parentElement?.closest('a, code')) texts.push({ text: n as Text, glued: before !== '' && !/\s/.test(before) });
+    before = data.at(-1) ?? before;
+  }
+  for (const { text, glued } of texts) {
+    // A leading `_` (a word character) stands for glued text before the node, so `@` there is no mention.
+    const parts = `${glued ? '_' : ' '}${text.data}`.split(/(:\w+:|(?<=^|\s)@\w+)/);
+    parts[0] = parts[0]!.slice(1);
     if (parts.length === 1) continue;
-    const pieces = parts.map((part) => {
-      const src = /^:\w+:$/.test(part) ? emotes.get(part.slice(1, -1)) : undefined;
+    // Odd parts are the matches; even parts are plain text between them, whatever they look like.
+    const pieces = parts.map((part, i) => {
+      if (i % 2 === 0) return document.createTextNode(part);
+      if (part.startsWith('@')) {
+        const mention = Object.assign(document.createElement('span'), { className: 'mu-mention', textContent: part });
+        mention.dataset.me = String(part.slice(1).toLowerCase() === meHandle.toLowerCase());
+        return mention;
+      }
+      const src = emotes.get(part.slice(1, -1));
       if (!src || !src.startsWith('data:image/')) return document.createTextNode(part);
       return Object.assign(document.createElement('img'), { className: 'mu-emote', src, alt: part, title: part });
     });

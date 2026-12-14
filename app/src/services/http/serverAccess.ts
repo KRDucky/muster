@@ -345,6 +345,8 @@ export function createServerAccess(options: ServerAccessOptions = {}): ServerAcc
   async function login(origin: string, body: object): Promise<SignInResult> {
     try {
       const response = await clientFor(origin).request<LoginResponse>('/auth/login', { method: 'POST', body, feature: 'auth.password' });
+      // Signing in over a live session may be another account: say the old one ended, so its data is dropped.
+      if (tokens.has(origin)) setState(origin, 'signed-out');
       await storeToken(origin, response.accessToken, response.expiresIn);
       await markPending(origin, false);
       const account = await loadAccount(origin);

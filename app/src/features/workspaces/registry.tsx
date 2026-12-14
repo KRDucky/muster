@@ -6,6 +6,7 @@ import { PanelErrorBoundary, StateMessage } from '@/components/ui/QueryState';
 import { liveMode, MOCK_ONLY } from './presets';
 import { ServerGate } from '@/components/ui/ServerGates';
 import { useCommunities } from '@/hooks/queries';
+import { originOf } from '@/services/http/scopedId';
 import { useUi } from '@/stores/uiStore';
 import { ChannelPanel } from '@/features/channels/ChannelPanel';
 import { NavigatorPanel } from '@/features/communities/CommunityPanels';
@@ -48,7 +49,9 @@ const PANELS: Record<ModuleId, ComponentType<PanelProps> | ComponentType> = {
 /** Capability-dependent panels check the active community's server. */
 function useActiveServerId() {
   const active = useUi((s) => s.activeCommunityId);
-  return useCommunities().data?.find((c) => c.id === active)?.instanceId;
+  const listed = useCommunities().data?.find((c) => c.id === active)?.instanceId;
+  // The tagged id still names its server after sign-out drops it from the list.
+  return originOf(active) ?? listed;
 }
 
 /** Every panel gets an error boundary (one failing module never takes down the workspace) and, when needed, a capability gate. */

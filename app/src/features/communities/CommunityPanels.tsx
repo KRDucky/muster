@@ -9,6 +9,7 @@ import type { ModuleParams } from '@/types/workspace';
 import { useCapabilities, useChannels, useCommunities, useGroups } from '@/hooks/queries';
 import { isChannelAvailable } from '@/types/capabilities';
 import { ServerGate } from '@/components/ui/ServerGates';
+import { originOf } from '@/services/http/scopedId';
 import { useUi } from '@/stores/uiStore';
 import { IconButton, Row } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
@@ -25,7 +26,7 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
   const active = useUi((s) => s.activeCommunityId);
   const groups = useGroups(active);
   const community = communities.find((c) => c.id === active);
-  const serverId = community?.instanceId;
+  const serverId = originOf(active) ?? community?.instanceId;
   const owner = canManageStructure(community);
   const [editing, setEditing] = useState<{ channel: Channel } | { category: Category } | { group: GameGroup } | null>(null);
   const closeEditing = (o: boolean) => { if (!o) setEditing(null); };

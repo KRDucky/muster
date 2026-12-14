@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ServerApi } from './serverAccess';
 import { createIdentity } from './identity';
 import { tag } from './scopedId';
+import type { RealtimeEvent, ServerConnectionService } from '../types';
+import type { ServerConnectionState } from '@/types/capabilities';
 
 const A = 'https://a.example';
 const B = 'https://b.example:8443';
@@ -59,5 +61,52 @@ describe('identity per server', () => {
   it('refuses ids that belong to no server instead of inventing people', async () => {
     const { api } = fakeApi([A], {});
     await expect(createIdentity(api).getUsers(['rook', tag(A, 'u2')])).rejects.toMatchObject({ code: 'invalid_id' });
+  });
+
+  it('uses a presence event that arrived before the person was first recorded', async () => {
+    const { api } = fakeApi([A], {});
+    let push: (e: RealtimeEvent) => void = () => undefined;
+    const identity = createIdentity(api, { subscribe: (l) => { push = l; return () => undefined; }, state: () => 'online' });
+    push({ type: 'presence.changed', userId: tag(A, 'u5'), presence: 'dnd' });
+    expect(identity.directory.put(A, { id: 'u5', username: 'eve', displayName: 'Eve' }).presence).toBe('dnd');
+  });
+
+  it("forgets a server's people and their presence when its session ends, and keeps other servers'", async () => {
+    const { api } = fakeApi([A, B], {});
+    let push: (e: RealtimeEvent) => void = () => undefined;
+    let changed: (origin: string, state: ServerConnectionState) => void = () => undefined;
+    const identity = createIdentity(api, { subscribe: (l) => { push = l; return () => undefined; }, state: () => 'online' },
+      { subscribe: (cb: typeof changed) => { changed = cb; return () => undefined; } } as unknown as ServerConnectionService);
+    identity.directory.put(A, { id: 'u2', username: 'ash', displayName: 'Ash' });
+    identity.directory.put(B, { id: 'u2', username: 'bea', displayName: 'Bea' });
+    push({ type: 'presence.changed', userId: tag(A, 'u7'), presence: 'online' });
+    changed(A, 'authenticated');
+    expect(identity.directory.get(tag(A, 'u2'))).toBeDefined();
+    changed(A, 'signed-out');
+    expect(identity.directory.get(tag(A, 'u2'))).toBeUndefined();
+    expect(identity.directory.get(tag(B, 'u2'))).toBeDefined();
+    expect(identity.directory.put(A, { id: 'u7', username: 'g', displayName: 'G' }).presence).toBe('offline');
+  });
+
+  it('drops a who-am-I answer that was in flight when the session ended', async () => {
+    let answer: (u: object) => void = () => undefined;
+    const call = vi.fn(() => new Promise((resolve) => { answer = resolve; }));
+    const api: ServerApi = { call: call as ServerApi['call'], signedIn: () => [A], unreachable: () => [] };
+    let changed: (origin: string, state: ServerConnectionState) => void = () => undefined;
+    const identity = createIdentity(api, undefined, { subscribe: (cb: typeof changed) => { changed = cb; return () => undefined; } } as unknown as ServerConnectionService);
+    const asked = identity.me(A);
+    changed(A, 'signed-out');
+    answer(kestrel);
+    await asked.catch(() => undefined);
+    expect(identity.directory.get(tag(A, 'u1'))).toBeUndefined();
+  });
+
+  it('keeps the presence a realtime event reports', async () => {
+    const { api } = fakeApi([A], {});
+    let push: (e: RealtimeEvent) => void = () => undefined;
+    const identity = createIdentity(api, { subscribe: (l) => { push = l; return () => undefined; }, state: () => 'online' });
+    identity.directory.put(A, { id: 'u2', username: 'ash', displayName: 'Ash' });
+    push({ type: 'presence.changed', userId: tag(A, 'u2'), presence: 'idle' });
+    expect((await identity.getUsers([tag(A, 'u2')]))[0]?.presence).toBe('idle');
   });
 });

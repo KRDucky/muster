@@ -8,8 +8,6 @@
 export type OsTheme = 'dark' | 'light';
 export type Platform = 'windows' | 'macos' | 'linux' | 'web';
 
-export interface DetachedWindowRequest { label: string; title: string; width: number; height: number; monitor?: number }
-
 export interface DesktopBridge {
   readonly platform: Platform;
   readonly isNative: boolean;
@@ -17,9 +15,6 @@ export interface DesktopBridge {
     minimize(): Promise<void>;
     toggleMaximize(): Promise<void>;
     close(): Promise<void>;
-    /** Opens a native window for a detached panel; returns false when unsupported (browser). */
-    openDetached(req: DetachedWindowRequest): Promise<boolean>;
-    listMonitors(): Promise<{ index: number; name: string; width: number; height: number }[]>;
   };
   notify(n: { title: string; body: string; silent?: boolean }): Promise<void>;
   /** Global shortcut that works while a game has focus (Tauri global-shortcut plugin). */

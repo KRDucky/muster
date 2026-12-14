@@ -17,6 +17,7 @@ import { FormView } from './FormViews';
 import { CHANNEL_TYPE_META } from './channelTypes';
 import { CHANNEL_MODULE } from '@/types/capabilities';
 import { ServerGate } from '@/components/ui/ServerGates';
+import { originOf } from '@/services/http/scopedId';
 
 /** Instance › Community › Group › Category breadcrumb; segments open the navigator. */
 function Breadcrumbs({ channel }: { channel: Channel }) {
@@ -53,10 +54,13 @@ export function ChannelBody({ channel, panel }: { channel: Channel; panel: IDock
   }
 }
 
-/** Per-server sign-in state and module capability decide whether the channel body renders. */
-function ChannelServerGate({ channel, children }: { channel: Channel; children: ReactNode }) {
-  const serverId = useCommunities().data?.find((c) => c.id === channel.communityId)?.instanceId;
-  return <ServerGate serverId={channel.communityId ? serverId : undefined} module={CHANNEL_MODULE[channel.type]}>{children}</ServerGate>;
+/**
+ * Per-server sign-in state and module capability decide whether the channel body renders. The server comes from
+ * the channel's own tagged id (DMs too): the community list drops a signed-out server, which would open the gate.
+ */
+export function ChannelServerGate({ channel, children }: { channel: Channel; children: ReactNode }) {
+  const listed = useCommunities().data?.find((c) => c.id === channel.communityId)?.instanceId;
+  return <ServerGate serverId={originOf(channel.id) ?? (channel.communityId ? listed : undefined)} module={CHANNEL_MODULE[channel.type]}>{children}</ServerGate>;
 }
 
 /** The single "channel" module. Any channel type, any number of instances. */

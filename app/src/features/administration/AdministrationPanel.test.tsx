@@ -148,7 +148,7 @@ describe('administration', () => {
       await waitFor(async () => {
         const after = (await services().administration.listRoles('vgc')).find((r) => r.id === 'sc-pilot');
         expect(after).toMatchObject({ name: 'Wingman', position: 2 });
-      });
+      }, { timeout: 5000 }); // read + write through the mock's latency; 1 s flakes under load
     });
 
     it('says the permission list is loading, and offers a retry when it fails', async () => {

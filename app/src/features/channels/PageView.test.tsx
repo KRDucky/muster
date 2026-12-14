@@ -1,14 +1,16 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Channel, ChannelPage } from '@/types/models';
 import { ApiError } from '@/services/http/client';
-import { useDocumentDrafts } from '@/stores/documentDraftStore';
+import { draftKey, useDocumentDrafts } from '@/stores/documentDraftStore';
 
 const A = 'https://a.example';
 const R = `${A}|r1`;
 const BOB = `${A}|u2`;
+const ME = `${A}|u1`;
+let me = ME;
 let perms: string[] = [];
 const rules = (extra: Partial<ChannelPage> = {}): ChannelPage => ({ channelId: R, markdown: '# Rules\n\n1. Be kind', revision: 3, updatedAt: '2026-12-10T00:00:00Z', acceptedRevision: null, ...extra });
 const pages = {
@@ -21,7 +23,7 @@ vi.mock('@/services/container', () => ({
   services: () => ({
     pages,
     communities: { getMyPermissions: async () => perms },
-    identity: { getUsers: async () => [{ id: BOB, displayName: 'Bob' }] },
+    identity: { me: () => (me === 'never' ? new Promise(() => undefined) : Promise.resolve({ id: me })), getUsers: async () => [{ id: BOB, displayName: 'Bob' }] },
   }),
   desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
 }));
@@ -32,7 +34,7 @@ const tree = (id: string, type: 'rules' | 'welcome' = 'rules') => <QueryClientPr
 let client = new QueryClient();
 const show = (type: 'rules' | 'welcome' = 'rules') => render(tree(R, type));
 
-beforeEach(() => { vi.clearAllMocks(); perms = []; pages.getPage.mockResolvedValue(rules()); client = new QueryClient({ defaultOptions: { queries: { retry: false } } }); useDocumentDrafts.setState({ drafts: {} }); vi.spyOn(window, 'confirm').mockReturnValue(false); });
+beforeEach(() => { vi.clearAllMocks(); me = ME; perms = []; pages.getPage.mockResolvedValue(rules()); client = new QueryClient({ defaultOptions: { queries: { retry: false } } }); useDocumentDrafts.setState({ drafts: {} }); vi.spyOn(window, 'confirm').mockReturnValue(false); });
 
 describe('welcome and rules pages', () => {
   it("shows the server's page, and says when it was never written", async () => {
@@ -90,6 +92,58 @@ describe('welcome and rules pages', () => {
     expect(screen.queryByLabelText('Page text')).toBeNull();
   });
 
+  it('keeps no draft until the text changes, and none once it is changed back', async () => {
+    perms = ['channels.manage'];
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit page' }));
+    const box = screen.getByLabelText('Page text') as HTMLTextAreaElement;
+    expect(box.value).toBe('# Rules\n\n1. Be kind');
+    expect(useDocumentDrafts.getState().drafts).toEqual({});
+    fireEvent.change(box, { target: { value: 'New rules' } });
+    expect(Object.keys(useDocumentDrafts.getState().drafts)).toEqual([draftKey(ME, `page:${R}`)]);
+    fireEvent.change(box, { target: { value: '# Rules\n\n1. Be kind' } });
+    expect(useDocumentDrafts.getState().drafts).toEqual({});
+    expect(screen.getByLabelText('Page text')).toBeTruthy();
+  });
+
+  it("does not open another account's unsaved page edit", async () => {
+    perms = ['channels.manage'];
+    useDocumentDrafts.getState().setDraft(draftKey(ME, `page:${R}`), "Alice's rules", 3, 'old');
+    me = BOB;
+    show();
+    expect(await screen.findByRole('button', { name: 'Edit page' })).toBeTruthy();
+    expect(screen.queryByLabelText('Page text')).toBeNull();
+  });
+
+  it('offers Edit page only once I am known, so nothing typed is lost', async () => {
+    perms = ['channels.manage'];
+    me = 'never';
+    show();
+    expect(await screen.findByRole('heading', { name: 'Rules' })).toBeTruthy();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByRole('button', { name: 'Edit page' })).toBeNull();
+  });
+
+  it('closes the editor while I am not known, instead of dropping what I type', async () => {
+    perms = ['channels.manage'];
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit page' }));
+    expect(screen.getByLabelText('Page text')).toBeTruthy();
+    me = 'never';
+    await act(async () => { void client.resetQueries({ queryKey: ['me', A] }); });
+    await waitFor(() => expect(screen.queryByLabelText('Page text')).toBeNull());
+  });
+
+  it('never shows a manager an edit without an owner from before the update', async () => {
+    perms = ['channels.manage'];
+    useDocumentDrafts.setState({ drafts: { [`page:${R}`]: { markdown: "Someone's old rules", baseRevision: 3, updatedAt: '' } } });
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit page' }));
+    expect((screen.getByLabelText('Page text') as HTMLTextAreaElement).value).toBe('# Rules\n\n1. Be kind');
+    expect(screen.queryByText(/Someone's old rules/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Open it' })).toBeNull();
+  });
+
   it('keeps an unsaved page edit across a remount, and asks before Cancel drops it', async () => {
     perms = ['channels.manage'];
     const view = show();
@@ -114,5 +168,7 @@ describe('welcome and rules pages', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Show their version' }));
     expect(await screen.findByText('Their rules')).toBeTruthy();
     expect((screen.getByLabelText('Page text') as HTMLTextAreaElement).value).toBe('Mine');
+    // My draft now builds on their revision, text and number together.
+    expect(useDocumentDrafts.getState().drafts[draftKey(ME, `page:${R}`)]).toMatchObject({ markdown: 'Mine', baseRevision: 4, base: 'Their rules' });
   });
 });

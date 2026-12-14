@@ -1,5 +1,5 @@
-import type { InfiniteData, QueryClient } from '@tanstack/react-query';
-import type { Channel, ForumPost, ForumThread, Id, Message } from '@/types/models';
+import type { InfiniteData, Query, QueryClient } from '@tanstack/react-query';
+import type { Channel, ForumPost, ForumThread, Id, Message, User } from '@/types/models';
 import type { Page } from '@/services/types';
 import { services } from '@/services/container';
 import { qk } from '@/hooks/queries';
@@ -21,7 +21,25 @@ type ThreadData = { thread: ForumThread; posts: ForumPost[] };
 /** Maps server push events onto the query cache. Production: WebSocket from the Rust backend. */
 export function bindRealtime(qc: QueryClient): () => void {
   // A server signing in, out or ending its session changes who "me" is on that server only.
-  const offServers = services().servers.subscribe((serverId) => {
+  const offServers = services().servers.subscribe((serverId, state) => {
+    // The account is gone (signed out, session ended, awaiting approval): nothing that server told it stays in
+    // memory or on screen. Open panels are reset (they show the server's state, not the old data); the rest is
+    // dropped. Unreachable, incompatible or disconnected servers keep theirs: the account did not change.
+    if (state === 'signed-out' || state === 'pending-approval') {
+      // A key part is the server or one of its tagged ids; text that only mentions one (a search) is not.
+      const names = (part: unknown): boolean => (typeof part === 'string' ? part === serverId || part.startsWith(`${serverId}|`)
+        : Array.isArray(part) ? part.some(names) : typeof part === 'object' && part !== null && Object.values(part).some(names));
+      const fromServer = { predicate: (q: Query) => names(q.queryKey) };
+      void qc.resetQueries(fromServer).catch(() => undefined);
+      qc.removeQueries({ ...fromServer, type: 'inactive' });
+      // Lists merged across servers (and "me" on the primary server) hold that account's part too.
+      const merged = { predicate: (q: Query) => { const [head, ...rest] = q.queryKey; return (head === 'events' && rest[2] === 'all') || ['me,primary', 'tasks,mine', 'docTree,all', 'live,all'].includes(q.queryKey.join()); } };
+      void qc.resetQueries(merged).catch(() => undefined);
+      qc.removeQueries({ ...merged, type: 'inactive' });
+      // Conversations and notifications lose that server's items now; the refetch below brings the rest up to date.
+      const others = (list: unknown) => (Array.isArray(list) ? list.filter((item: { id?: unknown }) => !names(item.id)) : list);
+      for (const queryKey of [qk.dms, qk.notifications]) qc.setQueriesData({ queryKey }, others);
+    }
     void qc.invalidateQueries({ queryKey: qk.account(serverId) });
     void qc.invalidateQueries({ queryKey: qk.sessions(serverId) });
     void qc.invalidateQueries({ queryKey: qk.me(serverId) });
@@ -40,8 +58,10 @@ export function bindRealtime(qc: QueryClient): () => void {
    */
   const touchesConversations = (channelId: string) => {
     if ((qc.getQueryData<Channel[]>(qk.dms) ?? []).some((c) => c.id === channelId)) return true;
-    return !qc.getQueriesData<Channel[]>({ queryKey: ['channels'] }).some(([, list]) => list?.some((c) => c.id === channelId));
+    return listsHolding(channelId).length === 0;
   };
+  /** The loaded community channel lists that hold a channel (normally one). */
+  const listsHolding = (channelId: Id) => qc.getQueriesData<Channel[]>({ queryKey: ['channels'] }).filter(([, list]) => list?.some((c) => c.id === channelId)).map(([key]) => key);
   /** A forum post changed: its thread (if open), the forum's thread list and the board's summaries. */
   const refreshForum = (channelId: Id, threadId: Id) => {
     void qc.invalidateQueries({ queryKey: qk.thread(threadId) });
@@ -72,7 +92,8 @@ export function bindRealtime(qc: QueryClient): () => void {
         if (m.authorId) useTyping.getState().stopped(m.channelId, m.authorId);
         // Newest first: it goes at the top of the first page, once.
         patchMessages(qc, m.channelId, (items, first) => (first && !items.some((x) => x.id === m.id) ? [m, ...items] : items));
-        void qc.invalidateQueries({ queryKey: ['channels'] });
+        // Only that channel's community list: a busy channel must not re-read every community's list.
+        for (const key of listsHolding(m.channelId)) void qc.invalidateQueries({ queryKey: key, exact: true });
         if (touchesConversations(m.channelId)) void qc.invalidateQueries({ queryKey: qk.dms });
         // A forum post: its thread gains it, and the list's reply count and order change.
         if (m.threadId) refreshForum(m.channelId, m.threadId);
@@ -116,9 +137,6 @@ export function bindRealtime(qc: QueryClient): () => void {
         }
         if (qc.getQueriesData({ queryKey: ['media', e.channelId] }).length) void qc.invalidateQueries({ queryKey: ['media', e.channelId] });
         break;
-      case 'voice.room.updated':
-        void qc.invalidateQueries({ queryKey: qk.rooms(e.room.channelId) });
-        break;
       case 'voice.joined':
       case 'voice.updated':
       case 'voice.left':
@@ -128,6 +146,8 @@ export function bindRealtime(qc: QueryClient): () => void {
         void qc.invalidateQueries({ queryKey: qk.notifications });
         break;
       case 'presence.changed':
+        // Member lists are patched in place (refetching them costs two requests); user lookups read the directory.
+        qc.setQueriesData<User[]>({ queryKey: ['members'] }, (list) => list?.map((u) => (u.id === e.userId ? { ...u, presence: e.presence } : u)));
         void qc.invalidateQueries({ queryKey: ['users'] });
         break;
       case 'connection.state':

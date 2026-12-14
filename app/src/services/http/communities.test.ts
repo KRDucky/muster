@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { ServerConnectionService } from '../types';
+import type { RealtimeEvent, ServerConnectionService } from '../types';
 import { createCommunities } from './communities';
 import { createIdentity } from './identity';
 import { originOf, tag } from './scopedId';
@@ -476,6 +476,79 @@ describe('direct messages and members', () => {
     expect((await identity.getUsers([tag(A, 'u2')]))[0]).toMatchObject({ displayName: 'Robert', handle: 'bob' });
   });
 
+  it('keeps nothing from a read in flight when the session ends, and never hands it to the next account', async () => {
+    const listeners: ((origin: string, state: string) => void)[] = [];
+    const servers = { list: async () => [], subscribe: (cb: (origin: string, state: string) => void) => { listeners.push(cb); return () => undefined; } } as unknown as ServerConnectionService;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => { release = r; });
+    let reads = 0;
+    const { api } = fakeApi({ [A]: {
+      'GET /auth/me': me('u1'), 'GET /communities': page([]),
+      'GET /direct-channels': () => (++reads === 1 ? gate.then(() => page([dm('d2', 'u2', 'Bob')])) : page([])),
+    } });
+    const identity = createIdentity(api, undefined, servers);
+    const communities = createCommunities(api, identity.directory, servers, vi.fn());
+    const before = communities.listDirectChannels();
+    await Promise.resolve();
+    listeners.forEach((l) => l(A, 'signed-out'));
+    const after = communities.listDirectChannels();
+    release();
+    // The old account's list is never returned either.
+    expect(await before.catch(() => [])).toEqual([]);
+    expect(await after).toEqual([]);
+    expect(identity.directory.get(tag(A, 'u2'))).toBeUndefined();
+    await expect(communities.getChannel(tag(A, 'd2'))).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  it('never returns a read that was in flight when the session ended; a reconnect is no new session', async () => {
+    const listeners: ((origin: string, state: string) => void)[] = [];
+    const servers = { list: async () => [], subscribe: (cb: (origin: string, state: string) => void) => { listeners.push(cb); return () => undefined; } } as unknown as ServerConnectionService;
+    let release: () => void = () => undefined;
+    const { api } = fakeApi({ [A]: { 'GET /communities/k1/channels': () => new Promise((r) => { release = () => r(page([channel('c1')])); }) } });
+    const identity = createIdentity(api, undefined, servers);
+    const communities = createCommunities(api, identity.directory, servers, vi.fn());
+    const across = communities.getChannels(tag(A, 'k1'));
+    await Promise.resolve();
+    listeners.forEach((l) => l(A, 'unreachable'));
+    listeners.forEach((l) => l(A, 'authenticated'));
+    release();
+    expect((await across).map((c) => c.id)).toEqual([tag(A, 'c1')]);
+    const ended = communities.getChannels(tag(A, 'k1'));
+    await Promise.resolve();
+    listeners.forEach((l) => l(A, 'signed-out'));
+    release();
+    await expect(ended).rejects.toMatchObject({ code: 'unauthorized' });
+  });
+
+  it('never lists the communities of a session that ended while the list was in flight', async () => {
+    const listeners: ((origin: string, state: string) => void)[] = [];
+    const servers = { list: async () => [], subscribe: (cb: (origin: string, state: string) => void) => { listeners.push(cb); return () => undefined; } } as unknown as ServerConnectionService;
+    let release: () => void = () => undefined;
+    let hold = false;
+    const { api } = fakeApi({ [A]: { 'GET /auth/me': me('u1'), 'GET /communities': () => hold ? new Promise((r) => { release = () => r(page([community('k1', 'Ops')])); }) : page([community('k1', 'Ops')]) } });
+    const identity = createIdentity(api, undefined, servers);
+    const communities = createCommunities(api, identity.directory, servers, vi.fn());
+    // Who I am is known already, so only the list itself is in flight.
+    expect(await communities.listMyCommunities()).toHaveLength(1);
+    hold = true;
+    const listed = communities.listMyCommunities();
+    await Promise.resolve();
+    listeners.forEach((l) => l(A, 'signed-out'));
+    release();
+    // Its only server's answer is stale: nothing comes back, as for every other read.
+    await expect(listed).rejects.toMatchObject({ code: 'unauthorized' });
+  });
+
+  it('lists members when the presence reply is not a list', async () => {
+    for (const reply of [null, { items: null }, { items: 'x' }]) {
+      const { communities } = setup({ [A]: {
+        'GET /communities/k1/members': page([{ userId: 'u2', username: 'bob', displayName: 'Bob' }]),
+        'GET /communities/k1/presence': reply,
+      } });
+      expect((await communities.listMembers(tag(A, 'k1'))).map((u) => u.displayName)).toEqual(['Bob']);
+    }
+  });
+
   it('labels nobody when it cannot tell which participant I am', async () => {
     const { communities, identity } = setup({ [A]: { 'GET /auth/me': new Error('down'), 'GET /direct-channels': page([dm('d2', 'u2', 'Bob')]) } });
     expect((await communities.listDirectChannels()).map((c) => c.name)).toEqual(['Bob']);
@@ -521,6 +594,28 @@ describe('direct messages and members', () => {
     await identity.me(A);
     const members = await communities.listMembers(tag(A, 'k1'));
     expect(members.map((m) => m.presence)).toEqual(['online', 'offline']);
+  });
+
+  it('keeps a presence change that arrives while the members list is being read', async () => {
+    let push: (e: RealtimeEvent) => void = () => undefined;
+    const { api } = fakeApi({ [A]: {
+      'GET /communities/k1/members': page([{ userId: 'u2', username: 'bob', displayName: 'Bob' }]),
+      // Bob comes online after the server took this snapshot, before it reached me.
+      'GET /communities/k1/presence': () => { push({ type: 'presence.changed', userId: tag(A, 'u2'), presence: 'online' }); return { items: [] }; },
+    } });
+    const identity = createIdentity(api, { subscribe: (l) => { push = l; return () => undefined; }, state: () => 'online' });
+    const communities = createCommunities(api, identity.directory, noServers, vi.fn());
+    const members = await communities.listMembers(tag(A, 'k1'));
+    expect(members.map((m) => m.presence)).toEqual(['online']);
+  });
+
+  it("seeds members' presence from the community's presence list", async () => {
+    const { communities } = setup({ [A]: {
+      'GET /communities/k1/members': page([{ userId: 'u2', username: 'bob', displayName: 'Bob' }, { userId: 'u3', username: 'cy', displayName: 'Cy' }]),
+      'GET /communities/k1/presence': { items: [{ userId: 'u2', presence: 'dnd' }] },
+    } });
+    const members = await communities.listMembers(tag(A, 'k1'));
+    expect(members.map((m) => m.presence)).toEqual(['dnd', 'offline']);
   });
 
   it('reads my permissions in a community; the owner holds every one', async () => {

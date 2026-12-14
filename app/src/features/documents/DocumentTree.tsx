@@ -3,11 +3,11 @@ import { useQueryClient } from '@tanstack/react-query';
 import { FileText, Folder } from 'lucide-react';
 import type { DocumentNode } from '@/types/models';
 import { services } from '@/services/container';
-import { qk } from '@/hooks/queries';
+import { qk, useMeFor } from '@/hooks/queries';
 import { problemOf } from '@/lib/problem';
 import { useUi } from '@/stores/uiStore';
 import { Button, Row } from '@/components/ui/primitives';
-import { useDocumentDrafts } from '@/stores/documentDraftStore';
+import { draftKey, useDocumentDrafts } from '@/stores/documentDraftStore';
 import { selectDoc, titleProblem } from './documents';
 
 /** Pages below `id`, at any depth. */
@@ -33,7 +33,7 @@ export function PageActions({ node, nodes, channelId, nestable = true }: { node:
     void run(async () => {
       await services().documents.deleteDocument(node.id);
       // Their unsaved drafts can never be saved or discarded now; keeping them would warn on every close.
-      for (const id of [node.id, ...below(nodes, node.id)]) useDocumentDrafts.getState().clearDraft(id);
+      for (const id of [node.id, ...below(nodes, node.id)]) useDocumentDrafts.getState().dropDoc(id);
       useUi.getState().set({ selectedDocument: null });
     });
   };
@@ -88,13 +88,14 @@ export function NewPage({ nodes, channelId, onDone }: { nodes: DocumentNode[]; c
 
 export function Tree({ nodes, current, channelId }: { nodes: DocumentNode[]; current: string; channelId: string }) {
   const drafts = useDocumentDrafts((s) => s.drafts);
+  const me = useMeFor(channelId).data?.id;
   const known = new Set(nodes.map((n) => n.id));
   // A page whose parent I can't see (a draft, for readers) shows at the top level.
   const parentOf = (n: DocumentNode) => (n.parentId && known.has(n.parentId) ? n.parentId : null);
   const render = (parent: string | null, depth: number): JSX.Element[] => nodes.filter((n) => parentOf(n) === parent).flatMap((n) => [
     <div key={n.id} data-depth={depth}>
       <Row indent={depth * 14} selected={n.id === current} onClick={() => selectDoc(n.id, channelId)} leading={nodes.some((c) => parentOf(c) === n.id) ? <Folder size={15} aria-hidden /> : <FileText size={15} aria-hidden />}
-        title={n.title} trailing={drafts[n.id] ? <span className="mu-tag" style={{ color: 'var(--mu-warn)' }}>Unsaved</span> : n.status === 'draft' ? <span className="mu-tag">Draft</span> : null} />
+        title={n.title} trailing={me && drafts[draftKey(me, n.id)] ? <span className="mu-tag" style={{ color: 'var(--mu-warn)' }}>Unsaved</span> : n.status === 'draft' ? <span className="mu-tag">Draft</span> : null} />
     </div>,
     ...render(n.id, depth + 1),
   ]);

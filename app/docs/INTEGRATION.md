@@ -33,9 +33,9 @@ Implement `Services` (`src/services/types.ts`) as `createHttpServices(servers)` 
 | administration | roles CRUD + reorder, applications, moderation log, kick/ban/unban, archive, Discord template import |
 | notifications | list, read state, snooze |
 
-**Realtime:** one authenticated WebSocket per connected server emitting `RealtimeEvent` (see `services/types.ts`). Servers never relay for each other. Reconnect with backoff; report per-server state through `ServerConnectionService.subscribe` (`types/capabilities.ts › ServerConnectionState`) and emit `connection.state` for the aggregate banner. On reconnect the client invalidates that server's queries. Clients below `MIN_SERVER_VERSION` get `incompatible`.
+**Realtime:** one authenticated WebSocket per connected server emitting `RealtimeEvent` (see `services/types.ts`). Servers never relay for each other. Reconnect with backoff; report per-server state through `ServerConnectionService.subscribe` (`types/capabilities.ts › ServerConnectionState`) and emit `connection.state` for the aggregate banner. On reconnect the client invalidates that server's queries. A server sharing no API version with the client (`negotiateApiVersion`) is `incompatible`.
 
-**Capabilities:** the client hides channel types and panels whose module is off (`CHANNEL_MODULE`, `PANEL_MODULE`) and never requests more than `limits` allow (`negotiatedAudioKbps`, `clampShare`). Servers must still enforce limits.
+**Capabilities:** the client hides channel types and panels whose module is off (`CHANNEL_MODULE`, `PANEL_MODULE`) and never requests more than `limits` allow (`clampShare`). Servers must still enforce limits.
 
 **Documents:** `save(docId, markdown, baseRevision)` must return 409 when `baseRevision` is stale. The client already keeps the draft and shows a conflict banner.
 
@@ -61,7 +61,6 @@ Create `src-tauri/` with `cargo tauri init`, keep `tauri.conf.json` from this fo
 | Need | Plugin / API | Bridge method |
 | --- | --- | --- |
 | Frameless window controls | `@tauri-apps/api/window` | `window.minimize/toggleMaximize/close` (done) |
-| Detached panels, monitors | `WebviewWindow`, `availableMonitors` | `window.openDetached`, `listMonitors` (done; detached route TODO) |
 | Window position/size memory | `tauri-plugin-window-state` | n/a |
 | Notifications | `tauri-plugin-notification` | `notify` |
 | Global push-to-talk and transmit-target hotkeys (hold: down/up) | `tauri-plugin-global-shortcut` | `registerGlobalShortcut` |
