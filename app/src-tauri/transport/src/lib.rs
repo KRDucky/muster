@@ -213,11 +213,51 @@ const EMBED_HOSTS: &[&str] = &[
     "player.kick.com",
 ];
 
-/// Whether the app's webview may load `url`: the bundled app, the dev server
-/// (`dev_url`, debug builds only), its own blob downloads, and the stream players.
-/// Anything else is refused: the window has no address bar, so a foreign page
-/// would pass for the app.
-pub fn is_app_navigation(url: &str, dev_url: Option<&str>) -> bool {
+/// What the desktop shell does with a URL the webview wants to load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Navigation {
+    /// Load it in the app window.
+    Allow,
+    /// Hand it to the system browser or mail client.
+    OpenExternally,
+    /// Do nothing.
+    Block,
+}
+
+/// Schemes the system may open for the user. Never javascript:, data:, file: or the like.
+const EXTERNAL_SCHEMES: &[&str] = &["http", "https", "mailto"];
+
+/// A navigation in the app window: only the app, its blob downloads and the stream
+/// players load there. The window has no address bar, so an outside page would pass
+/// for the app; outside web and mail links go to the system instead.
+pub fn navigation_decision(url: &str, dev_url: Option<&str>) -> Navigation {
+    if is_app_navigation(url, dev_url, true) {
+        Navigation::Allow
+    } else {
+        external_or_block(url)
+    }
+}
+
+/// A new window (`target=_blank`, `window.open`). The shell never opens one; outside
+/// web and mail links go to the system, and the app's own pages are ignored.
+pub fn new_window_decision(url: &str, dev_url: Option<&str>) -> Navigation {
+    if is_app_navigation(url, dev_url, false) {
+        Navigation::Block
+    } else {
+        external_or_block(url)
+    }
+}
+
+fn external_or_block(url: &str) -> Navigation {
+    match Url::parse(url) {
+        Ok(parsed) if EXTERNAL_SCHEMES.contains(&parsed.scheme()) => Navigation::OpenExternally,
+        _ => Navigation::Block,
+    }
+}
+
+/// The bundled app, the dev server (`dev_url`, debug builds only), its own blob
+/// downloads, and with `embeds` the stream players.
+fn is_app_navigation(url: &str, dev_url: Option<&str>, embeds: bool) -> bool {
     if matches!(url, "about:blank" | "about:srcdoc") {
         return true;
     }
@@ -235,7 +275,9 @@ pub fn is_app_navigation(url: &str, dev_url: Option<&str>) -> bool {
     match target.scheme() {
         "tauri" => host == Some("localhost") && target.port().is_none(),
         "http" | "https" if host == Some("tauri.localhost") => target.port().is_none(),
-        "https" if host.is_some_and(|host| EMBED_HOSTS.contains(&host)) => target.port().is_none(),
+        "https" if embeds && host.is_some_and(|host| EMBED_HOSTS.contains(&host)) => {
+            target.port().is_none()
+        }
         "http" | "https" => dev_url
             .and_then(|dev| Url::parse(dev).ok())
             .is_some_and(|dev| dev.origin() == target.origin()),
@@ -441,7 +483,7 @@ mod tests {
             "https://player.twitch.tv/?channel=x",
             "https://www.youtube-nocookie.com/embed/abc",
         ] {
-            assert!(is_app_navigation(url, dev), "should allow {url}");
+            assert!(is_app_navigation(url, dev, true), "should allow {url}");
         }
         for url in [
             "https://evil.example/login",
@@ -459,10 +501,58 @@ mod tests {
             "file:///etc/passwd",
             "not a url",
         ] {
-            assert!(!is_app_navigation(url, dev), "should refuse {url}");
+            assert!(!is_app_navigation(url, dev, true), "should refuse {url}");
         }
         // A release build has no dev server.
-        assert!(!is_app_navigation("http://localhost:1420/", None));
+        assert!(!is_app_navigation("http://localhost:1420/", None, true));
+    }
+
+    #[test]
+    fn reveals_bug_outside_links_do_nothing_instead_of_opening_the_browser() {
+        use Navigation::{Allow, Block, OpenExternally};
+        let dev = Some("http://localhost:1420/");
+        let cases = [
+            // (url, in the app window, as a new window / target=_blank)
+            ("tauri://localhost/", Allow, Block),
+            ("http://tauri.localhost/settings", Allow, Block),
+            ("http://localhost:1420/", Allow, Block),
+            ("blob:http://tauri.localhost/6f1c2e9a", Allow, Block),
+            ("about:blank", Allow, Block),
+            ("https://player.twitch.tv/?channel=x", Allow, OpenExternally),
+            ("https://evil.example/login", OpenExternally, OpenExternally),
+            ("http://example.com/", OpenExternally, OpenExternally),
+            (
+                "http://tauri.localhost.evil.example/",
+                OpenExternally,
+                OpenExternally,
+            ),
+            (
+                "http://tauri.localhost@evil.example/",
+                OpenExternally,
+                OpenExternally,
+            ),
+            (
+                "http://tauri.localhost:8080/",
+                OpenExternally,
+                OpenExternally,
+            ),
+            ("mailto:someone@example.com", OpenExternally, OpenExternally),
+            ("javascript:alert(1)", Block, Block),
+            ("data:text/html,<h1>sign in</h1>", Block, Block),
+            ("file:///etc/passwd", Block, Block),
+            ("blob:https://evil.example/6f1c2e9a", Block, Block),
+            ("tauri://localhost.evil.example/", Block, Block),
+            ("ftp://example.com/", Block, Block),
+            ("not a url", Block, Block),
+        ];
+        for (url, in_app, new_window) in cases {
+            assert_eq!(navigation_decision(url, dev), in_app, "navigate to {url}");
+            assert_eq!(
+                new_window_decision(url, dev),
+                new_window,
+                "new window for {url}"
+            );
+        }
     }
 
     #[test]

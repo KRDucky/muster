@@ -11,7 +11,7 @@
   },
   "app": {
     "windows": [
-      { "label": "main", "title": "Muster", "width": 1440, "height": 900, "minWidth": 1100, "minHeight": 640, "decorations": false }
+      { "label": "main", "create": false, "title": "Muster", "width": 1440, "height": 900, "minWidth": 1100, "minHeight": 640, "decorations": false }
     ],
     "security": { "csp": "default-src 'self'; img-src 'self' data: https:; frame-src https://player.twitch.tv https://www.youtube-nocookie.com https://player.kick.com; connect-src 'self' https: wss:" },
     "trayIcon": { "iconPath": "icons/icon.png", "iconAsTemplate": true }

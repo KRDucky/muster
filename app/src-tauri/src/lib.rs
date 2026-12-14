@@ -6,24 +6,54 @@ mod secrets;
 mod transport_cmd;
 mod tray;
 
-use tauri::Manager;
+use muster_transport::{navigation_decision, new_window_decision, Navigation};
+use tauri::webview::NewWindowResponse;
+use tauri::{Url, WebviewWindowBuilder};
 
-/// Keeps every webview on the app: a clicked link to another site is refused
-/// rather than loaded into a window that has no address bar.
-fn navigation_guard() -> tauri::plugin::TauriPlugin<tauri::Wry> {
-    tauri::plugin::Builder::new("navigation-guard")
-        .on_navigation(|webview, url| {
-            let dev_url = webview.config().build.dev_url.as_ref();
-            let dev_url = dev_url.filter(|_| tauri::is_dev()).map(|url| url.as_str());
-            muster_transport::is_app_navigation(url.as_str(), dev_url)
-        })
-        .build()
+/// Hands `url` to the system browser or mail client when the decision says so.
+/// Returns whether the app window may load it.
+fn follow(decision: Navigation, url: &Url) -> bool {
+    if decision == Navigation::OpenExternally {
+        let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
+    }
+    decision == Navigation::Allow
 }
 
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_window_state::Builder::default().build())
-        .plugin(navigation_guard())
+        .setup(|app| {
+            // The main window is built here ("create": false in tauri.conf.json)
+            // because only a window builder takes a new-window handler. The window
+            // has no address bar, so it only ever shows the app; outside links
+            // (clicked or target=_blank) open in the system browser.
+            let dev_url = app
+                .config()
+                .build
+                .dev_url
+                .clone()
+                .filter(|_| tauri::is_dev());
+            let dev_url_new = dev_url.clone();
+            let config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|window| window.label == "main")
+                .expect("main window in tauri.conf.json");
+            WebviewWindowBuilder::from_config(app.handle(), config)?
+                .on_navigation(move |url| {
+                    let dev_url = dev_url.as_ref().map(Url::as_str);
+                    follow(navigation_decision(url.as_str(), dev_url), url)
+                })
+                .on_new_window(move |url, _features| {
+                    let dev_url = dev_url_new.as_ref().map(Url::as_str);
+                    follow(new_window_decision(url.as_str(), dev_url), &url);
+                    NewWindowResponse::Deny
+                })
+                .build()?;
+            Ok(())
+        })
         .manage(transport_cmd::TransportState::new())
         .invoke_handler(tauri::generate_handler![
             secrets::secret_get,
