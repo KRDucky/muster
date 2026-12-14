@@ -23,7 +23,7 @@ jobs:
       run:
         working-directory: server
     env:
-      DATABASE_URL: postgresql://muster:ci-only-password@127.0.0.1:5432/muster
+      DATABASE_URL: postgresql://muster:ci-only-password@127.0.0.1:5432/muster_test
       MUSTER_BIND: 127.0.0.1:8781
       MUSTER_STORAGE_BACKEND: fs
       MUSTER_STORAGE_ROOT: ./data/media
@@ -31,13 +31,13 @@ jobs:
       postgres:
         image: postgres:19
         env:
-          POSTGRES_DB: muster
+          POSTGRES_DB: muster_test
           POSTGRES_USER: muster
           POSTGRES_PASSWORD: ci-only-password
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U muster -d muster"
+          --health-cmd "pg_isready -U muster -d muster_test"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
