@@ -158,11 +158,12 @@ export const notifications: AppNotification[] = [
   { id: 'n5', kind: 'event', title: 'Op Silent Anvil in 2 days', body: 'Thu 20:00 CET · You are going', createdAt: iso(1, 9), read: false, snoozedUntil: null, target: { eventId: 'e1' } },
   { id: 'n4', kind: 'live', title: 'Wren is live on YouTube', body: 'Mega-base build, day 41', createdAt: iso(1, 9, 35), read: true, snoozedUntil: null, target: { streamId: 's3' } },
 ];
+/** Server order: 0 is the default role every member holds; higher outranks lower. */
 export const roles: Role[] = [
-  { id: 'owner', communityId: 'vgc', name: 'Owner', color: 'oklch(0.8 0.12 80)', position: 0, memberCount: 1, groupId: null, permissions: ['*'] },
-  { id: 'officer', communityId: 'vgc', name: 'Officer', color: 'var(--mu-accent)', position: 2, memberCount: 14, groupId: null, permissions: ['channels.manage', 'members.kick', 'voice.priority'] },
-  { id: 'sc-pilot', communityId: 'vgc', name: 'SC · Pilot', color: 'oklch(0.74 0.11 250)', position: 3, memberCount: 412, groupId: 'vgc-sc', permissions: ['voice.whisper'] },
-  { id: 'member', isDefault: true, communityId: 'vgc', name: 'Member', color: 'var(--mu-text-2)', position: 4, memberCount: 1690, groupId: null, permissions: ['channels.view'] },
+  { id: 'owner', communityId: 'vgc', name: 'Owner', color: 'oklch(0.8 0.12 80)', position: 3, memberCount: 1, groupId: null, permissions: ['*'] },
+  { id: 'officer', communityId: 'vgc', name: 'Officer', color: 'var(--mu-accent)', position: 2, memberCount: 14, groupId: null, permissions: ['channels.manage', 'members.kick', 'voice.moderate'] },
+  { id: 'sc-pilot', communityId: 'vgc', name: 'SC · Pilot', color: 'oklch(0.74 0.11 250)', position: 1, memberCount: 412, groupId: 'vgc-sc', permissions: ['voice.whisper'] },
+  { id: 'member', isDefault: true, communityId: 'vgc', name: 'Member', color: 'var(--mu-text-2)', position: 0, memberCount: 1690, groupId: null, permissions: ['channels.view'] },
 ];
 export const applications: MemberApplication[] = [
   { id: 'ap1', communityId: 'vgc', applicantName: 'Marlow', game: 'Arma Reforger', timezone: 'EST', submittedAt: iso(1, 5), status: 'pending', answers: [{ question: 'Why do you want to join?', answer: 'Looking for a platoon that trains.' }] },

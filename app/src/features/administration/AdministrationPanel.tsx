@@ -1,10 +1,10 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import * as Tabs from '@radix-ui/react-tabs';
 import { useQueryClient } from '@tanstack/react-query';
-import { ArrowDown, ArrowUp, Copy, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, Copy, Plus, Trash2 } from 'lucide-react';
 import type { Role } from '@/types/models';
 import { services } from '@/services/container';
-import { qk, useApplications, useCapabilities, useChannels, useCommunities, useModLog, useRoles, useUsers } from '@/hooks/queries';
+import { qk, useApplications, useCapabilities, useChannels, useCommunities, useModLog, usePermissionCatalogue, useRoles, useUsers } from '@/hooks/queries';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, IconButton, Row, Section } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
@@ -14,13 +14,6 @@ import { originOf } from '@/services/http/scopedId';
 import { problemOf } from '@/lib/problem';
 import { EmotesTab } from './EmotesTab';
 import { IconPicker } from '@/features/communities/IconPicker';
-
-/** Permission catalogue. TODO(backend): fetch from the server so new permissions appear without a client release. */
-const PERMISSIONS: [group: string, items: [id: string, label: string][]][] = [
-  ['General', [['channels.view', 'View channels'], ['community.manage', 'Manage community'], ['roles.manage', 'Manage roles'], ['channels.manage', 'Manage channels'], ['emotes.manage', 'Manage emotes']]],
-  ['Members', [['members.kick', 'Kick members'], ['members.ban', 'Ban members'], ['members.nick', 'Manage nicknames'], ['applications.review', 'Review applications']]],
-  ['Voice', [['voice.priority', 'Priority speaker'], ['voice.broadcast', 'Commander broadcast'], ['voice.whisper', 'Whisper'], ['voice.move', 'Move members']]],
-];
 
 const TABS = [['community', 'Community'], ['members', 'Members'], ['roles', 'Roles & permissions'], ['channels', 'Channels'], ['emotes', 'Emotes'], ['applications', 'Applications'], ['log', 'Moderation log'], ['templates', 'Templates'], ['danger', 'Ownership & deletion']] as const;
 
@@ -69,35 +62,74 @@ function Members({ communityId }: { communityId: string }) {
 
 function Roles({ communityId }: { communityId: string }) {
   const query = useRoles(communityId);
+  const catalogueQuery = usePermissionCatalogue(communityId);
+  const catalogue = catalogueQuery.data ?? [];
   const qc = useQueryClient();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [refusal, setRefusal] = useState<string | null>(null);
   const refresh = () => qc.invalidateQueries({ queryKey: qk.roles(communityId) });
-  const save = async (r: Role) => { await services().administration.saveRole(r); await refresh(); };
-  const move = async (roles: Role[], i: number, d: number) => { const a = roles.map((r) => r.id); const j = i + d; if (j < 0 || j >= a.length) return; [a[i], a[j]] = [a[j]!, a[i]!]; await services().administration.reorderRoles(communityId, a); await refresh(); };
-  const remove = async (r: Role) => {
-    setRefusal(null);
-    try { await services().administration.deleteRole(communityId, r.id); setSelectedId(null); } catch (e) { setRefusal(problemOf(e)); }
-    await refresh();
+  /** Changes run one at a time, in the order made, so a quick second change cannot undo the first. */
+  const queue = useRef<Promise<void>>(Promise.resolve());
+  /** Runs one change after the ones before it; the server's refusal shows under the editor. */
+  const run = (work: () => Promise<Role | void>) => {
+    const next = queue.current.then(async () => {
+      setRefusal(null);
+      try { const role = await work(); if (role) setSelectedId(role.id); } catch (e) { setRefusal(problemOf(e)); }
+      await refresh();
+    });
+    queue.current = next;
+    return next;
   };
+  type Change = Partial<Pick<Role, 'name' | 'color' | 'permissions' | 'position'>>;
+  /**
+   * Saving sends the whole role, so it starts from the role as the server has it now, not as this
+   * screen last showed it: earlier changes, here or by another admin, are kept.
+   */
+  const update = (id: string, change: (now: Role) => Change) => run(async () => {
+    const now = (await services().administration.listRoles(communityId)).find((x) => x.id === id);
+    if (!now) throw new Error('That role was deleted.');
+    const next = { ...now, ...change(now) };
+    return services().administration.updateRole(communityId, id, { name: next.name, color: next.color, permissions: next.permissions, position: next.position });
+  });
   return (
-    <QueryState query={query}>{(roles) => { const role = roles.find((r) => r.id === selectedId) ?? roles[0]; return (
+    <QueryState query={query}>{(list) => {
+      // Highest first: higher roles outrank lower ones; the default role is last.
+      const roles = [...list].sort((a, b) => b.position - a.position);
+      const top = roles[0]?.position ?? 0;
+      const role = roles.find((r) => r.id === selectedId) ?? roles[0];
+      const offered = catalogue.filter((p) => !role?.groupId || p.channelScoped);
+      return (
       <div style={{ display: 'flex' }}>
         <div style={{ width: 240, borderRight: '1px solid var(--mu-line)' }}>
-          <p style={{ margin: 0, padding: '8px 12px', fontSize: 11.5, color: 'var(--mu-text-3)' }}>Higher roles override lower ones.</p>
-          {roles.map((r, i) => <Row key={r.id} selected={r.id === role?.id} onClick={() => { setSelectedId(r.id); setRefusal(null); }} leading={<span style={{ width: 10, height: 10, borderRadius: '50%', background: r.color }} />} title={r.name} sub={r.groupId ? 'Game-specific' : undefined} trailing={<><IconButton icon={ArrowUp} label={`Move ${r.name} up`} onClick={() => void move(roles, i, -1)} /><IconButton icon={ArrowDown} label={`Move ${r.name} down`} onClick={() => void move(roles, i, 1)} /></>} />)}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 12px' }}>
+            <p style={{ margin: 0, flex: 1, fontSize: 11.5, color: 'var(--mu-text-3)' }}>Higher roles outrank lower ones.</p>
+            <Button icon={Plus} onClick={() => void run(() => services().administration.createRole(communityId, { name: 'New role', color: '', permissions: [] }))}>New role</Button>
+          </div>
+          {roles.map((r) => <Row key={r.id} selected={r.id === role?.id} onClick={() => { setSelectedId(r.id); setRefusal(null); }} leading={<span style={{ width: 10, height: 10, borderRadius: '50%', background: r.color }} />} title={r.name}
+            sub={r.isDefault ? 'Everyone' : r.groupId ? 'Game-specific' : undefined}
+            trailing={r.isDefault ? null : <>
+              {r.position < top && <IconButton icon={ArrowUp} label={`Move ${r.name} up`} onClick={() => void update(r.id, (now) => ({ position: now.position + 1 }))} />}
+              {r.position > 1 && <IconButton icon={ArrowDown} label={`Move ${r.name} down`} onClick={() => void update(r.id, (now) => ({ position: now.position - 1 }))} />}
+            </>} />)}
         </div>
         {role && <div style={{ flex: 1, padding: '10px 14px' }}>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            <input className="mu-input" aria-label="Role name" defaultValue={role.name} key={role.id} onBlur={(e) => void save({ ...role, name: e.target.value })} />
-            <Button icon={Copy} onClick={() => void save({ ...role, id: crypto.randomUUID(), name: `${role.name} (copy)`, memberCount: 0, position: roles.length })}>Clone role</Button>
+            <input type="color" aria-label="Role colour" value={/^#[0-9a-f]{6}$/i.test(role.color) ? role.color : '#888888'} onChange={(e) => { const color = e.target.value; void update(role.id, () => ({ color })); }} />
+            <input className="mu-input" aria-label="Role name" defaultValue={role.name} key={`${role.id}:${role.name}`} onBlur={(e) => { const name = e.target.value.trim(); if (name !== role.name) void update(role.id, () => ({ name })); }} />
+            <Button icon={Copy} onClick={() => void run(() => services().administration.cloneRole(communityId, role.id))}>Clone role</Button>
             {!role.isDefault && <ConfirmDialog trigger={<Button icon={Trash2} variant="danger">Delete role</Button>} title={`Delete ${role.name}?`}
-              body="Its members lose it and the permissions it gives. This is recorded in the moderation log." confirmLabel={`Delete ${role.name}`} onConfirm={() => remove(role)} />}
+              body="Its members lose it and the permissions it gives. This is recorded in the moderation log." confirmLabel={`Delete ${role.name}`} onConfirm={() => run(async () => { await services().administration.deleteRole(communityId, role.id); setSelectedId(null); })} />}
           </div>
           {refusal && <p className="mu-error-text" role="alert">{refusal}</p>}
-          {PERMISSIONS.map(([g, items]) => <Section key={g} label={g}>{items.map(([id, label]) => { const has = role.permissions.includes('*') || role.permissions.includes(id); return (
-            <label key={id} className="mu-row" style={{ cursor: 'pointer' }}><span style={{ flex: 1 }}>{label}</span><input type="checkbox" checked={has} disabled={role.permissions.includes('*')} onChange={() => void save({ ...role, permissions: has ? role.permissions.filter((p) => p !== id) : [...role.permissions, id] })} /></label>
-          ); })}</Section>)}
+          {role.groupId && <p style={{ fontSize: 12, color: 'var(--mu-text-3)' }}>A game-specific role applies only inside its game group, so it holds channel permissions only.</p>}
+          {catalogueQuery.isPending && <p style={{ fontSize: 12, color: 'var(--mu-text-3)' }}>Loading permissions…</p>}
+          {catalogueQuery.isError && <p className="mu-error-text" role="alert">Couldn't load the permissions: {problemOf(catalogueQuery.error)} <Button onClick={() => void catalogueQuery.refetch()}>Retry</Button></p>}
+          <Section label="Permissions">{offered.map((p) => { const has = role.permissions.includes('*') || role.permissions.includes(p.name); return (
+            <label key={p.name} className="mu-row" style={{ cursor: 'pointer' }}>
+              <span style={{ flex: 1 }}>{p.description}<span className="mu-mono" style={{ marginLeft: 6, fontSize: 11, color: 'var(--mu-text-3)' }}>{p.name}</span></span>
+              <input type="checkbox" checked={has} disabled={role.permissions.includes('*')} onChange={(e) => { const on = e.target.checked; void update(role.id, (now) => ({ permissions: on ? [...new Set([...now.permissions, p.name])] : now.permissions.filter((x) => x !== p.name) })); }} />
+            </label>
+          ); })}</Section>
         </div>}
       </div>
     ); }}</QueryState>

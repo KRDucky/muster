@@ -1,0 +1,132 @@
+[
+  {
+    "name": "community.manage",
+    "description": "Edit the community's name, tag and description",
+    "channelScoped": false
+  },
+  {
+    "name": "roles.manage",
+    "description": "Create, edit, reorder, delete and assign roles below your own",
+    "channelScoped": false
+  },
+  {
+    "name": "members.invite",
+    "description": "Create invites (their links let people in without approval) and revoke your own",
+    "channelScoped": false
+  },
+  {
+    "name": "members.kick",
+    "description": "Remove members whose highest role is below yours",
+    "channelScoped": false
+  },
+  {
+    "name": "members.ban",
+    "description": "Ban and unban accounts whose highest role is below yours",
+    "channelScoped": false
+  },
+  {
+    "name": "members.nick",
+    "description": "Change or clear the nicknames of members whose highest role is below yours",
+    "channelScoped": false
+  },
+  {
+    "name": "applications.review",
+    "description": "Read membership applications and approve or deny them",
+    "channelScoped": false
+  },
+  {
+    "name": "audit.view",
+    "description": "Read the community audit log",
+    "channelScoped": false
+  },
+  {
+    "name": "channels.view",
+    "description": "See a channel; without it the channel does not exist for you",
+    "channelScoped": true
+  },
+  {
+    "name": "channels.manage",
+    "description": "Create, edit and delete groups, categories and channels, and set their overrides",
+    "channelScoped": true
+  },
+  {
+    "name": "messages.send",
+    "description": "Send messages in text channels, and edit your own",
+    "channelScoped": true
+  },
+  {
+    "name": "messages.react",
+    "description": "Add reactions to messages",
+    "channelScoped": true
+  },
+  {
+    "name": "messages.manage",
+    "description": "Post in announcement channels, pin messages, and delete anyone's messages",
+    "channelScoped": true
+  },
+  {
+    "name": "emotes.manage",
+    "description": "Add, rename and delete the community's custom emotes",
+    "channelScoped": false
+  },
+  {
+    "name": "documents.edit",
+    "description": "Create, edit, publish and delete documents, and see drafts",
+    "channelScoped": true
+  },
+  {
+    "name": "events.manage",
+    "description": "Edit and delete anyone's events in calendar channels",
+    "channelScoped": true
+  },
+  {
+    "name": "voice.connect",
+    "description": "Connect to the community's voice server",
+    "channelScoped": false
+  },
+  {
+    "name": "voice.speak",
+    "description": "Be heard in voice channels",
+    "channelScoped": true
+  },
+  {
+    "name": "voice.whisper",
+    "description": "Whisper from this channel to a person, channels or a role",
+    "channelScoped": true
+  },
+  {
+    "name": "voice.broadcast",
+    "description": "Broadcast from this channel to every voice channel of a group",
+    "channelScoped": true
+  },
+  {
+    "name": "voice.video",
+    "description": "Turn on a camera in voice channels",
+    "channelScoped": true
+  },
+  {
+    "name": "voice.share",
+    "description": "Share a screen, with its sound, in voice channels",
+    "channelScoped": true
+  },
+  {
+    "name": "voice.moderate",
+    "description": "Server-mute, deafen, move and disconnect members in voice whose highest role is below yours",
+    "channelScoped": true
+  },
+  {
+    "name": "stream.live",
+    "description": "Go live in stream channels: be seen and heard by everyone watching",
+    "channelScoped": true
+  },
+  {
+    "name": "net.monitor",
+    "description": "Hear this radio net while in voice",
+    "channelScoped": true
+  },
+  {
+    "name": "net.transmit",
+    "description": "Transmit on this radio net",
+    "channelScoped": true
+  }
+]

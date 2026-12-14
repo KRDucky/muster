@@ -70,4 +70,34 @@ describe('administration (live part)', () => {
     await createAdministration(api, { updateChannel: vi.fn() }).deleteRole(k1, tag(A, 'r2'));
     expect(calls[0]).toMatchObject({ origin: A, method: 'DELETE', path: '/communities/k1/roles/r2' });
   });
+
+  describe('role editing', () => {
+    const wire = { id: 'r2', groupId: null, name: 'Pilot', color: '#3366ff', position: 2, permissions: ['voice.whisper'], isDefault: false, memberCount: 0 };
+
+    it("reads the server's permission catalogue", async () => {
+      const { api, calls } = fakeApi({ [A]: { 'GET /permissions': [{ name: 'voice.whisper', description: 'Whisper', channelScoped: true }] } });
+      await expect(createAdministration(api, { updateChannel: vi.fn() }).listPermissions(k1)).resolves.toEqual([{ name: 'voice.whisper', description: 'Whisper', channelScoped: true }]);
+      expect(calls[0]).toMatchObject({ origin: A, path: '/permissions' });
+    });
+
+    it('creates a role, in a group when one is given', async () => {
+      const { api, calls } = fakeApi({ [A]: { 'POST /communities/k1/roles': { ...wire, groupId: 'g1' } } });
+      const role = await createAdministration(api, { updateChannel: vi.fn() }).createRole(k1, { name: 'Pilot', color: '#3366ff', permissions: ['voice.whisper'], groupId: tag(A, 'g1') });
+      expect(calls[0]).toMatchObject({ method: 'POST', path: '/communities/k1/roles', body: { name: 'Pilot', color: '#3366ff', permissions: ['voice.whisper'], groupId: 'g1' } });
+      expect(role).toMatchObject({ id: tag(A, 'r2'), groupId: tag(A, 'g1') });
+    });
+
+    it('updates name, colour, permissions and position in one PUT, sending no colour for an unset one', async () => {
+      const { api, calls } = fakeApi({ [A]: { 'PUT /communities/k1/roles/r2': wire } });
+      await createAdministration(api, { updateChannel: vi.fn() }).updateRole(k1, tag(A, 'r2'), { name: 'Pilot', color: 'var(--mu-text-2)', permissions: ['voice.whisper'], position: 3 });
+      expect(calls[0]).toMatchObject({ method: 'PUT', path: '/communities/k1/roles/r2', body: { name: 'Pilot', color: null, permissions: ['voice.whisper'], position: 3 } });
+    });
+
+    it('clones a role on the server', async () => {
+      const { api, calls } = fakeApi({ [A]: { 'POST /communities/k1/roles/r2/clone': { ...wire, id: 'r3', name: 'Pilot copy' } } });
+      const copy = await createAdministration(api, { updateChannel: vi.fn() }).cloneRole(k1, tag(A, 'r2'));
+      expect(calls[0]).toMatchObject({ method: 'POST', path: '/communities/k1/roles/r2/clone', body: {} });
+      expect(copy.id).toBe(tag(A, 'r3'));
+    });
+  });
 });

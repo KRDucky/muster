@@ -827,25 +827,19 @@ mod tests {
     use super::Permission::*;
     use super::*;
 
-    /// The desktop client's role editor offers these names (its static
-    /// catalogue in `AdministrationPanel.tsx`); the server must accept each,
-    /// or saving a role with it fails. Its `voice.*` names arrive with the
-    /// voice backends.
-    #[test]
-    fn client_role_editor_names_exist() {
-        for name in [
-            "channels.view",
-            "community.manage",
-            "roles.manage",
-            "channels.manage",
-            "emotes.manage",
-            "members.kick",
-            "members.ban",
-            "members.nick",
-            "applications.review",
-        ] {
-            assert!(Permission::parse(name).is_some(), "{name}");
-        }
+    /// The web client's role editor reads `GET /permissions`; its mock mode
+    /// uses app/src/mocks/permissions.json, which must say the same.
+    #[tokio::test]
+    async fn the_web_clients_mock_catalogue_matches() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../app/src/mocks/permissions.json"
+        );
+        let mock: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect(path)).unwrap();
+        // What GET /api/v1/permissions answers, serialized as it is served.
+        let served = serde_json::to_value(catalog().await.0).unwrap();
+        assert_eq!(served, mock, "update app/src/mocks/permissions.json");
     }
 
     fn set(permissions: &[Permission]) -> HashSet<Permission> {
