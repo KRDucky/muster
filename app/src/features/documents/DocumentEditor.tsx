@@ -40,7 +40,6 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   const [mode, setMode] = useState<Mode>('rich');
   const [source, setSource] = useState('');
   const [saving, setSaving] = useState(false);
-  const [note, setNote] = useState('');
   const [problem, setProblem] = useState<string | null>(null);
   const savePending = useRef(false);
   const baseRevision = useRef<number | null>(null);
@@ -51,8 +50,11 @@ export function DocumentEditor({ docId, node }: { docId: string; node?: Document
   // Text changed back to what it started from holds nothing to save.
   const dirty = !!draft && draft.markdown !== draft.base;
   const noteId = useId();
-  // A note belongs to one document's changes: another document (or account) starts without one.
-  useEffect(() => setNote(''), [key]);
+  // A note belongs to one account's changes to one document: any other key reads none, from
+  // its very first render (no effect that clears it a frame late, showing the last one's note).
+  const [noteOf, setNoteOf] = useState<{ key: string | null; text: string }>({ key: null, text: '' });
+  const note = noteOf.key === key ? noteOf.text : '';
+  const setNote = (text: string) => setNoteOf({ key, text });
 
   const onLocalEdit = (markdown: string) => {
     // Until this document's (or account's) text and base revision are loaded, the editor still holds the last one.
