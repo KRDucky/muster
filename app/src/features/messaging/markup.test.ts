@@ -69,5 +69,13 @@ describe('message markup', () => {
     expect([...box.querySelectorAll('.mu-mention')].map((m) => [m.textContent, m.getAttribute('data-me')])).toEqual([['@bob', 'false'], ['@Kestrel', 'true']]);
   });
 
+  it('needs a space or the start of the message before a mention, also right after formatting', () => {
+    const box = document.createElement('div');
+    box.innerHTML = renderMessage('**hi**@bob', 'markdown', { ...opts, emotes: new Map() });
+    expect(box.querySelector('.mu-mention')).toBeNull();
+    box.innerHTML = renderMessage('**@bob** and _hi_ @ash', 'markdown', { ...opts, emotes: new Map() });
+    expect([...box.querySelectorAll('.mu-mention')].map((m) => m.textContent)).toEqual(['@bob', '@ash']);
+  });
+
   it('detects mentions of the current user', () => { expect(mentionsMe('hey @kestrel', 'kestrel')).toBe(true); expect(mentionsMe('kestrel', 'kestrel')).toBe(false); });
 });

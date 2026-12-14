@@ -35,10 +35,18 @@ function decorate(html: string, { meHandle, emotes }: { meHandle: string; emotes
   const box = document.createElement('template');
   box.innerHTML = html;
   const walker = document.createTreeWalker(box.content, NodeFilter.SHOW_TEXT);
-  const texts: Text[] = [];
-  for (let n = walker.nextNode(); n; n = walker.nextNode()) if (!n.parentElement?.closest('a, code')) texts.push(n as Text);
-  for (const text of texts) {
-    const parts = text.data.split(/(:\w+:|(?<=^|\s)@\w+)/);
+  // Each text with the character before it in the message: `**hi**@bob` is not a mention.
+  const texts: { text: Text; glued: boolean }[] = [];
+  let before = '';
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const data = (n as Text).data;
+    if (!n.parentElement?.closest('a, code')) texts.push({ text: n as Text, glued: before !== '' && !/\s/.test(before) });
+    before = data.at(-1) ?? before;
+  }
+  for (const { text, glued } of texts) {
+    // A leading `_` (a word character) stands for glued text before the node, so `@` there is no mention.
+    const parts = `${glued ? '_' : ' '}${text.data}`.split(/(:\w+:|(?<=^|\s)@\w+)/);
+    parts[0] = parts[0]!.slice(1);
     if (parts.length === 1) continue;
     const pieces = parts.map((part) => {
       if (/^@\w+$/.test(part)) {
