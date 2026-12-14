@@ -90,21 +90,29 @@ fn validate_category(input: &CategoryInput) -> ApiResult<String> {
     }
 }
 
-/// `GET /api/v1/communities/{id}/categories`: by group, then position.
+/// `GET /api/v1/communities/{id}/categories`: those the caller can view, by
+/// group, then position.
 pub(super) async fn list_categories(
     State(state): State<AppState>,
     user: Authenticated,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Page<Category>>> {
     let mut conn = state.db.acquire().await?;
-    permissions::check_shared(&mut conn, id, user.user_id, Need::View).await?;
-    let items = sqlx::query_as(
+    let me = permissions::check_shared(&mut conn, id, user.user_id, Need::View).await?;
+    let categories: Vec<Category> = sqlx::query_as(
         "SELECT id, group_id, name, position FROM channel_categories
          WHERE community_id = $1 ORDER BY group_id NULLS FIRST, position, id",
     )
     .bind(id)
     .fetch_all(&mut *conn)
     .await?;
+    let items = categories
+        .into_iter()
+        .filter(|category| {
+            me.in_category(category.group_id, category.id)
+                .contains(&Permission::ChannelsView)
+        })
+        .collect();
     Ok(Json(Page {
         items,
         next_cursor: None,

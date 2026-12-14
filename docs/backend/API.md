@@ -796,9 +796,11 @@ Messages, and Notifications).
 `type` and `groupId` are fixed at creation; `PUT …/channels/{channelId}`
 replaces `name`, `topic`, `categoryId`, `position` and `archived`. A channel's
 category must be in the channel's group. `GET …/channels` lists only channels
-the caller can view, by position; a channel they cannot view is `404`, like a
-missing one, and so is a category they cannot view (`channels.view` there)
-for anything addressed to it. Creating, editing and deleting needs
+the caller can view, by position, and `GET …/categories` only categories
+they can view (`channels.view` there); a channel or category they cannot view
+is `404`, like a missing one, for anything addressed to it. While the
+community is suspended or being deleted, a change answers with that state
+first, whether the place is visible, hidden or missing. Creating, editing and deleting needs
 `channels.manage` where the object lives: in the group for groups,
 community-wide (or in the group) for a new category or channel, in the
 category for a category, and in the channel for a channel. A new or copied

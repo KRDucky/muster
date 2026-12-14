@@ -13,7 +13,10 @@ use axum::{
 use mediasoup::prelude::Transport;
 use muster_server::{AppState, auth::hash_password, config::Config, db, storage};
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 use std::net::SocketAddr;
 use std::sync::{
     Arc,
@@ -41,6 +44,8 @@ struct Harness {
     /// tests run directly.
     state: AppState,
     pool: PgPool,
+    /// The `application_name` of this harness's connections.
+    tag: String,
     instance_id: Uuid,
     users: Vec<Uuid>,
     storage: opendal::Operator,
@@ -78,9 +83,14 @@ impl Harness {
         steam: Option<reqwest::Url>,
         configure: impl FnOnce(AppState) -> AppState,
     ) -> Self {
+        let tag = format!("muster-test-{}", Uuid::now_v7());
+        let options: PgConnectOptions = std::env::var("DATABASE_URL")
+            .expect("DATABASE_URL")
+            .parse()
+            .expect("DATABASE_URL");
         let pool = PgPoolOptions::new()
             .max_connections(4)
-            .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+            .connect_with(options.application_name(&tag))
             .await
             .expect("database");
         let instance_id = db::initialize(&pool).await.expect("migrations");
@@ -121,6 +131,7 @@ impl Harness {
             app,
             state,
             pool,
+            tag,
             instance_id,
             users: Vec::new(),
             storage,
@@ -329,6 +340,7 @@ impl Drop for Harness {
             return;
         }
         let users = std::mem::take(&mut self.users);
+        let tag = std::mem::take(&mut self.tag);
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
         // The test's runtime is unwinding: clean up from a runtime of our own.
         let _ = std::thread::spawn(move || {
@@ -349,6 +361,16 @@ impl Drop for Harness {
                         .connect(&url)
                         .await
                         .unwrap();
+                    // The test's runtime is blocked, so its connections can
+                    // hold a transaction open; end them first.
+                    sqlx::query(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                         WHERE application_name = $1",
+                    )
+                    .bind(&tag)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
                     purge(&pool, &users).await;
                 });
         })
@@ -16003,6 +16025,8 @@ async fn category_overrides_bind_channel_managers() {
     let _serial = serial().await;
     let mut h = Harness::new([127, 0, 1, 201]).await;
     let (_, owner) = h.account("catg_owner", false).await;
+    let (_, admin) = h.account("catg_admin", true).await;
+    let admin = h.login(&admin).await;
     let (mod_id, moderator) = h.account("catg_mod", false).await;
     let owner = h.login(&owner).await;
     let moderator = h.login(&moderator).await;
@@ -16135,6 +16159,22 @@ async fn category_overrides_bind_channel_managers() {
         assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
     }
     assert_eq!(category_overrides(&staff).await, 1);
+    // Nor is it listed for them.
+    let listed = |token: &str| {
+        let fetch = call(Method::GET, format!("{base}/categories"), token, None);
+        async move {
+            let (status, body) = fetch.await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert!(!listed(&moderator).await.contains(&"Staff".to_owned()));
+    assert!(listed(&owner).await.contains(&"Staff".to_owned()));
 
     // Guarded is visible, but its override touches a permission the moderator
     // lacks, so they could not set or clear it.
@@ -16352,6 +16392,27 @@ async fn category_overrides_bind_channel_managers() {
     .await;
     let (status, body) = delete_group(&open_group).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // While the community is suspended, the lock is what a member learns,
+    // the same for a hidden category as for one that does not exist.
+    let (status, _) = call(
+        Method::POST,
+        format!("/api/v1/admin/communities/{id}/suspend"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    for category in [staff.clone(), Uuid::now_v7().to_string()] {
+        let (status, body) = call(
+            Method::PUT,
+            format!("{base}/categories/{category}"),
+            &moderator,
+            Some(json!({ "name": "Renamed" })),
+        )
+        .await;
+        assert_error(status, &body, StatusCode::FORBIDDEN, "community_suspended");
+    }
     h.cleanup().await;
 }
 
@@ -16433,6 +16494,55 @@ async fn group_delete_refuses_places_it_did_not_check() {
         )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // A channel moved out of the group after the check stays.
+    let group = made(format!("{base}/groups"), json!({ "name": "Leaving" })).await;
+    made(
+        format!("{base}/categories"),
+        json!({ "name": "group-race-hall", "groupId": group }),
+    )
+    .await;
+    let leaver = made(
+        format!("{base}/channels"),
+        json!({ "type": "text", "name": "group-race-leaver", "groupId": group }),
+    )
+    .await;
+    for statement in [
+        "DROP TRIGGER IF EXISTS muster_test_leave ON channel_categories",
+        "CREATE OR REPLACE FUNCTION muster_test_leave() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             UPDATE channels SET group_id = NULL WHERE name = 'group-race-leaver';
+             RETURN OLD;
+         END $$",
+        "CREATE TRIGGER muster_test_leave BEFORE DELETE ON channel_categories FOR EACH ROW
+         WHEN (OLD.name = 'group-race-hall') EXECUTE FUNCTION muster_test_leave()",
+    ] {
+        sqlx::query(statement).execute(&h.pool).await.unwrap();
+    }
+    let (status, _, body) = h
+        .call(
+            Method::DELETE,
+            &format!("{base}/groups/{group}"),
+            Some(&owner),
+            None,
+        )
+        .await;
+    for statement in [
+        "DROP TRIGGER muster_test_leave ON channel_categories",
+        "DROP FUNCTION muster_test_leave()",
+    ] {
+        sqlx::query(statement).execute(&h.pool).await.unwrap();
+    }
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM channels WHERE id = $1")
+        .bind(leaver)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        kept, 1,
+        "the channel that left the group is not deleted with it"
+    );
     h.cleanup().await;
 }
 

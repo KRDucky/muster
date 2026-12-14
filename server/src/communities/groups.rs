@@ -243,12 +243,14 @@ pub(super) async fn remove(
     // Delete only what was checked; anything attached since stops the delete
     // rather than going with the group unchecked.
     for statement in [
-        "DELETE FROM channels WHERE community_id = $1 AND id = ANY($2)",
-        "DELETE FROM channel_categories WHERE community_id = $1 AND id = ANY($2)",
+        "DELETE FROM channel_categories
+         WHERE community_id = $1 AND id = ANY($2) AND group_id = $3",
+        "DELETE FROM channels WHERE community_id = $1 AND id = ANY($2) AND group_id = $3",
     ] {
         sqlx::query(statement)
             .bind(id)
             .bind(&checked)
+            .bind(group_id)
             .execute(&mut *tx)
             .await?;
     }

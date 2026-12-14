@@ -359,6 +359,15 @@ impl Membership {
         in_order(&self.granted)
     }
 
+    /// Permissions in a category of the same community, as `in_channel`.
+    pub fn in_category(&self, group: Option<Uuid>, category: Uuid) -> HashSet<Permission> {
+        self.grants.resolve(Place {
+            group,
+            category: Some(category),
+            channel: None,
+        })
+    }
+
     /// Permissions in another channel of the same community, resolved from
     /// data already loaded (for filtering lists).
     pub fn in_channel(
@@ -484,6 +493,14 @@ async fn decide(
     let Some((owner, suspended, deleting)) = row else {
         return Err(ApiError::not_found());
     };
+    // Before anything about the place: a locked community answers the same
+    // whether the place is hidden, missing or there.
+    if suspended && need != Need::View {
+        return Err(community_suspended());
+    }
+    if deleting && need != Need::View {
+        return Err(community_deleting());
+    }
     let grants = load_grants(conn, community, user, owner == user).await?;
     let place = match scope {
         Scope::Community => Place::default(),
@@ -547,12 +564,6 @@ async fn decide(
     };
     if hidden_place && !membership.has(Permission::ChannelsView) {
         return Err(ApiError::not_found());
-    }
-    if suspended && need != Need::View {
-        return Err(community_suspended());
-    }
-    if deleting && need != Need::View {
-        return Err(community_deleting());
     }
     let allowed = match need {
         Need::View | Need::Active => true,
