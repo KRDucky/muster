@@ -119,9 +119,6 @@ pub(super) async fn list(
     })))
 }
 
-/// Requires `target` to be a member that `me` may act on: themselves, or
-/// someone they outrank. `404` when not a member. Rank comes from
-/// community-wide roles only, for both sides: group roles never raise it.
 /// Whether `user` belongs to `community`.
 pub(crate) async fn is_member(
     db: impl sqlx::PgExecutor<'_>,
@@ -137,6 +134,9 @@ pub(crate) async fn is_member(
     .await
 }
 
+/// Requires `target` to be a member that `me` may act on: themselves, or
+/// someone they outrank. `404` when not a member. Rank comes from
+/// community-wide roles only, for both sides: group roles never raise it.
 pub(crate) async fn require_actionable(
     conn: &mut PgConnection,
     me: &Membership,
