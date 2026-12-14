@@ -16084,6 +16084,62 @@ async fn category_overrides_bind_channel_managers() {
     h.cleanup().await;
 }
 
+/// Reads that only need membership take the community's shared lock, so
+/// they do not queue behind a message being sent (which holds it shared).
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn view_reads_share_the_community_lock() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 203]).await;
+    let (_, owner) = h.account("vshare_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Shared Reads").await;
+    let base = format!("/api/v1/communities/{id}");
+    let (status, _, channel) = h
+        .call(
+            Method::POST,
+            &format!("{base}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "text", "name": "general" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{channel}");
+    let channel = channel["id"].as_str().unwrap();
+    let mut held = h.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM communities WHERE id = $1 FOR SHARE")
+        .bind(Uuid::parse_str(&id).unwrap())
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    for path in [
+        base.clone(),
+        format!("{base}/categories"),
+        format!("{base}/channels"),
+        format!("{base}/channels/{channel}"),
+        format!("{base}/members"),
+        format!("{base}/groups"),
+        format!("{base}/roles"),
+        format!("{base}/levels"),
+        format!("{base}/levels/members"),
+        format!("{base}/forums"),
+        format!("{base}/streams"),
+        format!("{base}/presence"),
+    ] {
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            h.call(Method::GET, &path, Some(&owner), None),
+        )
+        .await;
+        let (status, _, body) = answered.unwrap_or_else(|_| panic!("{path} waited for the lock"));
+        assert!(
+            status == StatusCode::OK || status == StatusCode::CONFLICT,
+            "{path}: {status} {body}"
+        );
+    }
+    held.rollback().await.unwrap();
+    h.cleanup().await;
+}
+
 #[tokio::test]
 #[ignore = "requires a dedicated PostgreSQL test database"]
 async fn community_nicknames() {

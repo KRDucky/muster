@@ -414,6 +414,16 @@ pub async fn check(
     check_in(conn, community, user, Scope::Community, need).await
 }
 
+/// `check_in_shared` at community scope: for reads.
+pub async fn check_shared(
+    conn: &mut PgConnection,
+    community: Uuid,
+    user: Uuid,
+    need: Need,
+) -> ApiResult<Membership> {
+    check_in_shared(conn, community, user, Scope::Community, need).await
+}
+
 /// Decides whether `user` may do what `need` describes in `scope` of
 /// `community`. The only community authorization path.
 ///

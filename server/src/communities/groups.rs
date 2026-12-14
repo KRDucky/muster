@@ -86,7 +86,7 @@ pub(super) async fn list(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Page<Group>>> {
     let mut conn = state.db.acquire().await?;
-    permissions::check(&mut conn, id, user.user_id, Need::View).await?;
+    permissions::check_shared(&mut conn, id, user.user_id, Need::View).await?;
     let items = sqlx::query_as(concat!(
         "SELECT ",
         group_columns!(),

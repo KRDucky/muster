@@ -97,7 +97,7 @@ pub(super) async fn list_categories(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Page<Category>>> {
     let mut conn = state.db.acquire().await?;
-    permissions::check(&mut conn, id, user.user_id, Need::View).await?;
+    permissions::check_shared(&mut conn, id, user.user_id, Need::View).await?;
     let items = sqlx::query_as(
         "SELECT id, group_id, name, position FROM channel_categories
          WHERE community_id = $1 ORDER BY group_id NULLS FIRST, position, id",
@@ -374,7 +374,7 @@ pub(super) async fn list(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Page<Channel>>> {
     let mut conn = state.db.acquire().await?;
-    let me = permissions::check(&mut conn, id, user.user_id, Need::View).await?;
+    let me = permissions::check_shared(&mut conn, id, user.user_id, Need::View).await?;
     let channels: Vec<Channel> = sqlx::query_as(concat!(
         "SELECT ",
         channel_columns!(),
@@ -530,7 +530,7 @@ pub(super) async fn show(
     Path((id, channel_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<Channel>> {
     let mut conn = state.db.acquire().await?;
-    permissions::check_in(
+    permissions::check_in_shared(
         &mut conn,
         id,
         user.user_id,

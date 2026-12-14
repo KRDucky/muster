@@ -339,7 +339,8 @@ async fn list(
     Path(community): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
     let mut conn = state.db.acquire().await?;
-    let membership = permissions::check(&mut conn, community, session.user_id, Need::View).await?;
+    let membership =
+        permissions::check_shared(&mut conn, community, session.user_id, Need::View).await?;
     let channels: Vec<StreamChannel> = sqlx::query_as(
         "SELECT id, name, group_id, category_id FROM channels
          WHERE community_id = $1 AND type = 'stream' AND NOT archived",
