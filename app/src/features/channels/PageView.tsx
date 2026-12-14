@@ -35,7 +35,8 @@ function ChannelPage({ channel }: { channel: Channel }) {
   useEffect(() => { if (me) useDocumentDrafts.getState().adopt(me, `page:${channel.id}`); }, [me, channel.id]);
   // Open without a draft until the text differs from the page: opening the editor alone leaves nothing unsaved.
   const [open, setOpen] = useState(false);
-  const editing = draft ? { text: draft.markdown, base: draft.baseRevision } : open && query.data ? { text: query.data.markdown, base: query.data.revision } : null;
+  // No editor while I am not known: what I typed could not be kept. My draft comes back with me.
+  const editing = !key ? null : draft ? { text: draft.markdown, base: draft.baseRevision } : open && query.data ? { text: query.data.markdown, base: query.data.revision } : null;
   const setEditing = (e: { text: string; base: number } | null) => {
     const { setDraft, clearDraft } = useDocumentDrafts.getState();
     setOpen(!!e);

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -122,6 +122,16 @@ describe('welcome and rules pages', () => {
     expect(await screen.findByRole('heading', { name: 'Rules' })).toBeTruthy();
     await new Promise((r) => setTimeout(r, 50));
     expect(screen.queryByRole('button', { name: 'Edit page' })).toBeNull();
+  });
+
+  it('closes the editor while I am not known, instead of dropping what I type', async () => {
+    perms = ['channels.manage'];
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit page' }));
+    expect(screen.getByLabelText('Page text')).toBeTruthy();
+    me = 'never';
+    await act(async () => { void client.resetQueries({ queryKey: ['me', A] }); });
+    await waitFor(() => expect(screen.queryByLabelText('Page text')).toBeNull());
   });
 
   it('opens a page edit from before drafts had owners as mine', async () => {
