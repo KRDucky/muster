@@ -10071,6 +10071,76 @@ async fn community_emotes() {
     h.cleanup().await;
 }
 
+/// A save whose write fails stores nothing, so it uses up nothing.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn a_failed_document_save_uses_up_nothing() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 2, 204]).await;
+    let (_, owner) = h.account("df_owner", false).await;
+    let owner = h.login(&owner).await;
+    let unit = community(&h, &owner, "Failing Docs").await;
+    let (status, _, wiki) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/communities/{unit}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "documents", "name": "wiki" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{wiki}");
+    let (status, _, made) = h
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/channels/{}/documents",
+                wiki["id"].as_str().unwrap()
+            ),
+            Some(&owner),
+            Some(json!({ "title": "Orders", "markdown": "v0" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let content = format!("/api/v1/documents/{}/content", made["id"].as_str().unwrap());
+    // The database refuses revisions with this note.
+    for statement in [
+        "CREATE OR REPLACE FUNCTION test_refuse_revision() RETURNS trigger
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$",
+        "CREATE OR REPLACE TRIGGER test_refuse_revision BEFORE INSERT ON document_revisions
+         FOR EACH ROW WHEN (NEW.note = 'refuse me') EXECUTE FUNCTION test_refuse_revision()",
+    ] {
+        sqlx::query(statement).execute(&h.pool).await.unwrap();
+    }
+    for attempt in 0..35 {
+        let (status, _, body) = h
+            .call(
+                Method::PUT,
+                &content,
+                Some(&owner),
+                Some(json!({ "markdown": format!("v{attempt}x"), "baseRevision": 1, "note": "refuse me" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    }
+    for statement in [
+        "DROP TRIGGER test_refuse_revision ON document_revisions",
+        "DROP FUNCTION test_refuse_revision()",
+    ] {
+        sqlx::query(statement).execute(&h.pool).await.unwrap();
+    }
+    let (status, _, body) = h
+        .call(
+            Method::PUT,
+            &content,
+            Some(&owner),
+            Some(json!({ "markdown": "v1", "baseRevision": 1 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revision"], 2);
+    h.cleanup().await;
+}
+
 /// Each stored revision is a full copy, so saving and restoring are
 /// limited per account; what stores nothing does not count.
 #[tokio::test]

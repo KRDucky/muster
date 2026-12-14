@@ -673,9 +673,6 @@ async fn new_revision(
     if unchanged {
         return Ok(None);
     }
-    if !allow_save(author) {
-        return Err(ApiError::rate_limited());
-    }
     let revision = current + 1;
     sqlx::query(
         "UPDATE documents SET markdown = $2, revision = $3, updated_at = now() WHERE id = $1",
@@ -686,6 +683,11 @@ async fn new_revision(
     .execute(&mut *conn)
     .await?;
     record_revision(conn, id, revision, markdown, author, note).await?;
+    // Charged only once the writes worked; past the limit the caller's
+    // transaction rolls them back.
+    if !allow_save(author) {
+        return Err(ApiError::rate_limited());
+    }
     load_content(conn, id).await.map(Some)
 }
 
