@@ -6211,6 +6211,45 @@ async fn realtime_revoked_while_waiting_gets_nothing() {
     h.cleanup().await;
 }
 
+/// A revocation wins over events queued before it: once a live socket is
+/// closed, not one more event goes out, only the `4001` close. The events
+/// and the close are queued before the server's task runs again (one
+/// thread), several times over, as the old order was a coin toss.
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn realtime_revocation_wins_over_queued_events() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 1, 121]).await;
+    let (user, name) = h.account("rt_queued", false).await;
+    let token = h.login(&name).await;
+    let address = serve_app(&h).await;
+    let events: Vec<Value> = (0..5)
+        .map(|n| json!({ "type": "test.event", "n": n }))
+        .collect();
+    for round in 0..8 {
+        let (mut ws, _) = signed_in_socket(address, &token).await;
+        h.state.queue_then_close(user, &events);
+        let frame = loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+                .await
+                .expect("a frame within five seconds");
+            match frame {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                other => break other,
+            }
+        };
+        match frame {
+            Some(Ok(Message::Close(Some(close)))) => {
+                assert_eq!(u16::from(close.code), 4001, "round {round}")
+            }
+            other => panic!("round {round}: expected only a 4001 close, got {other:?}"),
+        }
+    }
+    h.cleanup().await;
+}
+
 fn presence_event(user: &Uuid, presence: &str) -> Value {
     json!({ "type": "presence.changed", "userId": user, "presence": presence })
 }

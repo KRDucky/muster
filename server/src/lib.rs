@@ -219,6 +219,16 @@ impl AppState {
         self.realtime.hold_if_gone(user, self.realtime.epoch(user))
     }
 
+    /// Queues `events` for `user`'s sockets, then closes them as a
+    /// revocation does, with nothing run in between. Exposed for tests.
+    #[doc(hidden)]
+    pub fn queue_then_close(&self, user: Uuid, events: &[serde_json::Value]) {
+        for event in events {
+            self.realtime.send(&[user], event);
+        }
+        self.realtime.close_user(user);
+    }
+
     /// Turns the one-community rule off, for tests that need several
     /// communities. Production always keeps it on.
     #[doc(hidden)]

@@ -35,6 +35,7 @@ use axum::{
     response::Response,
     routing::get,
 };
+use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgListener};
@@ -266,6 +267,11 @@ impl Hub {
         }
     }
 
+    /// Closes `user`'s sockets, as suspending the account does.
+    pub(crate) fn close_user(&self, user: Uuid) {
+        self.close_where(|owner, _| owner == user);
+    }
+
     fn close_where(&self, matches: impl Fn(Uuid, &Connection) -> bool) {
         let connections = self.connections.lock().expect("hub lock");
         for (user, list) in connections.iter() {
@@ -484,18 +490,32 @@ async fn serve(
     ticks.tick().await;
     let mut heard = tokio::time::Instant::now();
     let mut frames = 0u32;
+    // Revoked, suspended, or the queue overflowed: either way the client
+    // must reconnect (and resynchronize, or sign in again).
+    let killed = || {
+        Some(closing(
+            close::UNAUTHORIZED,
+            "Connection closed by the server",
+        ))
+    };
     let closing_with = loop {
+        // In this order: a close already asked for wins over any event
+        // queued, so nothing goes out once it is known.
         tokio::select! {
-            event = queue.recv() => {
-                let Some(event) = event else { break None };
-                if socket.send(Message::Text(event)).await.is_err() {
+            biased;
+            () = kill.notified() => break killed(),
+            _ = ticks.tick() => {
+                frames = 0;
+                if heard.elapsed() > IDLE_LIMIT {
+                    break Some(closing(close::IDLE, "No response"));
+                }
+                // Expiry, or a revocation the listener missed.
+                if !matches!(resolve_session(&state.db, token).await, Ok(Some(_))) {
+                    break Some(closing(close::UNAUTHORIZED, "Session ended"));
+                }
+                if socket.send(Message::Ping(Default::default())).await.is_err() {
                     break None;
                 }
-            }
-            () = kill.notified() => {
-                // Revoked, suspended, or the queue overflowed: either way the
-                // client must reconnect (and resynchronize, or sign in again).
-                break Some(closing(close::UNAUTHORIZED, "Connection closed by the server"));
             }
             frame = socket.recv() => {
                 let Some(Ok(frame)) = frame else { break None };
@@ -511,16 +531,13 @@ async fn serve(
                     break None;
                 }
             }
-            _ = ticks.tick() => {
-                frames = 0;
-                if heard.elapsed() > IDLE_LIMIT {
-                    break Some(closing(close::IDLE, "No response"));
+            event = queue.recv() => {
+                let Some(event) = event else { break None };
+                // A close asked for since the select began still wins.
+                if kill.notified().now_or_never().is_some() {
+                    break killed();
                 }
-                // Expiry, or a revocation the listener missed.
-                if !matches!(resolve_session(&state.db, token).await, Ok(Some(_))) {
-                    break Some(closing(close::UNAUTHORIZED, "Session ended"));
-                }
-                if socket.send(Message::Ping(Default::default())).await.is_err() {
+                if socket.send(Message::Text(event)).await.is_err() {
                     break None;
                 }
             }
@@ -572,7 +589,7 @@ fn apply(hub: &Hub, payload: &str) {
         }
         Some(("user", id)) => {
             if let Ok(id) = id.parse::<Uuid>() {
-                hub.close_where(|user, _| user == id);
+                hub.close_user(id);
             }
         }
         _ => {}
