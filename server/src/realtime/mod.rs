@@ -308,7 +308,41 @@ async fn run(state: AppState, mut socket: WebSocket) {
 
     if hub.unregister(user, id) {
         presence::announce(&state, user, false).await;
+        end_media_unless_back(&state, user);
     }
+}
+
+/// How long a user may be without a socket before their media ends. A
+/// page reload's new socket comes well within it.
+const MEDIA_GRACE: Duration = Duration::from_secs(10);
+
+/// Closes `user`'s media in every community unless a socket of theirs
+/// comes back within `MEDIA_GRACE`: a client gone without leaving (sleep,
+/// crash, lost network) would otherwise stay in voice for good.
+fn end_media_unless_back(state: &AppState, user: Uuid) {
+    if state.voice.is_none() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(MEDIA_GRACE).await;
+        let Some(media) = state.media() else { return };
+        if state.realtime.is_connected(user) {
+            return;
+        }
+        let mut ended = false;
+        for community in media.communities().await {
+            if media.close_member(community, user).await {
+                tracing::info!(%community, %user, "media ended: no socket left");
+                crate::voice::resync(&state, community);
+                ended = true;
+            }
+        }
+        // Out of their voice channel too, at once.
+        if ended {
+            crate::voice::nudge(&state);
+        }
+    });
 }
 
 /// Relays events until the client leaves or the connection must close.

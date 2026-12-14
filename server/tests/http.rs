@@ -19668,6 +19668,82 @@ async fn voice_removes_who_may_not_connect() {
     h.cleanup().await;
 }
 
+/// A client that goes away without leaving (sleep, crash, lost network)
+/// loses its media once its last realtime socket has been gone a short
+/// while; a page reload, whose new socket comes in time, keeps it.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_media_ends_with_the_last_socket() {
+    let _serial = serial().await;
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
+    let mut h = Harness::build_with([127, 0, 1, 118], "", None, move |state| {
+        state.with_media(Some(media))
+    })
+    .await;
+    let (owner_id, owner) = h.account("vls_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Voice Last Socket").await;
+    let community_id = Uuid::parse_str(&id).unwrap();
+    let address = serve_app(&h).await;
+    let in_media = || {
+        let media = rig.media.clone();
+        async move { media.members(community_id).await.contains(&owner_id) }
+    };
+    // Past the server's grace for a new socket.
+    let wait = || tokio::time::sleep(std::time::Duration::from_secs(12));
+
+    // A reload: the old socket closes and a new one comes at once.
+    let (first, _) = signed_in_socket(address, &owner).await;
+    rig.connect(&id, [owner_id]).await;
+    drop(first);
+    let (second, _) = signed_in_socket(address, &owner).await;
+    wait().await;
+    assert!(in_media().await, "a reload keeps media");
+
+    // Gone for good: media closes.
+    drop(second);
+    wait().await;
+    assert!(!in_media().await, "media outlives the client");
+    h.cleanup().await;
+}
+
+/// A member transport whose client never completes ICE is closed after a
+/// while rather than kept for good.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_closes_transports_never_connected() {
+    use muster_server::media::{Direction, close_unless_connected};
+    let _serial = serial().await;
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
+    let h = Harness::build_with([127, 0, 1, 119], "", None, move |state| {
+        state.with_media(Some(media))
+    })
+    .await;
+    let community_id = Uuid::now_v7();
+    let user = Uuid::now_v7();
+    let transport = rig
+        .media
+        .create_transport(community_id, user, Direction::Send, None)
+        .await
+        .unwrap();
+    close_unless_connected(
+        &h.state,
+        &transport,
+        community_id,
+        user,
+        std::time::Duration::from_millis(200),
+    );
+    drop(transport);
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(
+        !rig.media.members(community_id).await.contains(&user),
+        "a transport that never connected is kept"
+    );
+    h.cleanup().await;
+}
+
 /// The next `voice.*` event on `socket`, skipping others (presence).
 async fn next_voice_event(socket: &mut Socket) -> Value {
     loop {
@@ -22498,6 +22574,20 @@ async fn voice_video_follows_channel() {
         owner_gets.contains(&(alice.0, Source::ScreenAudio)),
         "{owner_gets:?}"
     );
+
+    // Screen sound is speech by other means: denied `voice.speak`, she is
+    // not heard through it either.
+    set(
+        &lobby,
+        json!({ "userId": alice.0, "deny": ["voice.video", "voice.speak"] }),
+    )
+    .await;
+    sync().await;
+    let owner_gets = receiving(owner.0).await;
+    assert!(
+        !owner_gets.contains(&(alice.0, Source::ScreenAudio)),
+        "{owner_gets:?}"
+    );
     h.cleanup().await;
 }
 
@@ -23066,6 +23156,31 @@ async fn whip_ingest_is_a_screen_share() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "the replaced stream is gone");
+    // A new offer the engine refuses once the running stream has ended
+    // (one SSRC in both sections): Bob is told what he received is gone.
+    sync().await;
+    let address = serve_app(&h).await;
+    let (mut bob_socket, _) = signed_in_socket(address, &bob.1).await;
+    drain(&mut bob_socket).await;
+    let clash = WHIP_OFFER.replace("879687757", "879687758");
+    let (status, _, body) = whip(
+        &h,
+        Method::POST,
+        "/api/v1/media/whip",
+        Some(&renewed),
+        "application/sdp",
+        &clash,
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}: {body}");
+    assert!(senders().await.is_empty());
+    loop {
+        let event = next_event(&mut bob_socket).await;
+        if event["type"] == "media.consumer.closed" {
+            break;
+        }
+    }
+    drop(bob_socket);
 
     // A suspended account's key stops working.
     sqlx::query("UPDATE users SET status = 'suspended' WHERE id = $1")

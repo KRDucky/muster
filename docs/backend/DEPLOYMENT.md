@@ -61,7 +61,9 @@ proxy's address.
    or two UDP ports, so widen `MUSTER_MEDIA_RTC_PORTS` to at least twice
    the members you expect, and raise the container's open-file limit to
    match (the compose file sets 65536). `/health/ready` reports `media` without failing
-   readiness. `MUSTER_MEDIA_OBS_INGEST=true` (default `false`) lets
+   readiness. If a media worker dies the server exits (status 1), so its
+   restart policy (`restart: unless-stopped`, systemd `Restart=on-failure`)
+   brings voice back. `MUSTER_MEDIA_OBS_INGEST=true` (default `false`) lets
    members stream from OBS over WHIP as their screen share (`MEDIA.md`
    §12); each stream costs what a screen share from the app does.
    **Private calls** in direct conversations go peer to peer and need no

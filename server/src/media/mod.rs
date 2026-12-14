@@ -544,6 +544,25 @@ struct Rooms {
 }
 
 impl Rooms {
+    /// Closes `listener`'s receiving transport in `community`, with its
+    /// consumers (added to `closed`), forgetting them once nothing is left.
+    fn cut_off(&mut self, community: Uuid, listener: Uuid, closed: &mut Vec<(Uuid, ConsumerId)>) {
+        let Some(peer) = self
+            .by_community
+            .get_mut(&community)
+            .and_then(|room| room.peers.get_mut(&listener))
+        else {
+            return;
+        };
+        if let Some(transport) = peer.transports.remove(&Direction::Recv) {
+            self.owners.remove(&transport.id());
+        }
+        for (_, consumer) in peer.consumers.drain() {
+            closed.push((listener, consumer.id()));
+        }
+        self.tidy(community, listener);
+    }
+
     /// Forgets `user` in `community` once they have nothing left there, and
     /// the room once it has no one.
     fn tidy(&mut self, community: Uuid, user: Uuid) {
@@ -591,7 +610,12 @@ impl Media {
                 .await
                 .context("Failed to start a media worker")?;
             worker
-                .on_dead(|result| tracing::error!(?result, "Media worker died"))
+                .on_dead(|result| {
+                    // Voice cannot recover in-process: exit, so the service
+                    // manager (systemd, Docker's restart policy) restarts us.
+                    tracing::error!(?result, "Media worker died; exiting");
+                    std::process::exit(1);
+                })
                 .detach();
             workers.push(worker);
         }
@@ -1455,17 +1479,11 @@ impl Media {
                 }
             }
         }
-        for &listener in &routed.cut_off {
-            let peer = peers.get_mut(&listener).expect("listed");
-            if let Some(transport) = peer.transports.remove(&Direction::Recv) {
-                rooms.owners.remove(&transport.id());
-            }
-            for (_, consumer) in peer.consumers.drain() {
-                routed.closed.push((listener, consumer.id()));
-            }
-        }
-        // Then resume.
+        // Then resume, for everyone not cut off.
         for (&listener, peer) in peers.iter_mut() {
+            if routed.cut_off.contains(&listener) {
+                continue;
+            }
             for (producer, consumer) in &peer.consumers {
                 if !wanted(listener, producer) {
                     continue;
@@ -1481,6 +1499,9 @@ impl Media {
                 }
                 peer.heard.insert(*producer);
             }
+        }
+        for &listener in &routed.cut_off {
+            rooms.cut_off(community, listener, &mut routed.closed);
         }
         // Reported once the room is done, so the next pass retries.
         match failure {
@@ -1599,6 +1620,34 @@ pub struct Consumed {
     pub producer_id: ProducerId,
     pub kind: MediaKind,
     pub rtp_parameters: RtpParameters,
+}
+
+/// Closes `user`'s `transport` in `community` unless its client has
+/// connected ICE within `after`.
+pub fn close_unless_connected(
+    state: &AppState,
+    transport: &WebRtcTransport,
+    community: Uuid,
+    user: Uuid,
+    after: std::time::Duration,
+) {
+    // Weak: a transport closed or replaced meanwhile is not kept open.
+    let (weak, id, state) = (transport.downgrade(), transport.id(), state.clone());
+    tokio::spawn(async move {
+        tokio::time::sleep(after).await;
+        // ICE never goes back to `New`, so this is one that never connected.
+        if weak.upgrade().is_none_or(|transport| {
+            transport.ice_state() != mediasoup::types::data_structures::IceState::New
+        }) {
+            return;
+        }
+        if let Some(media) = state.media()
+            && media.close_transport(id, user).await.is_ok()
+        {
+            tracing::info!(%community, %user, "closed a transport ICE never connected");
+            crate::voice::resync(&state, community);
+        }
+    });
 }
 
 /// One pass: closes the transports, with their producers and consumers, of
@@ -1763,6 +1812,9 @@ struct TransportDescriptor {
     dtls_parameters: DtlsParameters,
 }
 
+/// How long a client has to connect a new transport's ICE.
+const ICE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// `POST /api/v1/media/transports` `{ communityId, direction,
 /// rtpCapabilities? }`: a WebRTC transport, replacing the member's previous
 /// one in that direction. Needs `voice.connect`.
@@ -1795,6 +1847,13 @@ async fn create_transport(
             input.rtp_capabilities,
         )
         .await?;
+    close_unless_connected(
+        &state,
+        &transport,
+        input.community_id,
+        session.user_id,
+        ICE_DEADLINE,
+    );
     // A new receiving transport gets consumers; a new sending one ends the
     // old one's microphone.
     crate::voice::resync(&state, input.community_id);
@@ -2777,6 +2836,24 @@ mod tests {
                 .status(),
             StatusCode::NOT_FOUND
         );
+    }
+
+    /// A listener cut off after a failed pause, with nothing else left in
+    /// the room, no longer counts as in media, and an empty room goes.
+    #[test]
+    fn cut_off_forgets_an_emptied_listener() {
+        let (community, listener) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut rooms = Rooms::default();
+        rooms.by_community.insert(
+            community,
+            Room {
+                routers: Vec::new(),
+                peers: HashMap::from([(listener, Peer::default())]),
+                pipes: HashMap::new(),
+            },
+        );
+        rooms.cut_off(community, listener, &mut Vec::new());
+        assert!(rooms.by_community.is_empty());
     }
 
     /// A pass that moves a listener from one speaker to another pauses the

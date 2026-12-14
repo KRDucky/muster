@@ -1084,7 +1084,14 @@ async fn publish(
     // A broadcast channel takes only H.264 (OBS's usual choice); an offer
     // without it is refused before any stream running is touched.
     let h264_only = crate::hls::h264_only(&state, community, user).await?;
-    let (transport, plan) = media.ingest(community, user, &offer, h264_only).await?;
+    let (transport, plan) = match media.ingest(community, user, &offer, h264_only).await {
+        Ok(made) => made,
+        Err(error) => {
+            // A refusal after the running stream ended: tell its viewers.
+            crate::voice::resync(&state, community);
+            return Err(error);
+        }
+    };
     // The key may have been replaced or removed while the stream was set
     // up; that ended any stream already running, but not this one. Checked
     // again now, so a stream that started after it either fails here or was

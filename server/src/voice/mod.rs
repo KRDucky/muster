@@ -37,6 +37,8 @@ pub(crate) struct Server {
     routing: tokio::sync::Mutex<()>,
     /// Whispers and broadcasts in progress.
     transmissions: transmit::Transmissions,
+    /// Background routing passes asked for (`resync`), by community.
+    passes: Passes,
 }
 
 impl Server {
@@ -46,6 +48,43 @@ impl Server {
             wake: tokio::sync::Notify::new(),
             routing: tokio::sync::Mutex::new(()),
             transmissions: transmit::Transmissions::default(),
+            passes: Passes::default(),
+        }
+    }
+}
+
+/// Background routing passes, coalesced per community: while one runs,
+/// any number of requests queue exactly one more.
+#[derive(Default)]
+struct Passes(std::sync::Mutex<std::collections::HashMap<uuid::Uuid, bool>>);
+
+impl Passes {
+    /// Asks for a pass over `community`: `true` when the caller should run
+    /// passes (none is running), else one more is queued.
+    fn ask(&self, community: uuid::Uuid) -> bool {
+        let mut asked = self.0.lock().expect("passes lock");
+        match asked.entry(community) {
+            std::collections::hash_map::Entry::Occupied(mut queued) => {
+                queued.insert(true);
+                false
+            }
+            std::collections::hash_map::Entry::Vacant(idle) => {
+                idle.insert(false);
+                true
+            }
+        }
+    }
+
+    /// After a pass over `community`: `true` when another was asked for
+    /// meanwhile and must run; otherwise the community is idle again.
+    fn again(&self, community: uuid::Uuid) -> bool {
+        let mut asked = self.0.lock().expect("passes lock");
+        if asked.get(&community) == Some(&true) {
+            asked.insert(community, false);
+            true
+        } else {
+            asked.remove(&community);
+            false
         }
     }
 }
@@ -76,4 +115,26 @@ pub(crate) fn voice_unavailable() -> ApiError {
         "voice_unavailable",
         "This server has no media engine configured",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Passes;
+
+    #[test]
+    fn passes_coalesce() {
+        let passes = Passes::default();
+        let (one, two) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        assert!(passes.ask(one), "idle: run");
+        assert!(passes.ask(two), "communities are independent");
+        // Asked three times while running: one more pass, not three.
+        for _ in 0..3 {
+            assert!(!passes.ask(one));
+        }
+        assert!(passes.again(one));
+        assert!(!passes.again(one));
+        // Idle again.
+        assert!(passes.ask(one));
+        assert!(!passes.again(two));
+    }
 }
