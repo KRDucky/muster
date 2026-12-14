@@ -1783,8 +1783,8 @@ channel can. Deleting the message deletes its files.
 route. One `Range` (`bytes=a-b`, `a-`, `-n`) is honoured with `206`, for
 seeking in videos; an unsatisfiable one is `416`. `kind` and the served
 `Content-Type` come from the file's bytes, never from its name or the
-uploader: PNG, JPEG, GIF and WebP are `image`, MP4 and WebM are `video` and
-are served inline; everything else (SVG and HTML included) is a `file`,
+uploader: PNG, JPEG, GIF and WebP are `image`, MP4 (by its `ftyp` brand: not
+HEIC, AVIF or QuickTime) and WebM are `video` and are served inline; everything else (SVG and HTML included) is a `file`,
 served as `application/octet-stream` with `Content-Disposition: attachment`.
 Every download is `nosniff` with `Content-Security-Policy: default-src 'none'; sandbox`.
 
