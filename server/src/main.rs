@@ -102,33 +102,32 @@ async fn main() -> Result<()> {
         "Muster server started"
     );
 
-    let died = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    axum::serve(
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown({
-        let died = died.clone();
-        async move {
-            tokio::select! {
-                () = muster_server::shutdown_signal() => {}
-                () = async {
-                    match &media_died {
-                        Some(media) => media.died().await,
-                        None => std::future::pending().await,
-                    }
-                } => died.store(true, std::sync::atomic::Ordering::SeqCst),
-            }
-        }
+    .with_graceful_shutdown(async {
+        let _ = stopped.await;
     })
+    .into_future();
+    let died = async {
+        match &media_died {
+            Some(media) => media.died().await,
+            None => std::future::pending().await,
+        }
+    };
+    // An error after a media worker died, so systemd or Docker's restart
+    // policy restarts the server with working voice.
+    muster_server::serve_until(
+        server,
+        stop,
+        muster_server::shutdown_signal(),
+        died,
+        Duration::from_secs(5),
+    )
     .await?;
 
     tracing::info!("Muster server stopped");
-    // Exits with an error, so systemd or Docker's restart policy restarts
-    // the server with working voice.
-    if died.load(std::sync::atomic::Ordering::SeqCst) {
-        anyhow::bail!("A media worker died");
-    }
-
     Ok(())
 }

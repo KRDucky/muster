@@ -117,18 +117,18 @@ impl Hub {
         Some(entry.len() == 1)
     }
 
-    /// Removes a connection; whether that was the user's last.
-    fn unregister(&self, user: Uuid, id: u64) -> bool {
+    /// Removes a connection. When it was the user's last, `Some` with their
+    /// epoch as they left, read under the same lock, so a return and a
+    /// second leave meanwhile cannot lend it theirs.
+    fn unregister(&self, user: Uuid, id: u64) -> Option<Option<u64>> {
         let mut connections = self.connections.lock().expect("hub lock");
-        let Some(entry) = connections.get_mut(&user) else {
-            return false;
-        };
+        let entry = connections.get_mut(&user)?;
         entry.retain(|connection| connection.id != id);
         if entry.is_empty() {
             connections.remove(&user);
-            true
+            Some(self.epochs.lock().expect("hub lock").get(&user).copied())
         } else {
-            false
+            None
         }
     }
 
@@ -339,9 +339,9 @@ async fn run(state: AppState, mut socket: WebSocket) {
         serve(&state, &mut socket, &mut queue, &kill, &token).await;
     }
 
-    if hub.unregister(user, id) {
+    if let Some(epoch) = hub.unregister(user, id) {
+        end_media_unless_back(&state, user, epoch);
         presence::announce(&state, user, false).await;
-        end_media_unless_back(&state, user, hub.epoch(user));
     }
 }
 
@@ -520,8 +520,8 @@ mod tests {
         assert_eq!(hub.register(user, a), Some(true));
         assert_eq!(hub.register(user, b), Some(false));
         assert!(hub.is_connected(user));
-        assert!(!hub.unregister(user, a_id));
-        assert!(hub.unregister(user, b_id));
+        assert!(hub.unregister(user, a_id).is_none());
+        assert!(hub.unregister(user, b_id).is_some());
         assert!(!hub.is_connected(user));
     }
 
@@ -532,13 +532,13 @@ mod tests {
         let (a, _qa, _) = connection(&hub, Uuid::now_v7());
         let a_id = a.id;
         hub.register(user, a);
-        assert!(hub.unregister(user, a_id));
+        assert!(hub.unregister(user, a_id).is_some());
         let gone = hub.epoch(user);
         let (b, _qb, _) = connection(&hub, Uuid::now_v7());
         let b_id = b.id;
         hub.register(user, b);
         assert_ne!(hub.epoch(user), gone, "a return is seen");
-        assert!(hub.unregister(user, b_id));
+        assert!(hub.unregister(user, b_id).is_some());
         assert_ne!(hub.epoch(user), gone, "even once they left again");
     }
 
@@ -549,7 +549,7 @@ mod tests {
         let (a, _qa, _) = connection(&hub, Uuid::now_v7());
         let a_id = a.id;
         hub.register(user, a);
-        assert!(hub.unregister(user, a_id));
+        assert!(hub.unregister(user, a_id).is_some());
         let gone = hub.epoch(user);
         // Back, then a stale timer: kept.
         let (b, _qb, _) = connection(&hub, Uuid::now_v7());
@@ -561,7 +561,7 @@ mod tests {
         hub.forget(user, hub.epoch(user));
         assert!(hub.epoch(user).is_some());
         // Gone since: forgotten.
-        assert!(hub.unregister(user, b_id));
+        assert!(hub.unregister(user, b_id).is_some());
         hub.forget(user, hub.epoch(user));
         assert!(hub.epochs.lock().unwrap().is_empty());
     }
@@ -574,7 +574,7 @@ mod tests {
         let (a, _qa, _) = connection(&hub, Uuid::now_v7());
         let a_id = a.id;
         hub.register(user, a);
-        assert!(hub.unregister(user, a_id));
+        assert!(hub.unregister(user, a_id).is_some());
         let epoch = hub.epoch(user);
         let held = hub.hold_if_gone(user, epoch).expect("gone");
         let back = Arc::new(AtomicBool::new(false));
@@ -595,6 +595,26 @@ mod tests {
             hub.hold_if_gone(user, epoch).is_none(),
             "back: nothing closes"
         );
+    }
+
+    #[test]
+    fn each_leave_keeps_its_own_epoch() {
+        let hub = Hub::default();
+        let user = Uuid::now_v7();
+        let (a, _qa, _) = connection(&hub, Uuid::now_v7());
+        let a_id = a.id;
+        hub.register(user, a);
+        let left_a = hub.unregister(user, a_id).expect("last");
+        let (b, _qb, _) = connection(&hub, Uuid::now_v7());
+        let b_id = b.id;
+        hub.register(user, b);
+        let left_b = hub.unregister(user, b_id).expect("last");
+        assert_ne!(left_a, left_b, "each leave has its own epoch");
+        assert!(
+            hub.hold_if_gone(user, left_a).is_none(),
+            "the older leave's timer closes nothing"
+        );
+        assert!(hub.hold_if_gone(user, left_b).is_some());
     }
 
     #[test]

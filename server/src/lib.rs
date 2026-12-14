@@ -290,6 +290,34 @@ pub fn app(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Drives `server`, whose graceful shutdown waits on `stopped`, until it
+/// ends, `signal` asks it to stop (then until it has drained), or `died`
+/// (a media worker died): then it is given `grace` to drain and an error
+/// is returned whatever is still open, so the process exits for its
+/// service manager to restart it with working voice.
+pub async fn serve_until(
+    server: impl std::future::Future<Output = std::io::Result<()>>,
+    stopped: tokio::sync::oneshot::Sender<()>,
+    signal: impl std::future::Future<Output = ()>,
+    died: impl std::future::Future<Output = ()>,
+    grace: std::time::Duration,
+) -> anyhow::Result<()> {
+    tokio::pin!(server);
+    let died = tokio::select! {
+        result = &mut server => return Ok(result?),
+        () = signal => false,
+        () = died => true,
+    };
+    let _ = stopped.send(());
+    if !died {
+        return Ok(server.await?);
+    }
+    if tokio::time::timeout(grace, server).await.is_err() {
+        tracing::warn!("Connections still open; exiting anyway");
+    }
+    anyhow::bail!("A media worker died")
+}
+
 /// Resolves when the process is asked to stop (Ctrl-C, or SIGTERM on Unix).
 pub async fn shutdown_signal() {
     #[cfg(unix)]
@@ -310,4 +338,53 @@ pub async fn shutdown_signal() {
     }
 
     tracing::info!("Shutdown requested");
+}
+
+#[cfg(test)]
+mod serve_tests {
+    use std::time::Duration;
+
+    /// After a worker dies, a connection that never closes does not keep
+    /// the process running with broken voice.
+    #[tokio::test]
+    async fn a_dead_worker_stops_despite_open_connections() {
+        let (stop, _stopped) = tokio::sync::oneshot::channel();
+        // A server whose graceful shutdown never finishes draining.
+        let server = std::future::pending::<std::io::Result<()>>();
+        let ended = tokio::time::timeout(
+            Duration::from_secs(2),
+            super::serve_until(
+                server,
+                stop,
+                std::future::pending(),
+                async {},
+                Duration::from_millis(100),
+            ),
+        )
+        .await
+        .expect("stopped within the grace");
+        assert!(ended.is_err(), "exits with an error for a restart");
+    }
+
+    /// A normal stop still waits for the server to drain.
+    #[tokio::test]
+    async fn a_signal_waits_for_the_drain() {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = async move {
+            let _ = stopped.await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(())
+        };
+        let started = std::time::Instant::now();
+        super::serve_until(
+            server,
+            stop,
+            async {},
+            std::future::pending(),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(200));
+    }
 }
