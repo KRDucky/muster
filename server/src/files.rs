@@ -277,6 +277,12 @@ pub(crate) async fn discard(storage: &Operator, key: &str) {
 /// Bytes `sniff` looks at.
 const HEAD: usize = 12;
 
+/// `ftyp` major brands of MP4 video browsers play.
+const MP4_BRANDS: [[u8; 4]; 12] = [
+    *b"isom", *b"iso2", *b"iso4", *b"iso5", *b"iso6", *b"mp41", *b"mp42", *b"avc1", *b"dash",
+    *b"M4V ", *b"M4VP", *b"MSNV",
+];
+
 /// The content type and kind of a file, from its first bytes. Only formats
 /// clients may show inline are recognized; everything else is a download.
 /// SVG and HTML are deliberately never recognized: they can carry script.
@@ -300,7 +306,13 @@ fn sniff(head: &[u8]) -> (&'static str, &'static str) {
             b'P',
             ..,
         ] => ("image/webp", "image"),
-        [_, _, _, _, b'f', b't', b'y', b'p', ..] => ("video/mp4", "video"),
+        // An `ftyp` box names its brand: only MP4 video brands, not
+        // HEIC/AVIF photos or QuickTime.
+        [_, _, _, _, b'f', b't', b'y', b'p', a, b, c, d, ..]
+            if MP4_BRANDS.contains(&[*a, *b, *c, *d]) =>
+        {
+            ("video/mp4", "video")
+        }
         [0x1A, 0x45, 0xDF, 0xA3, ..] => ("video/webm", "video"),
         _ => ("application/octet-stream", "file"),
     }
@@ -504,6 +516,7 @@ mod tests {
         assert_eq!(sniff(b"GIF87a"), ("image/gif", "image"));
         assert_eq!(sniff(b"RIFF\0\0\0\0WEBPVP8 "), ("image/webp", "image"));
         assert_eq!(sniff(b"\0\0\0\x18ftypmp42"), ("video/mp4", "video"));
+        assert_eq!(sniff(b"\0\0\0\x20ftypisom"), ("video/mp4", "video"));
         assert_eq!(sniff(b"\x1A\x45\xDF\xA3"), ("video/webm", "video"));
         for other in [
             &b"<svg xmlns='http://www.w3.org/2000/svg'>"[..],
@@ -511,6 +524,12 @@ mod tests {
             b"RIFF\0\0\0\0WAVE",
             b"GIF8",
             b"",
+            // HEIC/AVIF photos and QuickTime are not MP4 video.
+            b"\0\0\0\x18ftypheic",
+            b"\0\0\0\x18ftypmif1",
+            b"\0\0\0\x1cftypavif",
+            b"\0\0\0\x14ftypqt  ",
+            b"\0\0\0\x18ftyp",
         ] {
             assert_eq!(sniff(other), ("application/octet-stream", "file"));
         }
