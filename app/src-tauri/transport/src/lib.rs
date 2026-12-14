@@ -227,12 +227,18 @@ pub enum Navigation {
 /// Schemes the system may open for the user. Never javascript:, data:, file: or the like.
 const EXTERNAL_SCHEMES: &[&str] = &["http", "https", "mailto"];
 
-/// A navigation in the app window: only the app, its blob downloads and the stream
-/// players load there. The window has no address bar, so an outside page would pass
-/// for the app. Never `OpenExternally`: WebKitGTK and WKWebView also ask about
-/// iframe loads and redirects, which must not open browser tabs on their own.
-pub fn navigation_decision(url: &str, dev_url: Option<&str>) -> Navigation {
-    if is_app_navigation(url, dev_url, true) {
+/// A navigation in the app window: only the app and its blob downloads load there.
+/// The window has no address bar, so an outside page would pass for the app.
+/// `reports_subframes` is whether the platform's hook also reports iframe loads with
+/// only the URL (WebKitGTK, WKWebView; not WebView2): then the stream players must
+/// pass too, or their embeds never load. Never `OpenExternally`: iframe loads and
+/// redirects must not open browser tabs on their own.
+pub fn navigation_decision(
+    url: &str,
+    dev_url: Option<&str>,
+    reports_subframes: bool,
+) -> Navigation {
+    if is_app_navigation(url, dev_url, reports_subframes) {
         Navigation::Allow
     } else {
         Navigation::Block
@@ -569,7 +575,11 @@ mod tests {
             ("not a url", Block, Block),
         ];
         for (url, in_app, new_window) in cases {
-            assert_eq!(navigation_decision(url, dev), in_app, "navigate to {url}");
+            assert_eq!(
+                navigation_decision(url, dev, true),
+                in_app,
+                "navigate to {url}"
+            );
             assert_eq!(
                 new_window_decision(url, dev),
                 new_window,
@@ -589,6 +599,22 @@ mod tests {
             reconnect_wait(MAX_RECONNECT_BACKOFF, Duration::ZERO),
             MAX_RECONNECT_BACKOFF
         );
+    }
+
+    #[test]
+    fn reveals_bug_main_window_can_navigate_to_a_stream_player() {
+        let dev = Some("http://localhost:1420/");
+        let player = "https://player.twitch.tv/?channel=x";
+        // WebView2 reports only main-frame navigations: a player page there is a
+        // top-level load and must not show in the app window.
+        assert_eq!(navigation_decision(player, dev, false), Navigation::Block);
+        assert_eq!(
+            navigation_decision("http://tauri.localhost/", dev, false),
+            Navigation::Allow
+        );
+        // WebKitGTK and WKWebView report iframe loads through the same hook with
+        // only the URL, so the players must pass there or embeds never load.
+        assert_eq!(navigation_decision(player, dev, true), Navigation::Allow);
     }
 
     #[test]

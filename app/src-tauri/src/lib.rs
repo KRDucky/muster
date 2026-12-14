@@ -13,6 +13,10 @@ use muster_transport::{navigation_decision, new_window_decision, Navigation, Ope
 use tauri::webview::NewWindowResponse;
 use tauri::{Url, WebviewWindowBuilder};
 
+/// Whether wry's navigation hook also reports iframe loads (WebKitGTK and WKWebView
+/// do, with only the URL; WebView2 reports main-frame navigations only).
+const NAVIGATION_REPORTS_SUBFRAMES: bool = !cfg!(windows);
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_window_state::Builder::default().build())
@@ -40,7 +44,8 @@ pub fn run() {
             WebviewWindowBuilder::from_config(app.handle(), config)?
                 .on_navigation(move |url| {
                     let dev_url = dev_url.as_ref().map(Url::as_str);
-                    navigation_decision(url.as_str(), dev_url) == Navigation::Allow
+                    navigation_decision(url.as_str(), dev_url, NAVIGATION_REPORTS_SUBFRAMES)
+                        == Navigation::Allow
                 })
                 .on_new_window(move |url, _features| {
                     let dev_url = dev_url_new.as_ref().map(Url::as_str);
