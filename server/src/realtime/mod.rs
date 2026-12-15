@@ -61,8 +61,9 @@ const QUEUE: usize = 64;
 const MAX_CONNECTIONS_PER_USER: usize = 10;
 /// How long a returning connection waits for its user's media to finish
 /// closing (`Hub::hold_if_gone`) before it is turned away. The close
-/// itself takes no time worth counting; this bounds the wait should it
-/// ever stick. The socket is not read meanwhile, which is harmless: the
+/// itself takes no time worth counting (the hold is taken only once the
+/// close runs in its community's task, not while it waits there); this
+/// bounds the wait should it ever stick. The socket is not read meanwhile, which is harmless: the
 /// client, having authenticated, waits for `ready` before it sends
 /// anything; what it does send waits in the socket's buffer; and the
 /// server has not pinged it yet, so no pong is due (`IDLE_LIMIT`).
@@ -179,7 +180,11 @@ impl Hub {
     /// While `user` has stayed gone since `epoch`, a hold that keeps them
     /// (and only them) from coming back until it is dropped, so what is
     /// closed under it cannot race a return. `None` once they came back.
-    pub(crate) fn hold_if_gone(&self, user: Uuid, epoch: Option<u64>) -> Option<impl Sized + '_> {
+    pub(crate) fn hold_if_gone(
+        self: &Arc<Self>,
+        user: Uuid,
+        epoch: Option<u64>,
+    ) -> Option<impl Sized + Send + use<>> {
         let connections = self.connections.lock().expect("hub lock");
         let gone = !connections.contains_key(&user)
             && self.epochs.lock().expect("hub lock").get(&user).copied() == epoch;
@@ -188,7 +193,10 @@ impl Hub {
                 .lock()
                 .expect("hub lock")
                 .insert(user, Arc::new(Notify::new()));
-            Hold { hub: self, user }
+            Hold {
+                hub: self.clone(),
+                user,
+            }
         })
     }
 
@@ -285,12 +293,12 @@ impl Hub {
 }
 
 /// `Hub::hold_if_gone`'s hold: dropped, it lets its user come back.
-struct Hold<'a> {
-    hub: &'a Hub,
+struct Hold {
+    hub: Arc<Hub>,
     user: Uuid,
 }
 
-impl Drop for Hold<'_> {
+impl Drop for Hold {
     fn drop(&mut self) {
         // Never panics, as it may run while a close unwinds.
         let _connections = self
@@ -453,7 +461,10 @@ fn end_media_unless_back(state: &AppState, user: Uuid, epoch: Option<u64>) {
                     break;
                 }
                 if media
-                    .close_app(community, user, || state.realtime.hold_if_gone(user, epoch))
+                    .close_app(community, user, {
+                        let hub = state.realtime.clone();
+                        move || hub.hold_if_gone(user, epoch)
+                    })
                     .await
                 {
                     tracing::info!(%community, %user, "media ended: no socket left");
@@ -724,7 +735,7 @@ mod tests {
     /// and is not let in meanwhile; once the close ends, it gets in.
     #[tokio::test(start_paused = true)]
     async fn a_return_gives_up_on_a_stuck_close() {
-        let hub = Hub::default();
+        let hub = Arc::new(Hub::default());
         let user = Uuid::now_v7();
         let (a, _qa, _) = connection(&hub, Uuid::now_v7());
         let a_id = a.id;
@@ -748,7 +759,7 @@ mod tests {
 
     #[tokio::test]
     async fn each_leave_keeps_its_own_epoch() {
-        let hub = Hub::default();
+        let hub = Arc::new(Hub::default());
         let user = Uuid::now_v7();
         let (a, _qa, _) = connection(&hub, Uuid::now_v7());
         let a_id = a.id;

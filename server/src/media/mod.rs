@@ -1551,15 +1551,16 @@ impl Media {
         &self,
         community: Uuid,
         user: Uuid,
-        still_gone: impl FnOnce() -> Option<H>,
+        still_gone: impl FnOnce() -> Option<H> + Send + 'static,
     ) -> bool {
-        // Asked first and held until the close is done, so a return keeps
-        // their media or comes after the close.
-        let Some(_held) = still_gone() else {
-            return false;
-        };
         self.on_or_default(community, move |engine, rooms| {
             async move {
+                // Asked when the close runs, not while it waits its turn, and
+                // held until it is done: a return keeps their media or comes
+                // after the close, and never waits for other requests.
+                let Some(_held) = still_gone() else {
+                    return false;
+                };
                 let rooms = &mut *rooms;
                 let Some(peer) = rooms
                     .by_community
@@ -3540,5 +3541,54 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(members, vec![alice]);
+    }
+
+    /// A returning member waits for their own close only, never for the
+    /// requests queued ahead of it in the community: the hold that keeps
+    /// them out is asked for when the close runs, not when it is queued.
+    #[tokio::test]
+    async fn close_app_asks_for_its_hold_only_when_it_runs() {
+        use std::sync::atomic::AtomicBool;
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let media = Arc::new(
+            Media::start(Settings::new(ip, None, 44300..=44399, 1).unwrap())
+                .await
+                .unwrap(),
+        );
+        let (community, alice) = (Uuid::now_v7(), Uuid::now_v7());
+        drop(media.plain_transport(community, alice, None).await.unwrap());
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let busy = tokio::spawn({
+            let media = media.clone();
+            async move {
+                media
+                    .on(community, move |_engine, _rooms| {
+                        async move {
+                            let _ = held.await;
+                        }
+                        .boxed()
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let asked = Arc::new(AtomicBool::new(false));
+        let close = tokio::spawn({
+            let (media, asked) = (media.clone(), asked.clone());
+            async move {
+                media
+                    .close_app(community, alice, move || {
+                        asked.store(true, Ordering::SeqCst);
+                        Some(())
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!asked.load(Ordering::SeqCst), "asked while still queued");
+        release.send(()).unwrap();
+        busy.await.unwrap().unwrap();
+        assert!(close.await.unwrap());
+        assert!(asked.load(Ordering::SeqCst));
     }
 }
