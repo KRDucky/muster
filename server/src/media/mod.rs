@@ -59,7 +59,7 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult, Json, Path},
     auth::Authenticated,
-    permissions::{self, Need, Permission, Scope},
+    permissions::{self, Need, Permission, Scope, Snapshot, Users},
 };
 
 /// Most workers a server may run: one per core is the most that helps.
@@ -1230,24 +1230,32 @@ impl Media {
         offer: &whip::Offer,
         h264_only: bool,
     ) -> ApiResult<(WebRtcTransport, whip::Plan)> {
-        self.ingest_checked(community, user, offer, h264_only, unchecked())
-            .await
+        self.ingest_checked(
+            community,
+            user,
+            offer,
+            async move { Ok(h264_only) }.boxed(),
+            unchecked(),
+        )
+        .await
     }
 
     /// [`Self::ingest`], after `guard` allows it, inside the community's
-    /// task.
+    /// task. Whether only H.264 is taken (`h264_only`) is decided there
+    /// too, after the guard, so a broadcast turned on meanwhile counts.
     async fn ingest_checked(
         &self,
         community: Uuid,
         user: Uuid,
         offer: &whip::Offer,
-        h264_only: bool,
+        h264_only: BoxFuture<'static, ApiResult<bool>>,
         guard: Guard,
     ) -> ApiResult<(WebRtcTransport, whip::Plan)> {
         let offer = offer.clone();
         self.on(community, move |engine, rooms| {
             async move {
                 guard.await?;
+                let h264_only = h264_only.await?;
                 let router = engine.place(rooms, community, user).await?;
                 let room = rooms.by_community.get_mut(&community).expect("placed");
                 let all = room.routers[router].router.rtp_capabilities().clone();
@@ -1655,18 +1663,19 @@ impl Media {
         Ok(())
     }
 
-    /// Closes the transports of each member of `community` that `may_stay`
-    /// refuses. Who has media is read in one short job of the community's
-    /// task and the refused are closed in another; the checks between run
-    /// outside it, so its connects and produces are not held up by them.
-    /// That is safe because a connect made meanwhile is checked inside the
-    /// task itself. Waits for room when the task is busy, so a kicked
-    /// member is never skipped. A member it cannot decide about is kept and
-    /// checked again next time. Returns how many were closed.
+    /// Closes the transports of each member of `community` that `refuse`
+    /// names, given everyone with media there. Who has media is read in one
+    /// short job of the community's task and the refused are closed in
+    /// another; the check between runs outside it, so its connects and
+    /// produces are not held up by it. That is safe because a connect made
+    /// meanwhile is checked inside the task itself. Waits for room when the
+    /// task is busy, so a kicked member is never skipped. When the check
+    /// cannot decide, everyone is kept and checked again next time. Returns
+    /// how many were closed.
     pub(crate) async fn close_members_unless(
         &self,
         community: Uuid,
-        may_stay: Arc<dyn Fn(Uuid) -> BoxFuture<'static, Result<bool>> + Send + Sync>,
+        refuse: Refuse,
     ) -> Result<usize> {
         let refused_by_task =
             |error: ApiError| anyhow::anyhow!("voice request refused: {}", error.message());
@@ -1683,17 +1692,18 @@ impl Media {
             })
             .await
             .map_err(refused_by_task)?;
-        let mut refused = Vec::new();
-        for user in members {
-            match may_stay(user).await {
-                Ok(true) => {}
-                Ok(false) => refused.push(user),
-                // Undecided: kept, and checked again next time, so one
-                // error neither stops the others nor removes someone who
-                // may stay.
-                Err(error) => tracing::warn!(%community, %user, %error, "media check failed"),
-            }
+        if members.is_empty() {
+            return Ok(0);
         }
+        let refused = match refuse(members).await {
+            Ok(refused) => refused,
+            // Undecided: everyone kept, and checked again next time, so an
+            // error never removes someone who may stay.
+            Err(error) => {
+                tracing::warn!(%community, %error, "media check failed");
+                return Ok(0);
+            }
+        };
         if refused.is_empty() {
             return Ok(0);
         }
@@ -2246,34 +2256,34 @@ pub async fn revoke(state: &AppState) -> Result<usize> {
     };
     let mut removed = 0;
     for community in media.communities().await {
-        let state = state.clone();
-        removed += media
-            .close_members_unless(
-                community,
-                Arc::new(move |user| {
-                    let state = state.clone();
-                    async move {
-                        let mut conn = state.db.acquire().await?;
-                        let decided = permissions::check_in_shared(
-                            &mut conn,
-                            community,
-                            user,
-                            Scope::Community,
-                            Need::Permission(Permission::VoiceConnect),
-                        )
-                        .await;
-                        match decided {
-                            Ok(_) => Ok(true),
-                            Err(error) if error.status().is_client_error() => Ok(false),
-                            Err(error) => bail!("permission check failed: {}", error.message()),
-                        }
-                    }
-                    .boxed()
-                }),
-            )
-            .await?;
+        removed += revoke_in(state, community).await?;
     }
     Ok(removed)
+}
+
+/// `revoke` for one community.
+pub async fn revoke_in(state: &AppState, community: Uuid) -> Result<usize> {
+    let Some(media) = state.media() else {
+        return Ok(0);
+    };
+    let state = state.clone();
+    media
+        .close_members_unless(
+            community,
+            Arc::new(move |members: Vec<Uuid>| {
+                let state = state.clone();
+                async move {
+                    let mut conn = state.db.acquire().await?;
+                    let perms = Snapshot::load(&mut conn, community, Users::Only(&members)).await?;
+                    Ok(members
+                        .into_iter()
+                        .filter(|user| !perms.allows_here(*user, Permission::VoiceConnect))
+                        .collect())
+                }
+                .boxed()
+            }),
+        )
+        .await
 }
 
 pub(crate) fn router() -> Router<AppState> {
@@ -2306,6 +2316,11 @@ fn media_rejected(cause: impl std::fmt::Display) -> ApiError {
         "The media parameters were not accepted",
     )
 }
+
+/// Of the members given, those who may no longer connect
+/// (`Media::close_members_unless`).
+pub(crate) type Refuse =
+    Arc<dyn Fn(Vec<Uuid>) -> BoxFuture<'static, Result<Vec<Uuid>>> + Send + Sync>;
 
 /// A check a media action awaits inside the community's task, right
 /// before it acts, so nothing can change in between.
@@ -4020,37 +4035,27 @@ mod tests {
         Ok(())
     }
 
-    /// A check that cannot decide about one member keeps that member and
-    /// goes on to the others, so one database error never stops a kick.
+    /// A check that cannot decide keeps every member, to be checked again
+    /// next time, rather than removing someone who may stay.
     #[tokio::test]
     #[ignore = "requires a dedicated PostgreSQL test database"]
-    async fn a_failed_check_keeps_the_member_and_goes_on() -> anyhow::Result<()> {
+    async fn a_failed_check_keeps_every_member() -> anyhow::Result<()> {
         let (_state, media) = crate::testkit::with_voice(45050..=45099).await?;
         let community = Uuid::now_v7();
-        let (undecided, refused) = (Uuid::now_v7(), Uuid::now_v7());
-        let _a = media
-            .create_transport(community, undecided, Direction::Recv, None)
-            .await;
-        let _b = media
-            .create_transport(community, refused, Direction::Recv, None)
-            .await;
-        assert_eq!(media.members(community).await.len(), 2);
+        let (one, other) = (Uuid::now_v7(), Uuid::now_v7());
+        for user in [one, other] {
+            let _ = media
+                .create_transport(community, user, Direction::Recv, None)
+                .await;
+        }
         let closed = media
             .close_members_unless(
                 community,
-                Arc::new(move |user| {
-                    async move {
-                        if user == undecided {
-                            anyhow::bail!("database unavailable")
-                        }
-                        Ok(false)
-                    }
-                    .boxed()
-                }),
+                Arc::new(|_members| async { anyhow::bail!("database unavailable") }.boxed()),
             )
             .await?;
-        assert_eq!(closed, 1);
-        assert_eq!(media.members(community).await, vec![undecided]);
+        assert_eq!(closed, 0);
+        assert_eq!(media.members(community).await.len(), 2);
         Ok(())
     }
 
@@ -4069,7 +4074,7 @@ mod tests {
         let closed = media
             .close_members_unless(
                 community,
-                Arc::new(move |_user| {
+                Arc::new(move |members| {
                     let free = free.clone();
                     async move {
                         // Answers only if the task is not held by this check.
@@ -4078,13 +4083,38 @@ mod tests {
                             free.members(community),
                         )
                         .await?;
-                        Ok(false)
+                        Ok(members)
                     }
                     .boxed()
                 }),
             )
             .await?;
         assert_eq!(closed, 1, "the check held the media task");
+        Ok(())
+    }
+
+    /// Revoke checks every member of a community from one snapshot, and
+    /// closes only those who may not connect.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn revoke_decides_from_one_snapshot() -> anyhow::Result<()> {
+        let (state, media) = crate::testkit::with_voice(43550..=43599).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let stranger = Uuid::now_v7();
+        for user in [seeded.owner, stranger] {
+            let _ = media
+                .create_transport(seeded.community, user, Direction::Recv, None)
+                .await;
+        }
+        let before = crate::permissions::decides(seeded.community);
+        let closed = revoke(&state).await?;
+        assert_eq!(closed, 1);
+        assert_eq!(media.members(seeded.community).await, vec![seeded.owner]);
+        assert_eq!(
+            crate::permissions::decides(seeded.community),
+            before,
+            "checked member by member"
+        );
         Ok(())
     }
 }
