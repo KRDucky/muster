@@ -193,6 +193,10 @@ async fn pass(state: &AppState, community: Uuid, routes: &mut Routes) -> Result<
             continue;
         };
         if let Some(target) = routes.current(user, community) {
+            // A database error ends the whole pass, not just this speaker:
+            // who hears whom stays as the last completed pass left it,
+            // where skipping the speaker would silence them. The next change or
+            // check runs the pass again.
             match transmit::check(state, community, user, channel, &target).await? {
                 transmit::Checked::Allowed => {
                     let mut heard =

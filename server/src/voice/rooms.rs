@@ -44,7 +44,8 @@ pub async fn run(state: AppState) {
 /// One pass: closes the transports of each member who may not connect,
 /// then takes everyone without media in their community out of their voice
 /// channel, then routes every community again. Returns how many members
-/// were disconnected.
+/// had their transports closed; those only taken out of a voice channel
+/// are not counted.
 pub async fn reconcile(state: &AppState) -> Result<usize> {
     reconcile_with(state, GRACE).await
 }
