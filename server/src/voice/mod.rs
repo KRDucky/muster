@@ -22,11 +22,11 @@ mod routing;
 mod states;
 mod transmit;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::Router;
-use futures_util::future::BoxFuture;
+use futures_util::{FutureExt, future::BoxFuture};
 use uuid::Uuid;
 
 use crate::{
@@ -46,18 +46,101 @@ pub(crate) struct Server {
     routes: Arc<Actors<routing::Routes>>,
     /// Communities with a background pass waiting in their task (`resync`).
     queued: Queued,
-    /// Whispers and broadcasts in progress.
-    transmissions: transmit::Transmissions,
+    /// Where each speaker's transmission may be held.
+    speaking: Speaking,
+}
+
+/// Where each speaker's transmission is, or is being started, so ending it
+/// asks those communities' tasks alone. Noted before a start is sent and
+/// again as it records. Every community noted is kept until the speaker's
+/// next end, so a slow older start cannot hide a newer one; an entry older
+/// than `MAX_HOLD` is dropped, since anything it named has expired.
+#[derive(Default)]
+pub(crate) struct Speaking(std::sync::Mutex<HashMap<Uuid, HashMap<Uuid, tokio::time::Instant>>>);
+
+impl Speaking {
+    fn held(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<Uuid, HashMap<Uuid, tokio::time::Instant>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Notes that `speaker` may be transmitting in `community`.
+    pub(crate) fn note(&self, speaker: Uuid, community: Uuid) {
+        let now = tokio::time::Instant::now();
+        let mut held = self.held();
+        held.retain(|_, places| {
+            places.retain(|_, noted| now.duration_since(*noted) <= transmit::MAX_HOLD);
+            !places.is_empty()
+        });
+        held.entry(speaker).or_default().insert(community, now);
+    }
+
+    /// Takes every community `speaker` may be transmitting in.
+    pub(crate) fn take(&self, speaker: Uuid) -> Vec<Uuid> {
+        self.held()
+            .remove(&speaker)
+            .map(|places| places.into_keys().collect())
+            .unwrap_or_default()
+    }
 }
 
 impl Server {
+    /// Ends `speaker`'s whisper, broadcast or net transmission, returning
+    /// every community it ended one in. Asks only the communities it may be
+    /// held in, all at once and waiting for room in each, so an end is never
+    /// lost and never waits on another community.
+    pub(crate) async fn end_transmission(&self, speaker: Uuid) -> Vec<Uuid> {
+        // All at once, so one stuck community holds up no other.
+        let asks = self.speaking.take(speaker).into_iter().map(|community| {
+            let routes = self.routes.clone();
+            async move {
+                let answer = routes
+                    .ask_waiting(community, move |routes| {
+                        async move { routes.end(speaker) }.boxed()
+                    })
+                    .await;
+                matches!(answer, Ok(true)).then_some(community)
+            }
+        });
+        futures_util::future::join_all(asks)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// Notes that `speaker`'s transmission may be held in `community`'s task.
+    pub(super) fn record_speaker(&self, speaker: Uuid, community: Uuid) {
+        self.speaking.note(speaker, community);
+    }
+
+    /// The community `speaker` is transmitting in, if any.
+    #[cfg(test)]
+    pub(crate) async fn transmitting(&self, speaker: Uuid) -> Option<Uuid> {
+        for community in self.routes.keys() {
+            let held = self
+                .routes
+                .ask_waiting(community, move |routes| {
+                    async move { routes.current(speaker, community).is_some() }.boxed()
+                })
+                .await;
+            if matches!(held, Ok(true)) {
+                return Some(community);
+            }
+        }
+        None
+    }
+
     pub(crate) fn new(media: Arc<Media>) -> Self {
         Self {
             media,
             wake: tokio::sync::Notify::new(),
             routes: Arc::new(Actors::new(media::MAILBOX, routing::Routes::is_idle)),
             queued: Queued::default(),
-            transmissions: transmit::Transmissions::default(),
+            speaking: Speaking::default(),
         }
     }
 }
@@ -269,32 +352,13 @@ mod tests {
         assert_eq!(passes(&actors, key).await, 1);
     }
 
-    /// A server with voice on, against the test database.
-    async fn with_voice(
-        ports: std::ops::RangeInclusive<u16>,
-    ) -> anyhow::Result<(crate::AppState, Arc<crate::media::Media>)> {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect(&std::env::var("DATABASE_URL")?)
-            .await?;
-        sqlx::migrate!("./migrations").run(&pool).await?;
-        let ip: std::net::IpAddr = "127.0.0.1".parse()?;
-        let media = Arc::new(
-            crate::media::Media::start(crate::media::Settings::new(ip, None, ports, 1)?).await?,
-        );
-        let storage = opendal::Operator::new(opendal::services::Memory::default())?;
-        let state = crate::AppState::new(pool, storage, uuid::Uuid::now_v7(), vec![])
-            .await?
-            .with_media(Some(media.clone()));
-        Ok((state, media))
-    }
-
     /// A community whose pass is stuck on its media task (mediasoup slow
     /// to answer) holds up no other community's routing.
     #[tokio::test]
     #[ignore = "requires a dedicated PostgreSQL test database"]
     async fn a_stuck_community_does_not_hold_up_anothers_routing() -> anyhow::Result<()> {
         use std::time::Duration;
-        let (state, media) = with_voice(44500..=44599).await?;
+        let (state, media) = crate::testkit::with_voice(44500..=44599).await?;
         let (a, b) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
         let (release, until) = tokio::sync::oneshot::channel();
         media.hold(a, until).await;
@@ -308,6 +372,524 @@ mod tests {
         stuck.await??;
         assert!(other.is_ok(), "B's routing waited on A's");
         other??;
+        Ok(())
+    }
+
+    /// A whisper started while a move is being saved ends with the move:
+    /// it read where the speaker was, so it cannot outlive their leaving.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_whisper_started_during_a_move_ends() -> anyhow::Result<()> {
+        use super::transmit::{Target, start_for};
+        let (state, _media) = crate::testkit::with_voice(44600..=44649).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let owner = seeded.owner;
+        crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
+        let armed = crate::pause::arm_in("voice.join.commit", owner);
+        let moving = tokio::spawn({
+            let state = state.clone();
+            async move { super::states::join_channel(&state, owner, seeded.b).await }
+        });
+        armed.reached.await?;
+        let starting = tokio::spawn({
+            let state = state.clone();
+            async move {
+                start_for(
+                    &state,
+                    owner,
+                    Target::Channel {
+                        channel_id: seeded.b,
+                    },
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = armed.release.send(());
+        crate::testkit::api(moving.await?)?;
+        crate::testkit::api(starting.await?)?;
+        let server = state.voice.as_ref().expect("voice on");
+        assert_eq!(server.transmitting(owner).await, None);
+        Ok(())
+    }
+
+    /// A move while a whisper start is between its check and recording it
+    /// ends the whisper: the start cannot land after the move's end.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_move_during_a_whisper_start_ends_it() -> anyhow::Result<()> {
+        use super::transmit::{Target, start_for};
+        let (state, _media) = crate::testkit::with_voice(44650..=44699).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let owner = seeded.owner;
+        crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
+        let armed = crate::pause::arm_in("transmit.start.checked", owner);
+        let starting = tokio::spawn({
+            let state = state.clone();
+            async move {
+                start_for(
+                    &state,
+                    owner,
+                    Target::Channel {
+                        channel_id: seeded.b,
+                    },
+                )
+                .await
+            }
+        });
+        armed.reached.await?;
+        let moving = tokio::spawn({
+            let state = state.clone();
+            async move { super::states::join_channel(&state, owner, seeded.b).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = armed.release.send(());
+        crate::testkit::api(starting.await?)?;
+        crate::testkit::api(moving.await?)?;
+        let server = state.voice.as_ref().expect("voice on");
+        assert_eq!(server.transmitting(owner).await, None);
+        Ok(())
+    }
+
+    /// A transmission held past `MAX_HOLD` is gone at the next read, and a
+    /// routing task holding only expired ones may stop.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_transmission_is_gone() {
+        use super::transmit::{MAX_HOLD, Target};
+        let mut routes = super::routing::Routes::default();
+        let (speaker, community) = (Uuid::now_v7(), Uuid::now_v7());
+        let target = Target::Channel {
+            channel_id: Uuid::now_v7(),
+        };
+        routes.start(speaker, community, target.clone());
+        assert_eq!(routes.current(speaker, community), Some(target));
+        assert!(!routes.is_idle());
+        tokio::time::advance(MAX_HOLD + std::time::Duration::from_secs(1)).await;
+        assert!(routes.is_idle());
+        assert_eq!(routes.current(speaker, community), None);
+    }
+
+    /// A connect that arrives while the 15 s check is deciding who has no
+    /// media waits for it, so the check never takes out someone who
+    /// connected after it looked.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_connect_waits_for_a_running_check() -> anyhow::Result<()> {
+        use std::time::Duration;
+        let (state, _media) = crate::testkit::with_voice(44800..=44849).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let (owner, community) = (seeded.owner, seeded.community);
+        crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
+        let armed = crate::pause::arm_in("voice.reconcile.listed", community);
+        let checking = tokio::spawn({
+            let state = state.clone();
+            async move { super::reconcile_with(&state, Duration::ZERO).await }
+        });
+        armed.reached.await?;
+        let connecting = tokio::spawn({
+            let state = state.clone();
+            async move {
+                crate::media::open_transport(
+                    &state,
+                    owner,
+                    community,
+                    crate::media::Direction::Send,
+                    None,
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let waited = !connecting.is_finished();
+        let _ = armed.release.send(());
+        checking.await??;
+        let _transport = crate::testkit::api(connecting.await?)?;
+        assert!(waited, "the connect ran while the check was deciding");
+        // It decided before the connect, when the owner had no media.
+        let still: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM voice_states WHERE user_id = $1)")
+                .bind(owner)
+                .fetch_one(&state.db)
+                .await?;
+        assert!(!still, "the check did not take the owner out");
+        Ok(())
+    }
+
+    /// Ending a transmission asks only the community it is held in, so a
+    /// routing task stuck elsewhere delays no one's join, leave or mute.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn an_end_does_not_wait_on_another_communitys_routing() -> anyhow::Result<()> {
+        use super::transmit::{Target, start_for};
+        use std::time::Duration;
+        let (state, _media) = crate::testkit::with_voice(44850..=44899).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let owner = seeded.owner;
+        crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
+        crate::testkit::api(
+            start_for(
+                &state,
+                owner,
+                Target::Channel {
+                    channel_id: seeded.b,
+                },
+            )
+            .await,
+        )?;
+        let server = state.voice.clone().expect("voice on");
+        // Another community's routing task, stuck.
+        let (release, until) = oneshot::channel::<()>();
+        let stuck = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let _ = server
+                    .routes
+                    .ask(Uuid::now_v7(), move |_| {
+                        async move {
+                            let _ = until.await;
+                        }
+                        .boxed()
+                    })
+                    .await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let ended =
+            tokio::time::timeout(Duration::from_secs(1), server.end_transmission(owner)).await;
+        let _ = release.send(());
+        stuck.await?;
+        assert_eq!(ended.ok(), Some(vec![seeded.community]));
+        Ok(())
+    }
+
+    /// A busy media task does not let a kicked member keep their media: the
+    /// 15 s check waits for room in the community's task rather than
+    /// skipping it, and then closes their transports and takes them out.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_busy_community_is_still_checked() -> anyhow::Result<()> {
+        use std::time::Duration;
+        let (state, media) = crate::testkit::with_voice(44900..=44949).await?;
+        let busy = crate::testkit::seed(&state).await?;
+        crate::testkit::api(super::states::join_channel(&state, busy.owner, busy.a).await)?;
+        let _transport = crate::testkit::api(
+            crate::media::open_transport(
+                &state,
+                busy.owner,
+                busy.community,
+                crate::media::Direction::Send,
+                None,
+            )
+            .await,
+        )?;
+        // Kicked (a suspended community lets no one connect), then the
+        // community's task is held with a full mailbox, freed a little later.
+        sqlx::query("UPDATE communities SET status = 'suspended' WHERE id = $1")
+            .bind(busy.community)
+            .execute(&state.db)
+            .await?;
+        let (release, until) = oneshot::channel();
+        media.hold(busy.community, until).await;
+        let mut waiting = Vec::new();
+        for _ in 0..crate::media::MAILBOX + 4 {
+            let media = media.clone();
+            let community = busy.community;
+            waiting.push(tokio::spawn(async move { media.members(community).await }));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = release.send(());
+        });
+        super::reconcile_with(&state, Duration::ZERO).await?;
+        for task in waiting {
+            let _ = task.await;
+        }
+        assert!(
+            media.members(busy.community).await.is_empty(),
+            "the kicked member kept their media"
+        );
+        let still: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM voice_states WHERE user_id = $1)")
+                .bind(busy.owner)
+                .fetch_one(&state.db)
+                .await?;
+        assert!(!still, "the kicked member is still in voice");
+        Ok(())
+    }
+
+    /// Releasing the key always ends the transmission, even for a speaker
+    /// who has used up their per-minute calls.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_rate_limited_release_still_ends() -> anyhow::Result<()> {
+        use super::transmit::{Target, start_for};
+        let (state, _media) = crate::testkit::with_voice(45000..=45049).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let owner = seeded.owner;
+        crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
+        crate::testkit::api(
+            start_for(
+                &state,
+                owner,
+                Target::Channel {
+                    channel_id: seeded.b,
+                },
+            )
+            .await,
+        )?;
+        super::transmit::use_up_calls(owner);
+        let session = crate::auth::Authenticated {
+            user_id: owner,
+            session_id: Uuid::now_v7(),
+            is_instance_admin: false,
+            is_bot: false,
+        };
+        let stopped = super::transmit::stop(axum::extract::State(state.clone()), session).await;
+        assert!(stopped.is_ok(), "the release was refused");
+        assert_eq!(
+            state
+                .voice
+                .as_ref()
+                .expect("voice on")
+                .transmitting(owner)
+                .await,
+            None
+        );
+        Ok(())
+    }
+
+    /// A take-out that fails for one person goes on to the others.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_failed_take_out_goes_on() -> anyhow::Result<()> {
+        use std::time::Duration;
+        let (state, _media) = crate::testkit::with_voice(45100..=45149).await?;
+        let first = crate::testkit::seed(&state).await?;
+        let second = crate::testkit::seed(&state).await?;
+        for seeded in [&first, &second] {
+            crate::testkit::api(super::states::join_channel(&state, seeded.owner, seeded.a).await)?;
+        }
+        let _failing = crate::pause::fail_in("voice.take_out", first.owner);
+        super::reconcile_with(&state, Duration::ZERO).await?;
+        let still: Vec<Uuid> =
+            sqlx::query_scalar("SELECT user_id FROM voice_states WHERE user_id = ANY($1)")
+                .bind(vec![first.owner, second.owner])
+                .fetch_all(&state.db)
+                .await?;
+        assert_eq!(still, vec![first.owner], "the check stopped at the failure");
+        Ok(())
+    }
+
+    /// Someone taken out of voice stops transmitting.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_taken_out_speaker_stops_transmitting() -> anyhow::Result<()> {
+        use super::transmit::{Target, start_for};
+        use std::time::Duration;
+        let (state, _media) = crate::testkit::with_voice(45150..=45199).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let owner = seeded.owner;
+        crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
+        crate::testkit::api(
+            start_for(
+                &state,
+                owner,
+                Target::Channel {
+                    channel_id: seeded.b,
+                },
+            )
+            .await,
+        )?;
+        super::reconcile_with(&state, Duration::ZERO).await?;
+        let server = state.voice.as_ref().expect("voice on");
+        assert_eq!(server.transmitting(owner).await, None);
+        Ok(())
+    }
+
+    /// The speaker index keeps every community a speaker may be held in
+    /// (so an older start cannot hide a newer one) and forgets entries
+    /// once any transmission there must have expired.
+    #[tokio::test(start_paused = true)]
+    async fn the_speaker_index_keeps_every_community_and_forgets_expired() {
+        let speaking = super::Speaking::default();
+        let (speaker, a, b, other) = (
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
+        speaking.note(speaker, b);
+        speaking.note(speaker, a);
+        let mut held = speaking.take(speaker);
+        held.sort();
+        let mut both = vec![a, b];
+        both.sort();
+        assert_eq!(held, both);
+        assert!(speaking.take(speaker).is_empty());
+        speaking.note(other, a);
+        tokio::time::advance(super::transmit::MAX_HOLD + std::time::Duration::from_secs(1)).await;
+        speaking.note(speaker, b);
+        assert!(speaking.take(other).is_empty(), "an expired entry was kept");
+        assert_eq!(speaking.take(speaker), vec![b]);
+    }
+
+    /// An end reports every community it ended a transmission in, so each
+    /// gets its routing redone.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn an_end_reports_every_community() -> anyhow::Result<()> {
+        use super::transmit::Target;
+        let (state, _media) = crate::testkit::with_voice(45200..=45249).await?;
+        let server = state.voice.clone().expect("voice on");
+        let (speaker, a, b) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        for community in [a, b] {
+            server.record_speaker(speaker, community);
+            let target = Target::Channel {
+                channel_id: Uuid::now_v7(),
+            };
+            let _ = server
+                .routes
+                .ask(community, move |routes| {
+                    async move { routes.start(speaker, community, target) }.boxed()
+                })
+                .await;
+        }
+        let mut ended = server.end_transmission(speaker).await;
+        ended.sort();
+        let mut both = vec![a, b];
+        both.sort();
+        assert_eq!(ended, both);
+        Ok(())
+    }
+
+    /// A media task that refuses the check for one community does not stop
+    /// it for the others.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_refused_community_does_not_stop_the_check() -> anyhow::Result<()> {
+        use std::time::Duration;
+        let (state, _media) = crate::testkit::with_voice(45250..=45299).await?;
+        let refused = crate::testkit::seed(&state).await?;
+        let other = crate::testkit::seed(&state).await?;
+        for seeded in [&refused, &other] {
+            crate::testkit::api(super::states::join_channel(&state, seeded.owner, seeded.a).await)?;
+        }
+        let _failing = crate::pause::fail_in("voice.reconcile.community", refused.community);
+        super::reconcile_with(&state, Duration::ZERO).await?;
+        let still: Vec<Uuid> =
+            sqlx::query_scalar("SELECT user_id FROM voice_states WHERE user_id = ANY($1)")
+                .bind(vec![refused.owner, other.owner])
+                .fetch_all(&state.db)
+                .await?;
+        assert_eq!(
+            still,
+            vec![refused.owner],
+            "the check stopped at the refusal"
+        );
+        Ok(())
+    }
+
+    /// Someone no longer in a voice channel stops transmitting at the next
+    /// routing pass, so rejoining does not resume an old whisper.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn leaving_a_channel_ends_the_transmission_at_the_next_pass() -> anyhow::Result<()> {
+        use super::transmit::{Target, start_for};
+        let (state, _media) = crate::testkit::with_voice(45300..=45349).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let owner = seeded.owner;
+        crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
+        crate::testkit::api(
+            start_for(
+                &state,
+                owner,
+                Target::Channel {
+                    channel_id: seeded.b,
+                },
+            )
+            .await,
+        )?;
+        // Gone without an end (as a view check takes someone out).
+        sqlx::query("DELETE FROM voice_states WHERE user_id = $1")
+            .bind(owner)
+            .execute(&state.db)
+            .await?;
+        super::routing::sync(&state, seeded.community).await?;
+        let server = state.voice.as_ref().expect("voice on");
+        assert_eq!(server.transmitting(owner).await, None);
+        Ok(())
+    }
+
+    /// An end asks every community it may be held in at once, so a stuck
+    /// one does not hold up ending it in another.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn an_end_does_not_wait_on_a_stuck_community_it_also_asks() -> anyhow::Result<()> {
+        use super::transmit::Target;
+        use std::time::Duration;
+        let (state, _media) = crate::testkit::with_voice(45450..=45499).await?;
+        let server = state.voice.clone().expect("voice on");
+        let (stuck, live) = (Uuid::now_v7(), Uuid::now_v7());
+        // Several speakers, so some are noted with the stuck community
+        // first, whatever order the index keeps.
+        let speakers: Vec<Uuid> = (0..8).map(|_| Uuid::now_v7()).collect();
+        for &speaker in &speakers {
+            let target = Target::Channel {
+                channel_id: Uuid::now_v7(),
+            };
+            let _ = server
+                .routes
+                .ask(live, move |routes| {
+                    async move { routes.start(speaker, live, target) }.boxed()
+                })
+                .await;
+            server.record_speaker(speaker, live);
+            server.record_speaker(speaker, stuck);
+        }
+        let (release, until) = oneshot::channel::<()>();
+        let holding = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let _ = server
+                    .routes
+                    .ask(stuck, move |_| {
+                        async move {
+                            let _ = until.await;
+                        }
+                        .boxed()
+                    })
+                    .await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut ending = Vec::new();
+        for &speaker in &speakers {
+            let server = server.clone();
+            ending.push(tokio::spawn(async move {
+                server.end_transmission(speaker).await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let speaking = speakers.clone();
+        let held = server
+            .routes
+            .ask(live, move |routes| {
+                async move {
+                    speaking
+                        .iter()
+                        .filter(|&&speaker| routes.current(speaker, live).is_some())
+                        .count()
+                }
+                .boxed()
+            })
+            .await;
+        let _ = release.send(());
+        holding.await?;
+        for end in ending {
+            let _ = end.await?;
+        }
+        assert_eq!(held.ok(), Some(0), "an end waited on the stuck community");
         Ok(())
     }
 }

@@ -41,16 +41,55 @@ use crate::{
     permissions::{self, Need, Permission, Scope},
 };
 
-/// One community's routing state, kept by its own task (`Server::routes`).
-/// Nothing yet: a pass keeps no state between runs, so the task stops once
-/// its mailbox is empty.
+/// One community's routing state, kept by its own task (`Server::routes`):
+/// the whispers, broadcasts and net transmissions in progress, by speaker.
+/// In memory: a restart ends them, as releasing the key would.
 #[derive(Default)]
-pub(crate) struct Routes {}
+pub(crate) struct Routes {
+    transmissions: HashMap<Uuid, transmit::Transmission>,
+}
 
 impl Routes {
-    /// Nothing kept: the task may stop.
+    /// Nothing kept but expired transmissions: the task may stop.
     pub(crate) fn is_idle(&self) -> bool {
-        true
+        let now = tokio::time::Instant::now();
+        self.transmissions.values().all(|held| held.until <= now)
+    }
+
+    /// `speaker`'s transmission in `community`, if one is in progress.
+    pub(super) fn current(&mut self, speaker: Uuid, community: Uuid) -> Option<transmit::Target> {
+        match self.transmissions.get(&speaker) {
+            Some(held) if held.until <= tokio::time::Instant::now() => {
+                self.transmissions.remove(&speaker);
+                None
+            }
+            Some(held) if held.community == community => Some(held.target.clone()),
+            _ => None,
+        }
+    }
+
+    /// Ends the transmissions of everyone `in_voice` does not hold: they
+    /// left (or were taken out of) their channel, so a whisper does not
+    /// resume if they rejoin.
+    pub(super) fn end_unless(&mut self, in_voice: impl Fn(&Uuid) -> bool) {
+        self.transmissions.retain(|speaker, _| in_voice(speaker));
+    }
+
+    /// Ends `speaker`'s transmission: `true` if there was one.
+    pub(super) fn end(&mut self, speaker: Uuid) -> bool {
+        self.transmissions.remove(&speaker).is_some()
+    }
+
+    /// Starts (or renews) `speaker` transmitting to `target` for `MAX_HOLD`.
+    pub(super) fn start(&mut self, speaker: Uuid, community: Uuid, target: transmit::Target) {
+        self.transmissions.insert(
+            speaker,
+            transmit::Transmission {
+                community,
+                target,
+                until: tokio::time::Instant::now() + transmit::MAX_HOLD,
+            },
+        );
     }
 }
 
@@ -93,7 +132,7 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
 }
 
 /// One routing pass over `community` (`sync`), in its task.
-async fn pass(state: &AppState, community: Uuid, _routes: &mut Routes) -> Result<()> {
+async fn pass(state: &AppState, community: Uuid, routes: &mut Routes) -> Result<()> {
     let Some(server) = &state.voice else {
         return Ok(());
     };
@@ -142,17 +181,22 @@ async fn pass(state: &AppState, community: Uuid, _routes: &mut Routes) -> Result
     // Who hears each speaker: the target of their transmission if they are
     // transmitting and still may, otherwise their channel if they may speak
     // there.
+    routes.end_unless(|speaker| channels.contains_key(speaker));
     let mut audiences: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
     for &user in &speakers {
         // Server-muted: heard by nobody, whatever they transmit to.
         if moderated.get(&user).is_some_and(|&(muted, _)| muted) {
-            server.transmissions.end(user);
+            routes.end(user);
             continue;
         }
         let Some(&channel) = channels.get(&user) else {
             continue;
         };
-        if let Some(target) = server.transmissions.current(user, community) {
+        if let Some(target) = routes.current(user, community) {
+            // A database error ends the whole pass, not just this speaker:
+            // who hears whom stays as the last completed pass left it,
+            // where skipping the speaker would silence them. The next change or
+            // check runs the pass again.
             match transmit::check(state, community, user, channel, &target).await? {
                 transmit::Checked::Allowed => {
                     let mut heard =
@@ -169,7 +213,7 @@ async fn pass(state: &AppState, community: Uuid, _routes: &mut Routes) -> Result
                 // No longer allowed: the transmission ends, and they are
                 // heard (or not) as anyone in their channel is.
                 _ => {
-                    server.transmissions.end(user);
+                    routes.end(user);
                 }
             }
         }
