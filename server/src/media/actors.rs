@@ -1,9 +1,12 @@
 //! One task per key (a community), each running its requests one at a time.
 //!
-//! A request runs to the end even if its caller stops waiting, so nothing is
-//! left half done; a panicking request answers [`Refused::Failed`] and the
-//! actor keeps its state. An actor whose state is idle stops; a later request
-//! starts a fresh one.
+//! A request runs to the end even if its caller stops waiting, so a caller
+//! that gives up never leaves it half done. A panicking request answers
+//! [`Refused::Failed`] and the actor keeps its state as the panic left it,
+//! as the global lock did before: dropping it would end every member's
+//! media in the community, while the periodic reconcile repairs a stray
+//! leftover. An actor whose state is idle stops; a later request starts a
+//! fresh one.
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;

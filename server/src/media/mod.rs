@@ -1440,8 +1440,12 @@ impl Media {
     /// its community and source.
     pub async fn close_producer(&self, id: ProducerId, user: Uuid) -> ApiResult<(Uuid, Source)> {
         // Looked for in each community with a room (one per server, in practice).
+        // A community that refuses is skipped, not taken as the answer: the
+        // producer may be in another, and only if it is nowhere does the
+        // refusal stand.
+        let mut refused = None;
         for community in self.rooms.keys() {
-            let closed = self
+            let closed = match self
                 .on(community, move |_engine, rooms| {
                     async move {
                         let peer = rooms
@@ -1461,12 +1465,19 @@ impl Media {
                     }
                     .boxed()
                 })
-                .await?;
+                .await
+            {
+                Ok(closed) => closed,
+                Err(error) => {
+                    refused = Some(error);
+                    continue;
+                }
+            };
             if let Some(source) = closed {
                 return Ok((community, source));
             }
         }
-        Err(ApiError::not_found())
+        Err(refused.unwrap_or_else(ApiError::not_found))
     }
 
     /// Caps which simulcast or SVC layers `user`'s consumer `id` receives:
@@ -1479,9 +1490,9 @@ impl Media {
         user: Uuid,
         layers: ConsumerLayers,
     ) -> ApiResult<()> {
-        let mut found = None;
+        let (mut found, mut refused) = (None, None);
         for community in self.rooms.keys() {
-            found = self
+            found = match self
                 .on(community, move |_engine, rooms| {
                     async move {
                         rooms
@@ -1496,12 +1507,20 @@ impl Media {
                     }
                     .boxed()
                 })
-                .await?;
+                .await
+            {
+                Ok(found) => found,
+                // Skipped like close_producer's.
+                Err(error) => {
+                    refused = Some(error);
+                    continue;
+                }
+            };
             if found.is_some() {
                 break;
             }
         }
-        let consumer = found.ok_or_else(ApiError::not_found)?;
+        let consumer = found.ok_or_else(|| refused.unwrap_or_else(ApiError::not_found))?;
         // Held while setting them, so the raise after a start on the lowest
         // layer cannot land after the viewer's own choice. Only a choice
         // mediasoup took counts: a refused one leaves the raise to come.
@@ -3590,5 +3609,69 @@ mod tests {
         busy.await.unwrap().unwrap();
         assert!(close.await.unwrap());
         assert!(asked.load(Ordering::SeqCst));
+    }
+
+    /// A community too busy to answer does not keep another community's
+    /// producer from being found and closed.
+    #[tokio::test]
+    async fn a_busy_community_does_not_hide_anothers_producer() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let media = Arc::new(
+            Media::start(Settings::new(ip, None, 44400..=44499, 1).unwrap())
+                .await
+                .unwrap(),
+        );
+        let (community, member) = (Uuid::now_v7(), Uuid::now_v7());
+        let send = media
+            .plain_transport(community, member, None)
+            .await
+            .unwrap();
+        let parameters: RtpParameters = serde_json::from_value(serde_json::json!({
+            "codecs": [{
+                "mimeType": "audio/opus", "payloadType": 100, "clockRate": 48000,
+                "channels": 2, "parameters": {}, "rtcpFeedback": []
+            }],
+            "headerExtensions": [],
+            "encodings": [{ "ssrc": 3333 }],
+            "rtcp": { "cname": "member", "reducedSize": true }
+        }))
+        .unwrap();
+        let id = media
+            .produce(send.id(), member, Source::Microphone, parameters)
+            .await
+            .unwrap();
+        // Another community, asked first, whose task is stuck with a full
+        // mailbox (one running, MAILBOX waiting).
+        let busy = loop {
+            let other = Uuid::now_v7();
+            drop(media.capabilities(other).await.unwrap());
+            if media.communities().await.first() == Some(&other) {
+                break other;
+            }
+        };
+        let (release, held) = tokio::sync::watch::channel(false);
+        let mut stuck = Vec::new();
+        for _ in 0..=MAILBOX {
+            let (media, mut held) = (media.clone(), held.clone());
+            stuck.push(tokio::spawn(async move {
+                media
+                    .on(busy, move |_engine, _rooms| {
+                        async move {
+                            let _ = held.wait_for(|go| *go).await;
+                        }
+                        .boxed()
+                    })
+                    .await
+            }));
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            media.close_producer(id, member).await.unwrap(),
+            (community, Source::Microphone)
+        );
+        release.send(true).unwrap();
+        for task in stuck {
+            let _ = task.await;
+        }
     }
 }
