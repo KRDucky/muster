@@ -66,39 +66,52 @@ pub async fn reconcile_with(state: &AppState, grace: Duration) -> Result<usize> 
     }
     for (community, seen) in joined {
         let state = state.clone();
-        let taken = media
-            .with_members(community, move |members| {
-                async move {
-                    crate::pause::point_in("voice.reconcile.listed", community).await;
-                    let mut taken = Vec::new();
-                    for seen in seen {
-                        if members.contains(&seen.user_id) {
-                            continue;
+        let refused = crate::pause::fails_in("voice.reconcile.community", community);
+        let taken = if refused {
+            Err(crate::api::ApiError::internal("voice request failed"))
+        } else {
+            media
+                .with_members(community, move |members| {
+                    async move {
+                        crate::pause::point_in("voice.reconcile.listed", community).await;
+                        let mut taken = Vec::new();
+                        for seen in seen {
+                            if members.contains(&seen.user_id) {
+                                continue;
+                            }
+                            // One failure never stops the others; it is tried
+                            // again at the next check.
+                            let out = if crate::pause::fails_in("voice.take_out", seen.user_id) {
+                                Err(sqlx::Error::PoolTimedOut)
+                            } else {
+                                super::states::take_out(&state, &seen).await
+                            };
+                            match out {
+                                Ok(true) => taken.push(seen.user_id),
+                                Ok(false) => {}
+                                Err(error) => tracing::warn!(
+                                    %community,
+                                    user = %seen.user_id,
+                                    %error,
+                                    "voice take-out failed: tried again next check"
+                                ),
+                            }
                         }
-                        // One failure never stops the others; it is tried
-                        // again at the next check.
-                        let out = if crate::pause::fails_in("voice.take_out", seen.user_id) {
-                            Err(sqlx::Error::PoolTimedOut)
-                        } else {
-                            super::states::take_out(&state, &seen).await
-                        };
-                        match out {
-                            Ok(true) => taken.push(seen.user_id),
-                            Ok(false) => {}
-                            Err(error) => tracing::warn!(
-                                %community,
-                                user = %seen.user_id,
-                                %error,
-                                "voice take-out failed: tried again next check"
-                            ),
-                        }
+                        taken
                     }
-                    taken
-                }
-                .boxed()
-            })
-            .await
-            .map_err(|error| anyhow::anyhow!("voice request refused: {}", error.message()))?;
+                    .boxed()
+                })
+                .await
+        };
+        // A refusal (the task failed) skips this community only; it is
+        // checked again next time.
+        let taken = match taken {
+            Ok(taken) => taken,
+            Err(error) => {
+                tracing::warn!(%community, error = error.message(), "voice check refused");
+                continue;
+            }
+        };
         // Outside the media task, which never awaits a routing task.
         for user in taken {
             server.end_transmission(user).await;
@@ -106,7 +119,9 @@ pub async fn reconcile_with(state: &AppState, grace: Duration) -> Result<usize> 
     }
     // And route everyone again, which catches permission changes.
     for community in media.communities().await {
-        super::routing::sync(state, community).await?;
+        if let Err(error) = super::routing::sync(state, community).await {
+            tracing::warn!(%community, %error, "voice routing failed: tried again next check");
+        }
     }
     Ok(removed)
 }

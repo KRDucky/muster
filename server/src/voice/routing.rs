@@ -68,6 +68,13 @@ impl Routes {
         }
     }
 
+    /// Ends the transmissions of everyone `in_voice` does not hold: they
+    /// left (or were taken out of) their channel, so a whisper does not
+    /// resume if they rejoin.
+    pub(super) fn end_unless(&mut self, in_voice: impl Fn(&Uuid) -> bool) {
+        self.transmissions.retain(|speaker, _| in_voice(speaker));
+    }
+
     /// Ends `speaker`'s transmission: `true` if there was one.
     pub(super) fn end(&mut self, speaker: Uuid) -> bool {
         self.transmissions.remove(&speaker).is_some()
@@ -174,6 +181,7 @@ async fn pass(state: &AppState, community: Uuid, routes: &mut Routes) -> Result<
     // Who hears each speaker: the target of their transmission if they are
     // transmitting and still may, otherwise their channel if they may speak
     // there.
+    routes.end_unless(|speaker| channels.contains_key(speaker));
     let mut audiences: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
     for &user in &speakers {
         // Server-muted: heard by nobody, whatever they transmit to.

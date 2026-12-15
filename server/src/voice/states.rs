@@ -156,7 +156,7 @@ pub(super) async fn join_channel(state: &AppState, user: Uuid, id: Uuid) -> ApiR
     // and one that runs later reads the new one.
     let ended = match &state.voice {
         Some(server) => server.end_transmission(user).await,
-        None => None,
+        None => Vec::new(),
     };
     if let Some(previous) = &previous {
         announce(state, "voice.left", previous).await;
@@ -166,13 +166,14 @@ pub(super) async fn join_channel(state: &AppState, user: Uuid, id: Uuid) -> ApiR
     }
     announce(state, "voice.joined", &joined).await;
     super::routing::resync(state, community);
-    if let Some(ended) = ended
-        && ended != community
-        && previous
-            .as_ref()
-            .is_none_or(|previous| previous.community_id != ended)
-    {
-        super::routing::resync(state, ended);
+    for ended in ended {
+        if ended != community
+            && previous
+                .as_ref()
+                .is_none_or(|previous| previous.community_id != ended)
+        {
+            super::routing::resync(state, ended);
+        }
     }
     Ok(joined)
 }
@@ -186,18 +187,19 @@ async fn leave(State(state): State<AppState>, session: Authenticated) -> ApiResu
     // After the removal, as for a move (`join_channel`).
     let ended = match &state.voice {
         Some(server) => server.end_transmission(session.user_id).await,
-        None => None,
+        None => Vec::new(),
     };
     if let Some(previous) = &previous {
         announce(&state, "voice.left", previous).await;
         super::routing::resync(&state, previous.community_id);
     }
-    if let Some(ended) = ended
-        && previous
+    for ended in ended {
+        if previous
             .as_ref()
             .is_none_or(|previous| previous.community_id != ended)
-    {
-        super::routing::resync(&state, ended);
+        {
+            super::routing::resync(&state, ended);
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }

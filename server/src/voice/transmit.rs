@@ -223,7 +223,7 @@ pub(super) async fn stop(
         return Err(super::voice_unavailable());
     };
     // Never limited: releasing the key must always end the transmission.
-    if let Some(community) = server.end_transmission(session.user_id).await {
+    for community in server.end_transmission(session.user_id).await {
         super::routing::resync(&state, community);
     }
     Ok(StatusCode::NO_CONTENT)
