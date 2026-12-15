@@ -168,7 +168,9 @@ pub(super) async fn join_channel(state: &AppState, user: Uuid, id: Uuid) -> ApiR
     super::routing::resync(state, community);
     if let Some(ended) = ended
         && ended != community
-        && previous.as_ref().is_none_or(|previous| previous.community_id != ended)
+        && previous
+            .as_ref()
+            .is_none_or(|previous| previous.community_id != ended)
     {
         super::routing::resync(state, ended);
     }
@@ -191,7 +193,9 @@ async fn leave(State(state): State<AppState>, session: Authenticated) -> ApiResu
         super::routing::resync(&state, previous.community_id);
     }
     if let Some(ended) = ended
-        && previous.as_ref().is_none_or(|previous| previous.community_id != ended)
+        && previous
+            .as_ref()
+            .is_none_or(|previous| previous.community_id != ended)
     {
         super::routing::resync(&state, ended);
     }

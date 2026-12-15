@@ -57,7 +57,9 @@ impl Server {
         for community in self.routes.keys() {
             let answer = self
                 .routes
-                .ask_waiting(community, move |routes| async move { routes.end(speaker) }.boxed())
+                .ask_waiting(community, move |routes| {
+                    async move { routes.end(speaker) }.boxed()
+                })
                 .await;
             if matches!(answer, Ok(true)) {
                 ended = Some(community);
@@ -341,7 +343,16 @@ mod tests {
         armed.reached.await?;
         let starting = tokio::spawn({
             let state = state.clone();
-            async move { start_for(&state, owner, Target::Channel { channel_id: seeded.b }).await }
+            async move {
+                start_for(
+                    &state,
+                    owner,
+                    Target::Channel {
+                        channel_id: seeded.b,
+                    },
+                )
+                .await
+            }
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let _ = armed.release.send(());
@@ -365,7 +376,16 @@ mod tests {
         let armed = crate::pause::arm("transmit.start.checked");
         let starting = tokio::spawn({
             let state = state.clone();
-            async move { start_for(&state, owner, Target::Channel { channel_id: seeded.b }).await }
+            async move {
+                start_for(
+                    &state,
+                    owner,
+                    Target::Channel {
+                        channel_id: seeded.b,
+                    },
+                )
+                .await
+            }
         });
         armed.reached.await?;
         let moving = tokio::spawn({
@@ -438,4 +458,3 @@ mod tests {
         Ok(())
     }
 }
-

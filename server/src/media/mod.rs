@@ -3935,13 +3935,18 @@ mod tests {
             .bind(seeded.community)
             .execute(&state.db)
             .await?;
-        let refused =
-            open_transport(&state, seeded.owner, seeded.community, Direction::Send, None).await;
-        let error = refused.err().expect("refused");
+        let refused = open_transport(
+            &state,
+            seeded.owner,
+            seeded.community,
+            Direction::Send,
+            None,
+        )
+        .await;
+        let error = refused.expect_err("refused");
         assert!(error.status().is_client_error(), "{}", error.status());
         assert!(media.members(seeded.community).await.is_empty());
         assert!(!media.has_room(seeded.community).await, "a router was made");
         Ok(())
     }
 }
-

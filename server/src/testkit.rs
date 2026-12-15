@@ -17,8 +17,7 @@ pub(crate) async fn with_voice(
         .await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
     let ip: std::net::IpAddr = "127.0.0.1".parse()?;
-    let media =
-        Arc::new(Media::start(crate::media::Settings::new(ip, None, ports, 1)?).await?);
+    let media = Arc::new(Media::start(crate::media::Settings::new(ip, None, ports, 1)?).await?);
     let storage = opendal::Operator::new(opendal::services::Memory::default())?;
     let state = AppState::new(pool, storage, Uuid::now_v7(), vec![])
         .await?
