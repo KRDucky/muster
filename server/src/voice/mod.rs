@@ -892,4 +892,36 @@ mod tests {
         assert_eq!(held.ok(), Some(0), "an end waited on the stuck community");
         Ok(())
     }
+
+    /// A routing pass, and a whisper start, check everyone from one
+    /// snapshot of the community: never member by member.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_pass_decides_from_one_snapshot() -> anyhow::Result<()> {
+        use super::transmit::{Target, start_for};
+        let (state, _media) = crate::testkit::with_voice(43500..=43549).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let owner = seeded.owner;
+        crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
+        let before = crate::permissions::decides(seeded.community);
+        crate::testkit::api(
+            start_for(
+                &state,
+                owner,
+                Target::Channel {
+                    channel_id: seeded.b,
+                },
+            )
+            .await,
+        )?;
+        super::routing::sync(&state, seeded.community).await?;
+        assert_eq!(
+            crate::permissions::decides(seeded.community),
+            before,
+            "checked member by member"
+        );
+        let server = state.voice.as_ref().expect("voice on");
+        assert_eq!(server.transmitting(owner).await, Some(seeded.community));
+        Ok(())
+    }
 }

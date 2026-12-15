@@ -39,13 +39,12 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::routing::allowed;
 use crate::{
     AppState,
     api::{ApiError, ApiResult, Json},
     auth::Authenticated,
     media::actors::Refused,
-    permissions::Permission,
+    permissions::{Permission, Snapshot, Users},
     rate_limit::Limiter,
 };
 
@@ -172,16 +171,21 @@ pub(super) async fn start_for(state: &AppState, speaker: Uuid, target: Target) -
                 if muted {
                     return Err(ApiError::conflict("A moderator has muted you"));
                 }
-                match check(state, community, speaker, channel, &target).await {
-                    Ok(Checked::Allowed) => {}
-                    Ok(Checked::NotHere) => {
+                let mut users = vec![speaker];
+                users.extend(named(&target));
+                let perms = {
+                    let mut conn = state.db.acquire().await?;
+                    Snapshot::load(&mut conn, community, Users::Only(&users)).await?
+                };
+                match check(&perms, speaker, channel, &target) {
+                    Checked::Allowed => {}
+                    Checked::NotHere => {
                         return Err(ApiError::conflict(
                             "Whispers and transmissions are for voice channels, not stream channels",
                         ));
                     }
-                    Ok(Checked::Forbidden) => return Err(ApiError::forbidden()),
-                    Ok(Checked::NotFound) => return Err(ApiError::not_found()),
-                    Err(error) => return Err(ApiError::internal(error)),
+                    Checked::Forbidden => return Err(ApiError::forbidden()),
+                    Checked::NotFound => return Err(ApiError::not_found()),
                 }
                 crate::pause::point_in("transmit.start.checked", speaker).await;
                 routes.start(speaker, community, target);
@@ -241,122 +245,69 @@ pub(super) enum Checked {
     NotHere,
 }
 
-pub(super) async fn check(
-    state: &AppState,
-    community: Uuid,
-    speaker: Uuid,
-    channel: Uuid,
-    target: &Target,
-) -> Result<Checked> {
-    if in_stream_channel(state, channel).await? {
-        return Ok(Checked::NotHere);
+pub(super) fn check(perms: &Snapshot, speaker: Uuid, channel: Uuid, target: &Target) -> Checked {
+    if perms.channel_kind(channel) == Some("stream") {
+        return Checked::NotHere;
     }
     // A net is entered with `net.transmit` on the net itself, wherever the
     // speaker sits; it must be a net of this community they can view.
     if let Target::Net { net_id } = target {
-        let net: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM channels
-             WHERE community_id = $1 AND id = $2 AND type = 'net')",
-        )
-        .bind(community)
-        .bind(net_id)
-        .fetch_one(&state.db)
-        .await?;
-        if !net || !allowed(state, community, speaker, *net_id, Permission::ChannelsView).await? {
-            return Ok(Checked::NotFound);
+        if perms.channel_kind(*net_id) != Some("net")
+            || !perms.allows(speaker, *net_id, Permission::ChannelsView)
+        {
+            return Checked::NotFound;
         }
-        return Ok(
-            if allowed(state, community, speaker, *net_id, Permission::NetTransmit).await? {
-                Checked::Allowed
-            } else {
-                Checked::Forbidden
-            },
-        );
+        return if perms.allows(speaker, *net_id, Permission::NetTransmit) {
+            Checked::Allowed
+        } else {
+            Checked::Forbidden
+        };
     }
     let needed = match target {
         Target::Broadcast { .. } => Permission::VoiceBroadcast,
         _ => Permission::VoiceWhisper,
     };
-    if !allowed(state, community, speaker, channel, needed).await? {
-        return Ok(Checked::Forbidden);
+    if !perms.allows(speaker, channel, needed) {
+        return Checked::Forbidden;
     }
     let found = match target {
-        Target::User { user_id } => {
-            crate::communities::members::is_member(&state.db, community, *user_id).await?
-        }
-        Target::Channel { channel_id } => {
-            voice_channel_in_sight(state, community, speaker, *channel_id).await?
-        }
-        Target::Channels { channel_ids } => {
-            let mut all = true;
-            for channel_id in channel_ids {
-                all &= voice_channel_in_sight(state, community, speaker, *channel_id).await?;
-            }
-            all
-        }
-        Target::Role { role_id } => {
-            sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM community_roles
-                 WHERE community_id = $1 AND id = $2)",
-            )
-            .bind(community)
-            .bind(role_id)
-            .fetch_one(&state.db)
-            .await?
-        }
+        Target::User { user_id } => perms.is_member(*user_id),
+        Target::Channel { channel_id } => voice_channel_in_sight(perms, speaker, *channel_id),
+        Target::Channels { channel_ids } => channel_ids
+            .iter()
+            .all(|channel_id| voice_channel_in_sight(perms, speaker, *channel_id)),
+        Target::Role { role_id } => perms.has_role(*role_id),
         // Checked above.
         Target::Net { .. } => true,
-        Target::Broadcast { group_id } => {
-            sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM community_groups
-                 WHERE community_id = $1 AND id = $2)",
-            )
-            .bind(community)
-            .bind(group_id)
-            .fetch_one(&state.db)
-            .await?
-        }
+        Target::Broadcast { group_id } => perms.has_group(*group_id),
     };
-    Ok(if found {
+    if found {
         Checked::Allowed
     } else {
         Checked::NotFound
-    })
+    }
 }
 
-/// Whether `channel` is a stream channel.
-async fn in_stream_channel(state: &AppState, channel: Uuid) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM channels WHERE id = $1 AND type = 'stream')",
-    )
-    .bind(channel)
-    .fetch_one(&state.db)
-    .await?)
+/// The accounts besides `speaker` that `check` must know of for `target`:
+/// load them into the snapshot it is given.
+pub(super) fn named(target: &Target) -> Option<Uuid> {
+    match target {
+        Target::User { user_id } => Some(*user_id),
+        _ => None,
+    }
 }
 
-/// Whether `channel` is a voice channel of `community` that `user` can view.
-async fn voice_channel_in_sight(
-    state: &AppState,
-    community: Uuid,
-    user: Uuid,
-    channel: Uuid,
-) -> Result<bool> {
-    let voice: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM channels
-         WHERE community_id = $1 AND id = $2 AND type = 'voice')",
-    )
-    .bind(community)
-    .bind(channel)
-    .fetch_one(&state.db)
-    .await?;
-    Ok(voice && allowed(state, community, user, channel, Permission::ChannelsView).await?)
+/// Whether `channel` is a voice channel of the community that `user` can view.
+fn voice_channel_in_sight(perms: &Snapshot, user: Uuid, channel: Uuid) -> bool {
+    perms.channel_kind(channel) == Some("voice")
+        && perms.allows(user, channel, Permission::ChannelsView)
 }
 
 /// Who hears a transmission to `target`, of those in voice channels
 /// (`channels`: account to channel). Never the speaker.
 pub(super) async fn audience(
     state: &AppState,
-    community: Uuid,
+    perms: &Snapshot,
     speaker: Uuid,
     target: &Target,
     channels: &HashMap<Uuid, Uuid>,
@@ -377,33 +328,13 @@ pub(super) async fn audience(
             .filter(|(_, channel)| channel_ids.contains(channel))
             .map(|(user, _)| *user)
             .collect(),
-        Target::Role { role_id } => {
-            let holders: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT m.user_id FROM community_members m
-                 JOIN community_roles r ON r.community_id = m.community_id AND r.id = $2
-                 WHERE m.community_id = $1
-                   AND (r.is_default OR EXISTS (
-                       SELECT 1 FROM community_member_roles mr
-                       WHERE mr.community_id = m.community_id
-                         AND mr.user_id = m.user_id AND mr.role_id = r.id))",
-            )
-            .bind(community)
-            .bind(role_id)
-            .fetch_all(&state.db)
-            .await?;
-            holders
-                .into_iter()
-                .filter(|user| channels.contains_key(user))
-                .collect()
-        }
+        Target::Role { role_id } => perms
+            .role_holders(*role_id)
+            .into_iter()
+            .filter(|user| channels.contains_key(user))
+            .collect(),
         Target::Broadcast { group_id } => {
-            let in_group: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM channels WHERE community_id = $1 AND group_id = $2",
-            )
-            .bind(community)
-            .bind(group_id)
-            .fetch_all(&state.db)
-            .await?;
+            let in_group = perms.channels_in_group(*group_id);
             channels
                 .iter()
                 .filter(|(_, channel)| in_group.contains(channel))
@@ -415,7 +346,7 @@ pub(super) async fn audience(
             let mut heard = HashSet::new();
             for user in super::nets::monitors(state, *net_id).await? {
                 if channels.contains_key(&user)
-                    && allowed(state, community, user, *net_id, Permission::NetMonitor).await?
+                    && perms.allows(user, *net_id, Permission::NetMonitor)
                 {
                     heard.insert(user);
                 }

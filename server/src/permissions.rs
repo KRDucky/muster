@@ -1026,6 +1026,15 @@ impl Snapshot {
             .collect()
     }
 
+    /// The channels of type `kind`.
+    pub fn channels_of_kind(&self, kind: &str) -> HashSet<Uuid> {
+        self.channels
+            .iter()
+            .filter(|(_, (_, _, of))| of == kind)
+            .map(|(channel, _)| *channel)
+            .collect()
+    }
+
     /// The channels in `group`.
     pub fn channels_in_group(&self, group: Uuid) -> HashSet<Uuid> {
         self.channels

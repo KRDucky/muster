@@ -38,7 +38,7 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult},
     media::{RouteFailed, Routed, Source, actors::Refused},
-    permissions::{self, Need, Permission, Scope},
+    permissions::{self, Need, Permission, Scope, Snapshot, Users},
 };
 
 /// One community's routing state, kept by its own task (`Server::routes`):
@@ -143,31 +143,30 @@ async fn pass(state: &AppState, community: Uuid, routes: &mut Routes) -> Result<
         .filter(|(_, source)| *source == Source::Microphone)
         .map(|(user, _)| *user)
         .collect();
+    // Everyone's permissions, read once: those in voice here, and whoever a
+    // transmission names.
+    let seen_all = super::states::in_community(state, community).await?;
+    let mut users: Vec<Uuid> = seen_all.iter().map(|seen| seen.user_id).collect();
+    for &speaker in &speakers {
+        if let Some(target) = routes.current(speaker, community) {
+            users.extend(transmit::named(&target));
+        }
+    }
+    let perms = {
+        let mut conn = state.db.acquire().await?;
+        Snapshot::load(&mut conn, community, Users::Only(&users)).await?
+    };
     // Where each account is, dropping (and taking out of their channel)
     // anyone who can no longer view it, so they stop hearing it at once.
     let mut channels = HashMap::new();
-    for seen in super::states::in_community(state, community).await? {
-        if allowed(
-            state,
-            community,
-            seen.user_id,
-            seen.channel_id,
-            Permission::ChannelsView,
-        )
-        .await?
-        {
+    for seen in seen_all {
+        if perms.allows(seen.user_id, seen.channel_id, Permission::ChannelsView) {
             channels.insert(seen.user_id, seen.channel_id);
         } else {
             super::states::take_out(state, &seen).await?;
         }
     }
-    let stages: HashSet<Uuid> =
-        sqlx::query_scalar("SELECT id FROM channels WHERE community_id = $1 AND type = 'stream'")
-            .bind(community)
-            .fetch_all(&state.db)
-            .await?
-            .into_iter()
-            .collect();
+    let stages: HashSet<Uuid> = perms.channels_of_kind("stream");
     let moderated: HashMap<Uuid, (bool, bool)> = sqlx::query_as::<_, (Uuid, bool, bool)>(
         "SELECT user_id, muted, deafened FROM voice_moderation
          WHERE community_id = $1 AND (muted OR deafened)",
@@ -193,14 +192,10 @@ async fn pass(state: &AppState, community: Uuid, routes: &mut Routes) -> Result<
             continue;
         };
         if let Some(target) = routes.current(user, community) {
-            // A database error ends the whole pass, not just this speaker:
-            // who hears whom stays as the last completed pass left it,
-            // where skipping the speaker would silence them. The next change or
-            // check runs the pass again.
-            match transmit::check(state, community, user, channel, &target).await? {
+            match transmit::check(&perms, user, channel, &target) {
                 transmit::Checked::Allowed => {
                     let mut heard =
-                        transmit::audience(state, community, user, &target, &channels).await?;
+                        transmit::audience(state, &perms, user, &target, &channels).await?;
                     // Nobody in a stream channel hears a transmission.
                     heard.retain(|listener| {
                         channels
@@ -223,7 +218,7 @@ async fn pass(state: &AppState, community: Uuid, routes: &mut Routes) -> Result<
         } else {
             Permission::VoiceSpeak
         };
-        if allowed(state, community, user, channel, speak).await? {
+        if perms.allows(user, channel, speak) {
             let heard = channels
                 .iter()
                 .filter(|(other, theirs)| **theirs == channel && **other != user)
@@ -239,17 +234,18 @@ async fn pass(state: &AppState, community: Uuid, routes: &mut Routes) -> Result<
     // a channel its listener cannot see.
     let candidates: Vec<Uuid> = channels.keys().copied().collect();
     let mut viewers: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
-    {
-        let mut conn = state.db.acquire().await?;
-        for speaker in &speakers {
-            let Some(&channel) = channels.get(speaker) else {
-                continue;
-            };
-            if let Entry::Vacant(slot) = viewers.entry(channel) {
-                let seen = permissions::channel_viewers(&mut conn, community, channel, &candidates)
-                    .await?;
-                slot.insert(seen.into_iter().collect());
-            }
+    for speaker in &speakers {
+        let Some(&channel) = channels.get(speaker) else {
+            continue;
+        };
+        if let Entry::Vacant(slot) = viewers.entry(channel) {
+            slot.insert(
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|listener| perms.views(*listener, channel))
+                    .collect(),
+            );
         }
     }
     // Owned, for the community's own task that routes (`Media::route`).
@@ -269,7 +265,7 @@ async fn pass(state: &AppState, community: Uuid, routes: &mut Routes) -> Result<
     for &(user, source) in &senders {
         let still = match channels.get(&user) {
             Some(&channel) => match needs(source, stages.contains(&channel)) {
-                Some(permission) => allowed(state, community, user, channel, permission).await?,
+                Some(permission) => perms.allows(user, channel, permission),
                 None => continue,
             },
             None => needs(source, false).is_none(),
@@ -292,8 +288,7 @@ async fn pass(state: &AppState, community: Uuid, routes: &mut Routes) -> Result<
     for &(user, source) in &senders {
         if source == Source::ScreenAudio
             && let Some(&channel) = channels.get(&user)
-            && (stages.contains(&channel)
-                || allowed(state, community, user, channel, Permission::VoiceSpeak).await?)
+            && (stages.contains(&channel) || perms.allows(user, channel, Permission::VoiceSpeak))
         {
             may_speak.insert(user);
         }
@@ -397,31 +392,6 @@ fn tell(state: &AppState, community: Uuid, routed: &Routed) {
                 "consumerId": consumer,
             }),
         );
-    }
-}
-
-/// Whether `user` has `permission` in `channel`. A refusal is `false`; a
-/// failure to decide is an error, so nobody is heard by mistake.
-pub(super) async fn allowed(
-    state: &AppState,
-    community: Uuid,
-    user: Uuid,
-    channel: Uuid,
-    permission: Permission,
-) -> Result<bool> {
-    let mut conn = state.db.acquire().await?;
-    match permissions::check_in_shared(
-        &mut conn,
-        community,
-        user,
-        Scope::Channel(channel),
-        Need::Permission(permission),
-    )
-    .await
-    {
-        Ok(_) => Ok(true),
-        Err(error) if error.status().is_client_error() => Ok(false),
-        Err(error) => anyhow::bail!("permission check failed: {}", error.message()),
     }
 }
 
