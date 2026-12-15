@@ -48,7 +48,8 @@ new transport (window 2).
 media and take out the rest in the same job, so a connect cannot land between the read and the take-out (window 3).
 `take_out` keeps its `joined_at` guard.
 
-**Tests.** One red→green test per window, each failing on main: a move during whisper start, a kick during transport
+**Tests.** One red→green test per window, shown red by reverting the piece it guards (red-green-revert, as the
+first design says), using test-only pause points: a move during whisper start, a kick during transport
 create, and the 15 s check versus a fresh connect. Existing voice, whisper, net, moderation and media tests stay green.
 
 ## PR 4: batched checks
