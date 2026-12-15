@@ -1679,9 +1679,18 @@ impl Media {
                 }
                 .boxed()
             })
-            .await
-            .map_err(|error| anyhow::anyhow!("voice request refused: {}", error.message()))??;
-        Ok(closed)
+            .await;
+        match closed {
+            Ok(closed) => closed,
+            Err(error) if error.status() == StatusCode::SERVICE_UNAVAILABLE => {
+                tracing::warn!(%community, "voice busy: members checked next time");
+                Ok(0)
+            }
+            Err(error) => Err(anyhow::anyhow!(
+                "voice request refused: {}",
+                error.message()
+            )),
+        }
     }
 
     /// Closes all of `user`'s transports in `community`, with everything on
@@ -2455,7 +2464,9 @@ pub(crate) async fn open_transport(
     direction: Direction,
     rtp_capabilities: Option<RtpCapabilities>,
 ) -> ApiResult<WebRtcTransport> {
-    let media = state.media().ok_or_else(media_unavailable)?;
+    // Checked here first, so a caller who may not connect is refused
+    // without queueing in the community's task; then again inside it.
+    let media = allowed(state, community, user).await?;
     let transport = media
         .create_transport_checked(
             community,
@@ -3947,6 +3958,34 @@ mod tests {
         assert!(error.status().is_client_error(), "{}", error.status());
         assert!(media.members(seeded.community).await.is_empty());
         assert!(!media.has_room(seeded.community).await, "a router was made");
+        Ok(())
+    }
+
+    /// A caller who may not connect is refused without waiting on the
+    /// community's media task, so strangers cannot fill its mailbox.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_stranger_is_refused_without_queueing() -> anyhow::Result<()> {
+        let (state, media) = crate::testkit::with_voice(44950..=44999).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let (release, until) = tokio::sync::oneshot::channel();
+        media.hold(seeded.community, until).await;
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            open_transport(
+                &state,
+                Uuid::now_v7(),
+                seeded.community,
+                Direction::Send,
+                None,
+            ),
+        )
+        .await;
+        let _ = release.send(());
+        let error = refused
+            .expect("answered without waiting")
+            .expect_err("refused");
+        assert!(error.status().is_client_error(), "{}", error.status());
         Ok(())
     }
 }

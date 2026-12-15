@@ -66,7 +66,7 @@ pub async fn reconcile_with(state: &AppState, grace: Duration) -> Result<usize> 
     }
     for (community, seen) in joined {
         let state = state.clone();
-        media
+        let taken = media
             .with_members(community, move |members| {
                 async move {
                     crate::pause::point_in("voice.reconcile.listed", community).await;
@@ -79,8 +79,15 @@ pub async fn reconcile_with(state: &AppState, grace: Duration) -> Result<usize> 
                 }
                 .boxed()
             })
-            .await
-            .map_err(|error| anyhow::anyhow!("voice request refused: {}", error.message()))??;
+            .await;
+        match taken {
+            Ok(taken) => taken?,
+            // Busy: tried again at the next check.
+            Err(error) if error.status() == axum::http::StatusCode::SERVICE_UNAVAILABLE => {
+                tracing::warn!(%community, "voice busy: checked next time");
+            }
+            Err(error) => anyhow::bail!("voice request refused: {}", error.message()),
+        }
     }
     // And route everyone again, which catches permission changes.
     for community in media.communities().await {

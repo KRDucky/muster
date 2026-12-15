@@ -22,7 +22,7 @@ mod routing;
 mod states;
 mod transmit;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::Router;
@@ -46,26 +46,39 @@ pub(crate) struct Server {
     routes: Arc<Actors<routing::Routes>>,
     /// Communities with a background pass waiting in their task (`resync`).
     queued: Queued,
+    /// Where each speaker's transmission is, or is being started, so ending
+    /// it asks that community's task alone. Written before a start is sent
+    /// and again as it records; an entry left after the transmission ended
+    /// costs one idle ask.
+    speaking: std::sync::Mutex<HashMap<Uuid, Uuid>>,
 }
 
 impl Server {
-    /// Ends `speaker`'s whisper, broadcast or net transmission, wherever it
-    /// is held, returning its community. Waits for room in each routing
-    /// task, so an end is never lost.
+    /// Ends `speaker`'s whisper, broadcast or net transmission, returning
+    /// its community. Asks only the community it was recorded in, waiting
+    /// for room there, so an end is never lost and never waits on another
+    /// community.
     pub(crate) async fn end_transmission(&self, speaker: Uuid) -> Option<Uuid> {
-        let mut ended = None;
-        for community in self.routes.keys() {
-            let answer = self
-                .routes
-                .ask_waiting(community, move |routes| {
-                    async move { routes.end(speaker) }.boxed()
-                })
-                .await;
-            if matches!(answer, Ok(true)) {
-                ended = Some(community);
-            }
-        }
-        ended
+        let community = self
+            .speaking
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&speaker)?;
+        let answer = self
+            .routes
+            .ask_waiting(community, move |routes| {
+                async move { routes.end(speaker) }.boxed()
+            })
+            .await;
+        matches!(answer, Ok(true)).then_some(community)
+    }
+
+    /// Notes that `speaker`'s transmission is held in `community`'s task.
+    pub(super) fn record_speaker(&self, speaker: Uuid, community: Uuid) {
+        self.speaking
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(speaker, community);
     }
 
     /// The community `speaker` is transmitting in, if any.
@@ -91,6 +104,7 @@ impl Server {
             wake: tokio::sync::Notify::new(),
             routes: Arc::new(Actors::new(media::MAILBOX, routing::Routes::is_idle)),
             queued: Queued::default(),
+            speaking: std::sync::Mutex::default(),
         }
     }
 }
@@ -455,6 +469,92 @@ mod tests {
         checking.await??;
         let _transport = crate::testkit::api(connecting.await?)?;
         assert!(waited, "the connect ran while the check was deciding");
+        Ok(())
+    }
+
+    /// Ending a transmission asks only the community it is held in, so a
+    /// routing task stuck elsewhere delays no one's join, leave or mute.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn an_end_does_not_wait_on_another_communitys_routing() -> anyhow::Result<()> {
+        use super::transmit::{Target, start_for};
+        use std::time::Duration;
+        let (state, _media) = crate::testkit::with_voice(44850..=44899).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let owner = seeded.owner;
+        crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
+        crate::testkit::api(
+            start_for(
+                &state,
+                owner,
+                Target::Channel {
+                    channel_id: seeded.b,
+                },
+            )
+            .await,
+        )?;
+        let server = state.voice.clone().expect("voice on");
+        // Another community's routing task, stuck.
+        let (release, until) = oneshot::channel::<()>();
+        let stuck = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let _ = server
+                    .routes
+                    .ask(Uuid::now_v7(), move |_| {
+                        async move {
+                            let _ = until.await;
+                        }
+                        .boxed()
+                    })
+                    .await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let ended =
+            tokio::time::timeout(Duration::from_secs(1), server.end_transmission(owner)).await;
+        let _ = release.send(());
+        stuck.await?;
+        assert_eq!(ended.ok().flatten(), Some(seeded.community));
+        Ok(())
+    }
+
+    /// One community's busy media task does not stop the 15 s check's
+    /// removals and take-outs in the others: it is skipped and tried again
+    /// next time. (The routing resync at its end still stops at a busy
+    /// community, as on main; PR 4 makes that check go on past it.)
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_busy_community_does_not_stop_the_check() -> anyhow::Result<()> {
+        use std::time::Duration;
+        let (state, media) = crate::testkit::with_voice(44900..=44949).await?;
+        let busy = crate::testkit::seed(&state).await?;
+        let other = crate::testkit::seed(&state).await?;
+        // Someone in a voice channel of `other` without media, to take out.
+        crate::testkit::api(super::states::join_channel(&state, other.owner, other.a).await)?;
+        // `busy` has a full media mailbox.
+        let (release, until) = oneshot::channel();
+        media.hold(busy.community, until).await;
+        let mut waiting = Vec::new();
+        for _ in 0..crate::media::MAILBOX + 4 {
+            let media = media.clone();
+            let community = busy.community;
+            waiting.push(tokio::spawn(async move { media.members(community).await }));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let checked = super::reconcile_with(&state, Duration::ZERO).await;
+        let _ = release.send(());
+        for task in waiting {
+            let _ = task.await;
+        }
+        // The resync may stop at the busy community (see above).
+        let _ = checked;
+        let still: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM voice_states WHERE user_id = $1)")
+                .bind(other.owner)
+                .fetch_one(&state.db)
+                .await?;
+        assert!(!still, "the other community was not checked");
         Ok(())
     }
 }

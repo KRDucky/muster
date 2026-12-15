@@ -136,6 +136,9 @@ pub(super) async fn start_for(state: &AppState, speaker: Uuid, target: Target) -
     };
     // Read, check and record in the community's routing task, so no end
     // (a move, a leave, a mute) can fall between the check and the record.
+    // Noted before it is sent, so an end made meanwhile queues behind it;
+    // and again as it records, in case such an end cleared the note.
+    server.record_speaker(speaker, community);
     let job_state = state.clone();
     let answer = server
         .routes
@@ -172,6 +175,9 @@ pub(super) async fn start_for(state: &AppState, speaker: Uuid, target: Target) -
                 }
                 crate::pause::point("transmit.start.checked").await;
                 routes.start(speaker, community, target);
+                if let Some(server) = &state.voice {
+                    server.record_speaker(speaker, community);
+                }
                 Ok(())
             }
             .boxed()
