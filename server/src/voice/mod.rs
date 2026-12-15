@@ -48,6 +48,9 @@ pub(crate) struct Server {
     queued: Queued,
     /// Where each speaker's transmission may be held.
     speaking: Speaking,
+    /// Communities whose part of the voice check is still running
+    /// (`rooms::reconcile_bounded`).
+    pub(crate) checking: std::sync::Mutex<std::collections::HashSet<Uuid>>,
 }
 
 /// Where each speaker's transmission is, or is being started, so ending it
@@ -149,6 +152,7 @@ impl Server {
             routes: Arc::new(Actors::new(media::MAILBOX, routing::Routes::is_idle)),
             queued: Queued::default(),
             speaking: Speaking::default(),
+            checking: std::sync::Mutex::default(),
         }
     }
 }
@@ -240,6 +244,9 @@ mod tests {
     use uuid::Uuid;
 
     use super::{Queued, queue_pass};
+
+    /// How long a test's check may wait on one community.
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
     use crate::media::actors::{Actors, Refused};
 
     fn counters(capacity: usize) -> Arc<Actors<u32>> {
@@ -491,7 +498,9 @@ mod tests {
         let armed = crate::pause::arm_in("voice.reconcile.listed", community);
         let checking = tokio::spawn({
             let state = state.clone();
-            async move { super::reconcile_with(&state, Duration::ZERO).await }
+            async move {
+                super::reconcile_bounded(&state, Duration::ZERO, LIMIT, Some(&[community])).await
+            }
         });
         armed.reached.await?;
         let connecting = tokio::spawn({
@@ -609,7 +618,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
             let _ = release.send(());
         });
-        super::reconcile_with(&state, Duration::ZERO).await?;
+        super::reconcile_bounded(&state, Duration::ZERO, LIMIT, Some(&[busy.community])).await?;
         for task in waiting {
             let _ = task.await;
         }
@@ -679,7 +688,13 @@ mod tests {
             crate::testkit::api(super::states::join_channel(&state, seeded.owner, seeded.a).await)?;
         }
         let _failing = crate::pause::fail_in("voice.take_out", first.owner);
-        super::reconcile_with(&state, Duration::ZERO).await?;
+        super::reconcile_bounded(
+            &state,
+            Duration::ZERO,
+            LIMIT,
+            Some(&[first.community, second.community]),
+        )
+        .await?;
         let still: Vec<Uuid> =
             sqlx::query_scalar("SELECT user_id FROM voice_states WHERE user_id = ANY($1)")
                 .bind(vec![first.owner, second.owner])
@@ -709,7 +724,7 @@ mod tests {
             )
             .await,
         )?;
-        super::reconcile_with(&state, Duration::ZERO).await?;
+        super::reconcile_bounded(&state, Duration::ZERO, LIMIT, Some(&[seeded.community])).await?;
         let server = state.voice.as_ref().expect("voice on");
         assert_eq!(server.transmitting(owner).await, None);
         Ok(())
@@ -784,7 +799,13 @@ mod tests {
             crate::testkit::api(super::states::join_channel(&state, seeded.owner, seeded.a).await)?;
         }
         let _failing = crate::pause::fail_in("voice.reconcile.community", refused.community);
-        super::reconcile_with(&state, Duration::ZERO).await?;
+        super::reconcile_bounded(
+            &state,
+            Duration::ZERO,
+            LIMIT,
+            Some(&[refused.community, other.community]),
+        )
+        .await?;
         let still: Vec<Uuid> =
             sqlx::query_scalar("SELECT user_id FROM voice_states WHERE user_id = ANY($1)")
                 .bind(vec![refused.owner, other.owner])
@@ -907,10 +928,14 @@ mod tests {
     #[ignore = "requires a dedicated PostgreSQL test database"]
     async fn a_pass_decides_from_one_snapshot() -> anyhow::Result<()> {
         use super::transmit::{Target, start_for};
-        let (state, _media) = crate::testkit::with_voice(43500..=43549).await?;
+        let (state, media) = crate::testkit::with_voice(43500..=43549).await?;
         let seeded = crate::testkit::seed(&state).await?;
         let owner = seeded.owner;
         crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
+        // With media, so a check running alongside keeps them in voice.
+        let _transport = media
+            .create_transport(seeded.community, owner, crate::media::Direction::Recv, None)
+            .await;
         let before = crate::permissions::decides(seeded.community);
         crate::testkit::api(
             start_for(
@@ -949,7 +974,12 @@ mod tests {
         let armed = crate::pause::arm_in("voice.reconcile.listed", stuck.community);
         let checked = tokio::time::timeout(
             Duration::from_secs(5),
-            super::reconcile_bounded(&state, Duration::ZERO, Duration::from_secs(1)),
+            super::reconcile_bounded(
+                &state,
+                Duration::ZERO,
+                Duration::from_secs(1),
+                Some(&[stuck.community, other.community]),
+            ),
         )
         .await;
         let _ = armed.release.send(());
@@ -972,5 +1002,106 @@ mod tests {
         speaking.note(speaker, community);
         tokio::time::advance(super::transmit::MAX_HOLD + std::time::Duration::from_secs(1)).await;
         assert!(speaking.take(speaker).is_empty());
+    }
+
+    /// A community's check that runs past the time limit still finishes
+    /// once it can, ending the transmission of whoever it took out; and
+    /// the next check skips that community while it runs, adding nothing.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_timed_out_check_still_finishes() -> anyhow::Result<()> {
+        use super::transmit::{Target, start_for};
+        use std::time::{Duration, Instant};
+        let (state, _media) = crate::testkit::with_voice(43650..=43699).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let owner = seeded.owner;
+        crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
+        crate::testkit::api(
+            start_for(
+                &state,
+                owner,
+                Target::Channel {
+                    channel_id: seeded.b,
+                },
+            )
+            .await,
+        )?;
+        let armed = crate::pause::arm_in("voice.reconcile.listed", seeded.community);
+        let limit = Duration::from_secs(1);
+        super::reconcile_bounded(&state, Duration::ZERO, limit, Some(&[seeded.community])).await?;
+        let again = Instant::now();
+        super::reconcile_bounded(&state, Duration::ZERO, limit, Some(&[seeded.community])).await?;
+        assert!(
+            again.elapsed() < limit / 2,
+            "the next check waited on the running one"
+        );
+        let _ = armed.release.send(());
+        let server = state.voice.as_ref().expect("voice on");
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            while server.transmitting(owner).await.is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the timed-out check never ended the whisper");
+        Ok(())
+    }
+
+    /// A whisper to a member who is not in voice is not ended by a pass:
+    /// the snapshot loads whoever a transmission names.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_whisper_to_someone_out_of_voice_survives_a_pass() -> anyhow::Result<()> {
+        use super::transmit::{Target, start_for};
+        let (state, media) = crate::testkit::with_voice(43700..=43749).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let owner = seeded.owner;
+        let member = Uuid::now_v7();
+        let name = format!("w{}", &member.simple().to_string()[13..32]);
+        sqlx::query("INSERT INTO users (id, username, display_name) VALUES ($1, $2, $2)")
+            .bind(member)
+            .bind(&name)
+            .execute(&state.db)
+            .await?;
+        sqlx::query("INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)")
+            .bind(seeded.community)
+            .bind(member)
+            .execute(&state.db)
+            .await?;
+        crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
+        // Speaking (so the pass checks their whisper), which also keeps them
+        // in voice through a check running alongside.
+        use mediasoup::prelude::Transport as _;
+        let send = media.plain_transport(seeded.community, owner, None).await?;
+        let parameters: mediasoup::prelude::RtpParameters =
+            serde_json::from_value(serde_json::json!({
+                "codecs": [{
+                    "mimeType": "audio/opus", "payloadType": 100, "clockRate": 48000,
+                    "channels": 2, "parameters": {}, "rtcpFeedback": []
+                }],
+                "headerExtensions": [],
+                "encodings": [{ "ssrc": 2222 }],
+                "rtcp": { "cname": "owner", "reducedSize": true }
+            }))?;
+        crate::testkit::api(
+            media
+                .produce(
+                    send.id(),
+                    owner,
+                    crate::media::Source::Microphone,
+                    parameters,
+                )
+                .await,
+        )?;
+        crate::testkit::api(start_for(&state, owner, Target::User { user_id: member }).await)?;
+        let server = state.voice.as_ref().expect("voice on");
+        assert_eq!(
+            server.transmitting(owner).await,
+            Some(seeded.community),
+            "not started"
+        );
+        super::routing::sync(&state, seeded.community).await?;
+        assert_eq!(server.transmitting(owner).await, Some(seeded.community));
+        Ok(())
     }
 }

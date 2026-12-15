@@ -768,7 +768,8 @@ pub async fn channel_viewers(
 /// Whose standing a [`Snapshot`] loads.
 #[derive(Clone, Copy, Debug)]
 pub enum Users<'a> {
-    /// Every member.
+    /// Every member (used by the parity test, which compares every
+    /// member's answers).
     All,
     /// Only these accounts. Anyone else is answered as a non-member.
     Only(&'a [Uuid]),
@@ -802,7 +803,10 @@ struct Community {
 impl Snapshot {
     /// Reads `community` for `users` in one read-only, repeatable-read
     /// transaction, so every answer comes from the same moment. A fixed
-    /// number of queries, whatever the number of members.
+    /// number of queries, whatever the number of members. Unlike
+    /// `check_in_shared` it takes no lock, so it does not wait for a role
+    /// or override change in progress: it answers as before that change,
+    /// and the next pass sees it.
     pub async fn load(
         conn: &mut PgConnection,
         community: Uuid,

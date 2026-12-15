@@ -60,15 +60,18 @@ pub async fn reconcile(state: &AppState) -> Result<usize> {
 /// `reconcile`, with the grace after joining a voice channel as given.
 #[doc(hidden)]
 pub async fn reconcile_with(state: &AppState, grace: Duration) -> Result<usize> {
-    reconcile_bounded(state, grace, LIMIT).await
+    reconcile_bounded(state, grace, LIMIT, None).await
 }
 
-/// `reconcile_with`, giving each community at most `limit`.
+/// `reconcile_with`, giving each community at most `limit`, and checking
+/// only the communities in `only` when given (for tests sharing a
+/// database).
 #[doc(hidden)]
 pub async fn reconcile_bounded(
     state: &AppState,
     grace: Duration,
     limit: Duration,
+    only: Option<&[Uuid]>,
 ) -> Result<usize> {
     let Some(server) = &state.voice else {
         return Ok(0);
@@ -83,24 +86,76 @@ pub async fn reconcile_bounded(
     for seen in super::states::joined_before(state, grace).await? {
         joined.entry(seen.community_id).or_default().push(seen);
     }
-    // Every community at once, each within `limit`, so one stuck community
-    // holds up no other; it is checked again next time.
-    let checks = joined.into_iter().map(|(community, seen)| {
+    if let Some(only) = only {
+        joined.retain(|community, _| only.contains(community));
+    }
+    // Every community at once, each in a task of its own that always
+    // finishes, so work it began (a take-out) is followed through. The pass
+    // waits at most `limit` for each, so one stuck community holds up no
+    // other; while its check still runs, later passes skip it.
+    let checks = joined.into_iter().filter_map(|(community, seen)| {
+        let Some(running) = Running::begin(state, community) else {
+            tracing::warn!(%community, "voice check still running: skipped");
+            return None;
+        };
         let routed = with_media.contains(&community);
-        async move {
-            match tokio::time::timeout(limit, check(state, community, seen, routed)).await {
-                Ok(removed) => removed,
+        let state = state.clone();
+        let handle = tokio::spawn(async move {
+            let _running = running;
+            check(&state, community, seen, routed).await
+        });
+        Some(async move {
+            match tokio::time::timeout(limit, handle).await {
+                Ok(Ok(removed)) => removed,
+                Ok(Err(error)) => {
+                    tracing::warn!(%community, %error, "voice check failed");
+                    0
+                }
                 Err(_) => {
-                    tracing::warn!(%community, "voice check timed out: tried again next check");
+                    tracing::warn!(%community, "voice check slow: left to finish, not waited for");
                     0
                 }
             }
-        }
+        })
     });
     Ok(futures_util::future::join_all(checks)
         .await
         .into_iter()
         .sum())
+}
+
+/// Marks a community's check as running until dropped (also on a panic).
+struct Running {
+    state: AppState,
+    community: Uuid,
+}
+
+impl Running {
+    /// `None` when that community's check is already running.
+    fn begin(state: &AppState, community: Uuid) -> Option<Running> {
+        let server = state.voice.as_ref()?;
+        let fresh = server
+            .checking
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(community);
+        fresh.then(|| Running {
+            state: state.clone(),
+            community,
+        })
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(server) = &self.state.voice {
+            server
+                .checking
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.community);
+        }
+    }
 }
 
 /// One community's part of a pass: closes the media of whoever may not
@@ -164,13 +219,13 @@ async fn check(
             })
             .await
     };
-    // A refusal (the task failed) skips this community only; it is
-    // checked again next time.
+    // A refusal (the task failed) skips this community's take-outs only;
+    // they are checked again next time, and routing still runs below.
     let taken = match taken {
         Ok(taken) => taken,
         Err(error) => {
             tracing::warn!(%community, error = error.message(), "voice check refused");
-            return removed;
+            Vec::new()
         }
     };
     // Outside the media task, which never awaits a routing task.
