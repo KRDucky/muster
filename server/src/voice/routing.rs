@@ -26,6 +26,7 @@
 //! on every regular check, which also catches permission changes.
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::sync::Arc;
 
 use anyhow::Result;
 use serde_json::json;
@@ -178,11 +179,16 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
             }
         }
     }
-    let may_know = |listener: Uuid, speaker: Uuid| {
-        channels
-            .get(&speaker)
-            .and_then(|channel| viewers.get(channel))
-            .is_some_and(|seen| seen.contains(&listener))
+    // Owned, for the community's own task that routes (`Media::route`).
+    let channels = Arc::new(channels);
+    let may_know = {
+        let channels = channels.clone();
+        move |listener: Uuid, speaker: Uuid| {
+            channels
+                .get(&speaker)
+                .and_then(|channel| viewers.get(channel))
+                .is_some_and(|seen| seen.contains(&listener))
+        }
     };
     // A camera or screen its sender may no longer send (out of a voice
     // channel, or without `voice.video` or `voice.share` there) is taken
@@ -219,34 +225,36 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
             may_speak.insert(user);
         }
     }
-    let deafened = |listener: Uuid| {
-        moderated
-            .get(&listener)
-            .is_some_and(|&(_, deafened)| deafened)
-    };
+    let moderated = Arc::new(moderated);
+    let audiences = Arc::new(audiences);
     let muted = |speaker: Uuid| moderated.get(&speaker).is_some_and(|&(muted, _)| muted);
-    let together = |listener: Uuid, sender: Uuid| {
-        listener != sender
-            && channels
+    let receives = {
+        let (channels, moderated, audiences) =
+            (channels.clone(), moderated.clone(), audiences.clone());
+        move |listener: Uuid, sender: Uuid, source: Source| {
+            let deafened = moderated
                 .get(&listener)
-                .is_some_and(|channel| channels.get(&sender) == Some(channel))
-    };
-    let receives = |listener: Uuid, sender: Uuid, source: Source| match source {
-        Source::Microphone => {
-            !deafened(listener)
-                && audiences
-                    .get(&sender)
-                    .is_some_and(|heard| heard.contains(&listener))
+                .is_some_and(|&(_, deafened)| deafened);
+            let muted = moderated.get(&sender).is_some_and(|&(muted, _)| muted);
+            let together = listener != sender
+                && channels
+                    .get(&listener)
+                    .is_some_and(|channel| channels.get(&sender) == Some(channel));
+            match source {
+                Source::Microphone => {
+                    !deafened
+                        && audiences
+                            .get(&sender)
+                            .is_some_and(|heard| heard.contains(&listener))
+                }
+                // A screen's sound is heard like speech in the channel: not by
+                // the deafened, and not from the server-muted.
+                Source::ScreenAudio => {
+                    !deafened && !muted && may_speak.contains(&sender) && together
+                }
+                Source::Camera | Source::Screen => together,
+            }
         }
-        // A screen's sound is heard like speech in the channel: not by the
-        // deafened, and not from the server-muted.
-        Source::ScreenAudio => {
-            !deafened(listener)
-                && !muted(sender)
-                && may_speak.contains(&sender)
-                && together(listener, sender)
-        }
-        Source::Camera | Source::Screen => together(listener, sender),
     };
     // HLS: each member live in a broadcast channel with H.264 video,
     // handed to MediaMTX (`hls`).
@@ -258,7 +266,7 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
         let mut wanted = Vec::new();
         if !broadcasting.is_empty() {
             let senders = media.senders(community).await;
-            for (&user, &channel) in &channels {
+            for (&user, &channel) in channels.iter() {
                 if !broadcasting.contains(&channel) {
                     continue;
                 }

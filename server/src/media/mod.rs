@@ -39,12 +39,20 @@ use axum::{
     http::StatusCode,
     routing::{delete, get, post},
 };
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use mediasoup::prelude::*;
 use mediasoup::worker::WorkerLogLevel;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
+
+use actors::{Actors, Refused};
+
+/// Requests a community's task holds before it answers `Busy`.
+const MAILBOX: usize = 256;
 use uuid::Uuid;
 
+mod actors;
 mod whip;
 
 use crate::{
@@ -531,6 +539,112 @@ struct Room {
 struct Shard {
     router: mediasoup::router::Router,
     worker: usize,
+    _load: Load,
+}
+
+/// Counts a router against its worker for as long as it exists, so router
+/// placement sees every room's routers without looking into the rooms.
+struct Load {
+    loads: Arc<std::sync::Mutex<Vec<usize>>>,
+    worker: usize,
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        held(&self.loads)[self.worker] -= 1;
+    }
+}
+
+/// A short-held `std` lock, poison ignored (its holders never panic midway).
+fn held<T>(lock: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What every community shares: the workers and their load, and which
+/// community and member each transport belongs to.
+struct Engine {
+    settings: Settings,
+    workers: Vec<Worker>,
+    next: AtomicUsize,
+    /// Routers on each worker, across every community.
+    loads: Arc<std::sync::Mutex<Vec<usize>>>,
+    /// Transport id to its community and member.
+    owners: std::sync::Mutex<HashMap<TransportId, (Uuid, Uuid)>>,
+}
+
+impl Engine {
+    /// A new router on `worker`, counted against it while it exists.
+    async fn router(&self, worker: usize) -> ApiResult<Shard> {
+        let router = self.workers[worker]
+            .create_router(RouterOptions::new(codecs()))
+            .await
+            .map_err(ApiError::internal)?;
+        held(&self.loads)[worker] += 1;
+        Ok(Shard {
+            router,
+            worker,
+            _load: Load {
+                loads: self.loads.clone(),
+                worker,
+            },
+        })
+    }
+
+    /// The community's room, created on the next worker in turn.
+    async fn room<'a>(&self, rooms: &'a mut Rooms, community: Uuid) -> ApiResult<&'a mut Room> {
+        use std::collections::hash_map::Entry;
+        match rooms.by_community.entry(community) {
+            Entry::Occupied(room) => Ok(room.into_mut()),
+            Entry::Vacant(slot) => {
+                let engine = self;
+                let index = engine.next.fetch_add(1, Ordering::Relaxed) % engine.workers.len();
+                let shard = engine.router(index).await?;
+                Ok(slot.insert(Room {
+                    routers: vec![shard],
+                    peers: HashMap::new(),
+                    pipes: HashMap::new(),
+                }))
+            }
+        }
+    }
+    /// Which of `community`'s routers `user` is on, placing a newcomer on
+    /// the first with room, else on a new router on a worker the community
+    /// has none on (the least busy), else on its emptiest router.
+    async fn place(&self, rooms: &mut Rooms, community: Uuid, user: Uuid) -> ApiResult<usize> {
+        if let Some(peer) = rooms
+            .by_community
+            .get(&community)
+            .and_then(|room| room.peers.get(&user))
+        {
+            return Ok(peer.router);
+        }
+        let busy = held(&self.loads).clone();
+        let room = self.room(rooms, community).await?;
+        let mut members = vec![0_usize; room.routers.len()];
+        for peer in room.peers.values() {
+            members[peer.router] += 1;
+        }
+        if let Some(index) = members
+            .iter()
+            .position(|&count| count < self.settings.router_peers)
+        {
+            return Ok(index);
+        }
+        let free = (0..self.workers.len())
+            .filter(|worker| room.routers.iter().all(|shard| shard.worker != *worker))
+            .min_by_key(|worker| busy[*worker]);
+        if let Some(worker) = free {
+            room.routers.push(self.router(worker).await?);
+            return Ok(room.routers.len() - 1);
+        }
+        Ok((0..members.len())
+            .min_by_key(|index| members[*index])
+            .expect("a room has a router"))
+    }
+    fn owners(&self) -> std::sync::MutexGuard<'_, HashMap<TransportId, (Uuid, Uuid)>> {
+        held(&self.owners)
+    }
 }
 
 /// A producer's copy on another router (same id), fed by a consumer on
@@ -543,14 +657,23 @@ struct Pipe {
 #[derive(Default)]
 struct Rooms {
     by_community: HashMap<Uuid, Room>,
-    /// Transport id to its community and member.
-    owners: HashMap<TransportId, (Uuid, Uuid)>,
 }
 
 impl Rooms {
+    /// An actor's rooms (only ever its own community's) once that room is gone.
+    fn is_idle(&self) -> bool {
+        self.by_community.is_empty()
+    }
+
     /// Closes `listener`'s receiving transport in `community`, with its
     /// consumers (added to `closed`), forgetting them once nothing is left.
-    fn cut_off(&mut self, community: Uuid, listener: Uuid, closed: &mut Vec<(Uuid, ConsumerId)>) {
+    fn cut_off(
+        &mut self,
+        owners: &mut HashMap<TransportId, (Uuid, Uuid)>,
+        community: Uuid,
+        listener: Uuid,
+        closed: &mut Vec<(Uuid, ConsumerId)>,
+    ) {
         let Some(peer) = self
             .by_community
             .get_mut(&community)
@@ -559,7 +682,7 @@ impl Rooms {
             return;
         };
         if let Some(transport) = peer.transports.remove(&Direction::Recv) {
-            self.owners.remove(&transport.id());
+            owners.remove(&transport.id());
         }
         for (_, consumer) in peer.consumers.drain() {
             closed.push((listener, consumer.id()));
@@ -585,20 +708,19 @@ impl Rooms {
 
 /// The running engine: its workers and every community's router.
 pub struct Media {
-    settings: Settings,
     /// Keeps the workers' threads alive.
     _manager: WorkerManager,
-    workers: Vec<Worker>,
     /// Told when a worker dies (`died`).
     died: Arc<tokio::sync::Notify>,
-    next: AtomicUsize,
-    rooms: Mutex<Rooms>,
+    engine: Arc<Engine>,
+    /// Each community's room, in a task of its own (`actors`).
+    rooms: Actors<Rooms>,
 }
 
 impl std::fmt::Debug for Media {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Media")
-            .field("settings", &self.settings)
+            .field("settings", &self.engine.settings)
             .finish_non_exhaustive()
     }
 }
@@ -629,12 +751,66 @@ impl Media {
         }
         tracing::info!(workers = workers.len(), ports = ?settings.rtc_ports, "Media engine started");
         Ok(Self {
-            settings,
             _manager: manager,
-            workers,
             died,
-            next: AtomicUsize::new(0),
-            rooms: Mutex::new(Rooms::default()),
+            engine: Arc::new(Engine {
+                loads: Arc::new(std::sync::Mutex::new(vec![0; workers.len()])),
+                settings,
+                workers,
+                next: AtomicUsize::new(0),
+                owners: std::sync::Mutex::default(),
+            }),
+            rooms: Actors::new(MAILBOX, Rooms::is_idle),
+        })
+    }
+
+    /// What `look` sees of `community`'s room, from inside its task.
+    #[cfg(test)]
+    async fn peek<R: Send + 'static>(
+        &self,
+        community: Uuid,
+        look: impl FnOnce(&Room) -> R + Send + 'static,
+    ) -> R {
+        self.on(community, move |_engine, rooms| {
+            async move { look(&rooms.by_community[&community]) }.boxed()
+        })
+        .await
+        .expect("answered")
+    }
+
+    /// Routers on each worker, across every community.
+    #[cfg(test)]
+    pub(crate) fn loads(&self) -> Vec<usize> {
+        held(&self.engine.loads).clone()
+    }
+
+    /// Runs `request` in `community`'s own task, after the requests before
+    /// it there; other communities never wait on it.
+    async fn on<R: Send + 'static>(
+        &self,
+        community: Uuid,
+        request: impl for<'a> FnOnce(Arc<Engine>, &'a mut Rooms) -> BoxFuture<'a, R> + Send + 'static,
+    ) -> ApiResult<R> {
+        let engine = self.engine.clone();
+        self.rooms
+            .ask(community, move |rooms| request(engine, rooms))
+            .await
+            .map_err(|refused| match refused {
+                Refused::Busy => ApiError::unavailable("Voice is busy, try again"),
+                Refused::Failed => ApiError::internal("voice request failed"),
+            })
+    }
+
+    /// [`Self::on`] for an answer with a default, which a refusal gives
+    /// (and logs).
+    async fn on_or_default<R: Default + Send + 'static>(
+        &self,
+        community: Uuid,
+        request: impl for<'a> FnOnce(Arc<Engine>, &'a mut Rooms) -> BoxFuture<'a, R> + Send + 'static,
+    ) -> R {
+        self.on(community, request).await.unwrap_or_else(|error| {
+            tracing::warn!(%community, error = error.message(), "Voice request refused");
+            R::default()
         })
     }
 
@@ -647,99 +823,44 @@ impl Media {
 
     /// `ok` while every worker runs.
     pub fn probe(&self) -> &'static str {
-        if self.workers.iter().any(Worker::closed) {
+        if self.engine.workers.iter().any(Worker::closed) {
             "unavailable"
         } else {
             "ok"
         }
     }
 
-    /// The community's room, created on the next worker in turn.
-    async fn room<'a>(&self, rooms: &'a mut Rooms, community: Uuid) -> ApiResult<&'a mut Room> {
-        use std::collections::hash_map::Entry;
-        match rooms.by_community.entry(community) {
-            Entry::Occupied(room) => Ok(room.into_mut()),
-            Entry::Vacant(slot) => {
-                let index = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
-                let router = self.workers[index]
-                    .create_router(RouterOptions::new(codecs()))
-                    .await
-                    .map_err(ApiError::internal)?;
-                Ok(slot.insert(Room {
-                    routers: vec![Shard {
-                        router,
-                        worker: index,
-                    }],
-                    peers: HashMap::new(),
-                    pipes: HashMap::new(),
-                }))
-            }
-        }
-    }
-
-    /// Which of `community`'s routers `user` is on, placing a newcomer on
-    /// the first with room, else on a new router on a worker the community
-    /// has none on (the least busy), else on its emptiest router.
-    async fn place(&self, rooms: &mut Rooms, community: Uuid, user: Uuid) -> ApiResult<usize> {
-        if let Some(peer) = rooms
-            .by_community
-            .get(&community)
-            .and_then(|room| room.peers.get(&user))
-        {
-            return Ok(peer.router);
-        }
-        let mut busy = vec![0_usize; self.workers.len()];
-        for shard in rooms.by_community.values().flat_map(|room| &room.routers) {
-            busy[shard.worker] += 1;
-        }
-        let room = self.room(rooms, community).await?;
-        let mut members = vec![0_usize; room.routers.len()];
-        for peer in room.peers.values() {
-            members[peer.router] += 1;
-        }
-        if let Some(index) = members
-            .iter()
-            .position(|&count| count < self.settings.router_peers)
-        {
-            return Ok(index);
-        }
-        let free = (0..self.workers.len())
-            .filter(|worker| room.routers.iter().all(|shard| shard.worker != *worker))
-            .min_by_key(|worker| busy[*worker]);
-        if let Some(worker) = free {
-            let router = self.workers[worker]
-                .create_router(RouterOptions::new(codecs()))
-                .await
-                .map_err(ApiError::internal)?;
-            room.routers.push(Shard { router, worker });
-            return Ok(room.routers.len() - 1);
-        }
-        Ok((0..members.len())
-            .min_by_key(|index| members[*index])
-            .expect("a room has a router"))
-    }
-
     /// The community router's RTP capabilities (every router of a
     /// community has the same).
     pub async fn capabilities(&self, community: Uuid) -> ApiResult<RtpCapabilitiesFinalized> {
-        let mut rooms = self.rooms.lock().await;
-        Ok(self.room(&mut rooms, community).await?.routers[0]
-            .router
-            .rtp_capabilities()
-            .clone())
+        self.on(community, move |engine, rooms| {
+            async move {
+                Ok(engine.room(rooms, community).await?.routers[0]
+                    .router
+                    .rtp_capabilities()
+                    .clone())
+            }
+            .boxed()
+        })
+        .await?
     }
 
     /// How many members are on each of `community`'s routers, in order.
     pub async fn placement(&self, community: Uuid) -> Vec<usize> {
-        let rooms = self.rooms.lock().await;
-        let Some(room) = rooms.by_community.get(&community) else {
-            return Vec::new();
-        };
-        let mut members = vec![0; room.routers.len()];
-        for peer in room.peers.values() {
-            members[peer.router] += 1;
-        }
-        members
+        self.on_or_default(community, move |_engine, rooms| {
+            async move {
+                let Some(room) = rooms.by_community.get(&community) else {
+                    return Vec::new();
+                };
+                let mut members = vec![0; room.routers.len()];
+                for peer in room.peers.values() {
+                    members[peer.router] += 1;
+                }
+                members
+            }
+            .boxed()
+        })
+        .await
     }
 
     /// A new WebRTC transport for `user` in `community`, replacing the one
@@ -751,28 +872,34 @@ impl Media {
         direction: Direction,
         rtp_capabilities: Option<RtpCapabilities>,
     ) -> ApiResult<WebRtcTransport> {
-        let mut rooms = self.rooms.lock().await;
-        let router = self.place(&mut rooms, community, user).await?;
-        let room = &rooms.by_community[&community];
-        let mut options = WebRtcTransportOptions::new(WebRtcTransportListenInfos::new(
-            self.settings.listen_info(),
-        ));
-        options.initial_available_outgoing_bitrate = INITIAL_OUTGOING_BITRATE;
-        let transport = room.routers[router]
-            .router
-            .create_webrtc_transport(options)
-            .await
-            .map_err(ApiError::internal)?;
-        Self::attach(
-            &mut rooms,
-            community,
-            user,
-            router,
-            direction,
-            rtp_capabilities,
-            MemberTransport::WebRtc(transport.clone()),
-        );
-        Ok(transport)
+        self.on(community, move |engine, rooms| {
+            async move {
+                let router = engine.place(rooms, community, user).await?;
+                let room = &rooms.by_community[&community];
+                let mut options = WebRtcTransportOptions::new(WebRtcTransportListenInfos::new(
+                    engine.settings.listen_info(),
+                ));
+                options.initial_available_outgoing_bitrate = INITIAL_OUTGOING_BITRATE;
+                let transport = room.routers[router]
+                    .router
+                    .create_webrtc_transport(options)
+                    .await
+                    .map_err(ApiError::internal)?;
+                Self::attach(
+                    &mut engine.owners(),
+                    rooms,
+                    community,
+                    user,
+                    router,
+                    direction,
+                    rtp_capabilities,
+                    MemberTransport::WebRtc(transport.clone()),
+                );
+                Ok(transport)
+            }
+            .boxed()
+        })
+        .await?
     }
 
     /// A plain RTP transport for `user` in `community`, replacing the one in
@@ -786,49 +913,59 @@ impl Media {
         user: Uuid,
         remote: Option<SocketAddr>,
     ) -> Result<PlainTransport> {
-        let mut rooms = self.rooms.lock().await;
-        let router = self
-            .place(&mut rooms, community, user)
-            .await
-            .map_err(|error| anyhow::anyhow!("{}", error.message()))?;
-        let room = &rooms.by_community[&community];
-        let mut options = PlainTransportOptions::new(self.settings.listen_info());
-        options.rtcp_mux = true;
-        options.comedia = remote.is_none();
-        let transport = room.routers[router]
-            .router
-            .create_plain_transport(options)
-            .await?;
-        let (direction, capabilities) = match remote {
-            None => (Direction::Send, None),
-            Some(remote) => {
-                transport
-                    .connect(PlainTransportRemoteParameters {
-                        ip: Some(remote.ip()),
-                        port: Some(remote.port()),
-                        rtcp_port: None,
-                        srtp_parameters: None,
-                    })
+        self.on(community, move |engine, rooms| {
+            async move {
+                let router = engine
+                    .place(rooms, community, user)
+                    .await
+                    .map_err(|error| anyhow::anyhow!("{}", error.message()))?;
+                let room = &rooms.by_community[&community];
+                let mut options = PlainTransportOptions::new(engine.settings.listen_info());
+                options.rtcp_mux = true;
+                options.comedia = remote.is_none();
+                let transport = room.routers[router]
+                    .router
+                    .create_plain_transport(options)
                     .await?;
-                let capabilities = room.routers[router].router.rtp_capabilities().clone();
-                let capabilities = serde_json::from_value(serde_json::to_value(capabilities)?)?;
-                (Direction::Recv, Some(capabilities))
+                let (direction, capabilities) = match remote {
+                    None => (Direction::Send, None),
+                    Some(remote) => {
+                        transport
+                            .connect(PlainTransportRemoteParameters {
+                                ip: Some(remote.ip()),
+                                port: Some(remote.port()),
+                                rtcp_port: None,
+                                srtp_parameters: None,
+                            })
+                            .await?;
+                        let capabilities = room.routers[router].router.rtp_capabilities().clone();
+                        let capabilities =
+                            serde_json::from_value(serde_json::to_value(capabilities)?)?;
+                        (Direction::Recv, Some(capabilities))
+                    }
+                };
+                Self::attach(
+                    &mut engine.owners(),
+                    rooms,
+                    community,
+                    user,
+                    router,
+                    direction,
+                    capabilities,
+                    MemberTransport::Plain(transport.clone()),
+                );
+                Ok(transport)
             }
-        };
-        Self::attach(
-            &mut rooms,
-            community,
-            user,
-            router,
-            direction,
-            capabilities,
-            MemberTransport::Plain(transport.clone()),
-        );
-        Ok(transport)
+            .boxed()
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("{}", error.message()))?
     }
 
     /// Makes `transport` `user`'s one in `direction`, closing the old one.
+    #[allow(clippy::too_many_arguments)] // Until the room is passed alone (one community per actor).
     fn attach(
+        owners: &mut HashMap<TransportId, (Uuid, Uuid)>,
         rooms: &mut Rooms,
         community: Uuid,
         user: Uuid,
@@ -857,9 +994,9 @@ impl Media {
             Direction::Recv => peer.consumers.clear(),
         }
         if let Some(old) = old {
-            rooms.owners.remove(&old.id());
+            owners.remove(&old.id());
         }
-        rooms.owners.insert(id, (community, user));
+        owners.insert(id, (community, user));
     }
 
     /// `user`'s transport `id`, with its direction and community.
@@ -868,48 +1005,72 @@ impl Media {
         id: TransportId,
         user: Uuid,
     ) -> ApiResult<(Uuid, Direction, MemberTransport)> {
-        let rooms = self.rooms.lock().await;
-        let &(community, owner) = rooms.owners.get(&id).ok_or_else(ApiError::not_found)?;
-        if owner != user {
-            return Err(ApiError::not_found());
-        }
-        let peer = &rooms.by_community[&community].peers[&user];
-        let (direction, transport) = peer
-            .transports
-            .iter()
-            .find(|(_, transport)| transport.id() == id)
+        let community = self
+            .engine
+            .owners()
+            .get(&id)
+            .map(|&(community, _)| community)
             .ok_or_else(ApiError::not_found)?;
-        Ok((community, *direction, transport.clone()))
+        self.on(community, move |engine, rooms| {
+            async move {
+                let &(community, owner) =
+                    engine.owners().get(&id).ok_or_else(ApiError::not_found)?;
+                if owner != user {
+                    return Err(ApiError::not_found());
+                }
+                let peer = &rooms.by_community[&community].peers[&user];
+                let (direction, transport) = peer
+                    .transports
+                    .iter()
+                    .find(|(_, transport)| transport.id() == id)
+                    .ok_or_else(ApiError::not_found)?;
+                Ok((community, *direction, transport.clone()))
+            }
+            .boxed()
+        })
+        .await?
     }
 
     /// Closes `user`'s transport `id`, with its producers and consumers.
     /// Returns its community.
     pub async fn close_transport(&self, id: TransportId, user: Uuid) -> ApiResult<Uuid> {
-        let mut rooms = self.rooms.lock().await;
-        let &(community, owner) = rooms.owners.get(&id).ok_or_else(ApiError::not_found)?;
-        if owner != user {
-            return Err(ApiError::not_found());
-        }
-        rooms.owners.remove(&id);
-        let room = rooms.by_community.get_mut(&community).expect("owned");
-        let peer = room.peers.get_mut(&user).expect("owned");
-        peer.transports.retain(|_, transport| transport.id() != id);
-        if !peer.transports.contains_key(&Direction::Send) {
-            let ingest = peer.ingest.as_ref().map(|i| i.sources.clone());
-            peer.producers
-                .retain(|source, _| ingest.as_ref().is_some_and(|i| i.contains(source)));
-        }
-        if !peer.transports.contains_key(&Direction::Recv) {
-            peer.consumers.clear();
-        }
-        if peer.is_empty() {
-            room.peers.remove(&user);
-        }
-        if room.peers.is_empty() {
-            // Dropping the router closes it.
-            rooms.by_community.remove(&community);
-        }
-        Ok(community)
+        let community = self
+            .engine
+            .owners()
+            .get(&id)
+            .map(|&(community, _)| community)
+            .ok_or_else(ApiError::not_found)?;
+        self.on(community, move |engine, rooms| {
+            async move {
+                let &(community, owner) =
+                    engine.owners().get(&id).ok_or_else(ApiError::not_found)?;
+                if owner != user {
+                    return Err(ApiError::not_found());
+                }
+                engine.owners().remove(&id);
+                let room = rooms.by_community.get_mut(&community).expect("owned");
+                let peer = room.peers.get_mut(&user).expect("owned");
+                peer.transports.retain(|_, transport| transport.id() != id);
+                if !peer.transports.contains_key(&Direction::Send) {
+                    let ingest = peer.ingest.as_ref().map(|i| i.sources.clone());
+                    peer.producers
+                        .retain(|source, _| ingest.as_ref().is_some_and(|i| i.contains(source)));
+                }
+                if !peer.transports.contains_key(&Direction::Recv) {
+                    peer.consumers.clear();
+                }
+                if peer.is_empty() {
+                    room.peers.remove(&user);
+                }
+                if room.peers.is_empty() {
+                    // Dropping the router closes it.
+                    rooms.by_community.remove(&community);
+                }
+                Ok(community)
+            }
+            .boxed()
+        })
+        .await?
     }
 
     /// A producer of `source` on `user`'s sending transport `id`. The caller
@@ -921,44 +1082,56 @@ impl Media {
         source: Source,
         mut parameters: RtpParameters,
     ) -> ApiResult<ProducerId> {
-        let mut rooms = self.rooms.lock().await;
-        let &(community, owner) = rooms.owners.get(&id).ok_or_else(ApiError::not_found)?;
-        if owner != user {
-            return Err(ApiError::not_found());
-        }
-        let peer = rooms
-            .by_community
-            .get_mut(&community)
-            .and_then(|room| room.peers.get_mut(&user))
-            .expect("owned");
-        let transport = match peer.transports.get(&Direction::Send) {
-            Some(transport) if transport.id() == id => transport.clone(),
-            _ => {
-                return Err(ApiError::conflict(
-                    "Media is produced on a sending transport",
-                ));
+        let community = self
+            .engine
+            .owners()
+            .get(&id)
+            .map(|&(community, _)| community)
+            .ok_or_else(ApiError::not_found)?;
+        self.on(community, move |engine, rooms| {
+            async move {
+                let &(community, owner) =
+                    engine.owners().get(&id).ok_or_else(ApiError::not_found)?;
+                if owner != user {
+                    return Err(ApiError::not_found());
+                }
+                let peer = rooms
+                    .by_community
+                    .get_mut(&community)
+                    .and_then(|room| room.peers.get_mut(&user))
+                    .expect("owned");
+                let transport = match peer.transports.get(&Direction::Send) {
+                    Some(transport) if transport.id() == id => transport.clone(),
+                    _ => {
+                        return Err(ApiError::conflict(
+                            "Media is produced on a sending transport",
+                        ));
+                    }
+                };
+                if peer.producers.contains_key(&source) {
+                    return Err(ApiError::conflict("That source is already being sent"));
+                }
+                // Browsers may leave the CNAME empty. mediasoup's Node library fills
+                // one in; the Rust crate does not, and the worker rejects an empty one.
+                if parameters.rtcp.cname.as_deref().is_none_or(str::is_empty) {
+                    parameters.rtcp.cname = Some(user.simple().to_string());
+                }
+                let producer = transport
+                    .produce(ProducerOptions::new(source.kind(), parameters))
+                    .await
+                    .map_err(media_rejected)?;
+                let id = producer.id();
+                peer.producers.insert(source, producer);
+                Ok(id)
             }
-        };
-        if peer.producers.contains_key(&source) {
-            return Err(ApiError::conflict("That source is already being sent"));
-        }
-        // Browsers may leave the CNAME empty. mediasoup's Node library fills
-        // one in; the Rust crate does not, and the worker rejects an empty one.
-        if parameters.rtcp.cname.as_deref().is_none_or(str::is_empty) {
-            parameters.rtcp.cname = Some(user.simple().to_string());
-        }
-        let producer = transport
-            .produce(ProducerOptions::new(source.kind(), parameters))
-            .await
-            .map_err(media_rejected)?;
-        let id = producer.id();
-        peer.producers.insert(source, producer);
-        Ok(id)
+            .boxed()
+        })
+        .await?
     }
 
     /// Whether OBS and other WHIP clients may send screen shares.
     pub fn obs_ingest(&self) -> bool {
-        self.settings.obs_ingest
+        self.engine.settings.obs_ingest
     }
 
     /// Starts `user`'s WHIP stream in `community` from `offer`, replacing
@@ -974,105 +1147,111 @@ impl Media {
         offer: &whip::Offer,
         h264_only: bool,
     ) -> ApiResult<(WebRtcTransport, whip::Plan)> {
-        let mut rooms = self.rooms.lock().await;
-        let router = self.place(&mut rooms, community, user).await?;
-        let room = rooms.by_community.get_mut(&community).expect("placed");
-        let all = room.routers[router].router.rtp_capabilities().clone();
-        // In a broadcast channel, the video can only be H.264 (`hls`): the
-        // plan picks it or refuses, before the stream running is touched.
-        let planned = if h264_only {
-            let mut capabilities = all.clone();
-            capabilities.codecs.retain(|codec| {
-                let mime = codec_capability_mime(codec);
-                !mime.starts_with("video/") || mime.eq_ignore_ascii_case(crate::hls::H264)
-            });
-            offer.plan(&capabilities).map_err(|error| {
-                // Refused only for its codec: say so.
-                if offer.plan(&all).is_ok() {
-                    crate::hls::not_h264()
+        let offer = offer.clone();
+        self.on(community, move |engine, rooms| {
+            async move {
+                let router = engine.place(rooms, community, user).await?;
+                let room = rooms.by_community.get_mut(&community).expect("placed");
+                let all = room.routers[router].router.rtp_capabilities().clone();
+                // In a broadcast channel, the video can only be H.264 (`hls`): the
+                // plan picks it or refuses, before the stream running is touched.
+                let planned = if h264_only {
+                    let mut capabilities = all.clone();
+                    capabilities.codecs.retain(|codec| {
+                        let mime = codec_capability_mime(codec);
+                        !mime.starts_with("video/") || mime.eq_ignore_ascii_case(crate::hls::H264)
+                    });
+                    offer.plan(&capabilities).map_err(|error| {
+                        // Refused only for its codec: say so.
+                        if offer.plan(&all).is_ok() {
+                            crate::hls::not_h264()
+                        } else {
+                            error
+                        }
+                    })
                 } else {
-                    error
+                    offer.plan(&all)
+                };
+                let plan = match planned {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        // A newcomer's room may have just been made for this.
+                        rooms.tidy(community, user);
+                        return Err(error);
+                    }
+                };
+                // Refusals leave the running stream alone: it is replaced only once
+                // the new one is made.
+                if let Some(peer) = room.peers.get(&user) {
+                    let streaming = peer.ingest.as_ref().map(|i| i.sources.as_slice());
+                    let from_app = |source: &Source| {
+                        peer.producers.contains_key(source)
+                            && !streaming.is_some_and(|sources| sources.contains(source))
+                    };
+                    if plan
+                        .sections
+                        .iter()
+                        .any(|planned| from_app(&planned.source))
+                    {
+                        return Err(ApiError::conflict(
+                            "A screen is already being shared from the app",
+                        ));
+                    }
                 }
-            })
-        } else {
-            offer.plan(&all)
-        };
-        let plan = match planned {
-            Ok(plan) => plan,
-            Err(error) => {
-                // A newcomer's room may have just been made for this.
-                rooms.tidy(community, user);
-                return Err(error);
-            }
-        };
-        // Refusals leave the running stream alone: it is replaced only once
-        // the new one is made.
-        if let Some(peer) = room.peers.get(&user) {
-            let streaming = peer.ingest.as_ref().map(|i| i.sources.as_slice());
-            let from_app = |source: &Source| {
-                peer.producers.contains_key(source)
-                    && !streaming.is_some_and(|sources| sources.contains(source))
-            };
-            if plan
-                .sections
-                .iter()
-                .any(|planned| from_app(&planned.source))
-            {
-                return Err(ApiError::conflict(
-                    "A screen is already being shared from the app",
-                ));
-            }
-        }
-        let made = async {
-            let mut options = WebRtcTransportOptions::new(WebRtcTransportListenInfos::new(
-                self.settings.listen_info(),
-            ));
-            options.initial_available_outgoing_bitrate = INITIAL_OUTGOING_BITRATE;
-            let transport = room.routers[router]
-                .router
-                .create_webrtc_transport(options)
-                .await
-                .map_err(ApiError::internal)?;
-            transport
-                .connect(WebRtcTransportRemoteParameters {
-                    dtls_parameters: plan.remote.clone(),
-                })
-                .await
-                .map_err(media_rejected)?;
-            let mut producers = Vec::new();
-            for planned in &plan.sections {
-                let mut parameters = planned.parameters.clone();
-                if parameters.rtcp.cname.as_deref().is_none_or(str::is_empty) {
-                    parameters.rtcp.cname = Some(user.simple().to_string());
+                let made = async {
+                    let mut options = WebRtcTransportOptions::new(WebRtcTransportListenInfos::new(
+                        engine.settings.listen_info(),
+                    ));
+                    options.initial_available_outgoing_bitrate = INITIAL_OUTGOING_BITRATE;
+                    let transport = room.routers[router]
+                        .router
+                        .create_webrtc_transport(options)
+                        .await
+                        .map_err(ApiError::internal)?;
+                    transport
+                        .connect(WebRtcTransportRemoteParameters {
+                            dtls_parameters: plan.remote.clone(),
+                        })
+                        .await
+                        .map_err(media_rejected)?;
+                    let mut producers = Vec::new();
+                    for planned in &plan.sections {
+                        let mut parameters = planned.parameters.clone();
+                        if parameters.rtcp.cname.as_deref().is_none_or(str::is_empty) {
+                            parameters.rtcp.cname = Some(user.simple().to_string());
+                        }
+                        let producer = transport
+                            .produce(ProducerOptions::new(planned.source.kind(), parameters))
+                            .await
+                            .map_err(media_rejected)?;
+                        producers.push((planned.source, producer));
+                    }
+                    ApiResult::Ok((transport, producers))
                 }
-                let producer = transport
-                    .produce(ProducerOptions::new(planned.source.kind(), parameters))
-                    .await
-                    .map_err(media_rejected)?;
-                producers.push((planned.source, producer));
+                .await;
+                let (transport, producers) = match made {
+                    Ok(made) => made,
+                    Err(error) => {
+                        rooms.tidy(community, user);
+                        return Err(error);
+                    }
+                };
+                let peer = room.peers.entry(user).or_insert_with(|| Peer {
+                    router,
+                    ..Peer::default()
+                });
+                peer.end_ingest();
+                let sources = producers.iter().map(|(source, _)| *source).collect();
+                peer.producers.extend(producers);
+                peer.ingest = Some(Ingest {
+                    transport: transport.clone(),
+                    sources,
+                });
+                Ok((transport, plan))
             }
-            ApiResult::Ok((transport, producers))
-        }
-        .await;
-        let (transport, producers) = match made {
-            Ok(made) => made,
-            Err(error) => {
-                rooms.tidy(community, user);
-                return Err(error);
-            }
-        };
-        let peer = room.peers.entry(user).or_insert_with(|| Peer {
-            router,
-            ..Peer::default()
-        });
-        peer.end_ingest();
-        let sources = producers.iter().map(|(source, _)| *source).collect();
-        peer.producers.extend(producers);
-        peer.ingest = Some(Ingest {
-            transport: transport.clone(),
-            sources,
-        });
-        Ok((transport, plan))
+            .boxed()
+        })
+        .await?
     }
 
     /// Ends `user`'s WHIP stream in `community` (only if it is on transport
@@ -1083,38 +1262,48 @@ impl Media {
         user: Uuid,
         id: Option<TransportId>,
     ) -> bool {
-        let mut rooms = self.rooms.lock().await;
-        let Some(room) = rooms.by_community.get_mut(&community) else {
-            return false;
-        };
-        let Some(peer) = room.peers.get_mut(&user) else {
-            return false;
-        };
-        if id.is_some_and(|id| {
-            peer.ingest
-                .as_ref()
-                .is_none_or(|ingest| ingest.transport.id() != id)
-        }) {
-            return false;
-        }
-        let ended = peer.end_ingest();
-        rooms.tidy(community, user);
-        ended
+        self.on_or_default(community, move |_engine, rooms| {
+            async move {
+                let Some(room) = rooms.by_community.get_mut(&community) else {
+                    return false;
+                };
+                let Some(peer) = room.peers.get_mut(&user) else {
+                    return false;
+                };
+                if id.is_some_and(|id| {
+                    peer.ingest
+                        .as_ref()
+                        .is_none_or(|ingest| ingest.transport.id() != id)
+                }) {
+                    return false;
+                }
+                let ended = peer.end_ingest();
+                rooms.tidy(community, user);
+                ended
+            }
+            .boxed()
+        })
+        .await
     }
 
     /// The codec `user` sends `source` in, in `community` (`video/H264`,
     /// `audio/opus`, …), if they send it.
     pub async fn codec(&self, community: Uuid, user: Uuid, source: Source) -> Option<String> {
-        let rooms = self.rooms.lock().await;
-        let producer = rooms
-            .by_community
-            .get(&community)?
-            .peers
-            .get(&user)?
-            .producers
-            .get(&source)?;
-        let codec = producer.rtp_parameters().codecs.first()?;
-        Some(codec_mime(codec))
+        self.on_or_default(community, move |_engine, rooms| {
+            async move {
+                let producer = rooms
+                    .by_community
+                    .get(&community)?
+                    .peers
+                    .get(&user)?
+                    .producers
+                    .get(&source)?;
+                let codec = producer.rtp_parameters().codecs.first()?;
+                Some(codec_mime(codec))
+            }
+            .boxed()
+        })
+        .await
     }
 
     /// An outlet for `user`'s `source` in `community`: a plain RTP
@@ -1123,7 +1312,7 @@ impl Media {
     /// the routing never sees it, and it closes when dropped or when the
     /// producer goes.
     pub async fn outlet(&self, community: Uuid, user: Uuid, source: Source) -> ApiResult<Outlet> {
-        let rooms = self.rooms.lock().await;
+        self.on(community, move |engine, rooms| async move {
         let room = rooms
             .by_community
             .get(&community)
@@ -1134,7 +1323,7 @@ impl Media {
             .get(&source)
             .ok_or_else(ApiError::not_found)?;
         let router = &room.routers[peer.router].router;
-        let mut options = PlainTransportOptions::new(self.settings.listen_info());
+        let mut options = PlainTransportOptions::new(engine.settings.listen_info());
         options.rtcp_mux = false;
         options.comedia = false;
         let transport = router
@@ -1169,44 +1358,50 @@ impl Media {
             transport,
             consumer,
         })
+
+}.boxed()).await?
     }
 
     /// Communities with a router.
     pub async fn communities(&self) -> Vec<Uuid> {
-        self.rooms
-            .lock()
-            .await
-            .by_community
-            .keys()
-            .copied()
-            .collect()
+        self.rooms.keys()
     }
 
     /// Members with a transport in `community`.
     pub async fn members(&self, community: Uuid) -> Vec<Uuid> {
-        let rooms = self.rooms.lock().await;
-        rooms
-            .by_community
-            .get(&community)
-            .map(|room| room.peers.keys().copied().collect())
-            .unwrap_or_default()
+        self.on_or_default(community, move |_engine, rooms| {
+            async move {
+                rooms
+                    .by_community
+                    .get(&community)
+                    .map(|room| room.peers.keys().copied().collect())
+                    .unwrap_or_default()
+            }
+            .boxed()
+        })
+        .await
     }
 
     /// What each member sends in `community`: member and source.
     pub async fn senders(&self, community: Uuid) -> Vec<(Uuid, Source)> {
-        let rooms = self.rooms.lock().await;
-        rooms
-            .by_community
-            .get(&community)
-            .map(|room| {
-                room.peers
-                    .iter()
-                    .flat_map(|(user, peer)| {
-                        peer.producers.keys().map(move |source| (*user, *source))
+        self.on_or_default(community, move |_engine, rooms| {
+            async move {
+                rooms
+                    .by_community
+                    .get(&community)
+                    .map(|room| {
+                        room.peers
+                            .iter()
+                            .flat_map(|(user, peer)| {
+                                peer.producers.keys().map(move |source| (*user, *source))
+                            })
+                            .collect()
                     })
-                    .collect()
-            })
-            .unwrap_or_default()
+                    .unwrap_or_default()
+            }
+            .boxed()
+        })
+        .await
     }
 
     /// Members sending a microphone in `community`.
@@ -1223,43 +1418,66 @@ impl Media {
     /// every consumer of it: the server taking down what a member may no
     /// longer send. The producer's id, if there was one.
     pub async fn stop(&self, community: Uuid, user: Uuid, source: Source) -> Option<ProducerId> {
-        let mut rooms = self.rooms.lock().await;
-        let peer = rooms
-            .by_community
-            .get_mut(&community)?
-            .peers
-            .get_mut(&user)?;
-        // Dropping the producer closes it, and its consumers with it.
-        let stopped = peer.producers.remove(&source).map(|producer| producer.id());
-        peer.end_empty_ingest();
-        rooms.tidy(community, user);
-        stopped
+        self.on_or_default(community, move |_engine, rooms| {
+            async move {
+                let peer = rooms
+                    .by_community
+                    .get_mut(&community)?
+                    .peers
+                    .get_mut(&user)?;
+                // Dropping the producer closes it, and its consumers with it.
+                let stopped = peer.producers.remove(&source).map(|producer| producer.id());
+                peer.end_empty_ingest();
+                rooms.tidy(community, user);
+                stopped
+            }
+            .boxed()
+        })
+        .await
     }
 
     /// Closes `user`'s producer `id`, as their client stopping it. Returns
     /// its community and source.
     pub async fn close_producer(&self, id: ProducerId, user: Uuid) -> ApiResult<(Uuid, Source)> {
-        let mut rooms = self.rooms.lock().await;
-        let mut closed = None;
-        for (community, room) in &mut rooms.by_community {
-            let Some(peer) = room.peers.get_mut(&user) else {
-                continue;
+        // Looked for in each community with a room (one per server, in practice).
+        // A community that refuses is skipped, not taken as the answer: the
+        // producer may be in another, and only if it is nowhere does the
+        // refusal stand.
+        let mut refused = None;
+        for community in self.rooms.keys() {
+            let closed = match self
+                .on(community, move |_engine, rooms| {
+                    async move {
+                        let peer = rooms
+                            .by_community
+                            .get_mut(&community)?
+                            .peers
+                            .get_mut(&user)?;
+                        let source = peer
+                            .producers
+                            .iter()
+                            .find(|(_, producer)| producer.id() == id)
+                            .map(|(source, _)| *source)?;
+                        peer.producers.remove(&source);
+                        peer.end_empty_ingest();
+                        rooms.tidy(community, user);
+                        Some(source)
+                    }
+                    .boxed()
+                })
+                .await
+            {
+                Ok(closed) => closed,
+                Err(error) => {
+                    refused = Some(error);
+                    continue;
+                }
             };
-            let found = peer
-                .producers
-                .iter()
-                .find(|(_, producer)| producer.id() == id)
-                .map(|(source, _)| *source);
-            if let Some(source) = found {
-                peer.producers.remove(&source);
-                peer.end_empty_ingest();
-                closed = Some((*community, source));
-                break;
+            if let Some(source) = closed {
+                return Ok((community, source));
             }
         }
-        let (community, source) = closed.ok_or_else(ApiError::not_found)?;
-        rooms.tidy(community, user);
-        Ok((community, source))
+        Err(refused.unwrap_or_else(ApiError::not_found))
     }
 
     /// Caps which simulcast or SVC layers `user`'s consumer `id` receives:
@@ -1272,17 +1490,37 @@ impl Media {
         user: Uuid,
         layers: ConsumerLayers,
     ) -> ApiResult<()> {
-        let consumer = {
-            let rooms = self.rooms.lock().await;
-            rooms
-                .by_community
-                .values()
-                .filter_map(|room| room.peers.get(&user))
-                .flat_map(|peer| peer.consumers.values())
-                .find(|consumer| consumer.id() == id)
-                .cloned()
+        let (mut found, mut refused) = (None, None);
+        for community in self.rooms.keys() {
+            found = match self
+                .on(community, move |_engine, rooms| {
+                    async move {
+                        rooms
+                            .by_community
+                            .get(&community)?
+                            .peers
+                            .get(&user)?
+                            .consumers
+                            .values()
+                            .find(|consumer| consumer.id() == id)
+                            .cloned()
+                    }
+                    .boxed()
+                })
+                .await
+            {
+                Ok(found) => found,
+                // Skipped like close_producer's.
+                Err(error) => {
+                    refused = Some(error);
+                    continue;
+                }
+            };
+            if found.is_some() {
+                break;
+            }
         }
-        .ok_or_else(ApiError::not_found)?;
+        let consumer = found.ok_or_else(|| refused.unwrap_or_else(ApiError::not_found))?;
         // Held while setting them, so the raise after a start on the lowest
         // layer cannot land after the viewer's own choice. Only a choice
         // mediasoup took counts: a refused one leaves the raise to come.
@@ -1303,21 +1541,26 @@ impl Media {
     /// Closes all of `user`'s transports in `community`, with everything on
     /// them. `false` when they had none.
     pub async fn close_member(&self, community: Uuid, user: Uuid) -> bool {
-        let mut rooms = self.rooms.lock().await;
-        let rooms = &mut *rooms;
-        let Some(room) = rooms.by_community.get_mut(&community) else {
-            return false;
-        };
-        let Some(peer) = room.peers.remove(&user) else {
-            return false;
-        };
-        for transport in peer.transports.values() {
-            rooms.owners.remove(&transport.id());
-        }
-        if room.peers.is_empty() {
-            rooms.by_community.remove(&community);
-        }
-        true
+        self.on_or_default(community, move |engine, rooms| {
+            async move {
+                let rooms = &mut *rooms;
+                let Some(room) = rooms.by_community.get_mut(&community) else {
+                    return false;
+                };
+                let Some(peer) = room.peers.remove(&user) else {
+                    return false;
+                };
+                for transport in peer.transports.values() {
+                    engine.owners().remove(&transport.id());
+                }
+                if room.peers.is_empty() {
+                    rooms.by_community.remove(&community);
+                }
+                true
+            }
+            .boxed()
+        })
+        .await
     }
 
     /// Closes `user`'s own transports in `community`, with what runs on
@@ -1327,34 +1570,40 @@ impl Media {
         &self,
         community: Uuid,
         user: Uuid,
-        still_gone: impl FnOnce() -> Option<H>,
+        still_gone: impl FnOnce() -> Option<H> + Send + 'static,
     ) -> bool {
-        let mut rooms = self.rooms.lock().await;
-        // Asked again under the lock, and held while closing, so a return
-        // keeps their media or comes after the close.
-        let Some(_held) = still_gone() else {
-            return false;
-        };
-        let rooms = &mut *rooms;
-        let Some(peer) = rooms
-            .by_community
-            .get_mut(&community)
-            .and_then(|room| room.peers.get_mut(&user))
-        else {
-            return false;
-        };
-        if peer.transports.is_empty() {
-            return false;
-        }
-        for (_, transport) in peer.transports.drain() {
-            rooms.owners.remove(&transport.id());
-        }
-        let ingest = peer.ingest.as_ref().map(|i| i.sources.clone());
-        peer.producers
-            .retain(|source, _| ingest.as_ref().is_some_and(|i| i.contains(source)));
-        peer.consumers.clear();
-        rooms.tidy(community, user);
-        true
+        self.on_or_default(community, move |engine, rooms| {
+            async move {
+                // Asked when the close runs, not while it waits its turn, and
+                // held until it is done: a return keeps their media or comes
+                // after the close, and never waits for other requests.
+                let Some(_held) = still_gone() else {
+                    return false;
+                };
+                let rooms = &mut *rooms;
+                let Some(peer) = rooms
+                    .by_community
+                    .get_mut(&community)
+                    .and_then(|room| room.peers.get_mut(&user))
+                else {
+                    return false;
+                };
+                if peer.transports.is_empty() {
+                    return false;
+                }
+                for (_, transport) in peer.transports.drain() {
+                    engine.owners().remove(&transport.id());
+                }
+                let ingest = peer.ingest.as_ref().map(|i| i.sources.clone());
+                peer.producers
+                    .retain(|source, _| ingest.as_ref().is_some_and(|i| i.contains(source)));
+                peer.consumers.clear();
+                rooms.tidy(community, user);
+                true
+            }
+            .boxed()
+        })
+        .await
     }
 
     /// Applies `community`'s routing. `receives(listener, sender, source)`
@@ -1379,213 +1628,224 @@ impl Media {
     pub async fn route(
         &self,
         community: Uuid,
-        may_know: impl Fn(Uuid, Uuid) -> bool,
-        receives: impl Fn(Uuid, Uuid, Source) -> bool,
+        may_know: impl Fn(Uuid, Uuid) -> bool + Send + Sync + 'static,
+        receives: impl Fn(Uuid, Uuid, Source) -> bool + Send + Sync + 'static,
     ) -> Result<Routed> {
         let mut routed = Routed::default();
-        let mut rooms = self.rooms.lock().await;
-        let rooms = &mut *rooms;
-        let Some(room) = rooms.by_community.get_mut(&community) else {
-            return Ok(routed);
-        };
-        let Room {
-            routers,
-            peers,
-            pipes,
-        } = room;
-        // Each producer, with its sender, source and router.
-        let producers: Vec<(Uuid, Source, ProducerId, usize)> = peers
-            .iter()
-            .flat_map(|(user, peer)| {
-                peer.producers
+        self.on(community, move |engine, rooms| {
+            async move {
+                let rooms = &mut *rooms;
+                let Some(room) = rooms.by_community.get_mut(&community) else {
+                    return Ok(routed);
+                };
+                let Room {
+                    routers,
+                    peers,
+                    pipes,
+                } = room;
+                // Each producer, with its sender, source and router.
+                let producers: Vec<(Uuid, Source, ProducerId, usize)> = peers
                     .iter()
-                    .map(move |(source, producer)| (*user, *source, producer.id(), peer.router))
-            })
-            .collect();
-        let sent: HashMap<ProducerId, (Uuid, Source)> = producers
-            .iter()
-            .map(|&(sender, source, producer, _)| (producer, (sender, source)))
-            .collect();
-        // Whether `listener` should have a consumer of `sender`'s `source`.
-        let keeps = |listener: Uuid, sender: Uuid, source: Source, ran: bool| match source {
-            Source::Microphone => {
-                ran || may_know(listener, sender) || receives(listener, sender, source)
-            }
-            _ => receives(listener, sender, source),
-        };
-        let wanted = |listener: Uuid, producer: &ProducerId| {
-            sent.get(producer)
-                .is_some_and(|&(sender, source)| receives(listener, sender, source))
-        };
-        let mut failure = None;
-        // Consumers whose producer is gone, and those no longer the
-        // listener's to have, are closed; the missing ones are made, paused.
-        for (&listener, peer) in peers.iter_mut() {
-            let gone: Vec<ProducerId> = peer
-                .consumers
-                .iter()
-                .filter(|(producer, consumer)| {
-                    consumer.closed()
-                        || sent.get(producer).is_none_or(|&(sender, source)| {
-                            !keeps(listener, sender, source, peer.heard.contains(producer))
+                    .flat_map(|(user, peer)| {
+                        peer.producers.iter().map(move |(source, producer)| {
+                            (*user, *source, producer.id(), peer.router)
                         })
-                })
-                .map(|(producer, _)| *producer)
-                .collect();
-            for producer in gone {
-                if let Some(consumer) = peer.consumers.remove(&producer) {
-                    routed.closed.push((listener, consumer.id()));
-                }
-            }
-            let consumers = &peer.consumers;
-            peer.heard
-                .retain(|producer| consumers.contains_key(producer));
-            let (Some(transport), Some(capabilities)) = (
-                peer.transports.get(&Direction::Recv),
-                peer.rtp_capabilities.as_ref(),
-            ) else {
-                continue;
-            };
-            let here = peer.router;
-            for &(sender, source, producer, there) in &producers {
-                if sender == listener
-                    || !keeps(listener, sender, source, false)
-                    || peer.consumers.contains_key(&producer)
-                {
-                    continue;
-                }
-                // From another router, through a pipe into the listener's.
-                if there != here && !pipes.contains_key(&(producer, here)) {
-                    match routers[there]
-                        .router
-                        .pipe_producer_to_router(
-                            producer,
-                            PipeToRouterOptions::new(routers[here].router.clone()),
-                        )
-                        .await
-                    {
-                        Ok(pair) => {
-                            pipes.insert(
-                                (producer, here),
-                                Pipe {
-                                    _consumer: pair.pipe_consumer,
-                                    _producer: pair.pipe_producer.into_inner(),
-                                },
-                            );
+                    })
+                    .collect();
+                let sent: HashMap<ProducerId, (Uuid, Source)> = producers
+                    .iter()
+                    .map(|&(sender, source, producer, _)| (producer, (sender, source)))
+                    .collect();
+                // Whether `listener` should have a consumer of `sender`'s `source`.
+                let keeps = |listener: Uuid, sender: Uuid, source: Source, ran: bool| match source {
+                    Source::Microphone => {
+                        ran || may_know(listener, sender) || receives(listener, sender, source)
+                    }
+                    _ => receives(listener, sender, source),
+                };
+                let wanted = |listener: Uuid, producer: &ProducerId| {
+                    sent.get(producer)
+                        .is_some_and(|&(sender, source)| receives(listener, sender, source))
+                };
+                let mut failure = None;
+                // Consumers whose producer is gone, and those no longer the
+                // listener's to have, are closed; the missing ones are made, paused.
+                for (&listener, peer) in peers.iter_mut() {
+                    let gone: Vec<ProducerId> = peer
+                        .consumers
+                        .iter()
+                        .filter(|(producer, consumer)| {
+                            consumer.closed()
+                                || sent.get(producer).is_none_or(|&(sender, source)| {
+                                    !keeps(listener, sender, source, peer.heard.contains(producer))
+                                })
+                        })
+                        .map(|(producer, _)| *producer)
+                        .collect();
+                    for producer in gone {
+                        if let Some(consumer) = peer.consumers.remove(&producer) {
+                            routed.closed.push((listener, consumer.id()));
                         }
-                        Err(error) => {
-                            failure.get_or_insert(anyhow::Error::from(error));
+                    }
+                    let consumers = &peer.consumers;
+                    peer.heard
+                        .retain(|producer| consumers.contains_key(producer));
+                    let (Some(transport), Some(capabilities)) = (
+                        peer.transports.get(&Direction::Recv),
+                        peer.rtp_capabilities.as_ref(),
+                    ) else {
+                        continue;
+                    };
+                    let here = peer.router;
+                    for &(sender, source, producer, there) in &producers {
+                        if sender == listener
+                            || !keeps(listener, sender, source, false)
+                            || peer.consumers.contains_key(&producer)
+                        {
                             continue;
                         }
+                        // From another router, through a pipe into the listener's.
+                        if there != here && !pipes.contains_key(&(producer, here)) {
+                            match routers[there]
+                                .router
+                                .pipe_producer_to_router(
+                                    producer,
+                                    PipeToRouterOptions::new(routers[here].router.clone()),
+                                )
+                                .await
+                            {
+                                Ok(pair) => {
+                                    pipes.insert(
+                                        (producer, here),
+                                        Pipe {
+                                            _consumer: pair.pipe_consumer,
+                                            _producer: pair.pipe_producer.into_inner(),
+                                        },
+                                    );
+                                }
+                                Err(error) => {
+                                    failure.get_or_insert(anyhow::Error::from(error));
+                                    continue;
+                                }
+                            }
+                        }
+                        if !routers[here].router.can_consume(&producer, capabilities) {
+                            continue;
+                        }
+                        let mut options = ConsumerOptions::new(producer, capabilities.clone());
+                        options.paused = true;
+                        if source.kind() == MediaKind::Video {
+                            options.preferred_layers = Some(LOWEST_LAYERS);
+                            options.app_data = AppData::new(Layering::default());
+                        }
+                        match transport.consume(options).await {
+                            Ok(consumer) => {
+                                raise_once_forwarding(&consumer);
+                                routed.created.push(Created {
+                                    listener,
+                                    sender,
+                                    source,
+                                    consumer: Consumed {
+                                        id: consumer.id(),
+                                        producer_id: producer,
+                                        kind: consumer.kind(),
+                                        rtp_parameters: consumer.rtp_parameters().clone(),
+                                    },
+                                });
+                                peer.consumers.insert(producer, consumer);
+                            }
+                            Err(error) => {
+                                failure.get_or_insert(anyhow::Error::from(error));
+                            }
+                        }
                     }
                 }
-                if !routers[here].router.can_consume(&producer, capabilities) {
-                    continue;
-                }
-                let mut options = ConsumerOptions::new(producer, capabilities.clone());
-                options.paused = true;
-                if source.kind() == MediaKind::Video {
-                    options.preferred_layers = Some(LOWEST_LAYERS);
-                    options.app_data = AppData::new(Layering::default());
-                }
-                match transport.consume(options).await {
-                    Ok(consumer) => {
-                        raise_once_forwarding(&consumer);
-                        routed.created.push(Created {
-                            listener,
-                            sender,
-                            source,
-                            consumer: Consumed {
-                                id: consumer.id(),
-                                producer_id: producer,
-                                kind: consumer.kind(),
-                                rtp_parameters: consumer.rtp_parameters().clone(),
-                            },
-                        });
-                        peer.consumers.insert(producer, consumer);
-                    }
-                    Err(error) => {
-                        failure.get_or_insert(anyhow::Error::from(error));
-                    }
-                }
-            }
-        }
-        // Pipes no listener consumes any more are closed.
-        let home: HashMap<ProducerId, usize> = producers
-            .iter()
-            .map(|&(_, _, producer, there)| (producer, there))
-            .collect();
-        let piped: HashSet<(ProducerId, usize)> = peers
-            .values()
-            .flat_map(|peer| {
-                peer.consumers
-                    .keys()
-                    .filter(|producer| {
-                        home.get(producer)
-                            .is_some_and(|&there| there != peer.router)
+                // Pipes no listener consumes any more are closed.
+                let home: HashMap<ProducerId, usize> = producers
+                    .iter()
+                    .map(|&(_, _, producer, there)| (producer, there))
+                    .collect();
+                let piped: HashSet<(ProducerId, usize)> = peers
+                    .values()
+                    .flat_map(|peer| {
+                        peer.consumers
+                            .keys()
+                            .filter(|producer| {
+                                home.get(producer)
+                                    .is_some_and(|&there| there != peer.router)
+                            })
+                            .map(|producer| (*producer, peer.router))
                     })
-                    .map(|producer| (*producer, peer.router))
-            })
-            .collect();
-        pipes.retain(|key, _| piped.contains(key));
-        // Pause first.
-        for (&listener, peer) in peers.iter() {
-            for (producer, consumer) in &peer.consumers {
-                if !wanted(listener, producer)
-                    && !consumer.paused()
-                    && let Err(error) = pause(consumer).await
-                {
-                    routed.cut_off.push(listener);
-                    failure.get_or_insert(error.into());
-                    break;
+                    .collect();
+                pipes.retain(|key, _| piped.contains(key));
+                // Pause first.
+                for (&listener, peer) in peers.iter() {
+                    for (producer, consumer) in &peer.consumers {
+                        if !wanted(listener, producer)
+                            && !consumer.paused()
+                            && let Err(error) = pause(consumer).await
+                        {
+                            routed.cut_off.push(listener);
+                            failure.get_or_insert(error.into());
+                            break;
+                        }
+                    }
+                }
+                // Who could not be paused is cut off before anyone is resumed.
+                for &listener in &routed.cut_off {
+                    rooms.cut_off(
+                        &mut engine.owners(),
+                        community,
+                        listener,
+                        &mut routed.closed,
+                    );
+                }
+                // What this pass made for them they were never told of: neither
+                // made nor closed, for them.
+                let unannounced: HashSet<ConsumerId> = routed
+                    .created
+                    .iter()
+                    .filter(|made| routed.cut_off.contains(&made.listener))
+                    .map(|made| made.consumer.id)
+                    .collect();
+                routed
+                    .created
+                    .retain(|made| !unannounced.contains(&made.consumer.id));
+                routed
+                    .closed
+                    .retain(|(_, consumer)| !unannounced.contains(consumer));
+                // Then resume.
+                let peers = rooms
+                    .by_community
+                    .get_mut(&community)
+                    .map(|room| &mut room.peers);
+                for (&listener, peer) in peers.into_iter().flatten() {
+                    for (producer, consumer) in &peer.consumers {
+                        if !wanted(listener, producer) {
+                            continue;
+                        }
+                        // Heard only once it runs: a consumer whose resume failed
+                        // has still never run, and closes like any other that has
+                        // not once its speaker is out of sight.
+                        if consumer.paused()
+                            && let Err(error) = consumer.resume().await
+                        {
+                            failure.get_or_insert(error.into());
+                            continue;
+                        }
+                        peer.heard.insert(*producer);
+                    }
+                }
+                // Reported once the room is done, so the next pass retries.
+                match failure {
+                    None => Ok(routed),
+                    Some(error) => Err(error.context(RouteFailed(routed))),
                 }
             }
-        }
-        // Who could not be paused is cut off before anyone is resumed.
-        for &listener in &routed.cut_off {
-            rooms.cut_off(community, listener, &mut routed.closed);
-        }
-        // What this pass made for them they were never told of: neither
-        // made nor closed, for them.
-        let unannounced: HashSet<ConsumerId> = routed
-            .created
-            .iter()
-            .filter(|made| routed.cut_off.contains(&made.listener))
-            .map(|made| made.consumer.id)
-            .collect();
-        routed
-            .created
-            .retain(|made| !unannounced.contains(&made.consumer.id));
-        routed
-            .closed
-            .retain(|(_, consumer)| !unannounced.contains(consumer));
-        // Then resume.
-        let peers = rooms
-            .by_community
-            .get_mut(&community)
-            .map(|room| &mut room.peers);
-        for (&listener, peer) in peers.into_iter().flatten() {
-            for (producer, consumer) in &peer.consumers {
-                if !wanted(listener, producer) {
-                    continue;
-                }
-                // Heard only once it runs: a consumer whose resume failed
-                // has still never run, and closes like any other that has
-                // not once its speaker is out of sight.
-                if consumer.paused()
-                    && let Err(error) = consumer.resume().await
-                {
-                    failure.get_or_insert(error.into());
-                    continue;
-                }
-                peer.heard.insert(*producer);
-            }
-        }
-        // Reported once the room is done, so the next pass retries.
-        match failure {
-            None => Ok(routed),
-            Some(error) => Err(error.context(RouteFailed(routed))),
-        }
+            .boxed()
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("{}", error.message()))?
     }
 
     /// What `listener` receives in `community` now, sorted: sender and
@@ -1620,38 +1880,43 @@ impl Media {
         community: Uuid,
         listener: Uuid,
     ) -> Vec<(Uuid, Source, Consumed, bool)> {
-        let rooms = self.rooms.lock().await;
-        let Some(room) = rooms.by_community.get(&community) else {
-            return Vec::new();
-        };
-        let Some(peer) = room.peers.get(&listener) else {
-            return Vec::new();
-        };
-        room.peers
-            .iter()
-            .flat_map(|(sender, theirs)| {
-                theirs
-                    .producers
+        self.on_or_default(community, move |_engine, rooms| {
+            async move {
+                let Some(room) = rooms.by_community.get(&community) else {
+                    return Vec::new();
+                };
+                let Some(peer) = room.peers.get(&listener) else {
+                    return Vec::new();
+                };
+                room.peers
                     .iter()
-                    .map(move |(source, producer)| (*sender, *source, producer))
-            })
-            .filter_map(|(sender, source, producer)| {
-                let consumer = peer.consumers.get(&producer.id())?;
-                (!consumer.closed()).then(|| {
-                    (
-                        sender,
-                        source,
-                        Consumed {
-                            id: consumer.id(),
-                            producer_id: producer.id(),
-                            kind: consumer.kind(),
-                            rtp_parameters: consumer.rtp_parameters().clone(),
-                        },
-                        consumer.paused(),
-                    )
-                })
-            })
-            .collect()
+                    .flat_map(|(sender, theirs)| {
+                        theirs
+                            .producers
+                            .iter()
+                            .map(move |(source, producer)| (*sender, *source, producer))
+                    })
+                    .filter_map(|(sender, source, producer)| {
+                        let consumer = peer.consumers.get(&producer.id())?;
+                        (!consumer.closed()).then(|| {
+                            (
+                                sender,
+                                source,
+                                Consumed {
+                                    id: consumer.id(),
+                                    producer_id: producer.id(),
+                                    kind: consumer.kind(),
+                                    rtp_parameters: consumer.rtp_parameters().clone(),
+                                },
+                                consumer.paused(),
+                            )
+                        })
+                    })
+                    .collect()
+            }
+            .boxed()
+        })
+        .await
     }
 }
 
@@ -2554,11 +2819,7 @@ mod tests {
             .produce(send.id(), alice, Source::Microphone, parameters)
             .await
             .unwrap();
-        let pipes = || async {
-            media.rooms.lock().await.by_community[&community]
-                .pipes
-                .len()
-        };
+        let pipes = || async { media.peek(community, |room| room.pipes.len()).await };
         let routed = media
             .route(community, |_, _| true, |_, _, _| true)
             .await
@@ -2902,7 +3163,7 @@ mod tests {
         );
 
         // Bob hears alice; bravo hears nobody.
-        let hears = |listener: Uuid, speaker: Uuid, _| listener == bob && speaker == alice;
+        let hears = move |listener: Uuid, speaker: Uuid, _| listener == bob && speaker == alice;
         media.route(community, |_, _| true, hears).await.unwrap();
         assert_eq!(media.hearing(community, bob).await, vec![alice]);
         assert!(media.hearing(community, bravo).await.is_empty());
@@ -2926,10 +3187,11 @@ mod tests {
         // Closing bob's receiving transport stops his media and forgets his
         // consumer, while his sending transport stays.
         drop(media.plain_transport(community, bob, None).await.unwrap());
-        let bob_transport = {
-            let rooms = media.rooms.lock().await;
-            rooms.by_community[&community].peers[&bob].transports[&Direction::Recv].id()
-        };
+        let bob_transport = media
+            .peek(community, move |room| {
+                room.peers[&bob].transports[&Direction::Recv].id()
+            })
+            .await;
         media.close_transport(bob_transport, bob).await.unwrap();
         // Dropping the last handle sends the worker its close request
         // without waiting for it.
@@ -3008,7 +3270,7 @@ mod tests {
                 pipes: HashMap::new(),
             },
         );
-        rooms.cut_off(community, listener, &mut Vec::new());
+        rooms.cut_off(&mut HashMap::new(), community, listener, &mut Vec::new());
         assert!(rooms.by_community.is_empty());
     }
 
@@ -3073,31 +3335,36 @@ mod tests {
         media
             .route(
                 community,
-                |_, speaker| speaker != erin,
-                |_, speaker, _| speaker == alice,
+                move |_, speaker| speaker != erin,
+                move |_, speaker, _| speaker == alice,
             )
             .await
             .unwrap();
-        let (_resumed, bobs) = {
-            let rooms = media.rooms.lock().await;
-            let room = &rooms.by_community[&community];
-            let alices = room.peers[&alice].producers[&Source::Microphone].id();
-            let carols = room.peers[&carol].producers[&Source::Microphone].id();
-            FAIL_PAUSE.set(Some(room.peers[&bob].consumers[&alices].id()));
-            let order = order.clone();
-            let bobs: HashSet<ConsumerId> = room.peers[&bob]
-                .consumers
-                .values()
-                .map(Consumer::id)
-                .collect();
-            (
-                room.peers[&dave].consumers[&carols]
-                    .on_resume(move || order.lock().unwrap().push("dave hears carol")),
-                bobs,
-            )
-        };
+        let theirs_order = order.clone();
+        let (_resumed, bobs) = media
+            .peek(community, move |room| {
+                let alices = room.peers[&alice].producers[&Source::Microphone].id();
+                let carols = room.peers[&carol].producers[&Source::Microphone].id();
+                FAIL_PAUSE.set(Some(room.peers[&bob].consumers[&alices].id()));
+                let order = theirs_order.clone();
+                let bobs: HashSet<ConsumerId> = room.peers[&bob]
+                    .consumers
+                    .values()
+                    .map(Consumer::id)
+                    .collect();
+                (
+                    room.peers[&dave].consumers[&carols]
+                        .on_resume(move || order.lock().unwrap().push("dave hears carol")),
+                    bobs,
+                )
+            })
+            .await;
         let routed = media
-            .route(community, |_, _| true, |_, speaker, _| speaker == carol)
+            .route(
+                community,
+                |_, _| true,
+                move |_, speaker, _| speaker == carol,
+            )
             .await;
         FAIL_PAUSE.set(None);
         let failed = routed.expect_err("the failure is reported");
@@ -3169,31 +3436,42 @@ mod tests {
                 .unwrap();
         }
         media
-            .route(community, |_, _| true, |_, speaker, _| speaker == alice)
+            .route(
+                community,
+                |_, _| true,
+                move |_, speaker, _| speaker == alice,
+            )
             .await
             .unwrap();
         assert_eq!(media.hearing(community, bob).await, vec![alice]);
         let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let _handlers: Vec<_> = {
-            let rooms = media.rooms.lock().await;
-            let room = &rooms.by_community[&community];
-            let peer = &room.peers[&bob];
-            [alice, carol]
-                .into_iter()
-                .flat_map(|speaker| {
-                    let producer = room.peers[&speaker].producers[&Source::Microphone].id();
-                    let consumer = &peer.consumers[&producer];
-                    let (paused, resumed) = (order.clone(), order.clone());
-                    [
-                        consumer.on_pause(move || paused.lock().unwrap().push(("pause", speaker))),
-                        consumer
-                            .on_resume(move || resumed.lock().unwrap().push(("resume", speaker))),
-                    ]
-                })
-                .collect()
-        };
+        let theirs_order = order.clone();
+        let _handlers: Vec<_> = media
+            .peek(community, move |room| {
+                let peer = &room.peers[&bob];
+                [alice, carol]
+                    .into_iter()
+                    .flat_map(|speaker| {
+                        let producer = room.peers[&speaker].producers[&Source::Microphone].id();
+                        let consumer = &peer.consumers[&producer];
+                        let (paused, resumed) = (theirs_order.clone(), theirs_order.clone());
+                        [
+                            consumer
+                                .on_pause(move || paused.lock().unwrap().push(("pause", speaker))),
+                            consumer.on_resume(move || {
+                                resumed.lock().unwrap().push(("resume", speaker))
+                            }),
+                        ]
+                    })
+                    .collect()
+            })
+            .await;
         media
-            .route(community, |_, _| true, |_, speaker, _| speaker == carol)
+            .route(
+                community,
+                |_, _| true,
+                move |_, speaker, _| speaker == carol,
+            )
             .await
             .unwrap();
         assert_eq!(media.hearing(community, bob).await, vec![carol]);
@@ -3201,5 +3479,199 @@ mod tests {
             *order.lock().unwrap(),
             vec![("pause", alice), ("resume", carol)]
         );
+    }
+
+    /// A router's worker counts it only while the router exists: a room
+    /// dropped with its last member frees its workers for the next one.
+    #[tokio::test]
+    async fn a_removed_room_frees_its_worker_load() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let media = Media::start(
+            Settings::new(ip, None, 44000..=44099, 2)
+                .unwrap()
+                .with_router_peers(1),
+        )
+        .await
+        .unwrap();
+        let community = Uuid::now_v7();
+        let (alice, bob) = (Uuid::now_v7(), Uuid::now_v7());
+        drop(media.plain_transport(community, alice, None).await.unwrap());
+        drop(media.plain_transport(community, bob, None).await.unwrap());
+        assert_eq!(media.loads(), vec![1, 1]);
+        assert!(media.close_member(community, alice).await);
+        assert!(media.close_member(community, bob).await);
+        assert_eq!(media.loads(), vec![0, 0]);
+    }
+
+    /// Only the member who sends a producer can close it.
+    #[tokio::test]
+    async fn close_producer_closes_only_the_members_own() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let media = Media::start(Settings::new(ip, None, 44100..=44199, 1).unwrap())
+            .await
+            .unwrap();
+        let community = Uuid::now_v7();
+        let member = Uuid::now_v7();
+        let send = media
+            .plain_transport(community, member, None)
+            .await
+            .unwrap();
+        let parameters: RtpParameters = serde_json::from_value(serde_json::json!({
+            "codecs": [{
+                "mimeType": "audio/opus", "payloadType": 100, "clockRate": 48000,
+                "channels": 2, "parameters": {}, "rtcpFeedback": []
+            }],
+            "headerExtensions": [],
+            "encodings": [{ "ssrc": 2222 }],
+            "rtcp": { "cname": "member", "reducedSize": true }
+        }))
+        .unwrap();
+        let id = media
+            .produce(send.id(), member, Source::Microphone, parameters)
+            .await
+            .unwrap();
+        assert!(media.close_producer(id, Uuid::now_v7()).await.is_err());
+        assert_eq!(
+            media.close_producer(id, member).await.unwrap(),
+            (community, Source::Microphone)
+        );
+    }
+
+    /// A request whose caller stops waiting (an HTTP client gone) still
+    /// finishes: nothing is left half made.
+    #[tokio::test]
+    async fn a_dropped_request_still_finishes() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let media = Media::start(Settings::new(ip, None, 44200..=44299, 1).unwrap())
+            .await
+            .unwrap();
+        let community = Uuid::now_v7();
+        let alice = Uuid::now_v7();
+        // Started (one poll sends the work on its way), then abandoned.
+        let mut request = Box::pin(media.create_transport(community, alice, Direction::Send, None));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        drop(request);
+        let mut members = Vec::new();
+        for _ in 0..100 {
+            members = media.members(community).await;
+            if !members.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(members, vec![alice]);
+    }
+
+    /// A returning member waits for their own close only, never for the
+    /// requests queued ahead of it in the community: the hold that keeps
+    /// them out is asked for when the close runs, not when it is queued.
+    #[tokio::test]
+    async fn close_app_asks_for_its_hold_only_when_it_runs() {
+        use std::sync::atomic::AtomicBool;
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let media = Arc::new(
+            Media::start(Settings::new(ip, None, 44300..=44399, 1).unwrap())
+                .await
+                .unwrap(),
+        );
+        let (community, alice) = (Uuid::now_v7(), Uuid::now_v7());
+        drop(media.plain_transport(community, alice, None).await.unwrap());
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let busy = tokio::spawn({
+            let media = media.clone();
+            async move {
+                media
+                    .on(community, move |_engine, _rooms| {
+                        async move {
+                            let _ = held.await;
+                        }
+                        .boxed()
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let asked = Arc::new(AtomicBool::new(false));
+        let close = tokio::spawn({
+            let (media, asked) = (media.clone(), asked.clone());
+            async move {
+                media
+                    .close_app(community, alice, move || {
+                        asked.store(true, Ordering::SeqCst);
+                        Some(())
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!asked.load(Ordering::SeqCst), "asked while still queued");
+        release.send(()).unwrap();
+        busy.await.unwrap().unwrap();
+        assert!(close.await.unwrap());
+        assert!(asked.load(Ordering::SeqCst));
+    }
+
+    /// A community too busy to answer does not keep another community's
+    /// producer from being found and closed.
+    #[tokio::test]
+    async fn a_busy_community_does_not_hide_anothers_producer() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let media = Arc::new(
+            Media::start(Settings::new(ip, None, 44400..=44499, 1).unwrap())
+                .await
+                .unwrap(),
+        );
+        let (community, member) = (Uuid::now_v7(), Uuid::now_v7());
+        let send = media
+            .plain_transport(community, member, None)
+            .await
+            .unwrap();
+        let parameters: RtpParameters = serde_json::from_value(serde_json::json!({
+            "codecs": [{
+                "mimeType": "audio/opus", "payloadType": 100, "clockRate": 48000,
+                "channels": 2, "parameters": {}, "rtcpFeedback": []
+            }],
+            "headerExtensions": [],
+            "encodings": [{ "ssrc": 3333 }],
+            "rtcp": { "cname": "member", "reducedSize": true }
+        }))
+        .unwrap();
+        let id = media
+            .produce(send.id(), member, Source::Microphone, parameters)
+            .await
+            .unwrap();
+        // Another community, asked first, whose task is stuck with a full
+        // mailbox (one running, MAILBOX waiting).
+        let busy = loop {
+            let other = Uuid::now_v7();
+            drop(media.capabilities(other).await.unwrap());
+            if media.communities().await.first() == Some(&other) {
+                break other;
+            }
+        };
+        let (release, held) = tokio::sync::watch::channel(false);
+        let mut stuck = Vec::new();
+        for _ in 0..=MAILBOX {
+            let (media, mut held) = (media.clone(), held.clone());
+            stuck.push(tokio::spawn(async move {
+                media
+                    .on(busy, move |_engine, _rooms| {
+                        async move {
+                            let _ = held.wait_for(|go| *go).await;
+                        }
+                        .boxed()
+                    })
+                    .await
+            }));
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            media.close_producer(id, member).await.unwrap(),
+            (community, Source::Microphone)
+        );
+        release.send(true).unwrap();
+        for task in stuck {
+            let _ = task.await;
+        }
     }
 }
