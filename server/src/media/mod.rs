@@ -49,10 +49,10 @@ use tokio::sync::Mutex;
 use actors::{Actors, Refused};
 
 /// Requests a community's task holds before it answers `Busy`.
-const MAILBOX: usize = 256;
+pub(crate) const MAILBOX: usize = 256;
 use uuid::Uuid;
 
-mod actors;
+pub(crate) mod actors;
 mod whip;
 
 use crate::{
@@ -776,6 +776,30 @@ impl Media {
         })
         .await
         .expect("answered")
+    }
+
+    /// Holds `community`'s task busy until `until` resolves (or is
+    /// dropped); returns once the holding job runs.
+    #[cfg(test)]
+    pub(crate) async fn hold(
+        self: &Arc<Self>,
+        community: Uuid,
+        until: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (running, started) = tokio::sync::oneshot::channel();
+        let media = self.clone();
+        tokio::spawn(async move {
+            media
+                .on(community, move |_engine, _rooms| {
+                    async move {
+                        let _ = running.send(());
+                        let _ = until.await;
+                    }
+                    .boxed()
+                })
+                .await
+        });
+        started.await.expect("the hold runs");
     }
 
     /// Routers on each worker, across every community.

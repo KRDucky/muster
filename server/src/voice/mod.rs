@@ -22,23 +22,35 @@ mod routing;
 mod states;
 mod transmit;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Router;
+use futures_util::future::BoxFuture;
+use uuid::Uuid;
 
-use crate::{AppState, api::ApiError, media::Media};
+use crate::{
+    AppState,
+    api::ApiError,
+    media::{
+        self, Media,
+        actors::{Actors, Refused},
+    },
+};
 
 /// The media engine and the state routing keeps beside it.
 pub(crate) struct Server {
     pub(crate) media: Arc<Media>,
     /// Wakes `rooms::run` early, after a change that may remove someone.
     wake: tokio::sync::Notify,
-    /// Held while routing is worked out, so passes do not interleave.
-    routing: tokio::sync::Mutex<()>,
+    /// Each community's routing, worked out in a task of its own, so one
+    /// community's pass never waits on another's. A pass awaits its own
+    /// community's media task; nothing a media task runs awaits this one.
+    routes: Arc<Actors<routing::Routes>>,
+    /// Communities with a background pass waiting in their task (`resync`).
+    queued: Queued,
     /// Whispers and broadcasts in progress.
     transmissions: transmit::Transmissions,
-    /// Background routing passes asked for (`resync`), by community.
-    passes: Passes,
 }
 
 impl Server {
@@ -46,135 +58,68 @@ impl Server {
         Self {
             media,
             wake: tokio::sync::Notify::new(),
-            routing: tokio::sync::Mutex::new(()),
+            routes: Arc::new(Actors::new(media::MAILBOX, routing::Routes::is_idle)),
+            queued: Queued::default(),
             transmissions: transmit::Transmissions::default(),
-            passes: Passes::default(),
         }
     }
 }
 
-/// Background routing passes, coalesced per community: while one runs,
-/// any number of requests queue exactly one more.
+/// Communities with a background pass waiting to run. While one waits,
+/// further requests add nothing: it reads the newest state when it runs.
 #[derive(Clone, Default)]
-struct Passes(Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, bool>>>);
+struct Queued(Arc<std::sync::Mutex<HashSet<Uuid>>>);
 
-impl Passes {
-    /// Asks for a pass over `community`: `true` when the caller should run
-    /// passes (none is running), else one more is queued.
-    fn ask(&self, community: uuid::Uuid) -> bool {
-        let mut asked = self.0.lock().expect("passes lock");
-        match asked.entry(community) {
-            std::collections::hash_map::Entry::Occupied(mut queued) => {
-                queued.insert(true);
-                false
-            }
-            std::collections::hash_map::Entry::Vacant(idle) => {
-                idle.insert(false);
-                true
-            }
-        }
+impl Queued {
+    /// Marks a pass over `community` as waiting: `false` if one already is.
+    fn ask(&self, community: Uuid) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(community)
     }
 
-    /// After a pass over `community`: `true` when another was asked for
-    /// meanwhile and must run; otherwise the community is idle again.
-    fn again(&self, community: uuid::Uuid) -> bool {
-        let mut asked = self.0.lock().expect("passes lock");
-        if asked.get(&community) == Some(&true) {
-            asked.insert(community, false);
-            true
-        } else {
-            asked.remove(&community);
-            false
-        }
+    /// A pass over `community` no longer waits (it starts, or was refused).
+    fn take(&self, community: Uuid) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&community);
     }
 }
 
-impl Passes {
-    /// Asks for a pass over `community`; unless passes run there already,
-    /// starts them (`run`).
-    fn start<P, F>(&self, community: uuid::Uuid, pass: P) -> Option<tokio::task::JoinHandle<()>>
-    where
-        P: Fn() -> F + Send + Sync + 'static,
-        F: std::future::Future<Output = ()> + Send + 'static,
-    {
-        self.ask(community)
-            .then(|| self.clone().run(community, Arc::new(pass)))
+/// Queues `pass` in `community`'s task, unless a pass already waits there;
+/// returns at once. A pass marks itself no longer waiting as it starts, so
+/// a request during a pass queues exactly one more. A request refused for
+/// a full mailbox is logged and forgotten: the next request, or the
+/// regular check, runs it.
+fn queue_pass<S: Default + Send + 'static>(
+    actors: &Arc<Actors<S>>,
+    queued: &Queued,
+    community: Uuid,
+    pass: impl for<'a> FnOnce(&'a mut S) -> BoxFuture<'a, ()> + Send + 'static,
+) {
+    if !queued.ask(community) {
+        return;
     }
-
-    /// Runs `pass` over `community` (marked running) in a task of its own
-    /// until no more is asked for. Each pass is a task of its own, so one
-    /// that panics is logged and the next still runs. Cancelled, the task
-    /// aborts its pass and, once that has stopped, runs on if more was
-    /// asked for meanwhile, else leaves the community idle: never two
-    /// passes at once, and no request lost.
-    fn run<P, F>(self, community: uuid::Uuid, pass: Arc<P>) -> tokio::task::JoinHandle<()>
-    where
-        P: Fn() -> F + Send + Sync + 'static,
-        F: std::future::Future<Output = ()> + Send + 'static,
-    {
-        let mut running = Running {
-            passes: self.clone(),
-            community,
-            pass: None,
-            restart: Some(Box::new({
-                let (passes, pass) = (self.clone(), pass.clone());
-                move || {
-                    passes.run(community, pass);
-                }
-            })),
-        };
-        tokio::spawn(async move {
-            loop {
-                let current = running.pass.insert(tokio::spawn(pass()));
-                if let Err(error) = current.await {
-                    tracing::error!(%community, %error, "voice routing pass panicked");
-                }
-                running.pass.take();
-                if !self.again(community) {
-                    // `again` left the community idle.
-                    running.restart.take();
-                    break;
-                }
+    let (actors, queued) = (actors.clone(), queued.clone());
+    tokio::spawn(async move {
+        let starting = queued.clone();
+        let answer = actors
+            .ask(community, move |state| {
+                starting.take(community);
+                pass(state)
+            })
+            .await;
+        match answer {
+            Ok(()) => {}
+            Err(Refused::Busy) => {
+                queued.take(community);
+                tracing::warn!(%community, "voice routing busy; the next check retries");
             }
-        })
-    }
-}
-
-/// Owned by a task running passes, with the pass it awaits. Dropped
-/// before it finished (cancelled, or the runtime shut down), it settles
-/// the community once that pass has stopped (`Passes::run`).
-struct Running {
-    passes: Passes,
-    community: uuid::Uuid,
-    pass: Option<tokio::task::JoinHandle<()>>,
-    /// Runs the community's passes on; `None` once the task finished.
-    restart: Option<Box<dyn FnOnce() + Send>>,
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let Some(restart) = self.restart.take() else {
-            return;
-        };
-        let (passes, community) = (self.passes.clone(), self.community);
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            // No runtime left: nothing runs any more.
-            passes.0.lock().expect("passes lock").remove(&community);
-            return;
-        };
-        let pass = self.pass.take();
-        if let Some(pass) = &pass {
-            pass.abort();
+            Err(Refused::Failed) => tracing::error!(%community, "voice routing pass panicked"),
         }
-        runtime.spawn(async move {
-            if let Some(pass) = pass {
-                let _ = pass.await;
-            }
-            if passes.again(community) {
-                restart();
-            }
-        });
-    }
+    });
 }
 
 pub use rooms::{reconcile, reconcile_with, run};
@@ -207,105 +152,161 @@ pub(crate) fn voice_unavailable() -> ApiError {
 
 #[cfg(test)]
 mod tests {
-    use super::Passes;
+    use std::sync::Arc;
 
-    #[test]
-    fn passes_coalesce() {
-        let passes = Passes::default();
-        let (one, two) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
-        assert!(passes.ask(one), "idle: run");
-        assert!(passes.ask(two), "communities are independent");
-        // Asked three times while running: one more pass, not three.
-        for _ in 0..3 {
-            assert!(!passes.ask(one));
-        }
-        assert!(passes.again(one));
-        assert!(!passes.again(one));
-        // Idle again.
-        assert!(passes.ask(one));
-        assert!(!passes.again(two));
+    use futures_util::{FutureExt, future::BoxFuture};
+    use tokio::sync::oneshot;
+    use uuid::Uuid;
+
+    use super::{Queued, queue_pass};
+    use crate::media::actors::{Actors, Refused};
+
+    fn counters(capacity: usize) -> Arc<Actors<u32>> {
+        Arc::new(Actors::new(capacity, |_| false))
     }
 
-    /// A pass that panics is logged; a request made during it still gets
-    /// its pass, and the community is idle afterwards.
+    fn count(passes: &mut u32) -> BoxFuture<'_, ()> {
+        async move { *passes += 1 }.boxed()
+    }
+
+    /// Lets the tasks `queue_pass` spawned queue their passes.
+    async fn settle() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Passes run on `key`, once everything queued before has run.
+    async fn passes(actors: &Arc<Actors<u32>>, key: Uuid) -> u32 {
+        loop {
+            match actors
+                .ask(key, |passes| async move { *passes }.boxed())
+                .await
+            {
+                Ok(passes) => return passes,
+                Err(Refused::Busy) => tokio::task::yield_now().await,
+                Err(Refused::Failed) => panic!("refused"),
+            }
+        }
+    }
+
+    /// Holds `key`'s task until the answer is sent; returns once it holds.
+    async fn hold(actors: &Arc<Actors<u32>>, key: Uuid) -> oneshot::Sender<()> {
+        let (release, until) = oneshot::channel::<()>();
+        let (running, started) = oneshot::channel();
+        let actors = actors.clone();
+        tokio::spawn(async move {
+            actors
+                .ask(key, move |_| {
+                    async move {
+                        let _ = running.send(());
+                        let _ = until.await;
+                    }
+                    .boxed()
+                })
+                .await
+        });
+        started.await.expect("held");
+        release
+    }
+
     #[tokio::test]
-    async fn a_request_during_a_panicking_pass_still_runs() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-        let passes = Passes::default();
-        let one = uuid::Uuid::now_v7();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let runner = {
-            let (asker, calls) = (passes.clone(), calls.clone());
-            passes.start(one, move || {
-                let (passes, calls) = (asker.clone(), calls.clone());
-                async move {
-                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                        assert!(!passes.ask(one));
-                        panic!("pass failed");
-                    }
-                }
-            })
-        };
-        runner.expect("idle: started").await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "the queued request ran");
-        assert!(passes.ask(one), "idle again");
+    async fn resyncs_while_one_waits_run_one_pass() {
+        let (actors, queued, key) = (counters(8), Queued::default(), Uuid::now_v7());
+        let release = hold(&actors, key).await;
+        for _ in 0..3 {
+            queue_pass(&actors, &queued, key, count);
+        }
+        settle().await;
+        release.send(()).unwrap();
+        assert_eq!(passes(&actors, key).await, 1);
     }
 
-    /// Passes cancelled mid-pass still answer a request made meanwhile, but
-    /// only once the cancelled pass has stopped: one busy with work an
-    /// abort cannot interrupt keeps the community busy until it is done.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cancelled_passes_leave_the_community_idle() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-        /// Counts a pass as running until it is dropped.
-        struct InFlight(Arc<AtomicUsize>);
-        impl Drop for InFlight {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
+    #[tokio::test]
+    async fn a_resync_during_a_pass_runs_one_more() {
+        let (actors, queued, key) = (counters(8), Queued::default(), Uuid::now_v7());
+        let (go, wait) = oneshot::channel::<()>();
+        let (running, started) = oneshot::channel();
+        queue_pass(&actors, &queued, key, move |passes| {
+            async move {
+                *passes += 1;
+                let _ = running.send(());
+                let _ = wait.await;
             }
+            .boxed()
+        });
+        started.await.unwrap();
+        for _ in 0..3 {
+            queue_pass(&actors, &queued, key, count);
         }
-        let passes = Passes::default();
-        let one = uuid::Uuid::now_v7();
-        let started = Arc::new(tokio::sync::Notify::new());
-        let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let pass = {
-            let (started, running, most) = (started.clone(), running.clone(), most.clone());
-            move || {
-                let (started, running, most) = (started.clone(), running.clone(), most.clone());
-                let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
-                async move {
-                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
-                    most.fetch_max(now, Ordering::SeqCst);
-                    let _in_flight = InFlight(running);
-                    started.notify_one();
-                    if first {
-                        // Work no abort interrupts, as a pass's last poll.
-                        std::thread::sleep(std::time::Duration::from_millis(300));
-                    }
-                    std::future::pending::<()>().await;
-                }
-            }
-        };
-        let runner = passes.start(one, pass.clone()).expect("idle: started");
-        started.notified().await;
-        runner.abort();
-        let _ = runner.await;
-        // A request while the cancelled pass stops is queued, not lost: it
-        // runs once that pass has stopped, never beside it.
-        assert!(
-            passes.start(one, pass.clone()).is_none(),
-            "busy while the cancelled pass stops"
+        settle().await;
+        go.send(()).unwrap();
+        assert_eq!(passes(&actors, key).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_refused_resync_is_forgotten() {
+        let (actors, queued, key) = (counters(1), Queued::default(), Uuid::now_v7());
+        let release = hold(&actors, key).await;
+        // Fills the one place left in the mailbox.
+        let filler = tokio::spawn({
+            let actors = actors.clone();
+            async move { actors.ask(key, |_| async {}.boxed()).await }
+        });
+        settle().await;
+        queue_pass(&actors, &queued, key, count);
+        settle().await;
+        release.send(()).unwrap();
+        filler.await.unwrap().unwrap();
+        queue_pass(&actors, &queued, key, count);
+        settle().await;
+        assert_eq!(passes(&actors, key).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_pass_leaves_the_next_to_run() {
+        let (actors, queued, key) = (counters(8), Queued::default(), Uuid::now_v7());
+        queue_pass(&actors, &queued, key, |_| {
+            async { panic!("pass failed") }.boxed()
+        });
+        settle().await;
+        queue_pass(&actors, &queued, key, count);
+        settle().await;
+        assert_eq!(passes(&actors, key).await, 1);
+    }
+
+    /// A community whose pass is stuck on its media task (mediasoup slow
+    /// to answer) holds up no other community's routing.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_stuck_community_does_not_hold_up_anothers_routing() -> anyhow::Result<()> {
+        use std::{sync::Arc, time::Duration};
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect(&std::env::var("DATABASE_URL")?)
+            .await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        let ip: std::net::IpAddr = "127.0.0.1".parse()?;
+        let media = Arc::new(
+            crate::media::Media::start(crate::media::Settings::new(ip, None, 44500..=44599, 1)?)
+                .await?,
         );
-        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
-            .await
-            .expect("the queued request ran");
-        assert_eq!(most.load(Ordering::SeqCst), 1, "two passes ran at once");
+        let storage = opendal::Operator::new(opendal::services::Memory::default())?;
+        let state = crate::AppState::new(pool, storage, uuid::Uuid::now_v7(), vec![])
+            .await?
+            .with_media(Some(media.clone()));
+        let (a, b) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let (release, until) = tokio::sync::oneshot::channel();
+        media.hold(a, until).await;
+        let stuck = tokio::spawn({
+            let state = state.clone();
+            async move { super::sync(&state, a).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let other = tokio::time::timeout(Duration::from_secs(1), super::sync(&state, b)).await;
+        release.send(()).expect("still held");
+        stuck.await??;
+        assert!(other.is_ok(), "B's routing waited on A's");
+        other??;
+        Ok(())
     }
 }
