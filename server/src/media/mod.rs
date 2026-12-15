@@ -2248,27 +2248,34 @@ pub async fn revoke(state: &AppState) -> Result<usize> {
     };
     let mut removed = 0;
     for community in media.communities().await {
-        let state = state.clone();
-        removed += media
-            .close_members_unless(
-                community,
-                Arc::new(move |members: Vec<Uuid>| {
-                    let state = state.clone();
-                    async move {
-                        let mut conn = state.db.acquire().await?;
-                        let perms =
-                            Snapshot::load(&mut conn, community, Users::Only(&members)).await?;
-                        Ok(members
-                            .into_iter()
-                            .filter(|user| !perms.allows_here(*user, Permission::VoiceConnect))
-                            .collect())
-                    }
-                    .boxed()
-                }),
-            )
-            .await?;
+        removed += revoke_in(state, community).await?;
     }
     Ok(removed)
+}
+
+/// `revoke` for one community.
+pub async fn revoke_in(state: &AppState, community: Uuid) -> Result<usize> {
+    let Some(media) = state.media() else {
+        return Ok(0);
+    };
+    let state = state.clone();
+    media
+        .close_members_unless(
+            community,
+            Arc::new(move |members: Vec<Uuid>| {
+                let state = state.clone();
+                async move {
+                    let mut conn = state.db.acquire().await?;
+                    let perms = Snapshot::load(&mut conn, community, Users::Only(&members)).await?;
+                    Ok(members
+                        .into_iter()
+                        .filter(|user| !perms.allows_here(*user, Permission::VoiceConnect))
+                        .collect())
+                }
+                .boxed()
+            }),
+        )
+        .await
 }
 
 pub(crate) fn router() -> Router<AppState> {

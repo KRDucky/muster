@@ -195,7 +195,7 @@ fn queue_pass<S: Default + Send + 'static>(
     });
 }
 
-pub use rooms::{reconcile, reconcile_with, run};
+pub use rooms::{reconcile, reconcile_bounded, reconcile_with, run};
 pub use routing::sync;
 pub(crate) use routing::{may_send, resync};
 
@@ -922,6 +922,36 @@ mod tests {
         );
         let server = state.voice.as_ref().expect("voice on");
         assert_eq!(server.transmitting(owner).await, Some(seeded.community));
+        Ok(())
+    }
+
+    /// A community stuck in the check is given up on after the time
+    /// limit, and the others are checked meanwhile, not after it.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_stuck_community_does_not_hold_up_another() -> anyhow::Result<()> {
+        use std::time::Duration;
+        let (state, _media) = crate::testkit::with_voice(43600..=43649).await?;
+        let stuck = crate::testkit::seed(&state).await?;
+        let other = crate::testkit::seed(&state).await?;
+        for seeded in [&stuck, &other] {
+            crate::testkit::api(super::states::join_channel(&state, seeded.owner, seeded.a).await)?;
+        }
+        // Never released while the check runs.
+        let armed = crate::pause::arm_in("voice.reconcile.listed", stuck.community);
+        let checked = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::reconcile_bounded(&state, Duration::ZERO, Duration::from_secs(1)),
+        )
+        .await;
+        let _ = armed.release.send(());
+        checked.expect("the check waited on the stuck community")?;
+        let still: Vec<Uuid> =
+            sqlx::query_scalar("SELECT user_id FROM voice_states WHERE user_id = $1")
+                .bind(other.owner)
+                .fetch_all(&state.db)
+                .await?;
+        assert!(still.is_empty(), "the other community was not checked");
         Ok(())
     }
 }
