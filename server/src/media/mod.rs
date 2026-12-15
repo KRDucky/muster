@@ -1230,24 +1230,32 @@ impl Media {
         offer: &whip::Offer,
         h264_only: bool,
     ) -> ApiResult<(WebRtcTransport, whip::Plan)> {
-        self.ingest_checked(community, user, offer, h264_only, unchecked())
-            .await
+        self.ingest_checked(
+            community,
+            user,
+            offer,
+            async move { Ok(h264_only) }.boxed(),
+            unchecked(),
+        )
+        .await
     }
 
     /// [`Self::ingest`], after `guard` allows it, inside the community's
-    /// task.
+    /// task. Whether only H.264 is taken (`h264_only`) is decided there
+    /// too, after the guard, so a broadcast turned on meanwhile counts.
     async fn ingest_checked(
         &self,
         community: Uuid,
         user: Uuid,
         offer: &whip::Offer,
-        h264_only: bool,
+        h264_only: BoxFuture<'static, ApiResult<bool>>,
         guard: Guard,
     ) -> ApiResult<(WebRtcTransport, whip::Plan)> {
         let offer = offer.clone();
         self.on(community, move |engine, rooms| {
             async move {
                 guard.await?;
+                let h264_only = h264_only.await?;
                 let router = engine.place(rooms, community, user).await?;
                 let room = rooms.by_community.get_mut(&community).expect("placed");
                 let all = room.routers[router].router.rtp_capabilities().clone();

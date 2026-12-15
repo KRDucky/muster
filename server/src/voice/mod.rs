@@ -78,11 +78,19 @@ impl Speaking {
         held.entry(speaker).or_default().insert(community, now);
     }
 
-    /// Takes every community `speaker` may be transmitting in.
+    /// Takes every community `speaker` may still be transmitting in,
+    /// leaving out any whose hold has expired.
     pub(crate) fn take(&self, speaker: Uuid) -> Vec<Uuid> {
+        let now = tokio::time::Instant::now();
         self.held()
             .remove(&speaker)
-            .map(|places| places.into_keys().collect())
+            .map(|places| {
+                places
+                    .into_iter()
+                    .filter(|(_, noted)| now.duration_since(*noted) <= transmit::MAX_HOLD)
+                    .map(|(community, _)| community)
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -953,5 +961,16 @@ mod tests {
                 .await?;
         assert!(still.is_empty(), "the other community was not checked");
         Ok(())
+    }
+
+    /// Taking a speaker's communities leaves out those whose hold has
+    /// expired, so an end never asks a community with nothing to end.
+    #[tokio::test(start_paused = true)]
+    async fn take_leaves_out_expired_holds() {
+        let speaking = super::Speaking::default();
+        let (speaker, community) = (Uuid::now_v7(), Uuid::now_v7());
+        speaking.note(speaker, community);
+        tokio::time::advance(super::transmit::MAX_HOLD + std::time::Duration::from_secs(1)).await;
+        assert!(speaking.take(speaker).is_empty());
     }
 }

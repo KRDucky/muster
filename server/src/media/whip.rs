@@ -24,6 +24,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, post},
 };
+use futures_util::FutureExt;
 use mediasoup::prelude::*;
 use mediasoup::types::{
     data_structures::{DtlsState, IceState},
@@ -1082,8 +1083,13 @@ async fn publish(
     allowed(&state, community, user).await?;
     crate::voice::may_send(&state, community, user, Source::Screen).await?;
     // A broadcast channel takes only H.264 (OBS's usual choice); an offer
-    // without it is refused before any stream running is touched.
-    let h264_only = crate::hls::h264_only(&state, community, user).await?;
+    // without it is refused before any stream running is touched. Decided
+    // inside the community's task, after its check, so a broadcast turned
+    // on meanwhile counts.
+    let h264_only = {
+        let state = state.clone();
+        async move { crate::hls::h264_only(&state, community, user).await }.boxed()
+    };
     // A refusal leaves the running stream as it was.
     // Checked above for the usual order of refusals, and again inside the
     // community's task, right before the stream starts.
@@ -1539,6 +1545,44 @@ mod tests {
         ] {
             assert!(refused(offer), "{why}");
         }
+    }
+
+    /// Whether a channel takes only H.264 is decided inside the community's
+    /// task after its check, so a broadcast turned on while a publish
+    /// waits still refuses an offer without H.264.
+    #[tokio::test]
+    async fn the_h264_rule_is_decided_inside_the_task() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let engine = engine().await;
+        let (community, alice) = (Uuid::now_v7(), Uuid::now_v7());
+        let vp8 = Offer::parse(
+            &FFMPEG
+                .replace("a=rtpmap:106 H264/90000", "a=rtpmap:106 VP8/90000")
+                .replace(
+                    "a=fmtp:106 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f\r\n",
+                    "",
+                ),
+        )
+        .unwrap();
+        let broadcasting = Arc::new(AtomicBool::new(false));
+        // The broadcast is turned on while the publish waits for its check.
+        let guard = {
+            let broadcasting = broadcasting.clone();
+            async move {
+                broadcasting.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            .boxed()
+        };
+        let h264_only = async move { Ok(broadcasting.load(Ordering::SeqCst)) }.boxed();
+        let refused = engine
+            .ingest_checked(community, alice, &vp8, h264_only, guard)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     }
 
     /// Closing the app's transports (its last socket gone) leaves a WHIP
