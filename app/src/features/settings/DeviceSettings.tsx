@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { allowDeviceNames, detectDevices, watchDevices, type Device, type DeviceList } from '@/lib/audioDevices';
 import type { AudioSettings } from '@/services/media';
 import { Button } from '@/components/ui/primitives';
@@ -18,22 +18,31 @@ export function DeviceSettings({ inputId, outputId, onChange }: {
   const [asking, setAsking] = useState(false);
   const look = useCallback(() => { void detectDevices().then(setFound, () => setFound(null)); }, []);
   useEffect(() => { look(); return watchDevices(look); }, [look]);
-  const showNames = async () => {
+  const showNames = useCallback(async () => {
     setAsking(true);
     try { await allowDeviceNames(); } catch { /* Refused: keep the numbered names. */ }
     setAsking(false);
     look();
-  };
+  }, [look]);
+  // Opening this page is asking to see the devices: ask for the names once by ourselves. If that is
+  // refused, the button stays, so a later click (not a device being plugged in) asks again.
+  const askedOnce = useRef(false);
+  useEffect(() => {
+    if (!found?.available || found.named || askedOnce.current) return;
+    askedOnce.current = true;
+    void showNames();
+  }, [found, showNames]);
   const inputs = withSaved(found?.inputs ?? [], inputId);
   const outputs = withSaved(found?.outputs ?? [], outputId);
   const note = !found ? null
     : !found.available ? 'Device detection needs a secure connection (https, or localhost). System default is used.'
-      : !found.named ? 'Your browser hides device names until it is allowed to use a microphone.' : null;
+      : !found.named ? 'Device names show once Muster may use a microphone.' : null;
   return (
     <>
       {note && (
-        <div role="note" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--mu-text-3)', padding: '8px 0' }}>
-          <span style={{ flex: 1 }}>{note}</span>
+        <div role="note" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, padding: '8px 0' }}>
+          {/* Only the hint is muted: the button inside must not look disabled. */}
+          <span style={{ flex: 1, color: 'var(--mu-text-3)' }}>{note}</span>
           {found?.available && !found.named && <Button onClick={() => void showNames()} disabled={asking}>Show device names</Button>}
         </div>
       )}

@@ -37,12 +37,22 @@ describe('device settings', () => {
     expect((screen.getByLabelText('Input device') as HTMLSelectElement).value).toBe('gone');
   });
 
-  it('offers to show device names when the browser hides them, then looks again', async () => {
+  it('asks for device names on its own when the browser hides them', async () => {
     devices.detectDevices.mockResolvedValueOnce({ ...named, named: false, inputs: [{ id: 'default', label: 'System default' }, { id: 'mic1', label: 'Microphone 1' }] });
     render(<DeviceSettings inputId="default" outputId="default" onChange={() => undefined} />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Show device names' }));
-    await waitFor(() => expect(devices.allowDeviceNames).toHaveBeenCalled());
     await waitFor(() => expect(options('Input device')).toContain('USB Mic'));
+    expect(devices.allowDeviceNames).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: 'Show device names' })).toBeNull();
+  });
+
+  it('offers the button when microphone access was refused, and asks only once by itself', async () => {
+    const hidden = { ...named, named: false, inputs: [{ id: 'default', label: 'System default' }, { id: 'mic1', label: 'Microphone 1' }] };
+    devices.detectDevices.mockResolvedValueOnce(hidden).mockResolvedValueOnce(hidden);
+    devices.allowDeviceNames.mockRejectedValueOnce(new Error('NotAllowedError'));
+    render(<DeviceSettings inputId="default" outputId="default" onChange={() => undefined} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Show device names' }));
+    await waitFor(() => expect(options('Input device')).toContain('USB Mic'));
+    expect(devices.allowDeviceNames).toHaveBeenCalledTimes(2);
   });
 
   it('looks again when a device is plugged in or removed', async () => {
