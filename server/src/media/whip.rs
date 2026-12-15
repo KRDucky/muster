@@ -1085,7 +1085,17 @@ async fn publish(
     // without it is refused before any stream running is touched.
     let h264_only = crate::hls::h264_only(&state, community, user).await?;
     // A refusal leaves the running stream as it was.
-    let (transport, plan) = media.ingest(community, user, &offer, h264_only).await?;
+    // Checked above for the usual order of refusals, and again inside the
+    // community's task, right before the stream starts.
+    let (transport, plan) = media
+        .ingest_checked(
+            community,
+            user,
+            &offer,
+            h264_only,
+            super::may_connect_and_send(state.clone(), community, user, Source::Screen),
+        )
+        .await?;
     // The key may have been replaced or removed while the stream was set
     // up; that ended any stream already running, but not this one. Checked
     // again now, so a stream that started after it either fails here or was

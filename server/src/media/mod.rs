@@ -764,6 +764,16 @@ impl Media {
         })
     }
 
+    /// Whether `community` has a room (a router), from inside its task.
+    #[cfg(test)]
+    async fn has_room(&self, community: Uuid) -> bool {
+        self.on(community, move |_engine, rooms| {
+            async move { rooms.by_community.contains_key(&community) }.boxed()
+        })
+        .await
+        .expect("answered")
+    }
+
     /// What `look` sees of `community`'s room, from inside its task.
     #[cfg(test)]
     async fn peek<R: Send + 'static>(
@@ -896,8 +906,25 @@ impl Media {
         direction: Direction,
         rtp_capabilities: Option<RtpCapabilities>,
     ) -> ApiResult<WebRtcTransport> {
+        self.create_transport_checked(community, user, direction, rtp_capabilities, unchecked())
+            .await
+    }
+
+    /// [`Self::create_transport`], after `guard` allows it, checked inside
+    /// the community's task so nothing can change between the check and
+    /// the transport.
+    pub(crate) async fn create_transport_checked(
+        &self,
+        community: Uuid,
+        user: Uuid,
+        direction: Direction,
+        rtp_capabilities: Option<RtpCapabilities>,
+        guard: Guard,
+    ) -> ApiResult<WebRtcTransport> {
         self.on(community, move |engine, rooms| {
             async move {
+                guard.await?;
+                crate::pause::point("media.transport.checked").await;
                 let router = engine.place(rooms, community, user).await?;
                 let room = &rooms.by_community[&community];
                 let mut options = WebRtcTransportOptions::new(WebRtcTransportListenInfos::new(
@@ -1104,7 +1131,21 @@ impl Media {
         id: TransportId,
         user: Uuid,
         source: Source,
+        parameters: RtpParameters,
+    ) -> ApiResult<ProducerId> {
+        self.produce_checked(id, user, source, parameters, unchecked())
+            .await
+    }
+
+    /// [`Self::produce`], after `guard` allows it, inside the community's
+    /// task.
+    pub(crate) async fn produce_checked(
+        &self,
+        id: TransportId,
+        user: Uuid,
+        source: Source,
         mut parameters: RtpParameters,
+        guard: Guard,
     ) -> ApiResult<ProducerId> {
         let community = self
             .engine
@@ -1114,6 +1155,7 @@ impl Media {
             .ok_or_else(ApiError::not_found)?;
         self.on(community, move |engine, rooms| {
             async move {
+                guard.await?;
                 let &(community, owner) =
                     engine.owners().get(&id).ok_or_else(ApiError::not_found)?;
                 if owner != user {
@@ -1164,6 +1206,7 @@ impl Media {
     /// their screen, the sound as its sound). The caller has checked they
     /// may send a screen. `409` while they share one from the app; on any
     /// failure nothing of it remains.
+    #[cfg(test)]
     async fn ingest(
         &self,
         community: Uuid,
@@ -1171,9 +1214,24 @@ impl Media {
         offer: &whip::Offer,
         h264_only: bool,
     ) -> ApiResult<(WebRtcTransport, whip::Plan)> {
+        self.ingest_checked(community, user, offer, h264_only, unchecked())
+            .await
+    }
+
+    /// [`Self::ingest`], after `guard` allows it, inside the community's
+    /// task.
+    async fn ingest_checked(
+        &self,
+        community: Uuid,
+        user: Uuid,
+        offer: &whip::Offer,
+        h264_only: bool,
+        guard: Guard,
+    ) -> ApiResult<(WebRtcTransport, whip::Plan)> {
         let offer = offer.clone();
         self.on(community, move |engine, rooms| {
             async move {
+                guard.await?;
                 let router = engine.place(rooms, community, user).await?;
                 let room = rooms.by_community.get_mut(&community).expect("placed");
                 let all = room.routers[router].router.rtp_capabilities().clone();
@@ -1560,6 +1618,52 @@ impl Media {
             *chosen = true;
         }
         Ok(())
+    }
+
+    /// Closes the transports of each member of `community` that `may_stay`
+    /// refuses, in one job of the community's task, so nobody connects
+    /// between a check and its closing. Returns how many were closed; a
+    /// failure to decide stops it with an error.
+    pub(crate) async fn close_members_unless(
+        &self,
+        community: Uuid,
+        may_stay: Arc<dyn Fn(Uuid) -> BoxFuture<'static, Result<bool>> + Send + Sync>,
+    ) -> Result<usize> {
+        let closed = self
+            .on(community, move |engine, rooms| {
+                async move {
+                    let members: Vec<Uuid> = rooms
+                        .by_community
+                        .get(&community)
+                        .map(|room| room.peers.keys().copied().collect())
+                        .unwrap_or_default();
+                    let mut closed = 0;
+                    for user in members {
+                        if may_stay(user).await? {
+                            continue;
+                        }
+                        let Some(room) = rooms.by_community.get_mut(&community) else {
+                            break;
+                        };
+                        let Some(peer) = room.peers.remove(&user) else {
+                            continue;
+                        };
+                        for transport in peer.transports.values() {
+                            engine.owners().remove(&transport.id());
+                        }
+                        if room.peers.is_empty() {
+                            rooms.by_community.remove(&community);
+                        }
+                        tracing::info!(%community, %user, "removed from media");
+                        closed += 1;
+                    }
+                    Ok::<_, anyhow::Error>(closed)
+                }
+                .boxed()
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("voice request refused: {}", error.message()))??;
+        Ok(closed)
     }
 
     /// Closes all of `user`'s transports in `community`, with everything on
@@ -2084,27 +2188,32 @@ pub async fn revoke(state: &AppState) -> Result<usize> {
     };
     let mut removed = 0;
     for community in media.communities().await {
-        for user in media.members(community).await {
-            let mut conn = state.db.acquire().await?;
-            let decided = permissions::check_in_shared(
-                &mut conn,
+        let state = state.clone();
+        removed += media
+            .close_members_unless(
                 community,
-                user,
-                Scope::Community,
-                Need::Permission(Permission::VoiceConnect),
-            )
-            .await;
-            match decided {
-                Ok(_) => {}
-                Err(error) if error.status().is_client_error() => {
-                    if media.close_member(community, user).await {
-                        tracing::info!(%community, %user, "removed from media");
-                        removed += 1;
+                Arc::new(move |user| {
+                    let state = state.clone();
+                    async move {
+                        let mut conn = state.db.acquire().await?;
+                        let decided = permissions::check_in_shared(
+                            &mut conn,
+                            community,
+                            user,
+                            Scope::Community,
+                            Need::Permission(Permission::VoiceConnect),
+                        )
+                        .await;
+                        match decided {
+                            Ok(_) => Ok(true),
+                            Err(error) if error.status().is_client_error() => Ok(false),
+                            Err(error) => bail!("permission check failed: {}", error.message()),
+                        }
                     }
-                }
-                Err(error) => bail!("permission check failed: {}", error.message()),
-            }
-        }
+                    .boxed()
+                }),
+            )
+            .await?;
     }
     Ok(removed)
 }
@@ -2138,6 +2247,46 @@ fn media_rejected(cause: impl std::fmt::Display) -> ApiError {
         "media_rejected",
         "The media parameters were not accepted",
     )
+}
+
+/// A check a media action awaits inside the community's task, right
+/// before it acts, so nothing can change in between.
+pub(crate) type Guard = BoxFuture<'static, ApiResult<()>>;
+
+/// No check: for tests and tools that drive the engine directly.
+fn unchecked() -> Guard {
+    async { Ok(()) }.boxed()
+}
+
+/// Whether `user` may connect in `community` (`voice.connect`).
+pub(crate) fn may_connect(state: AppState, community: Uuid, user: Uuid) -> Guard {
+    async move {
+        let mut conn = state.db.acquire().await?;
+        permissions::check_in_shared(
+            &mut conn,
+            community,
+            user,
+            Scope::Community,
+            Need::Permission(Permission::VoiceConnect),
+        )
+        .await?;
+        Ok(())
+    }
+    .boxed()
+}
+
+/// [`may_connect`], and whether they may send `source` now (`voice::may_send`).
+pub(crate) fn may_connect_and_send(
+    state: AppState,
+    community: Uuid,
+    user: Uuid,
+    source: Source,
+) -> Guard {
+    async move {
+        may_connect(state.clone(), community, user).await?;
+        crate::voice::may_send(&state, community, user, source).await
+    }
+    .boxed()
 }
 
 /// The media engine, after checking `user` may connect in `community`.
@@ -2260,18 +2409,14 @@ async fn create_transport(
         }
         _ => {}
     }
-    let media = allowed(&state, input.community_id, session.user_id).await?;
-    let transport = media
-        .create_transport(
-            input.community_id,
-            session.user_id,
-            input.direction,
-            input.rtp_capabilities,
-        )
-        .await?;
-    // A new receiving transport gets consumers; a new sending one ends the
-    // old one's microphone.
-    crate::voice::resync(&state, input.community_id);
+    let transport = open_transport(
+        &state,
+        session.user_id,
+        input.community_id,
+        input.direction,
+        input.rtp_capabilities,
+    )
+    .await?;
     Ok((
         StatusCode::CREATED,
         Json(TransportDescriptor {
@@ -2282,6 +2427,30 @@ async fn create_transport(
             dtls_parameters: transport.dtls_parameters(),
         }),
     ))
+}
+
+/// A new transport for `user` in `community`, if they may connect.
+pub(crate) async fn open_transport(
+    state: &AppState,
+    user: Uuid,
+    community: Uuid,
+    direction: Direction,
+    rtp_capabilities: Option<RtpCapabilities>,
+) -> ApiResult<WebRtcTransport> {
+    let media = state.media().ok_or_else(media_unavailable)?;
+    let transport = media
+        .create_transport_checked(
+            community,
+            user,
+            direction,
+            rtp_capabilities,
+            may_connect(state.clone(), community, user),
+        )
+        .await?;
+    // A new receiving transport gets consumers; a new sending one ends the
+    // old one's microphone.
+    crate::voice::resync(state, community);
+    Ok(transport)
 }
 
 /// `DELETE /api/v1/media/transports/{id}`: closes one of the caller's
@@ -2382,11 +2551,19 @@ async fn produce(
             "H.264 is sent as one stream; simulcast is VP8",
         )]));
     }
+    // Checked here first so refusals come in their usual order, then again
+    // inside the community's task, right before producing.
     allowed(&state, community, session.user_id).await?;
     crate::voice::may_send(&state, community, session.user_id, input.source).await?;
     crate::hls::check_codec(&state, community, session.user_id, input.source, &mime).await?;
     let producer = media
-        .produce(id, session.user_id, input.source, input.rtp_parameters)
+        .produce_checked(
+            id,
+            session.user_id,
+            input.source,
+            input.rtp_parameters,
+            may_connect_and_send(state.clone(), community, session.user_id, input.source),
+        )
         .await?;
     crate::voice::resync(&state, community);
     Ok((StatusCode::CREATED, Json(Produced { id: producer })))
@@ -3698,4 +3875,55 @@ mod tests {
             let _ = task.await;
         }
     }
+
+    /// A kick that lands while a transport is being created closes it: the
+    /// create checks inside the community's task, and the removal that
+    /// follows the kick runs there after it.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_kick_during_transport_create_closes_it() -> anyhow::Result<()> {
+        let (state, media) = crate::testkit::with_voice(44700..=44749).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let (owner, community) = (seeded.owner, seeded.community);
+        let armed = crate::pause::arm("media.transport.checked");
+        let creating = tokio::spawn({
+            let state = state.clone();
+            async move { open_transport(&state, owner, community, Direction::Send, None).await }
+        });
+        armed.reached.await?;
+        sqlx::query("UPDATE communities SET status = 'suspended' WHERE id = $1")
+            .bind(community)
+            .execute(&state.db)
+            .await?;
+        let revoking = tokio::spawn({
+            let state = state.clone();
+            async move { revoke(&state).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = armed.release.send(());
+        let _transport = crate::testkit::api(creating.await?)?;
+        revoking.await??;
+        assert!(!media.members(community).await.contains(&owner));
+        Ok(())
+    }
+
+    /// A create refused by its check leaves no peer and no router behind.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_refused_create_leaves_nothing() -> anyhow::Result<()> {
+        let (state, media) = crate::testkit::with_voice(44750..=44799).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        sqlx::query("UPDATE communities SET status = 'suspended' WHERE id = $1")
+            .bind(seeded.community)
+            .execute(&state.db)
+            .await?;
+        let refused =
+            open_transport(&state, seeded.owner, seeded.community, Direction::Send, None).await;
+        let error = refused.err().expect("refused");
+        assert!(error.status().is_client_error(), "{}", error.status());
+        assert!(media.members(seeded.community).await.is_empty());
+        assert!(!media.has_room(seeded.community).await, "a router was made");
+        Ok(())
+    }
 }
+
