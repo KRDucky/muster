@@ -1,8 +1,8 @@
 //! Named points where a test can stop the server mid-request, to put a
 //! second request inside a window deterministically. Each point is keyed (a
-//! user or a community), so a test pauses only its own requests. Armed
-//! points are process-wide, which is why the DB tests run with
-//! `--test-threads=1`. Outside tests every point is empty and compiles away.
+//! user or a community), so a test pauses (or fails) only its own requests,
+//! even with other tests running alongside. Outside tests every point is
+//! empty and compiles away.
 
 #[cfg(not(test))]
 #[inline(always)]
@@ -55,22 +55,36 @@ mod armed {
 
     static FAILING: Mutex<Option<std::collections::HashSet<Point>>> = Mutex::new(None);
 
-    /// Makes `name` fail once for `key` (`fails_in`).
-    pub(crate) fn fail_in(name: &'static str, key: Uuid) {
-        FAILING
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert_with(Default::default)
-            .insert((name, key));
+    fn failing() -> std::sync::MutexGuard<'static, Option<std::collections::HashSet<Point>>> {
+        FAILING.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether a test made `name` fail for `key`; true once.
+    /// Makes `name` fail for `key` (`fails_in`) until the result is
+    /// dropped: every pass fails, so one made by a test running alongside
+    /// fails too.
+    #[must_use = "the failure ends when this is dropped"]
+    pub(crate) struct Failing(Point);
+
+    impl Drop for Failing {
+        fn drop(&mut self) {
+            if let Some(failing) = failing().as_mut() {
+                failing.remove(&self.0);
+            }
+        }
+    }
+
+    pub(crate) fn fail_in(name: &'static str, key: Uuid) -> Failing {
+        failing()
+            .get_or_insert_with(Default::default)
+            .insert((name, key));
+        Failing((name, key))
+    }
+
+    /// Whether a test made `name` fail for `key`.
     pub(crate) fn fails_in(name: &'static str, key: Uuid) -> bool {
-        FAILING
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_mut()
-            .is_some_and(|failing| failing.remove(&(name, key)))
+        failing()
+            .as_ref()
+            .is_some_and(|failing| failing.contains(&(name, key)))
     }
 
     /// Waits here if a test armed `name` for `key`; otherwise returns at

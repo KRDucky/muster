@@ -666,7 +666,7 @@ mod tests {
         for seeded in [&first, &second] {
             crate::testkit::api(super::states::join_channel(&state, seeded.owner, seeded.a).await)?;
         }
-        crate::pause::fail_in("voice.take_out", first.owner);
+        let _failing = crate::pause::fail_in("voice.take_out", first.owner);
         super::reconcile_with(&state, Duration::ZERO).await?;
         let still: Vec<Uuid> =
             sqlx::query_scalar("SELECT user_id FROM voice_states WHERE user_id = ANY($1)")
@@ -771,7 +771,7 @@ mod tests {
         for seeded in [&refused, &other] {
             crate::testkit::api(super::states::join_channel(&state, seeded.owner, seeded.a).await)?;
         }
-        crate::pause::fail_in("voice.reconcile.community", refused.community);
+        let _failing = crate::pause::fail_in("voice.reconcile.community", refused.community);
         super::reconcile_with(&state, Duration::ZERO).await?;
         let still: Vec<Uuid> =
             sqlx::query_scalar("SELECT user_id FROM voice_states WHERE user_id = ANY($1)")
