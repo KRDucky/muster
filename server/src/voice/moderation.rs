@@ -157,7 +157,7 @@ async fn update(
     if let Some(server) = &state.voice
         && set.muted
     {
-        server.transmissions.end(target);
+        server.end_transmission(id, target).await;
     }
     // Re-read: they may have moved or left since.
     let mut conn = state.db.acquire().await?;
@@ -243,7 +243,7 @@ async fn move_member(
     tx.commit().await?;
     // A move ends any whisper or broadcast, as joining does.
     if let Some(server) = &state.voice {
-        server.transmissions.end(target);
+        server.end_transmission(id, target).await;
     }
     states::announce(&state, "voice.left", &seen).await;
     states::announce(&state, "voice.joined", &moved).await;
@@ -287,7 +287,7 @@ async fn disconnect(
     .await?;
     tx.commit().await?;
     if let Some(server) = &state.voice {
-        server.transmissions.end(target);
+        server.end_transmission(id, target).await;
     }
     states::announce(&state, "voice.left", &seen).await;
     super::routing::resync(&state, id);

@@ -29,12 +29,12 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Mutex,
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
 use axum::{Router, extract::State, http::StatusCode, routing::post};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -43,6 +43,7 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult, Json},
     auth::Authenticated,
+    media::actors::Refused,
     permissions::Permission,
     rate_limit::Limiter,
 };
@@ -74,54 +75,76 @@ pub(super) enum Target {
     Net { net_id: Uuid },
 }
 
-/// A transmission in progress.
-#[derive(Clone)]
+/// A transmission in progress, kept by its community's routing task
+/// (`routing::Routes`). In memory: a restart ends it, as releasing the key
+/// would.
 pub(super) struct Transmission {
-    community: Uuid,
     target: Target,
     until: Instant,
 }
 
-/// Transmissions in progress, by speaker. In memory: a restart ends them,
-/// as releasing the key would.
-#[derive(Default)]
-pub(super) struct Transmissions(Mutex<HashMap<Uuid, Transmission>>);
-
-impl Transmissions {
-    /// `speaker`'s transmission in `community`, if one is in progress.
-    pub(super) fn current(&self, speaker: Uuid, community: Uuid) -> Option<Target> {
-        let mut all = self.0.lock().ok()?;
-        match all.get(&speaker) {
-            Some(held) if held.until <= Instant::now() => {
-                all.remove(&speaker);
-                None
-            }
-            Some(held) if held.community == community => Some(held.target.clone()),
-            _ => None,
-        }
+impl super::routing::Routes {
+    /// Forgets transmissions not renewed within `MAX_HOLD`.
+    pub(super) fn expire(&mut self) {
+        let now = Instant::now();
+        self.transmissions.retain(|_, held| held.until > now);
     }
 
-    /// Ends `speaker`'s transmission, returning its community if there was
-    /// one.
-    pub(super) fn end(&self, speaker: Uuid) -> Option<Uuid> {
-        self.0
-            .lock()
-            .ok()?
-            .remove(&speaker)
-            .map(|held| held.community)
+    /// `speaker`'s transmission, if one is in progress.
+    pub(super) fn current(&self, speaker: Uuid) -> Option<Target> {
+        self.transmissions
+            .get(&speaker)
+            .map(|held| held.target.clone())
     }
 
-    fn start(&self, speaker: Uuid, community: Uuid, target: Target) {
-        if let Ok(mut all) = self.0.lock() {
-            all.insert(
-                speaker,
-                Transmission {
-                    community,
-                    target,
-                    until: Instant::now() + MAX_HOLD,
-                },
-            );
-        }
+    /// Ends `speaker`'s transmission: `true` if there was one.
+    pub(super) fn end(&mut self, speaker: Uuid) -> bool {
+        self.transmissions.remove(&speaker).is_some()
+    }
+
+    fn start(&mut self, speaker: Uuid, target: Target) {
+        self.transmissions.insert(
+            speaker,
+            Transmission {
+                target,
+                until: Instant::now() + MAX_HOLD,
+            },
+        );
+    }
+}
+
+impl super::Server {
+    /// Starts (or renews) `speaker`'s transmission in `community`'s task.
+    async fn start_transmission(
+        &self,
+        community: Uuid,
+        speaker: Uuid,
+        target: Target,
+    ) -> ApiResult<()> {
+        self.routes
+            .ask(community, move |routes| {
+                async move { routes.start(speaker, target) }.boxed()
+            })
+            .await
+            .map_err(|refused| match refused {
+                Refused::Busy => ApiError::unavailable("Voice is busy, try again"),
+                Refused::Failed => ApiError::internal("voice request failed"),
+            })
+    }
+
+    /// Ends `speaker`'s transmission in `community`, where they were in
+    /// voice: `true` if there was one. A refusal is logged; the next pass
+    /// checks the transmission again.
+    pub(super) async fn end_transmission(&self, community: Uuid, speaker: Uuid) -> bool {
+        self.routes
+            .ask(community, move |routes| {
+                async move { routes.end(speaker) }.boxed()
+            })
+            .await
+            .unwrap_or_else(|refused| {
+                tracing::warn!(%community, ?refused, "ending a transmission was refused");
+                false
+            })
     }
 }
 
@@ -194,8 +217,8 @@ async fn start(
         Err(error) => return Err(ApiError::internal(error)),
     }
     server
-        .transmissions
-        .start(session.user_id, community, input.target);
+        .start_transmission(community, session.user_id, input.target)
+        .await?;
     super::routing::resync(&state, community);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -207,7 +230,16 @@ async fn stop(State(state): State<AppState>, session: Authenticated) -> ApiResul
         return Err(super::voice_unavailable());
     };
     limited(session.user_id)?;
-    if let Some(community) = server.transmissions.end(session.user_id) {
+    // A transmission is held where its speaker is in voice: a move or
+    // leave ended it elsewhere.
+    let community: Option<Uuid> =
+        sqlx::query_scalar("SELECT community_id FROM voice_states WHERE user_id = $1")
+            .bind(session.user_id)
+            .fetch_optional(&state.db)
+            .await?;
+    if let Some(community) = community
+        && server.end_transmission(community, session.user_id).await
+    {
         super::routing::resync(&state, community);
     }
     Ok(StatusCode::NO_CONTENT)

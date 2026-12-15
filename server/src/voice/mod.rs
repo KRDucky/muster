@@ -38,7 +38,7 @@ use crate::{
     },
 };
 
-/// The media engine and the state routing keeps beside it.
+/// The media engine, and each community's routing and transmissions.
 pub(crate) struct Server {
     pub(crate) media: Arc<Media>,
     /// Wakes `rooms::run` early, after a change that may remove someone.
@@ -49,8 +49,6 @@ pub(crate) struct Server {
     routes: Arc<Actors<routing::Routes>>,
     /// Communities with a background pass waiting in their task (`resync`).
     queued: Queued,
-    /// Whispers and broadcasts in progress.
-    transmissions: transmit::Transmissions,
 }
 
 impl Server {
@@ -60,7 +58,6 @@ impl Server {
             wake: tokio::sync::Notify::new(),
             routes: Arc::new(Actors::new(media::MAILBOX, routing::Routes::is_idle)),
             queued: Queued::default(),
-            transmissions: transmit::Transmissions::default(),
         }
     }
 }

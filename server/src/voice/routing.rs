@@ -43,12 +43,15 @@ use crate::{
 
 /// One community's routing state, kept by its own task (`Server::routes`).
 #[derive(Default)]
-pub(crate) struct Routes {}
+pub(crate) struct Routes {
+    /// Whispers and broadcasts in progress, by speaker (`transmit`).
+    pub(super) transmissions: HashMap<Uuid, transmit::Transmission>,
+}
 
 impl Routes {
-    /// Nothing to keep: the task may stop.
+    /// Nothing in progress: the task may stop.
     pub(crate) fn is_idle(&self) -> bool {
-        true
+        self.transmissions.is_empty()
     }
 }
 
@@ -93,10 +96,11 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
 }
 
 /// One routing pass over `community` (`sync`), in its task.
-async fn pass(state: &AppState, community: Uuid, _routes: &mut Routes) -> Result<()> {
+async fn pass(state: &AppState, community: Uuid, routes: &mut Routes) -> Result<()> {
     let Some(server) = &state.voice else {
         return Ok(());
     };
+    routes.expire();
     let media = &server.media;
     let senders = media.senders(community).await;
     let speakers: Vec<Uuid> = senders
@@ -146,13 +150,13 @@ async fn pass(state: &AppState, community: Uuid, _routes: &mut Routes) -> Result
     for &user in &speakers {
         // Server-muted: heard by nobody, whatever they transmit to.
         if moderated.get(&user).is_some_and(|&(muted, _)| muted) {
-            server.transmissions.end(user);
+            routes.end(user);
             continue;
         }
         let Some(&channel) = channels.get(&user) else {
             continue;
         };
-        if let Some(target) = server.transmissions.current(user, community) {
+        if let Some(target) = routes.current(user) {
             match transmit::check(state, community, user, channel, &target).await? {
                 transmit::Checked::Allowed => {
                     let mut heard =
@@ -169,7 +173,7 @@ async fn pass(state: &AppState, community: Uuid, _routes: &mut Routes) -> Result
                 // No longer allowed: the transmission ends, and they are
                 // heard (or not) as anyone in their channel is.
                 _ => {
-                    server.transmissions.end(user);
+                    routes.end(user);
                 }
             }
         }
