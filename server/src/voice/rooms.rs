@@ -8,7 +8,10 @@
 //! also covers role and override edits, account deletion and anything a
 //! missed nudge would leave behind.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
+
+use futures_util::FutureExt;
+use uuid::Uuid;
 
 use anyhow::Result;
 
@@ -55,14 +58,29 @@ pub async fn reconcile_with(state: &AppState, grace: Duration) -> Result<usize> 
     let media = &server.media;
     let removed = crate::media::revoke(state).await?;
     // Out of their channel: whoever has no media in their community.
+    // Decided and done inside each community's media task, so nobody
+    // connects between the look at who has media and the taking out.
+    let mut joined: HashMap<Uuid, Vec<super::states::VoiceState>> = HashMap::new();
     for seen in super::states::joined_before(state, grace).await? {
-        if !media
-            .members(seen.community_id)
+        joined.entry(seen.community_id).or_default().push(seen);
+    }
+    for (community, seen) in joined {
+        let state = state.clone();
+        media
+            .with_members(community, move |members| {
+                async move {
+                    crate::pause::point("voice.reconcile.listed").await;
+                    for seen in seen {
+                        if !members.contains(&seen.user_id) {
+                            super::states::take_out(&state, &seen).await?;
+                        }
+                    }
+                    Ok::<_, sqlx::Error>(())
+                }
+                .boxed()
+            })
             .await
-            .contains(&seen.user_id)
-        {
-            super::states::take_out(state, &seen).await?;
-        }
+            .map_err(|error| anyhow::anyhow!("voice request refused: {}", error.message()))??;
     }
     // And route everyone again, which catches permission changes.
     for community in media.communities().await {

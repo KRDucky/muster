@@ -398,5 +398,44 @@ mod tests {
         assert!(routes.is_idle());
         assert_eq!(routes.current(speaker, community), None);
     }
+
+    /// A connect that arrives while the 15 s check is deciding who has no
+    /// media waits for it, so the check never takes out someone who
+    /// connected after it looked.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_connect_waits_for_a_running_check() -> anyhow::Result<()> {
+        use std::time::Duration;
+        let (state, _media) = crate::testkit::with_voice(44800..=44849).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let (owner, community) = (seeded.owner, seeded.community);
+        crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
+        let armed = crate::pause::arm("voice.reconcile.listed");
+        let checking = tokio::spawn({
+            let state = state.clone();
+            async move { super::reconcile_with(&state, Duration::ZERO).await }
+        });
+        armed.reached.await?;
+        let connecting = tokio::spawn({
+            let state = state.clone();
+            async move {
+                crate::media::open_transport(
+                    &state,
+                    owner,
+                    community,
+                    crate::media::Direction::Send,
+                    None,
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let waited = !connecting.is_finished();
+        let _ = armed.release.send(());
+        checking.await??;
+        let _transport = crate::testkit::api(connecting.await?)?;
+        assert!(waited, "the connect ran while the check was deciding");
+        Ok(())
+    }
 }
 

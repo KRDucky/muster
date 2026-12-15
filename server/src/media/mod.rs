@@ -1449,6 +1449,24 @@ impl Media {
         self.rooms.keys()
     }
 
+    /// Runs `act` inside `community`'s task with who has a transport there
+    /// now, so no one connects or leaves while it acts on that list.
+    pub(crate) async fn with_members<R: Send + 'static>(
+        &self,
+        community: Uuid,
+        act: impl FnOnce(HashSet<Uuid>) -> BoxFuture<'static, R> + Send + 'static,
+    ) -> ApiResult<R> {
+        self.on(community, move |_engine, rooms| {
+            let members = rooms
+                .by_community
+                .get(&community)
+                .map(|room| room.peers.keys().copied().collect())
+                .unwrap_or_default();
+            act(members)
+        })
+        .await
+    }
+
     /// Members with a transport in `community`.
     pub async fn members(&self, community: Uuid) -> Vec<Uuid> {
         self.on_or_default(community, move |_engine, rooms| {
