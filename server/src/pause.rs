@@ -1,18 +1,15 @@
 //! Named points where a test can stop the server mid-request, to put a
-//! second request inside a window deterministically. Outside tests every
-//! point is empty and compiles away.
+//! second request inside a window deterministically. Each point is keyed (a
+//! user or a community), so a test pauses only its own requests. Armed
+//! points are process-wide, which is why the DB tests run with
+//! `--test-threads=1`. Outside tests every point is empty and compiles away.
 
-#[cfg(not(test))]
-#[inline(always)]
-pub(crate) async fn point(_name: &'static str) {}
-
-/// [`point`] for one key (a community), so a test pauses only its own.
 #[cfg(not(test))]
 #[inline(always)]
 pub(crate) async fn point_in(_name: &'static str, _key: uuid::Uuid) {}
 
 #[cfg(test)]
-pub(crate) use armed::{arm, arm_in, point, point_in};
+pub(crate) use armed::{arm_in, point_in};
 
 #[cfg(test)]
 mod armed {
@@ -25,8 +22,8 @@ mod armed {
 
     type Waiting = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
-    /// A point's name, and the key it is armed for, if any.
-    type Point = (&'static str, Option<Uuid>);
+    /// A point's name and the key it is armed for.
+    type Point = (&'static str, Uuid);
 
     static ARMED: Mutex<Option<HashMap<Point, Waiting>>> = Mutex::new(None);
 
@@ -37,17 +34,8 @@ mod armed {
         pub(crate) release: oneshot::Sender<()>,
     }
 
-    /// Arms `name` for its next pass only.
-    pub(crate) fn arm(name: &'static str) -> Armed {
-        arm_at(name, None)
-    }
-
-    /// Arms `name` for its next pass with `key` only (`point_in`).
+    /// Arms `name` for its next pass with `key` only.
     pub(crate) fn arm_in(name: &'static str, key: Uuid) -> Armed {
-        arm_at(name, Some(key))
-    }
-
-    fn arm_at(name: &'static str, key: Option<Uuid>) -> Armed {
         let (reached_tx, reached) = oneshot::channel();
         let (release, release_rx) = oneshot::channel();
         ARMED
@@ -58,17 +46,9 @@ mod armed {
         Armed { reached, release }
     }
 
-    /// Waits here if a test armed `name`; otherwise returns at once.
-    pub(crate) async fn point(name: &'static str) {
-        wait(name, None).await;
-    }
-
-    /// Waits here if a test armed `name` for `key`.
+    /// Waits here if a test armed `name` for `key`; otherwise returns at
+    /// once.
     pub(crate) async fn point_in(name: &'static str, key: Uuid) {
-        wait(name, Some(key)).await;
-    }
-
-    async fn wait(name: &'static str, key: Option<Uuid>) {
         let waiting = ARMED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -85,10 +65,13 @@ mod armed {
 mod tests {
     use std::time::Duration;
 
+    use uuid::Uuid;
+
     #[tokio::test]
     async fn an_armed_point_waits_until_released() {
-        let armed = super::arm("pause.test.armed");
-        let task = tokio::spawn(super::point("pause.test.armed"));
+        let key = Uuid::now_v7();
+        let armed = super::arm_in("pause.test.armed", key);
+        let task = tokio::spawn(super::point_in("pause.test.armed", key));
         armed.reached.await.expect("reached");
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!task.is_finished());
@@ -97,9 +80,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unarmed_point_returns_at_once() {
-        tokio::time::timeout(Duration::from_secs(1), super::point("pause.test.unarmed"))
-            .await
-            .expect("returned");
+    async fn a_point_with_another_key_returns_at_once() {
+        let _armed = super::arm_in("pause.test.other", Uuid::now_v7());
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            super::point_in("pause.test.other", Uuid::now_v7()),
+        )
+        .await
+        .expect("returned");
     }
 }

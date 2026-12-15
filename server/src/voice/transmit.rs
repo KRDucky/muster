@@ -94,8 +94,15 @@ struct StartRequest {
     target: Target,
 }
 
+static CALLS: Limiter<Uuid> = Limiter::new(LIMIT, Duration::from_secs(60));
+
+/// Uses up `user`'s calls for this minute.
+#[cfg(test)]
+pub(super) fn use_up_calls(user: Uuid) {
+    while CALLS.hit(user) {}
+}
+
 fn limited(user: Uuid) -> ApiResult<()> {
-    static CALLS: Limiter<Uuid> = Limiter::new(LIMIT, Duration::from_secs(60));
     let allowed = CALLS.hit(user);
     if allowed {
         Ok(())
@@ -173,7 +180,7 @@ pub(super) async fn start_for(state: &AppState, speaker: Uuid, target: Target) -
                     Ok(Checked::NotFound) => return Err(ApiError::not_found()),
                     Err(error) => return Err(ApiError::internal(error)),
                 }
-                crate::pause::point("transmit.start.checked").await;
+                crate::pause::point_in("transmit.start.checked", speaker).await;
                 routes.start(speaker, community, target);
                 if let Some(server) = &state.voice {
                     server.record_speaker(speaker, community);
@@ -206,11 +213,14 @@ fn join_first() -> ApiError {
 
 /// `DELETE /api/v1/voice/transmit`: back to the caller's own channel.
 /// `204`, also when not transmitting.
-async fn stop(State(state): State<AppState>, session: Authenticated) -> ApiResult<StatusCode> {
+pub(super) async fn stop(
+    State(state): State<AppState>,
+    session: Authenticated,
+) -> ApiResult<StatusCode> {
     let Some(server) = &state.voice else {
         return Err(super::voice_unavailable());
     };
-    limited(session.user_id)?;
+    // Never limited: releasing the key must always end the transmission.
     if let Some(community) = server.end_transmission(session.user_id).await {
         super::routing::resync(&state, community);
     }

@@ -82,10 +82,6 @@ pub async fn reconcile_with(state: &AppState, grace: Duration) -> Result<usize> 
             .await;
         match taken {
             Ok(taken) => taken?,
-            // Busy: tried again at the next check.
-            Err(error) if error.status() == axum::http::StatusCode::SERVICE_UNAVAILABLE => {
-                tracing::warn!(%community, "voice busy: checked next time");
-            }
             Err(error) => anyhow::bail!("voice request refused: {}", error.message()),
         }
     }

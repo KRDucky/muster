@@ -149,7 +149,7 @@ pub(super) async fn join_channel(state: &AppState, user: Uuid, id: Uuid) -> ApiR
     .bind(id)
     .fetch_one(&mut *tx)
     .await?;
-    crate::pause::point("voice.join.commit").await;
+    crate::pause::point_in("voice.join.commit", user).await;
     tx.commit().await?;
     // Moving ends any whisper or broadcast: it was for where they were.
     // After the commit, so a start that read the old channel is ended here,

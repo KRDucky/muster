@@ -835,6 +835,20 @@ impl Media {
             })
     }
 
+    /// [`Self::on`], waiting for room when the community's mailbox is full:
+    /// for the background check, which must not skip a community.
+    async fn on_waiting<R: Send + 'static>(
+        &self,
+        community: Uuid,
+        request: impl for<'a> FnOnce(Arc<Engine>, &'a mut Rooms) -> BoxFuture<'a, R> + Send + 'static,
+    ) -> ApiResult<R> {
+        let engine = self.engine.clone();
+        self.rooms
+            .ask_waiting(community, move |rooms| request(engine, rooms))
+            .await
+            .map_err(|_| ApiError::internal("voice request failed"))
+    }
+
     /// [`Self::on`] for an answer with a default, which a refusal gives
     /// (and logs).
     async fn on_or_default<R: Default + Send + 'static>(
@@ -924,7 +938,7 @@ impl Media {
         self.on(community, move |engine, rooms| {
             async move {
                 guard.await?;
-                crate::pause::point("media.transport.checked").await;
+                crate::pause::point_in("media.transport.checked", user).await;
                 let router = engine.place(rooms, community, user).await?;
                 let room = &rooms.by_community[&community];
                 let mut options = WebRtcTransportOptions::new(WebRtcTransportListenInfos::new(
@@ -1450,13 +1464,14 @@ impl Media {
     }
 
     /// Runs `act` inside `community`'s task with who has a transport there
-    /// now, so no one connects or leaves while it acts on that list.
+    /// now, so no one connects or leaves while it acts on that list. Waits
+    /// for room when the task is busy.
     pub(crate) async fn with_members<R: Send + 'static>(
         &self,
         community: Uuid,
         act: impl FnOnce(HashSet<Uuid>) -> BoxFuture<'static, R> + Send + 'static,
     ) -> ApiResult<R> {
-        self.on(community, move |_engine, rooms| {
+        self.on_waiting(community, move |_engine, rooms| {
             let members = rooms
                 .by_community
                 .get(&community)
@@ -1640,15 +1655,16 @@ impl Media {
 
     /// Closes the transports of each member of `community` that `may_stay`
     /// refuses, in one job of the community's task, so nobody connects
-    /// between a check and its closing. Returns how many were closed; a
-    /// failure to decide stops it with an error.
+    /// between a check and its closing. Waits for room when the task is
+    /// busy, so a kicked member is never skipped. Returns how many were
+    /// closed; a failure to decide stops it with an error.
     pub(crate) async fn close_members_unless(
         &self,
         community: Uuid,
         may_stay: Arc<dyn Fn(Uuid) -> BoxFuture<'static, Result<bool>> + Send + Sync>,
     ) -> Result<usize> {
         let closed = self
-            .on(community, move |engine, rooms| {
+            .on_waiting(community, move |engine, rooms| {
                 async move {
                     let members: Vec<Uuid> = rooms
                         .by_community
@@ -1682,10 +1698,6 @@ impl Media {
             .await;
         match closed {
             Ok(closed) => closed,
-            Err(error) if error.status() == StatusCode::SERVICE_UNAVAILABLE => {
-                tracing::warn!(%community, "voice busy: members checked next time");
-                Ok(0)
-            }
             Err(error) => Err(anyhow::anyhow!(
                 "voice request refused: {}",
                 error.message()
@@ -3914,7 +3926,7 @@ mod tests {
         let (state, media) = crate::testkit::with_voice(44700..=44749).await?;
         let seeded = crate::testkit::seed(&state).await?;
         let (owner, community) = (seeded.owner, seeded.community);
-        let armed = crate::pause::arm("media.transport.checked");
+        let armed = crate::pause::arm_in("media.transport.checked", owner);
         let creating = tokio::spawn({
             let state = state.clone();
             async move { open_transport(&state, owner, community, Direction::Send, None).await }

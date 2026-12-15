@@ -349,7 +349,7 @@ mod tests {
         let seeded = crate::testkit::seed(&state).await?;
         let owner = seeded.owner;
         crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
-        let armed = crate::pause::arm("voice.join.commit");
+        let armed = crate::pause::arm_in("voice.join.commit", owner);
         let moving = tokio::spawn({
             let state = state.clone();
             async move { super::states::join_channel(&state, owner, seeded.b).await }
@@ -387,7 +387,7 @@ mod tests {
         let seeded = crate::testkit::seed(&state).await?;
         let owner = seeded.owner;
         crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
-        let armed = crate::pause::arm("transmit.start.checked");
+        let armed = crate::pause::arm_in("transmit.start.checked", owner);
         let starting = tokio::spawn({
             let state = state.clone();
             async move {
@@ -519,20 +519,32 @@ mod tests {
         Ok(())
     }
 
-    /// One community's busy media task does not stop the 15 s check's
-    /// removals and take-outs in the others: it is skipped and tried again
-    /// next time. (The routing resync at its end still stops at a busy
-    /// community, as on main; PR 4 makes that check go on past it.)
+    /// A busy media task does not let a kicked member keep their media: the
+    /// 15 s check waits for room in the community's task rather than
+    /// skipping it, and then closes their transports and takes them out.
     #[tokio::test]
     #[ignore = "requires a dedicated PostgreSQL test database"]
-    async fn a_busy_community_does_not_stop_the_check() -> anyhow::Result<()> {
+    async fn a_busy_community_is_still_checked() -> anyhow::Result<()> {
         use std::time::Duration;
         let (state, media) = crate::testkit::with_voice(44900..=44949).await?;
         let busy = crate::testkit::seed(&state).await?;
-        let other = crate::testkit::seed(&state).await?;
-        // Someone in a voice channel of `other` without media, to take out.
-        crate::testkit::api(super::states::join_channel(&state, other.owner, other.a).await)?;
-        // `busy` has a full media mailbox.
+        crate::testkit::api(super::states::join_channel(&state, busy.owner, busy.a).await)?;
+        let _transport = crate::testkit::api(
+            crate::media::open_transport(
+                &state,
+                busy.owner,
+                busy.community,
+                crate::media::Direction::Send,
+                None,
+            )
+            .await,
+        )?;
+        // Kicked (a suspended community lets no one connect), then the
+        // community's task is held with a full mailbox, freed a little later.
+        sqlx::query("UPDATE communities SET status = 'suspended' WHERE id = $1")
+            .bind(busy.community)
+            .execute(&state.db)
+            .await?;
         let (release, until) = oneshot::channel();
         media.hold(busy.community, until).await;
         let mut waiting = Vec::new();
@@ -542,19 +554,65 @@ mod tests {
             waiting.push(tokio::spawn(async move { media.members(community).await }));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let checked = super::reconcile_with(&state, Duration::ZERO).await;
-        let _ = release.send(());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = release.send(());
+        });
+        super::reconcile_with(&state, Duration::ZERO).await?;
         for task in waiting {
             let _ = task.await;
         }
-        // The resync may stop at the busy community (see above).
-        let _ = checked;
+        assert!(
+            media.members(busy.community).await.is_empty(),
+            "the kicked member kept their media"
+        );
         let still: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM voice_states WHERE user_id = $1)")
-                .bind(other.owner)
+                .bind(busy.owner)
                 .fetch_one(&state.db)
                 .await?;
-        assert!(!still, "the other community was not checked");
+        assert!(!still, "the kicked member is still in voice");
+        Ok(())
+    }
+
+    /// Releasing the key always ends the transmission, even for a speaker
+    /// who has used up their per-minute calls.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_rate_limited_release_still_ends() -> anyhow::Result<()> {
+        use super::transmit::{Target, start_for};
+        let (state, _media) = crate::testkit::with_voice(45000..=45049).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let owner = seeded.owner;
+        crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
+        crate::testkit::api(
+            start_for(
+                &state,
+                owner,
+                Target::Channel {
+                    channel_id: seeded.b,
+                },
+            )
+            .await,
+        )?;
+        super::transmit::use_up_calls(owner);
+        let session = crate::auth::Authenticated {
+            user_id: owner,
+            session_id: Uuid::now_v7(),
+            is_instance_admin: false,
+            is_bot: false,
+        };
+        let stopped = super::transmit::stop(axum::extract::State(state.clone()), session).await;
+        assert!(stopped.is_ok(), "the release was refused");
+        assert_eq!(
+            state
+                .voice
+                .as_ref()
+                .expect("voice on")
+                .transmitting(owner)
+                .await,
+            None
+        );
         Ok(())
     }
 }
