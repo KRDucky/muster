@@ -131,6 +131,10 @@ async fn join(
         return Err(ApiError::channel_archived());
     }
     let previous = remove(&mut tx, session.user_id).await?;
+    // Moving ends any whisper or broadcast: it was for where they were.
+    if let Some(server) = &state.voice {
+        server.transmissions.end(session.user_id);
+    }
     let joined: VoiceState = sqlx::query_as(concat!(
         "WITH v AS (INSERT INTO voice_states (user_id, community_id, channel_id)
                     VALUES ($1, $2, $3) RETURNING *) ",
@@ -143,9 +147,6 @@ async fn join(
     .await?;
     tx.commit().await?;
     if let Some(previous) = previous {
-        // Moving ends any whisper or broadcast: it was for where they were.
-        // Queued after the commit, so the pass it asks for sees the move.
-        super::transmit::end_transmission(&state, previous.community_id, session.user_id);
         announce(&state, "voice.left", &previous).await;
         if previous.community_id != community {
             super::routing::resync(&state, previous.community_id);
@@ -161,8 +162,10 @@ async fn join(
 async fn leave(State(state): State<AppState>, session: Authenticated) -> ApiResult<StatusCode> {
     limited(session.user_id)?;
     let mut conn = state.db.acquire().await?;
+    if let Some(server) = &state.voice {
+        server.transmissions.end(session.user_id);
+    }
     if let Some(previous) = remove(&mut conn, session.user_id).await? {
-        super::transmit::end_transmission(&state, previous.community_id, session.user_id);
         announce(&state, "voice.left", &previous).await;
         super::routing::resync(&state, previous.community_id);
     }

@@ -32,13 +32,10 @@ use uuid::Uuid;
 use crate::{
     AppState,
     api::ApiError,
-    media::{
-        self, Media,
-        actors::{Actors, Refused},
-    },
+    media::{self, Media, actors::Actors},
 };
 
-/// The media engine, and each community's routing and transmissions.
+/// The media engine and the state routing keeps beside it.
 pub(crate) struct Server {
     pub(crate) media: Arc<Media>,
     /// Wakes `rooms::run` early, after a change that may remove someone.
@@ -49,6 +46,8 @@ pub(crate) struct Server {
     routes: Arc<Actors<routing::Routes>>,
     /// Communities with a background pass waiting in their task (`resync`).
     queued: Queued,
+    /// Whispers and broadcasts in progress.
+    transmissions: transmit::Transmissions,
 }
 
 impl Server {
@@ -58,6 +57,7 @@ impl Server {
             wake: tokio::sync::Notify::new(),
             routes: Arc::new(Actors::new(media::MAILBOX, routing::Routes::is_idle)),
             queued: Queued::default(),
+            transmissions: transmit::Transmissions::default(),
         }
     }
 }
@@ -87,9 +87,8 @@ impl Queued {
 
 /// Queues `pass` in `community`'s task, unless a pass already waits there;
 /// returns at once. A pass marks itself no longer waiting as it starts, so
-/// a request during a pass queues exactly one more. A request refused for
-/// a full mailbox is logged and forgotten: the next request, or the
-/// regular check, runs it.
+/// a request during a pass queues exactly one more. On a full mailbox the
+/// pass waits for room, still marked as waiting, so no request is lost.
 fn queue_pass<S: Default + Send + 'static>(
     actors: &Arc<Actors<S>>,
     queued: &Queued,
@@ -101,20 +100,14 @@ fn queue_pass<S: Default + Send + 'static>(
     }
     let (actors, queued) = (actors.clone(), queued.clone());
     tokio::spawn(async move {
-        let starting = queued.clone();
         let answer = actors
-            .ask(community, move |state| {
-                starting.take(community);
+            .ask_waiting(community, move |state| {
+                queued.take(community);
                 pass(state)
             })
             .await;
-        match answer {
-            Ok(()) => {}
-            Err(Refused::Busy) => {
-                queued.take(community);
-                tracing::warn!(%community, "voice routing busy; the next check retries");
-            }
-            Err(Refused::Failed) => tracing::error!(%community, "voice routing pass panicked"),
+        if answer.is_err() {
+            tracing::error!(%community, "voice routing pass panicked");
         }
     });
 }
@@ -241,8 +234,10 @@ mod tests {
         assert_eq!(passes(&actors, key).await, 2);
     }
 
+    /// On a full mailbox a pass waits for room, still marked as waiting:
+    /// requests meanwhile add nothing, and none is lost.
     #[tokio::test]
-    async fn a_refused_resync_is_forgotten() {
+    async fn a_resync_on_a_full_mailbox_still_runs() {
         let (actors, queued, key) = (counters(1), Queued::default(), Uuid::now_v7());
         let release = hold(&actors, key).await;
         // Fills the one place left in the mailbox.
@@ -251,11 +246,12 @@ mod tests {
             async move { actors.ask(key, |_| async {}.boxed()).await }
         });
         settle().await;
-        queue_pass(&actors, &queued, key, count);
-        settle().await;
+        for _ in 0..3 {
+            queue_pass(&actors, &queued, key, count);
+            settle().await;
+        }
         release.send(()).unwrap();
         filler.await.unwrap().unwrap();
-        queue_pass(&actors, &queued, key, count);
         settle().await;
         assert_eq!(passes(&actors, key).await, 1);
     }
@@ -289,42 +285,6 @@ mod tests {
             .await?
             .with_media(Some(media.clone()));
         Ok((state, media))
-    }
-
-    /// Starting or ending a whisper never waits on a pass stuck on its
-    /// community's media task (the calls are not async: the handler goes
-    /// on), and both take effect once the pass is done.
-    #[tokio::test]
-    #[ignore = "requires a dedicated PostgreSQL test database"]
-    async fn whispers_never_wait_on_a_stuck_pass() -> anyhow::Result<()> {
-        use std::time::Duration;
-        let (state, media) = with_voice(44600..=44699).await?;
-        let (a, speaker) = (Uuid::now_v7(), Uuid::now_v7());
-        let (release, until) = oneshot::channel();
-        media.hold(a, until).await;
-        let stuck = tokio::spawn({
-            let state = state.clone();
-            async move { super::sync(&state, a).await }
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let target = super::transmit::Target::User { user_id: speaker };
-        super::transmit::start_transmission(&state, a, speaker, target.clone());
-        let server = state.voice.clone().expect("voice on");
-        let current = move |server: Arc<super::Server>| async move {
-            server
-                .routes
-                .ask_waiting(a, move |routes| {
-                    async move { routes.current(speaker) }.boxed()
-                })
-                .await
-                .expect("answered")
-        };
-        release.send(()).expect("still held");
-        stuck.await??;
-        assert_eq!(current(server.clone()).await, Some(target), "started");
-        super::transmit::end_transmission(&state, a, speaker);
-        assert_eq!(current(server).await, None, "ended");
-        Ok(())
     }
 
     /// A community whose pass is stuck on its media task (mediasoup slow

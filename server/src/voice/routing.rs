@@ -42,16 +42,15 @@ use crate::{
 };
 
 /// One community's routing state, kept by its own task (`Server::routes`).
+/// Nothing yet: a pass keeps no state between runs, so the task stops once
+/// its mailbox is empty.
 #[derive(Default)]
-pub(crate) struct Routes {
-    /// Whispers and broadcasts in progress, by speaker (`transmit`).
-    pub(super) transmissions: HashMap<Uuid, transmit::Transmission>,
-}
+pub(crate) struct Routes {}
 
 impl Routes {
-    /// Nothing in progress: the task may stop.
+    /// Nothing kept: the task may stop.
     pub(crate) fn is_idle(&self) -> bool {
-        self.transmissions.is_empty()
+        true
     }
 }
 
@@ -94,11 +93,10 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
 }
 
 /// One routing pass over `community` (`sync`), in its task.
-async fn pass(state: &AppState, community: Uuid, routes: &mut Routes) -> Result<()> {
+async fn pass(state: &AppState, community: Uuid, _routes: &mut Routes) -> Result<()> {
     let Some(server) = &state.voice else {
         return Ok(());
     };
-    routes.expire();
     let media = &server.media;
     let senders = media.senders(community).await;
     let speakers: Vec<Uuid> = senders
@@ -148,13 +146,13 @@ async fn pass(state: &AppState, community: Uuid, routes: &mut Routes) -> Result<
     for &user in &speakers {
         // Server-muted: heard by nobody, whatever they transmit to.
         if moderated.get(&user).is_some_and(|&(muted, _)| muted) {
-            routes.end(user);
+            server.transmissions.end(user);
             continue;
         }
         let Some(&channel) = channels.get(&user) else {
             continue;
         };
-        if let Some(target) = routes.current(user) {
+        if let Some(target) = server.transmissions.current(user, community) {
             match transmit::check(state, community, user, channel, &target).await? {
                 transmit::Checked::Allowed => {
                     let mut heard =
@@ -171,7 +169,7 @@ async fn pass(state: &AppState, community: Uuid, routes: &mut Routes) -> Result<
                 // No longer allowed: the transmission ends, and they are
                 // heard (or not) as anyone in their channel is.
                 _ => {
-                    routes.end(user);
+                    server.transmissions.end(user);
                 }
             }
         }

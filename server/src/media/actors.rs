@@ -75,7 +75,8 @@ impl<S: Default + Send + 'static> Actors<S> {
     }
 
     /// [`Self::ask`], waiting for room in a full mailbox rather than
-    /// answering `Busy`.
+    /// answering `Busy`. The wait runs in a task of its own, so a caller
+    /// that stops waiting never drops the request.
     pub(crate) async fn ask_waiting<R: Send + 'static>(
         &self,
         key: Uuid,
@@ -87,22 +88,9 @@ impl<S: Default + Send + 'static> Actors<S> {
                 let _ = answer.send(request(state).await);
             })
         });
-        self.deliver(key, job).await;
+        let actors = self.clone();
+        tokio::spawn(async move { actors.deliver(key, job).await });
         answered.await.map_err(|_| Refused::Failed)
-    }
-
-    /// Queues `request` on `key` without waiting for it to run. A full
-    /// mailbox never drops it: a task of its own waits for room, so it may
-    /// then run after requests told later.
-    pub(crate) fn tell(
-        &self,
-        key: Uuid,
-        request: impl for<'a> FnOnce(&'a mut S) -> BoxFuture<'a, ()> + Send + 'static,
-    ) {
-        if let Err((_, job)) = self.try_send(key, Box::new(request)) {
-            let actors = self.clone();
-            tokio::spawn(async move { actors.deliver(key, job).await });
-        }
     }
 
     /// Keys with a running actor.
@@ -212,36 +200,37 @@ mod tests {
         Actors::new(capacity, |s| *s == 0)
     }
 
-    /// Holds `key`'s actor until the answer is sent; returns once it holds.
-    async fn hold(actors: &Actors<u32>, key: Uuid) -> oneshot::Sender<()> {
+    /// Holds `key`'s actor (counting 1) until the answer is sent; returns
+    /// once it holds.
+    async fn hold(actors: &Arc<Actors<u32>>, key: Uuid) -> oneshot::Sender<()> {
         let (release, held) = oneshot::channel::<()>();
         let (running, started) = oneshot::channel();
-        actors.tell(key, move |n| {
-            async move {
-                *n += 1;
-                let _ = running.send(());
-                let _ = held.await;
-            }
-            .boxed()
+        let actors = actors.clone();
+        tokio::spawn(async move {
+            actors
+                .ask(key, move |n| {
+                    async move {
+                        *n += 1;
+                        let _ = running.send(());
+                        let _ = held.await;
+                    }
+                    .boxed()
+                })
+                .await
         });
         started.await.unwrap();
         release
     }
 
-    #[tokio::test]
-    async fn tell_waits_for_room_rather_than_dropping() {
-        let actors = count(1);
-        let key = Uuid::now_v7();
-        let release = hold(&actors, key).await;
-        // Queued behind the held job, while the caller goes on.
-        actors.tell(key, |n| async move { *n += 10 }.boxed());
-        // The mailbox is full: queued once there is room, not dropped.
-        actors.tell(key, |n| async move { *n += 100 }.boxed());
-        // Its task waits for room before this test reads.
+    /// Queues `add` on `key` behind what is there, without waiting.
+    async fn fill(actors: &Arc<Actors<u32>>, key: Uuid, add: u32) {
+        let actors = actors.clone();
+        tokio::spawn(async move {
+            actors
+                .ask(key, move |n| async move { *n += add }.boxed())
+                .await
+        });
         tokio::task::yield_now().await;
-        release.send(()).unwrap();
-        let seen = actors.ask_waiting(key, |n| async move { *n }.boxed()).await;
-        assert_eq!(seen, Ok(111), "all three ran");
     }
 
     #[tokio::test]
@@ -249,7 +238,7 @@ mod tests {
         let actors = Arc::new(count(1));
         let key = Uuid::now_v7();
         let release = hold(&actors, key).await;
-        actors.tell(key, |n| async move { *n += 10 }.boxed());
+        fill(&actors, key, 10).await;
         let asked = tokio::spawn({
             let actors = actors.clone();
             async move { actors.ask_waiting(key, |n| async move { *n }.boxed()).await }
@@ -258,6 +247,30 @@ mod tests {
         assert!(!asked.is_finished(), "waits while the mailbox is full");
         release.send(()).unwrap();
         assert_eq!(asked.await.unwrap(), Ok(11));
+    }
+
+    /// A caller that stops waiting for room still has its request run, as
+    /// any request runs to the end once asked.
+    #[tokio::test]
+    async fn a_dropped_ask_waiting_still_runs() {
+        let actors = Arc::new(count(1));
+        let key = Uuid::now_v7();
+        let release = hold(&actors, key).await;
+        fill(&actors, key, 10).await;
+        let asked = tokio::spawn({
+            let actors = actors.clone();
+            async move {
+                actors
+                    .ask_waiting(key, |n| async move { *n += 100 }.boxed())
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        asked.abort();
+        let _ = asked.await;
+        release.send(()).unwrap();
+        let seen = actors.ask_waiting(key, |n| async move { *n }.boxed()).await;
+        assert_eq!(seen, Ok(111), "the dropped request ran");
     }
 
     #[tokio::test]
