@@ -430,7 +430,7 @@ mod tests {
         let seeded = crate::testkit::seed(&state).await?;
         let (owner, community) = (seeded.owner, seeded.community);
         crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
-        let armed = crate::pause::arm("voice.reconcile.listed");
+        let armed = crate::pause::arm_in("voice.reconcile.listed", community);
         let checking = tokio::spawn({
             let state = state.clone();
             async move { super::reconcile_with(&state, Duration::ZERO).await }

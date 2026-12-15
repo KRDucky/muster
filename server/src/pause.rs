@@ -6,8 +6,13 @@
 #[inline(always)]
 pub(crate) async fn point(_name: &'static str) {}
 
+/// [`point`] for one key (a community), so a test pauses only its own.
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) async fn point_in(_name: &'static str, _key: uuid::Uuid) {}
+
 #[cfg(test)]
-pub(crate) use armed::{arm, point};
+pub(crate) use armed::{arm, arm_in, point, point_in};
 
 #[cfg(test)]
 mod armed {
@@ -16,9 +21,14 @@ mod armed {
 
     use tokio::sync::oneshot;
 
+    use uuid::Uuid;
+
     type Waiting = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
-    static ARMED: Mutex<Option<HashMap<&'static str, Waiting>>> = Mutex::new(None);
+    /// A point's name, and the key it is armed for, if any.
+    type Point = (&'static str, Option<Uuid>);
+
+    static ARMED: Mutex<Option<HashMap<Point, Waiting>>> = Mutex::new(None);
 
     /// A point a test armed: `reached` resolves when the code gets there,
     /// and the code waits there until `release` is sent (or dropped).
@@ -29,23 +39,41 @@ mod armed {
 
     /// Arms `name` for its next pass only.
     pub(crate) fn arm(name: &'static str) -> Armed {
+        arm_at(name, None)
+    }
+
+    /// Arms `name` for its next pass with `key` only (`point_in`).
+    pub(crate) fn arm_in(name: &'static str, key: Uuid) -> Armed {
+        arm_at(name, Some(key))
+    }
+
+    fn arm_at(name: &'static str, key: Option<Uuid>) -> Armed {
         let (reached_tx, reached) = oneshot::channel();
         let (release, release_rx) = oneshot::channel();
         ARMED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get_or_insert_with(HashMap::new)
-            .insert(name, (reached_tx, release_rx));
+            .insert((name, key), (reached_tx, release_rx));
         Armed { reached, release }
     }
 
     /// Waits here if a test armed `name`; otherwise returns at once.
     pub(crate) async fn point(name: &'static str) {
+        wait(name, None).await;
+    }
+
+    /// Waits here if a test armed `name` for `key`.
+    pub(crate) async fn point_in(name: &'static str, key: Uuid) {
+        wait(name, Some(key)).await;
+    }
+
+    async fn wait(name: &'static str, key: Option<Uuid>) {
         let waiting = ARMED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_mut()
-            .and_then(|armed| armed.remove(name));
+            .and_then(|armed| armed.remove(&(name, key)));
         if let Some((reached, release)) = waiting {
             let _ = reached.send(());
             let _ = release.await;

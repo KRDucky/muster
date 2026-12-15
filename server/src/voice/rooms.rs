@@ -69,7 +69,7 @@ pub async fn reconcile_with(state: &AppState, grace: Duration) -> Result<usize> 
         media
             .with_members(community, move |members| {
                 async move {
-                    crate::pause::point("voice.reconcile.listed").await;
+                    crate::pause::point_in("voice.reconcile.listed", community).await;
                     for seen in seen {
                         if !members.contains(&seen.user_id) {
                             super::states::take_out(&state, &seen).await?;
