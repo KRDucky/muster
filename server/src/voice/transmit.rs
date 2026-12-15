@@ -115,38 +115,29 @@ impl super::routing::Routes {
 /// Starts (or renews) `speaker`'s transmission in `community`'s routing
 /// task, which then routes the community again. Queued, not awaited, so a
 /// pass stuck on the community's media never holds up a request.
-pub(super) fn start_transmission(
-    state: &AppState,
-    community: Uuid,
-    speaker: Uuid,
-    target: Target,
-) -> ApiResult<()> {
+pub(super) fn start_transmission(state: &AppState, community: Uuid, speaker: Uuid, target: Target) {
     let Some(server) = &state.voice else {
-        return Ok(());
+        return;
     };
     let state = state.clone();
-    server
-        .routes
-        .tell(community, move |routes| {
-            async move {
-                routes.start(speaker, target);
-                super::routing::resync(&state, community);
-            }
-            .boxed()
-        })
-        .map_err(|_| ApiError::unavailable("Voice is busy, try again"))
+    server.routes.tell(community, move |routes| {
+        async move {
+            routes.start(speaker, target);
+            super::routing::resync(&state, community);
+        }
+        .boxed()
+    });
 }
 
 /// Ends `speaker`'s transmission in `community`, where they were in voice,
 /// and routes the community again if there was one. Queued, not awaited,
-/// as `start_transmission`; a full mailbox is logged, and the transmission
-/// lasts until the speaker is muted, it is no longer allowed, or `MAX_HOLD`.
+/// as `start_transmission`.
 pub(super) fn end_transmission(state: &AppState, community: Uuid, speaker: Uuid) {
     let Some(server) = &state.voice else {
         return;
     };
     let state = state.clone();
-    let queued = server.routes.tell(community, move |routes| {
+    server.routes.tell(community, move |routes| {
         async move {
             if routes.end(speaker) {
                 super::routing::resync(&state, community);
@@ -154,9 +145,6 @@ pub(super) fn end_transmission(state: &AppState, community: Uuid, speaker: Uuid)
         }
         .boxed()
     });
-    if let Err(refused) = queued {
-        tracing::warn!(%community, ?refused, "ending a transmission was refused");
-    }
 }
 
 pub(super) fn router() -> Router<AppState> {
@@ -227,7 +215,7 @@ async fn start(
         Ok(Checked::NotFound) => return Err(ApiError::not_found()),
         Err(error) => return Err(ApiError::internal(error)),
     }
-    start_transmission(&state, community, session.user_id, input.target)?;
+    start_transmission(&state, community, session.user_id, input.target);
     Ok(StatusCode::NO_CONTENT)
 }
 

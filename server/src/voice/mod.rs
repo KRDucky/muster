@@ -292,7 +292,8 @@ mod tests {
     }
 
     /// Starting or ending a whisper never waits on a pass stuck on its
-    /// community's media task: joins, leaves and moderation stay quick.
+    /// community's media task (the calls are not async: the handler goes
+    /// on), and both take effect once the pass is done.
     #[tokio::test]
     #[ignore = "requires a dedicated PostgreSQL test database"]
     async fn whispers_never_wait_on_a_stuck_pass() -> anyhow::Result<()> {
@@ -307,18 +308,22 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         let target = super::transmit::Target::User { user_id: speaker };
-        let started = tokio::time::timeout(Duration::from_secs(1), async {
-            super::transmit::start_transmission(&state, a, speaker, target)
-        })
-        .await;
-        let ended = tokio::time::timeout(Duration::from_secs(1), async {
-            super::transmit::end_transmission(&state, a, speaker)
-        })
-        .await;
+        super::transmit::start_transmission(&state, a, speaker, target.clone());
+        let server = state.voice.clone().expect("voice on");
+        let current = move |server: Arc<super::Server>| async move {
+            server
+                .routes
+                .ask_waiting(a, move |routes| {
+                    async move { routes.current(speaker) }.boxed()
+                })
+                .await
+                .expect("answered")
+        };
         release.send(()).expect("still held");
         stuck.await??;
-        assert!(started.is_ok(), "starting waited on the stuck pass");
-        assert!(ended.is_ok(), "ending waited on the stuck pass");
+        assert_eq!(current(server.clone()).await, Some(target), "started");
+        super::transmit::end_transmission(&state, a, speaker);
+        assert_eq!(current(server).await, None, "ended");
         Ok(())
     }
 

@@ -36,6 +36,17 @@ pub(crate) struct Actors<S> {
     idle: fn(&S) -> bool,
 }
 
+impl<S> Clone for Actors<S> {
+    /// Another handle on the same actors.
+    fn clone(&self) -> Self {
+        Self {
+            registry: self.registry.clone(),
+            capacity: self.capacity,
+            idle: self.idle,
+        }
+    }
+}
+
 impl<S: Default + Send + 'static> Actors<S> {
     /// Actors with `capacity` waiting requests each, stopping once `idle`.
     pub(crate) fn new(capacity: usize, idle: fn(&S) -> bool) -> Self {
@@ -63,13 +74,35 @@ impl<S: Default + Send + 'static> Actors<S> {
         answered.await.map_err(|_| Refused::Failed)
     }
 
-    /// Queues `request` on `key` without waiting for it to run.
+    /// [`Self::ask`], waiting for room in a full mailbox rather than
+    /// answering `Busy`.
+    pub(crate) async fn ask_waiting<R: Send + 'static>(
+        &self,
+        key: Uuid,
+        request: impl for<'a> FnOnce(&'a mut S) -> BoxFuture<'a, R> + Send + 'static,
+    ) -> Result<R, Refused> {
+        let (answer, answered) = oneshot::channel();
+        let job: Job<S> = Box::new(move |state| {
+            Box::pin(async move {
+                let _ = answer.send(request(state).await);
+            })
+        });
+        self.deliver(key, job).await;
+        answered.await.map_err(|_| Refused::Failed)
+    }
+
+    /// Queues `request` on `key` without waiting for it to run. A full
+    /// mailbox never drops it: a task of its own waits for room, so it may
+    /// then run after requests told later.
     pub(crate) fn tell(
         &self,
         key: Uuid,
         request: impl for<'a> FnOnce(&'a mut S) -> BoxFuture<'a, ()> + Send + 'static,
-    ) -> Result<(), Refused> {
-        self.send(key, Box::new(request))
+    ) {
+        if let Err((_, job)) = self.try_send(key, Box::new(request)) {
+            let actors = self.clone();
+            tokio::spawn(async move { actors.deliver(key, job).await });
+        }
     }
 
     /// Keys with a running actor.
@@ -77,15 +110,40 @@ impl<S: Default + Send + 'static> Actors<S> {
         lock(&self.registry).keys().copied().collect()
     }
 
+    /// Queues `job` for `key`, waiting for room while its mailbox is full.
+    async fn deliver(&self, key: Uuid, mut job: Job<S>) {
+        loop {
+            let mailbox = match self.try_send(key, job) {
+                Ok(()) => return,
+                Err((mailbox, back)) => {
+                    job = back;
+                    mailbox
+                }
+            };
+            // An actor that stopped meanwhile hands the job back: try again,
+            // which starts a fresh one.
+            match mailbox.send(job).await {
+                Ok(()) => return,
+                Err(mpsc::error::SendError(back)) => job = back,
+            }
+        }
+    }
+
     /// Queues `job` for `key`, starting its actor if none runs. Sent under
     /// the registry lock, which a stopping actor also takes, so no job lands
     /// in a mailbox nobody reads.
-    fn send(&self, key: Uuid, mut job: Job<S>) -> Result<(), Refused> {
+    fn send(&self, key: Uuid, job: Job<S>) -> Result<(), Refused> {
+        self.try_send(key, job).map_err(|_| Refused::Busy)
+    }
+
+    /// [`Self::send`], handing back the full mailbox and the job.
+    #[allow(clippy::type_complexity)]
+    fn try_send(&self, key: Uuid, mut job: Job<S>) -> Result<(), (mpsc::Sender<Job<S>>, Job<S>)> {
         let mut registry = lock(&self.registry);
         if let Some(mailbox) = registry.get(&key) {
             match mailbox.try_send(job) {
                 Ok(()) => return Ok(()),
-                Err(mpsc::error::TrySendError::Full(_)) => return Err(Refused::Busy),
+                Err(mpsc::error::TrySendError::Full(back)) => return Err((mailbox.clone(), back)),
                 Err(mpsc::error::TrySendError::Closed(back)) => {
                     registry.remove(&key);
                     job = back;
@@ -93,8 +151,9 @@ impl<S: Default + Send + 'static> Actors<S> {
             }
         }
         let (mailbox, jobs) = mpsc::channel(self.capacity);
+        // A fresh mailbox has room (`capacity > 0`).
         if mailbox.try_send(job).is_err() {
-            return Err(Refused::Busy);
+            unreachable!("a fresh mailbox has room");
         }
         registry.insert(key, mailbox);
         tokio::spawn(run(self.registry.clone(), key, jobs, self.idle));
@@ -153,40 +212,52 @@ mod tests {
         Actors::new(capacity, |s| *s == 0)
     }
 
-    #[tokio::test]
-    async fn tell_queues_in_order_without_waiting() {
-        let actors = count(1);
-        let key = Uuid::now_v7();
+    /// Holds `key`'s actor until the answer is sent; returns once it holds.
+    async fn hold(actors: &Actors<u32>, key: Uuid) -> oneshot::Sender<()> {
         let (release, held) = oneshot::channel::<()>();
         let (running, started) = oneshot::channel();
-        actors
-            .tell(key, move |n| {
-                async move {
-                    *n += 1;
-                    let _ = running.send(());
-                    let _ = held.await;
-                }
-                .boxed()
-            })
-            .unwrap();
-        started.await.unwrap();
-        // Queued behind the held job, while the caller goes on.
-        actors
-            .tell(key, |n| async move { *n += 10 }.boxed())
-            .unwrap();
-        assert_eq!(
-            actors.tell(key, |_| async {}.boxed()),
-            Err(Refused::Busy),
-            "a full mailbox refuses at once"
-        );
-        release.send(()).unwrap();
-        let seen = loop {
-            match actors.ask(key, |n| async move { *n }.boxed()).await {
-                Err(Refused::Busy) => tokio::task::yield_now().await,
-                seen => break seen,
+        actors.tell(key, move |n| {
+            async move {
+                *n += 1;
+                let _ = running.send(());
+                let _ = held.await;
             }
-        };
-        assert_eq!(seen, Ok(11), "both ran, in order");
+            .boxed()
+        });
+        started.await.unwrap();
+        release
+    }
+
+    #[tokio::test]
+    async fn tell_waits_for_room_rather_than_dropping() {
+        let actors = count(1);
+        let key = Uuid::now_v7();
+        let release = hold(&actors, key).await;
+        // Queued behind the held job, while the caller goes on.
+        actors.tell(key, |n| async move { *n += 10 }.boxed());
+        // The mailbox is full: queued once there is room, not dropped.
+        actors.tell(key, |n| async move { *n += 100 }.boxed());
+        // Its task waits for room before this test reads.
+        tokio::task::yield_now().await;
+        release.send(()).unwrap();
+        let seen = actors.ask_waiting(key, |n| async move { *n }.boxed()).await;
+        assert_eq!(seen, Ok(111), "all three ran");
+    }
+
+    #[tokio::test]
+    async fn ask_waiting_waits_for_room() {
+        let actors = Arc::new(count(1));
+        let key = Uuid::now_v7();
+        let release = hold(&actors, key).await;
+        actors.tell(key, |n| async move { *n += 10 }.boxed());
+        let asked = tokio::spawn({
+            let actors = actors.clone();
+            async move { actors.ask_waiting(key, |n| async move { *n }.boxed()).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!asked.is_finished(), "waits while the mailbox is full");
+        release.send(()).unwrap();
+        assert_eq!(asked.await.unwrap(), Ok(11));
     }
 
     #[tokio::test]

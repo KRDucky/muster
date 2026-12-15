@@ -77,7 +77,8 @@ pub(crate) fn resync(state: &AppState, community: Uuid) {
 /// (the microphones they may hear, and the cameras and screens in their
 /// channel), and pauses every other microphone. Takes down any camera or
 /// screen its sender may no longer send. Runs in the community's own task,
-/// after the passes queued before it.
+/// after the passes queued before it, waiting for room if its mailbox is
+/// full.
 pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
     let Some(server) = &state.voice else {
         return Ok(());
@@ -85,14 +86,11 @@ pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
     let state = state.clone();
     server
         .routes
-        .ask(community, move |routes| {
+        .ask_waiting(community, move |routes| {
             async move { pass(&state, community, routes).await }.boxed()
         })
         .await
-        .map_err(|refused| match refused {
-            Refused::Busy => anyhow::anyhow!("voice is busy"),
-            Refused::Failed => anyhow::anyhow!("voice routing pass failed"),
-        })?
+        .map_err(|_: Refused| anyhow::anyhow!("voice routing pass failed"))?
 }
 
 /// One routing pass over `community` (`sync`), in its task.
