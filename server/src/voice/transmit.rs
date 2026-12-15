@@ -43,7 +43,6 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult, Json},
     auth::Authenticated,
-    media::actors::Refused,
     permissions::Permission,
     rate_limit::Limiter,
 };
@@ -113,38 +112,50 @@ impl super::routing::Routes {
     }
 }
 
-impl super::Server {
-    /// Starts (or renews) `speaker`'s transmission in `community`'s task.
-    async fn start_transmission(
-        &self,
-        community: Uuid,
-        speaker: Uuid,
-        target: Target,
-    ) -> ApiResult<()> {
-        self.routes
-            .ask(community, move |routes| {
-                async move { routes.start(speaker, target) }.boxed()
-            })
-            .await
-            .map_err(|refused| match refused {
-                Refused::Busy => ApiError::unavailable("Voice is busy, try again"),
-                Refused::Failed => ApiError::internal("voice request failed"),
-            })
-    }
+/// Starts (or renews) `speaker`'s transmission in `community`'s routing
+/// task, which then routes the community again. Queued, not awaited, so a
+/// pass stuck on the community's media never holds up a request.
+pub(super) fn start_transmission(
+    state: &AppState,
+    community: Uuid,
+    speaker: Uuid,
+    target: Target,
+) -> ApiResult<()> {
+    let Some(server) = &state.voice else {
+        return Ok(());
+    };
+    let state = state.clone();
+    server
+        .routes
+        .tell(community, move |routes| {
+            async move {
+                routes.start(speaker, target);
+                super::routing::resync(&state, community);
+            }
+            .boxed()
+        })
+        .map_err(|_| ApiError::unavailable("Voice is busy, try again"))
+}
 
-    /// Ends `speaker`'s transmission in `community`, where they were in
-    /// voice: `true` if there was one. A refusal is logged; the next pass
-    /// checks the transmission again.
-    pub(super) async fn end_transmission(&self, community: Uuid, speaker: Uuid) -> bool {
-        self.routes
-            .ask(community, move |routes| {
-                async move { routes.end(speaker) }.boxed()
-            })
-            .await
-            .unwrap_or_else(|refused| {
-                tracing::warn!(%community, ?refused, "ending a transmission was refused");
-                false
-            })
+/// Ends `speaker`'s transmission in `community`, where they were in voice,
+/// and routes the community again if there was one. Queued, not awaited,
+/// as `start_transmission`; a full mailbox is logged, and the transmission
+/// lasts until the speaker is muted, it is no longer allowed, or `MAX_HOLD`.
+pub(super) fn end_transmission(state: &AppState, community: Uuid, speaker: Uuid) {
+    let Some(server) = &state.voice else {
+        return;
+    };
+    let state = state.clone();
+    let queued = server.routes.tell(community, move |routes| {
+        async move {
+            if routes.end(speaker) {
+                super::routing::resync(&state, community);
+            }
+        }
+        .boxed()
+    });
+    if let Err(refused) = queued {
+        tracing::warn!(%community, ?refused, "ending a transmission was refused");
     }
 }
 
@@ -175,9 +186,9 @@ async fn start(
     session: Authenticated,
     Json(input): Json<StartRequest>,
 ) -> ApiResult<StatusCode> {
-    let Some(server) = &state.voice else {
+    if state.voice.is_none() {
         return Err(super::voice_unavailable());
-    };
+    }
     limited(session.user_id)?;
     if let Target::Channels { channel_ids } = &input.target
         && (channel_ids.is_empty() || channel_ids.len() > MAX_CHANNELS)
@@ -216,19 +227,16 @@ async fn start(
         Ok(Checked::NotFound) => return Err(ApiError::not_found()),
         Err(error) => return Err(ApiError::internal(error)),
     }
-    server
-        .start_transmission(community, session.user_id, input.target)
-        .await?;
-    super::routing::resync(&state, community);
+    start_transmission(&state, community, session.user_id, input.target)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `DELETE /api/v1/voice/transmit`: back to the caller's own channel.
 /// `204`, also when not transmitting.
 async fn stop(State(state): State<AppState>, session: Authenticated) -> ApiResult<StatusCode> {
-    let Some(server) = &state.voice else {
+    if state.voice.is_none() {
         return Err(super::voice_unavailable());
-    };
+    }
     limited(session.user_id)?;
     // A transmission is held where its speaker is in voice: a move or
     // leave ended it elsewhere.
@@ -237,10 +245,8 @@ async fn stop(State(state): State<AppState>, session: Authenticated) -> ApiResul
             .bind(session.user_id)
             .fetch_optional(&state.db)
             .await?;
-    if let Some(community) = community
-        && server.end_transmission(community, session.user_id).await
-    {
-        super::routing::resync(&state, community);
+    if let Some(community) = community {
+        end_transmission(&state, community, session.user_id);
     }
     Ok(StatusCode::NO_CONTENT)
 }

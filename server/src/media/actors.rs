@@ -63,6 +63,15 @@ impl<S: Default + Send + 'static> Actors<S> {
         answered.await.map_err(|_| Refused::Failed)
     }
 
+    /// Queues `request` on `key` without waiting for it to run.
+    pub(crate) fn tell(
+        &self,
+        key: Uuid,
+        request: impl for<'a> FnOnce(&'a mut S) -> BoxFuture<'a, ()> + Send + 'static,
+    ) -> Result<(), Refused> {
+        self.send(key, Box::new(request))
+    }
+
     /// Keys with a running actor.
     pub(crate) fn keys(&self) -> Vec<Uuid> {
         lock(&self.registry).keys().copied().collect()
@@ -142,6 +151,42 @@ mod tests {
     }
     fn count(capacity: usize) -> Actors<u32> {
         Actors::new(capacity, |s| *s == 0)
+    }
+
+    #[tokio::test]
+    async fn tell_queues_in_order_without_waiting() {
+        let actors = count(1);
+        let key = Uuid::now_v7();
+        let (release, held) = oneshot::channel::<()>();
+        let (running, started) = oneshot::channel();
+        actors
+            .tell(key, move |n| {
+                async move {
+                    *n += 1;
+                    let _ = running.send(());
+                    let _ = held.await;
+                }
+                .boxed()
+            })
+            .unwrap();
+        started.await.unwrap();
+        // Queued behind the held job, while the caller goes on.
+        actors
+            .tell(key, |n| async move { *n += 10 }.boxed())
+            .unwrap();
+        assert_eq!(
+            actors.tell(key, |_| async {}.boxed()),
+            Err(Refused::Busy),
+            "a full mailbox refuses at once"
+        );
+        release.send(()).unwrap();
+        let seen = loop {
+            match actors.ask(key, |n| async move { *n }.boxed()).await {
+                Err(Refused::Busy) => tokio::task::yield_now().await,
+                seen => break seen,
+            }
+        };
+        assert_eq!(seen, Ok(11), "both ran, in order");
     }
 
     #[tokio::test]

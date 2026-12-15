@@ -272,25 +272,63 @@ mod tests {
         assert_eq!(passes(&actors, key).await, 1);
     }
 
-    /// A community whose pass is stuck on its media task (mediasoup slow
-    /// to answer) holds up no other community's routing.
-    #[tokio::test]
-    #[ignore = "requires a dedicated PostgreSQL test database"]
-    async fn a_stuck_community_does_not_hold_up_anothers_routing() -> anyhow::Result<()> {
-        use std::{sync::Arc, time::Duration};
+    /// A server with voice on, against the test database.
+    async fn with_voice(
+        ports: std::ops::RangeInclusive<u16>,
+    ) -> anyhow::Result<(crate::AppState, Arc<crate::media::Media>)> {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect(&std::env::var("DATABASE_URL")?)
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
         let ip: std::net::IpAddr = "127.0.0.1".parse()?;
         let media = Arc::new(
-            crate::media::Media::start(crate::media::Settings::new(ip, None, 44500..=44599, 1)?)
-                .await?,
+            crate::media::Media::start(crate::media::Settings::new(ip, None, ports, 1)?).await?,
         );
         let storage = opendal::Operator::new(opendal::services::Memory::default())?;
         let state = crate::AppState::new(pool, storage, uuid::Uuid::now_v7(), vec![])
             .await?
             .with_media(Some(media.clone()));
+        Ok((state, media))
+    }
+
+    /// Starting or ending a whisper never waits on a pass stuck on its
+    /// community's media task: joins, leaves and moderation stay quick.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn whispers_never_wait_on_a_stuck_pass() -> anyhow::Result<()> {
+        use std::time::Duration;
+        let (state, media) = with_voice(44600..=44699).await?;
+        let (a, speaker) = (Uuid::now_v7(), Uuid::now_v7());
+        let (release, until) = oneshot::channel();
+        media.hold(a, until).await;
+        let stuck = tokio::spawn({
+            let state = state.clone();
+            async move { super::sync(&state, a).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let target = super::transmit::Target::User { user_id: speaker };
+        let started = tokio::time::timeout(Duration::from_secs(1), async {
+            super::transmit::start_transmission(&state, a, speaker, target)
+        })
+        .await;
+        let ended = tokio::time::timeout(Duration::from_secs(1), async {
+            super::transmit::end_transmission(&state, a, speaker)
+        })
+        .await;
+        release.send(()).expect("still held");
+        stuck.await??;
+        assert!(started.is_ok(), "starting waited on the stuck pass");
+        assert!(ended.is_ok(), "ending waited on the stuck pass");
+        Ok(())
+    }
+
+    /// A community whose pass is stuck on its media task (mediasoup slow
+    /// to answer) holds up no other community's routing.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_stuck_community_does_not_hold_up_anothers_routing() -> anyhow::Result<()> {
+        use std::time::Duration;
+        let (state, media) = with_voice(44500..=44599).await?;
         let (a, b) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
         let (release, until) = tokio::sync::oneshot::channel();
         media.hold(a, until).await;
