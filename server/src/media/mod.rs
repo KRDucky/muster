@@ -45,6 +45,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+#[allow(dead_code)] // Wired into `Media` by the next change; removed there.
+mod actors;
 mod whip;
 
 use crate::{
