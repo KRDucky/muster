@@ -156,7 +156,9 @@ pub(super) async fn start_for(state: &AppState, speaker: Uuid, target: Target) -
                     return Err(join_first());
                 };
                 if now != community {
-                    return Err(join_first());
+                    return Err(ApiError::conflict(
+                        "You moved to another voice channel, try again",
+                    ));
                 }
                 let muted: bool = sqlx::query_scalar(
                     "SELECT EXISTS (SELECT 1 FROM voice_moderation

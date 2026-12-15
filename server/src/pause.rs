@@ -8,8 +8,15 @@
 #[inline(always)]
 pub(crate) async fn point_in(_name: &'static str, _key: uuid::Uuid) {}
 
+/// Whether a test made `name` fail for `key`; never outside tests.
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn fails_in(_name: &'static str, _key: uuid::Uuid) -> bool {
+    false
+}
+
 #[cfg(test)]
-pub(crate) use armed::{arm_in, point_in};
+pub(crate) use armed::{arm_in, fail_in, fails_in, point_in};
 
 #[cfg(test)]
 mod armed {
@@ -44,6 +51,26 @@ mod armed {
             .get_or_insert_with(HashMap::new)
             .insert((name, key), (reached_tx, release_rx));
         Armed { reached, release }
+    }
+
+    static FAILING: Mutex<Option<std::collections::HashSet<Point>>> = Mutex::new(None);
+
+    /// Makes `name` fail once for `key` (`fails_in`).
+    pub(crate) fn fail_in(name: &'static str, key: Uuid) {
+        FAILING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(Default::default)
+            .insert((name, key));
+    }
+
+    /// Whether a test made `name` fail for `key`; true once.
+    pub(crate) fn fails_in(name: &'static str, key: Uuid) -> bool {
+        FAILING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .is_some_and(|failing| failing.remove(&(name, key)))
     }
 
     /// Waits here if a test armed `name` for `key`; otherwise returns at

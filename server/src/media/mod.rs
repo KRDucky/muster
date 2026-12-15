@@ -912,7 +912,8 @@ impl Media {
     }
 
     /// A new WebRTC transport for `user` in `community`, replacing the one
-    /// in the same direction, if any.
+    /// in the same direction, if any. Unchecked: for tests and tools; HTTP
+    /// handlers use [`open_transport`], which checks inside the task.
     pub async fn create_transport(
         &self,
         community: Uuid,
@@ -1138,8 +1139,9 @@ impl Media {
         .await?
     }
 
-    /// A producer of `source` on `user`'s sending transport `id`. The caller
-    /// has checked the member may send it.
+    /// A producer of `source` on `user`'s sending transport `id`. Unchecked:
+    /// for tests and tools; HTTP handlers use `produce_checked`, which
+    /// checks inside the task.
     pub async fn produce(
         &self,
         id: TransportId,
@@ -1217,9 +1219,9 @@ impl Media {
     /// Starts `user`'s WHIP stream in `community` from `offer`, replacing
     /// one they were sending: a transport of its own, connected with the
     /// client's DTLS parameters, and a producer per section (the video as
-    /// their screen, the sound as its sound). The caller has checked they
-    /// may send a screen. `409` while they share one from the app; on any
-    /// failure nothing of it remains.
+    /// their screen, the sound as its sound). Unchecked, for tests; WHIP
+    /// publish uses `ingest_checked`. `409` while they share one from the
+    /// app; on any failure nothing of it remains.
     #[cfg(test)]
     async fn ingest(
         &self,
@@ -1656,8 +1658,9 @@ impl Media {
     /// Closes the transports of each member of `community` that `may_stay`
     /// refuses, in one job of the community's task, so nobody connects
     /// between a check and its closing. Waits for room when the task is
-    /// busy, so a kicked member is never skipped. Returns how many were
-    /// closed; a failure to decide stops it with an error.
+    /// busy, so a kicked member is never skipped. A member it cannot decide
+    /// about is kept and checked again next time. Returns how many were
+    /// closed.
     pub(crate) async fn close_members_unless(
         &self,
         community: Uuid,
@@ -1673,8 +1676,16 @@ impl Media {
                         .unwrap_or_default();
                     let mut closed = 0;
                     for user in members {
-                        if may_stay(user).await? {
-                            continue;
+                        match may_stay(user).await {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            // Undecided: kept, and checked again next time,
+                            // so one error neither stops the others nor
+                            // removes someone who may stay.
+                            Err(error) => {
+                                tracing::warn!(%community, %user, %error, "media check failed");
+                                continue;
+                            }
                         }
                         let Some(room) = rooms.by_community.get_mut(&community) else {
                             break;
@@ -3998,6 +4009,40 @@ mod tests {
             .expect("answered without waiting")
             .expect_err("refused");
         assert!(error.status().is_client_error(), "{}", error.status());
+        Ok(())
+    }
+
+    /// A check that cannot decide about one member keeps that member and
+    /// goes on to the others, so one database error never stops a kick.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_failed_check_keeps_the_member_and_goes_on() -> anyhow::Result<()> {
+        let (_state, media) = crate::testkit::with_voice(45050..=45099).await?;
+        let community = Uuid::now_v7();
+        let (undecided, refused) = (Uuid::now_v7(), Uuid::now_v7());
+        let _a = media
+            .create_transport(community, undecided, Direction::Recv, None)
+            .await;
+        let _b = media
+            .create_transport(community, refused, Direction::Recv, None)
+            .await;
+        assert_eq!(media.members(community).await.len(), 2);
+        let closed = media
+            .close_members_unless(
+                community,
+                Arc::new(move |user| {
+                    async move {
+                        if user == undecided {
+                            anyhow::bail!("database unavailable")
+                        }
+                        Ok(false)
+                    }
+                    .boxed()
+                }),
+            )
+            .await?;
+        assert_eq!(closed, 1);
+        assert_eq!(media.members(community).await, vec![undecided]);
         Ok(())
     }
 }

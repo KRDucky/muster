@@ -46,39 +46,71 @@ pub(crate) struct Server {
     routes: Arc<Actors<routing::Routes>>,
     /// Communities with a background pass waiting in their task (`resync`).
     queued: Queued,
-    /// Where each speaker's transmission is, or is being started, so ending
-    /// it asks that community's task alone. Written before a start is sent
-    /// and again as it records; an entry left after the transmission ended
-    /// costs one idle ask.
-    speaking: std::sync::Mutex<HashMap<Uuid, Uuid>>,
+    /// Where each speaker's transmission may be held.
+    speaking: Speaking,
+}
+
+/// Where each speaker's transmission is, or is being started, so ending it
+/// asks those communities' tasks alone. Noted before a start is sent and
+/// again as it records. Every community noted is kept until the speaker's
+/// next end, so a slow older start cannot hide a newer one; an entry older
+/// than `MAX_HOLD` is dropped, since anything it named has expired.
+#[derive(Default)]
+pub(crate) struct Speaking(std::sync::Mutex<HashMap<Uuid, HashMap<Uuid, tokio::time::Instant>>>);
+
+impl Speaking {
+    fn held(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<Uuid, HashMap<Uuid, tokio::time::Instant>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Notes that `speaker` may be transmitting in `community`.
+    pub(crate) fn note(&self, speaker: Uuid, community: Uuid) {
+        let now = tokio::time::Instant::now();
+        let mut held = self.held();
+        held.retain(|_, places| {
+            places.retain(|_, noted| now.duration_since(*noted) <= transmit::MAX_HOLD);
+            !places.is_empty()
+        });
+        held.entry(speaker).or_default().insert(community, now);
+    }
+
+    /// Takes every community `speaker` may be transmitting in.
+    pub(crate) fn take(&self, speaker: Uuid) -> Vec<Uuid> {
+        self.held()
+            .remove(&speaker)
+            .map(|places| places.into_keys().collect())
+            .unwrap_or_default()
+    }
 }
 
 impl Server {
     /// Ends `speaker`'s whisper, broadcast or net transmission, returning
-    /// its community. Asks only the community it was recorded in, waiting
+    /// its community. Asks only the communities it may be held in, waiting
     /// for room there, so an end is never lost and never waits on another
     /// community.
     pub(crate) async fn end_transmission(&self, speaker: Uuid) -> Option<Uuid> {
-        let community = self
-            .speaking
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&speaker)?;
-        let answer = self
-            .routes
-            .ask_waiting(community, move |routes| {
-                async move { routes.end(speaker) }.boxed()
-            })
-            .await;
-        matches!(answer, Ok(true)).then_some(community)
+        let mut ended = None;
+        for community in self.speaking.take(speaker) {
+            let answer = self
+                .routes
+                .ask_waiting(community, move |routes| {
+                    async move { routes.end(speaker) }.boxed()
+                })
+                .await;
+            if matches!(answer, Ok(true)) {
+                ended = Some(community);
+            }
+        }
+        ended
     }
 
-    /// Notes that `speaker`'s transmission is held in `community`'s task.
+    /// Notes that `speaker`'s transmission may be held in `community`'s task.
     pub(super) fn record_speaker(&self, speaker: Uuid, community: Uuid) {
-        self.speaking
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(speaker, community);
+        self.speaking.note(speaker, community);
     }
 
     /// The community `speaker` is transmitting in, if any.
@@ -104,7 +136,7 @@ impl Server {
             wake: tokio::sync::Notify::new(),
             routes: Arc::new(Actors::new(media::MAILBOX, routing::Routes::is_idle)),
             queued: Queued::default(),
-            speaking: std::sync::Mutex::default(),
+            speaking: Speaking::default(),
         }
     }
 }
@@ -469,6 +501,13 @@ mod tests {
         checking.await??;
         let _transport = crate::testkit::api(connecting.await?)?;
         assert!(waited, "the connect ran while the check was deciding");
+        // It decided before the connect, when the owner had no media.
+        let still: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM voice_states WHERE user_id = $1)")
+                .bind(owner)
+                .fetch_one(&state.db)
+                .await?;
+        assert!(!still, "the check did not take the owner out");
         Ok(())
     }
 
@@ -614,5 +653,80 @@ mod tests {
             None
         );
         Ok(())
+    }
+
+    /// A take-out that fails for one person goes on to the others.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_failed_take_out_goes_on() -> anyhow::Result<()> {
+        use std::time::Duration;
+        let (state, _media) = crate::testkit::with_voice(45100..=45149).await?;
+        let first = crate::testkit::seed(&state).await?;
+        let second = crate::testkit::seed(&state).await?;
+        for seeded in [&first, &second] {
+            crate::testkit::api(super::states::join_channel(&state, seeded.owner, seeded.a).await)?;
+        }
+        crate::pause::fail_in("voice.take_out", first.owner);
+        super::reconcile_with(&state, Duration::ZERO).await?;
+        let still: Vec<Uuid> =
+            sqlx::query_scalar("SELECT user_id FROM voice_states WHERE user_id = ANY($1)")
+                .bind(vec![first.owner, second.owner])
+                .fetch_all(&state.db)
+                .await?;
+        assert_eq!(still, vec![first.owner], "the check stopped at the failure");
+        Ok(())
+    }
+
+    /// Someone taken out of voice stops transmitting.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_taken_out_speaker_stops_transmitting() -> anyhow::Result<()> {
+        use super::transmit::{Target, start_for};
+        use std::time::Duration;
+        let (state, _media) = crate::testkit::with_voice(45150..=45199).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let owner = seeded.owner;
+        crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
+        crate::testkit::api(
+            start_for(
+                &state,
+                owner,
+                Target::Channel {
+                    channel_id: seeded.b,
+                },
+            )
+            .await,
+        )?;
+        super::reconcile_with(&state, Duration::ZERO).await?;
+        let server = state.voice.as_ref().expect("voice on");
+        assert_eq!(server.transmitting(owner).await, None);
+        Ok(())
+    }
+
+    /// The speaker index keeps every community a speaker may be held in
+    /// (so an older start cannot hide a newer one) and forgets entries
+    /// once any transmission there must have expired.
+    #[tokio::test(start_paused = true)]
+    async fn the_speaker_index_keeps_every_community_and_forgets_expired() {
+        let speaking = super::Speaking::default();
+        let (speaker, a, b, other) = (
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
+        speaking.note(speaker, b);
+        speaking.note(speaker, a);
+        let mut held = speaking.take(speaker);
+        held.sort();
+        let mut both = vec![a, b];
+        both.sort();
+        assert_eq!(held, both);
+        assert!(speaking.take(speaker).is_empty());
+        speaking.note(other, a);
+        tokio::time::advance(super::transmit::MAX_HOLD + std::time::Duration::from_secs(1)).await;
+        speaking.note(speaker, b);
+        assert!(speaking.take(other).is_empty(), "an expired entry was kept");
+        assert_eq!(speaking.take(speaker), vec![b]);
     }
 }

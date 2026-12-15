@@ -70,19 +70,38 @@ pub async fn reconcile_with(state: &AppState, grace: Duration) -> Result<usize> 
             .with_members(community, move |members| {
                 async move {
                     crate::pause::point_in("voice.reconcile.listed", community).await;
+                    let mut taken = Vec::new();
                     for seen in seen {
-                        if !members.contains(&seen.user_id) {
-                            super::states::take_out(&state, &seen).await?;
+                        if members.contains(&seen.user_id) {
+                            continue;
+                        }
+                        // One failure never stops the others; it is tried
+                        // again at the next check.
+                        let out = if crate::pause::fails_in("voice.take_out", seen.user_id) {
+                            Err(sqlx::Error::PoolTimedOut)
+                        } else {
+                            super::states::take_out(&state, &seen).await
+                        };
+                        match out {
+                            Ok(true) => taken.push(seen.user_id),
+                            Ok(false) => {}
+                            Err(error) => tracing::warn!(
+                                %community,
+                                user = %seen.user_id,
+                                %error,
+                                "voice take-out failed: tried again next check"
+                            ),
                         }
                     }
-                    Ok::<_, sqlx::Error>(())
+                    taken
                 }
                 .boxed()
             })
-            .await;
-        match taken {
-            Ok(taken) => taken?,
-            Err(error) => anyhow::bail!("voice request refused: {}", error.message()),
+            .await
+            .map_err(|error| anyhow::anyhow!("voice request refused: {}", error.message()))?;
+        // Outside the media task, which never awaits a routing task.
+        for user in taken {
+            server.end_transmission(user).await;
         }
     }
     // And route everyone again, which catches permission changes.
