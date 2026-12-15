@@ -55,7 +55,8 @@ pub(super) const MAX_HOLD: Duration = Duration::from_secs(10 * 60);
 /// Most channels one transmission may target.
 const MAX_CHANNELS: usize = 20;
 
-/// Starts and ends one account may make per minute: push-to-talk is busy.
+/// Starts one account may make per minute: push-to-talk is busy. Ends are
+/// never limited, so releasing the key always works.
 const LIMIT: u32 = 240;
 
 /// Who a transmission is for.

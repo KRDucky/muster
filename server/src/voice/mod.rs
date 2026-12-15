@@ -90,22 +90,26 @@ impl Speaking {
 impl Server {
     /// Ends `speaker`'s whisper, broadcast or net transmission, returning
     /// every community it ended one in. Asks only the communities it may be
-    /// held in, waiting for room there, so an end is never lost and never
-    /// waits on another community.
+    /// held in, all at once and waiting for room in each, so an end is never
+    /// lost and never waits on another community.
     pub(crate) async fn end_transmission(&self, speaker: Uuid) -> Vec<Uuid> {
-        let mut ended = Vec::new();
-        for community in self.speaking.take(speaker) {
-            let answer = self
-                .routes
-                .ask_waiting(community, move |routes| {
-                    async move { routes.end(speaker) }.boxed()
-                })
-                .await;
-            if matches!(answer, Ok(true)) {
-                ended.push(community);
+        // All at once, so one stuck community holds up no other.
+        let asks = self.speaking.take(speaker).into_iter().map(|community| {
+            let routes = self.routes.clone();
+            async move {
+                let answer = routes
+                    .ask_waiting(community, move |routes| {
+                        async move { routes.end(speaker) }.boxed()
+                    })
+                    .await;
+                matches!(answer, Ok(true)).then_some(community)
             }
-        }
-        ended
+        });
+        futures_util::future::join_all(asks)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// Notes that `speaker`'s transmission may be held in `community`'s task.
@@ -814,6 +818,78 @@ mod tests {
         super::routing::sync(&state, seeded.community).await?;
         let server = state.voice.as_ref().expect("voice on");
         assert_eq!(server.transmitting(owner).await, None);
+        Ok(())
+    }
+
+    /// An end asks every community it may be held in at once, so a stuck
+    /// one does not hold up ending it in another.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn an_end_does_not_wait_on_a_stuck_community_it_also_asks() -> anyhow::Result<()> {
+        use super::transmit::Target;
+        use std::time::Duration;
+        let (state, _media) = crate::testkit::with_voice(45450..=45499).await?;
+        let server = state.voice.clone().expect("voice on");
+        let (stuck, live) = (Uuid::now_v7(), Uuid::now_v7());
+        // Several speakers, so some are noted with the stuck community
+        // first, whatever order the index keeps.
+        let speakers: Vec<Uuid> = (0..8).map(|_| Uuid::now_v7()).collect();
+        for &speaker in &speakers {
+            let target = Target::Channel {
+                channel_id: Uuid::now_v7(),
+            };
+            let _ = server
+                .routes
+                .ask(live, move |routes| {
+                    async move { routes.start(speaker, live, target) }.boxed()
+                })
+                .await;
+            server.record_speaker(speaker, live);
+            server.record_speaker(speaker, stuck);
+        }
+        let (release, until) = oneshot::channel::<()>();
+        let holding = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let _ = server
+                    .routes
+                    .ask(stuck, move |_| {
+                        async move {
+                            let _ = until.await;
+                        }
+                        .boxed()
+                    })
+                    .await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut ending = Vec::new();
+        for &speaker in &speakers {
+            let server = server.clone();
+            ending.push(tokio::spawn(async move {
+                server.end_transmission(speaker).await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let speaking = speakers.clone();
+        let held = server
+            .routes
+            .ask(live, move |routes| {
+                async move {
+                    speaking
+                        .iter()
+                        .filter(|&&speaker| routes.current(speaker, live).is_some())
+                        .count()
+                }
+                .boxed()
+            })
+            .await;
+        let _ = release.send(());
+        holding.await?;
+        for end in ending {
+            let _ = end.await?;
+        }
+        assert_eq!(held.ok(), Some(0), "an end waited on the stuck community");
         Ok(())
     }
 }
