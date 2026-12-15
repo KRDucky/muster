@@ -252,7 +252,8 @@ mod tests {
         }
         release.send(()).unwrap();
         filler.await.unwrap().unwrap();
-        settle().await;
+        // Let the waiting pass's retry find room before this test reads.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(passes(&actors, key).await, 1);
     }
 

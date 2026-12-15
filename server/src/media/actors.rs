@@ -99,21 +99,13 @@ impl<S: Default + Send + 'static> Actors<S> {
     }
 
     /// Queues `job` for `key`, waiting for room while its mailbox is full.
+    /// Every attempt is a `try_send` under the registry lock: waiting on the
+    /// mailbox itself could land the job in one whose actor, finding it
+    /// empty, has just stopped.
     async fn deliver(&self, key: Uuid, mut job: Job<S>) {
-        loop {
-            let mailbox = match self.try_send(key, job) {
-                Ok(()) => return,
-                Err((mailbox, back)) => {
-                    job = back;
-                    mailbox
-                }
-            };
-            // An actor that stopped meanwhile hands the job back: try again,
-            // which starts a fresh one.
-            match mailbox.send(job).await {
-                Ok(()) => return,
-                Err(mpsc::error::SendError(back)) => job = back,
-            }
+        while let Err(back) = self.try_send(key, job) {
+            job = back;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }
 
@@ -124,14 +116,13 @@ impl<S: Default + Send + 'static> Actors<S> {
         self.try_send(key, job).map_err(|_| Refused::Busy)
     }
 
-    /// [`Self::send`], handing back the full mailbox and the job.
-    #[allow(clippy::type_complexity)]
-    fn try_send(&self, key: Uuid, mut job: Job<S>) -> Result<(), (mpsc::Sender<Job<S>>, Job<S>)> {
+    /// [`Self::send`], handing the job back when the mailbox is full.
+    fn try_send(&self, key: Uuid, mut job: Job<S>) -> Result<(), Job<S>> {
         let mut registry = lock(&self.registry);
         if let Some(mailbox) = registry.get(&key) {
             match mailbox.try_send(job) {
                 Ok(()) => return Ok(()),
-                Err(mpsc::error::TrySendError::Full(back)) => return Err((mailbox.clone(), back)),
+                Err(mpsc::error::TrySendError::Full(back)) => return Err(back),
                 Err(mpsc::error::TrySendError::Closed(back)) => {
                     registry.remove(&key);
                     job = back;
@@ -269,6 +260,8 @@ mod tests {
         asked.abort();
         let _ = asked.await;
         release.send(()).unwrap();
+        // Let its retry find room before this test reads.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let seen = actors.ask_waiting(key, |n| async move { *n }.boxed()).await;
         assert_eq!(seen, Ok(111), "the dropped request ran");
     }
