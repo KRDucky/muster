@@ -201,7 +201,7 @@ pub struct Place {
     pub channel: Option<Uuid>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct RoleGrant {
     id: Uuid,
     is_default: bool,
@@ -210,7 +210,7 @@ struct RoleGrant {
     permissions: HashSet<Permission>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Override {
     group: Option<Uuid>,
     category: Option<Uuid>,
@@ -481,6 +481,8 @@ async fn decide(
     need: Need,
     lock: Lock,
 ) -> ApiResult<Membership> {
+    #[cfg(test)]
+    decided(community);
     let query = match lock {
         Lock::Exclusive => concat!(community_row!(), " FOR UPDATE OF c"),
         Lock::Shared => concat!(community_row!(), " FOR SHARE OF c"),
@@ -574,6 +576,31 @@ async fn decide(
         return Err(ApiError::forbidden());
     }
     Ok(membership)
+}
+
+/// Per-community count of `decide` calls, for tests that show a pass
+/// checks from a snapshot instead.
+#[cfg(test)]
+static DECIDES: std::sync::Mutex<Option<std::collections::HashMap<Uuid, usize>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn decided(community: Uuid) {
+    let mut counts = DECIDES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *counts.get_or_insert_default().entry(community).or_default() += 1;
+}
+
+/// How many times `community`'s members were checked one by one.
+#[cfg(test)]
+pub(crate) fn decides(community: Uuid) -> usize {
+    DECIDES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|counts| counts.get(&community).copied())
+        .unwrap_or(0)
 }
 
 macro_rules! community_row {
@@ -736,6 +763,277 @@ pub async fn channel_viewers(
         })
         .collect();
     Ok(viewers)
+}
+
+/// Whose standing a [`Snapshot`] loads.
+#[derive(Clone, Copy, Debug)]
+pub enum Users<'a> {
+    /// Every member.
+    All,
+    /// Only these accounts. Anyone else is answered as a non-member.
+    Only(&'a [Uuid]),
+}
+
+/// A community's roles, members and overrides, read at one moment, that
+/// answer the same questions as `check_in_shared` and `channel_viewers`
+/// without a query per question: for passes that check many members.
+#[derive(Debug)]
+pub struct Snapshot {
+    /// `None` when the community is gone: every answer is no.
+    community: Option<Community>,
+    members: HashSet<Uuid>,
+    roles: Vec<RoleGrant>,
+    /// Explicit role grants per member (the default role is implicit).
+    held: std::collections::HashMap<Uuid, HashSet<Uuid>>,
+    /// Each override, with the member it is for (`None`: a role's).
+    overrides: Vec<(Option<Uuid>, Override)>,
+    /// Each channel's group, category and type.
+    channels: std::collections::HashMap<Uuid, (Option<Uuid>, Option<Uuid>, String)>,
+    groups: HashSet<Uuid>,
+}
+
+#[derive(Debug)]
+struct Community {
+    owner: Uuid,
+    /// Suspended or being deleted: nothing but viewing is allowed.
+    locked: bool,
+}
+
+impl Snapshot {
+    /// Reads `community` for `users` in one read-only, repeatable-read
+    /// transaction, so every answer comes from the same moment. A fixed
+    /// number of queries, whatever the number of members.
+    pub async fn load(
+        conn: &mut PgConnection,
+        community: Uuid,
+        users: Users<'_>,
+    ) -> Result<Snapshot, sqlx::Error> {
+        use sqlx::Connection;
+        let only: Option<Vec<Uuid>> = match users {
+            Users::All => None,
+            Users::Only(users) => Some(users.to_vec()),
+        };
+        let mut tx = conn.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let found: Option<(Uuid, bool)> = sqlx::query_as(
+            "SELECT owner_id, status = 'suspended' OR deleting_at IS NOT NULL
+             FROM communities WHERE id = $1",
+        )
+        .bind(community)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let members: HashSet<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM community_members
+             WHERE community_id = $1 AND ($2::uuid[] IS NULL OR user_id = ANY($2))",
+        )
+        .bind(community)
+        .bind(&only)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect();
+        let roles: Vec<RoleRow> = sqlx::query_as(
+            "SELECT id, is_default, position, group_id, permissions FROM community_roles
+             WHERE community_id = $1",
+        )
+        .bind(community)
+        .fetch_all(&mut *tx)
+        .await?;
+        let held_rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT user_id, role_id FROM community_member_roles
+             WHERE community_id = $1 AND ($2::uuid[] IS NULL OR user_id = ANY($2))",
+        )
+        .bind(community)
+        .bind(&only)
+        .fetch_all(&mut *tx)
+        .await?;
+        let overrides: Vec<OverrideRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            override_columns!(),
+            " FROM permission_overrides
+             WHERE community_id = $1
+               AND (role_id IS NOT NULL OR $2::uuid[] IS NULL OR user_id = ANY($2))"
+        ))
+        .bind(community)
+        .bind(&only)
+        .fetch_all(&mut *tx)
+        .await?;
+        let channels: Vec<(Uuid, Option<Uuid>, Option<Uuid>, String)> = sqlx::query_as(
+            "SELECT id, group_id, category_id, type FROM channels WHERE community_id = $1",
+        )
+        .bind(community)
+        .fetch_all(&mut *tx)
+        .await?;
+        let groups: HashSet<Uuid> =
+            sqlx::query_scalar("SELECT id FROM community_groups WHERE community_id = $1")
+                .bind(community)
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .collect();
+        tx.commit().await?;
+        let mut held: std::collections::HashMap<Uuid, HashSet<Uuid>> =
+            std::collections::HashMap::new();
+        for (user, role) in held_rows {
+            held.entry(user).or_default().insert(role);
+        }
+        Ok(Snapshot {
+            community: found.map(|(owner, locked)| Community { owner, locked }),
+            members,
+            roles: roles
+                .into_iter()
+                .map(|(id, is_default, position, group, names)| RoleGrant {
+                    id,
+                    is_default,
+                    position,
+                    group,
+                    permissions: parse_stored(&names),
+                })
+                .collect(),
+            held,
+            overrides: overrides
+                .iter()
+                .map(|row| (row.user_id, row.parse()))
+                .collect(),
+            channels: channels
+                .into_iter()
+                .map(|(id, group, category, kind)| (id, (group, category, kind)))
+                .collect(),
+            groups,
+        })
+    }
+
+    /// `user`'s roles and overrides, if they are a loaded member.
+    fn grants(&self, user: Uuid) -> Option<Grants> {
+        let community = self.community.as_ref()?;
+        if !self.members.contains(&user) {
+            return None;
+        }
+        let none = HashSet::new();
+        let mine = self.held.get(&user).unwrap_or(&none);
+        let roles: Vec<RoleGrant> = self
+            .roles
+            .iter()
+            .filter(|role| role.is_default || mine.contains(&role.id))
+            .cloned()
+            .collect();
+        let overrides = self
+            .overrides
+            .iter()
+            .filter(|(member, o)| match (member, o.role) {
+                (Some(member), _) => *member == user,
+                (None, Some(role)) => roles.iter().any(|r| r.id == role),
+                (None, None) => false,
+            })
+            .map(|(_, o)| o.clone())
+            .collect();
+        Some(Grants {
+            is_owner: community.owner == user,
+            roles,
+            overrides,
+        })
+    }
+
+    /// Where `channel` sits, if it is in this community.
+    fn place(&self, channel: Uuid) -> Option<Place> {
+        let (group, category, _) = self.channels.get(&channel)?;
+        Some(Place {
+            group: *group,
+            category: *category,
+            channel: Some(channel),
+        })
+    }
+
+    fn active(&self) -> bool {
+        self.community.as_ref().is_some_and(|c| !c.locked)
+    }
+
+    /// As `check_in_shared(.., Scope::Channel(channel), Need::Permission(permission))`
+    /// succeeding.
+    pub fn allows(&self, user: Uuid, channel: Uuid, permission: Permission) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let (Some(place), Some(grants)) = (self.place(channel), self.grants(user)) else {
+            return false;
+        };
+        if grants.is_owner {
+            return true;
+        }
+        let granted = grants.resolve(place);
+        granted.contains(&Permission::ChannelsView) && granted.contains(&permission)
+    }
+
+    /// As `check_in_shared(.., Scope::Community, Need::Permission(permission))`
+    /// succeeding.
+    pub fn allows_here(&self, user: Uuid, permission: Permission) -> bool {
+        if !self.active() {
+            return false;
+        }
+        self.grants(user).is_some_and(|grants| {
+            grants.is_owner || grants.resolve(Place::default()).contains(&permission)
+        })
+    }
+
+    /// As `channel_viewers` listing `user`: a member who can view
+    /// `channel`, whatever the community's lock.
+    pub fn views(&self, user: Uuid, channel: Uuid) -> bool {
+        let (Some(place), Some(grants)) = (self.place(channel), self.grants(user)) else {
+            return false;
+        };
+        grants.resolve(place).contains(&Permission::ChannelsView)
+    }
+
+    /// Whether `user` is a loaded member.
+    pub fn is_member(&self, user: Uuid) -> bool {
+        self.community.is_some() && self.members.contains(&user)
+    }
+
+    /// `channel`'s type, if it is in this community.
+    pub fn channel_kind(&self, channel: Uuid) -> Option<&str> {
+        self.channels
+            .get(&channel)
+            .map(|(_, _, kind)| kind.as_str())
+    }
+
+    /// Whether `role` is a role of this community.
+    pub fn has_role(&self, role: Uuid) -> bool {
+        self.roles.iter().any(|r| r.id == role)
+    }
+
+    /// Whether `group` is a group of this community.
+    pub fn has_group(&self, group: Uuid) -> bool {
+        self.groups.contains(&group)
+    }
+
+    /// The loaded members who hold `role` (everyone, for the default role).
+    pub fn role_holders(&self, role: Uuid) -> HashSet<Uuid> {
+        let Some(found) = self.roles.iter().find(|r| r.id == role) else {
+            return HashSet::new();
+        };
+        self.members
+            .iter()
+            .copied()
+            .filter(|member| {
+                found.is_default
+                    || self
+                        .held
+                        .get(member)
+                        .is_some_and(|mine| mine.contains(&role))
+            })
+            .collect()
+    }
+
+    /// The channels in `group`.
+    pub fn channels_in_group(&self, group: Uuid) -> HashSet<Uuid> {
+        self.channels
+            .iter()
+            .filter(|(_, (in_group, _, _))| *in_group == Some(group))
+            .map(|(channel, _)| *channel)
+            .collect()
+    }
 }
 
 type RoleRow = (Uuid, bool, i32, Option<Uuid>, Vec<String>);
@@ -1178,5 +1476,308 @@ mod tests {
         assert!(owner.outranks(i32::MAX - 1));
         assert!(owner.may_grant(Permission::ALL));
         assert_eq!(owner.effective(), Permission::ALL);
+    }
+
+    /// The snapshot answers exactly as `check_in_shared` and
+    /// `channel_viewers` do, for every member, place and permission, in an
+    /// active, a suspended and a deleting community.
+    #[tokio::test]
+    #[ignore = "needs DATABASE_URL (a dedicated test database)"]
+    async fn snapshot_matches_check_in_shared() -> anyhow::Result<()> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect(&std::env::var("DATABASE_URL")?)
+            .await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        let id = Uuid::now_v7;
+        let (community, owner, plain, moderator, grouped, denied, outsider) =
+            (id(), id(), id(), id(), id(), id(), id());
+        let (group, category, loose_category) = (id(), id(), id());
+        let (open, in_category, net, stage) = (id(), id(), id(), id());
+        let (default_role, mod_role, group_role) = (id(), id(), id());
+        let tag = owner.simple().to_string();
+        let mut tx = pool.begin().await?;
+        for (n, user) in [owner, plain, moderator, grouped, denied, outsider]
+            .into_iter()
+            .enumerate()
+        {
+            sqlx::query("INSERT INTO users (id, username, display_name) VALUES ($1, $2, $2)")
+                .bind(user)
+                .bind(format!("p{n}{}", &tag[16..30]))
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query(
+            "INSERT INTO communities (id, name, tag, description, owner_id)
+             VALUES ($1, $2, 'TEST', '', $3)",
+        )
+        .bind(community)
+        .bind(format!("s{}", &tag[20..30]))
+        .bind(owner)
+        .execute(&mut *tx)
+        .await?;
+        for user in [owner, plain, moderator, grouped, denied] {
+            sqlx::query("INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)")
+                .bind(community)
+                .bind(user)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("INSERT INTO community_groups (id, community_id, name) VALUES ($1, $2, 'g')")
+            .bind(group)
+            .bind(community)
+            .execute(&mut *tx)
+            .await?;
+        for (cat, cat_group) in [(category, Some(group)), (loose_category, None)] {
+            sqlx::query(
+                "INSERT INTO channel_categories (id, community_id, group_id, name)
+                 VALUES ($1, $2, $3, 'k')",
+            )
+            .bind(cat)
+            .bind(community)
+            .bind(cat_group)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for (channel, ch_group, ch_category, kind) in [
+            (open, None, None, "voice"),
+            (in_category, Some(group), Some(category), "voice"),
+            (net, Some(group), None, "net"),
+            (stage, None, Some(loose_category), "stream"),
+        ] {
+            sqlx::query(
+                "INSERT INTO channels (id, community_id, group_id, category_id, type, name)
+                 VALUES ($1, $2, $3, $4, $5, 'c')",
+            )
+            .bind(channel)
+            .bind(community)
+            .bind(ch_group)
+            .bind(ch_category)
+            .bind(kind)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for (role, position, role_group, granted) in [
+            (
+                default_role,
+                0,
+                None,
+                vec!["channels.view", "voice.connect", "voice.speak"],
+            ),
+            (mod_role, 1, None, vec!["voice.whisper", "voice.broadcast"]),
+            (
+                group_role,
+                2,
+                Some(group),
+                vec!["voice.speak", "net.transmit"],
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO community_roles
+                 (id, community_id, name, position, permissions, is_default, group_id)
+                 VALUES ($1, $2, 'r', $3, $4, $5, $6)",
+            )
+            .bind(role)
+            .bind(community)
+            .bind(position)
+            .bind(&granted)
+            .bind(position == 0)
+            .bind(role_group)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for (user, role) in [
+            (moderator, mod_role),
+            (grouped, group_role),
+            (denied, mod_role),
+        ] {
+            sqlx::query(
+                "INSERT INTO community_member_roles (community_id, user_id, role_id)
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(community)
+            .bind(user)
+            .bind(role)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // (group, category, channel, role, user, allow, deny)
+        type Row = (
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<Uuid>,
+            Vec<&'static str>,
+            Vec<&'static str>,
+        );
+        let rows: Vec<Row> = vec![
+            (
+                Some(group),
+                None,
+                None,
+                Some(default_role),
+                None,
+                vec![],
+                vec!["voice.speak"],
+            ),
+            (
+                None,
+                Some(category),
+                None,
+                Some(mod_role),
+                None,
+                vec!["voice.speak"],
+                vec![],
+            ),
+            (
+                None,
+                None,
+                Some(net),
+                None,
+                Some(denied),
+                vec![],
+                vec!["channels.view"],
+            ),
+            (
+                None,
+                Some(category),
+                None,
+                None,
+                Some(denied),
+                vec!["voice.video"],
+                vec![],
+            ),
+            (
+                Some(group),
+                None,
+                None,
+                Some(group_role),
+                None,
+                vec!["net.monitor"],
+                vec![],
+            ),
+            (
+                None,
+                Some(loose_category),
+                None,
+                Some(default_role),
+                None,
+                vec![],
+                vec!["channels.view"],
+            ),
+            (
+                None,
+                None,
+                Some(stage),
+                Some(mod_role),
+                None,
+                vec!["channels.view", "stream.live"],
+                vec![],
+            ),
+            (
+                None,
+                None,
+                Some(net),
+                Some(group_role),
+                None,
+                vec![],
+                vec!["voice.speak"],
+            ),
+        ];
+        for (o_group, o_category, o_channel, o_role, o_user, allow, deny) in rows {
+            sqlx::query(
+                "INSERT INTO permission_overrides
+                 (id, community_id, group_id, category_id, channel_id, role_id, user_id, allow, deny)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            )
+            .bind(id())
+            .bind(community)
+            .bind(o_group)
+            .bind(o_category)
+            .bind(o_channel)
+            .bind(o_role)
+            .bind(o_user)
+            .bind(&allow)
+            .bind(&deny)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+
+        let users = [owner, plain, moderator, grouped, denied, outsider];
+        let channels = [open, in_category, net, stage, id()];
+        let mut conn = pool.acquire().await?;
+        for state in ["active", "suspended", "deleting"] {
+            match state {
+                "suspended" => {
+                    sqlx::query("UPDATE communities SET status = 'suspended' WHERE id = $1")
+                        .bind(community)
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                "deleting" => {
+                    sqlx::query(
+                        "UPDATE communities SET status = 'active', deleting_at = now() WHERE id = $1",
+                    )
+                    .bind(community)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+                _ => {}
+            }
+            let all = Snapshot::load(&mut conn, community, Users::All).await?;
+            let only = Snapshot::load(&mut conn, community, Users::Only(&[denied])).await?;
+            let mut differ = Vec::new();
+            for &user in &users {
+                for &permission in Permission::ALL {
+                    let expected = check_in_shared(
+                        &mut conn,
+                        community,
+                        user,
+                        Scope::Community,
+                        Need::Permission(permission),
+                    )
+                    .await
+                    .is_ok();
+                    if all.allows_here(user, permission) != expected {
+                        differ.push(format!("{state} community {user} {}", permission.name()));
+                    }
+                    if only.allows_here(user, permission) != (expected && user == denied) {
+                        differ.push(format!(
+                            "{state} only community {user} {}",
+                            permission.name()
+                        ));
+                    }
+                    for &channel in &channels {
+                        let expected = check_in_shared(
+                            &mut conn,
+                            community,
+                            user,
+                            Scope::Channel(channel),
+                            Need::Permission(permission),
+                        )
+                        .await
+                        .is_ok();
+                        if all.allows(user, channel, permission) != expected {
+                            differ.push(format!("{state} {channel} {user} {}", permission.name()));
+                        }
+                        if only.allows(user, channel, permission) != (expected && user == denied) {
+                            differ.push(format!(
+                                "{state} only {channel} {user} {}",
+                                permission.name()
+                            ));
+                        }
+                    }
+                }
+                for &channel in &channels {
+                    let viewers = channel_viewers(&mut conn, community, channel, &users).await?;
+                    if all.views(user, channel) != viewers.contains(&user) {
+                        differ.push(format!("{state} views {channel} {user}"));
+                    }
+                }
+            }
+            assert!(differ.is_empty(), "snapshot differs: {differ:#?}");
+        }
+        Ok(())
     }
 }
