@@ -29,13 +29,14 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Mutex,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::Result;
 use axum::{Router, extract::State, http::StatusCode, routing::post};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::routing::allowed;
@@ -43,12 +44,13 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult, Json},
     auth::Authenticated,
+    media::actors::Refused,
     permissions::Permission,
     rate_limit::Limiter,
 };
 
 /// How long a transmission lasts without being renewed.
-const MAX_HOLD: Duration = Duration::from_secs(10 * 60);
+pub(super) const MAX_HOLD: Duration = Duration::from_secs(10 * 60);
 
 /// Most channels one transmission may target.
 const MAX_CHANNELS: usize = 20;
@@ -77,52 +79,9 @@ pub(super) enum Target {
 /// A transmission in progress.
 #[derive(Clone)]
 pub(super) struct Transmission {
-    community: Uuid,
-    target: Target,
-    until: Instant,
-}
-
-/// Transmissions in progress, by speaker. In memory: a restart ends them,
-/// as releasing the key would.
-#[derive(Default)]
-pub(super) struct Transmissions(Mutex<HashMap<Uuid, Transmission>>);
-
-impl Transmissions {
-    /// `speaker`'s transmission in `community`, if one is in progress.
-    pub(super) fn current(&self, speaker: Uuid, community: Uuid) -> Option<Target> {
-        let mut all = self.0.lock().ok()?;
-        match all.get(&speaker) {
-            Some(held) if held.until <= Instant::now() => {
-                all.remove(&speaker);
-                None
-            }
-            Some(held) if held.community == community => Some(held.target.clone()),
-            _ => None,
-        }
-    }
-
-    /// Ends `speaker`'s transmission, returning its community if there was
-    /// one.
-    pub(super) fn end(&self, speaker: Uuid) -> Option<Uuid> {
-        self.0
-            .lock()
-            .ok()?
-            .remove(&speaker)
-            .map(|held| held.community)
-    }
-
-    fn start(&self, speaker: Uuid, community: Uuid, target: Target) {
-        if let Ok(mut all) = self.0.lock() {
-            all.insert(
-                speaker,
-                Transmission {
-                    community,
-                    target,
-                    until: Instant::now() + MAX_HOLD,
-                },
-            );
-        }
-    }
+    pub(super) community: Uuid,
+    pub(super) target: Target,
+    pub(super) until: Instant,
 }
 
 pub(super) fn router() -> Router<AppState> {
@@ -152,52 +111,91 @@ async fn start(
     session: Authenticated,
     Json(input): Json<StartRequest>,
 ) -> ApiResult<StatusCode> {
+    if state.voice.is_none() {
+        return Err(super::voice_unavailable());
+    }
+    limited(session.user_id)?;
+    start_for(&state, session.user_id, input.target).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Starts (or renews) `speaker` transmitting to `target`.
+pub(super) async fn start_for(state: &AppState, speaker: Uuid, target: Target) -> ApiResult<()> {
     let Some(server) = &state.voice else {
         return Err(super::voice_unavailable());
     };
-    limited(session.user_id)?;
-    if let Target::Channels { channel_ids } = &input.target
+    if let Target::Channels { channel_ids } = &target
         && (channel_ids.is_empty() || channel_ids.len() > MAX_CHANNELS)
     {
         return Err(ApiError::invalid_request(
             "Target between 1 and 20 channels",
         ));
     }
-    let where_: Option<(Uuid, Uuid)> =
-        sqlx::query_as("SELECT community_id, channel_id FROM voice_states WHERE user_id = $1")
-            .bind(session.user_id)
-            .fetch_optional(&state.db)
-            .await?;
-    let Some((community, channel)) = where_ else {
-        return Err(ApiError::conflict("Join a voice channel first"));
+    let Some((community, _)) = located(state, speaker).await? else {
+        return Err(join_first());
     };
-    let muted: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM voice_moderation
-         WHERE community_id = $1 AND user_id = $2 AND muted)",
-    )
-    .bind(community)
-    .bind(session.user_id)
-    .fetch_one(&state.db)
-    .await?;
-    if muted {
-        return Err(ApiError::conflict("A moderator has muted you"));
+    // Read, check and record in the community's routing task, so no end
+    // (a move, a leave, a mute) can fall between the check and the record.
+    let job_state = state.clone();
+    let answer = server
+        .routes
+        .ask(community, move |routes| {
+            async move {
+                let state = &job_state;
+                let Some((now, channel)) = located(state, speaker).await? else {
+                    return Err(join_first());
+                };
+                if now != community {
+                    return Err(join_first());
+                }
+                let muted: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM voice_moderation
+                     WHERE community_id = $1 AND user_id = $2 AND muted)",
+                )
+                .bind(community)
+                .bind(speaker)
+                .fetch_one(&state.db)
+                .await?;
+                if muted {
+                    return Err(ApiError::conflict("A moderator has muted you"));
+                }
+                match check(state, community, speaker, channel, &target).await {
+                    Ok(Checked::Allowed) => {}
+                    Ok(Checked::NotHere) => {
+                        return Err(ApiError::conflict(
+                            "Whispers and transmissions are for voice channels, not stream channels",
+                        ));
+                    }
+                    Ok(Checked::Forbidden) => return Err(ApiError::forbidden()),
+                    Ok(Checked::NotFound) => return Err(ApiError::not_found()),
+                    Err(error) => return Err(ApiError::internal(error)),
+                }
+                crate::pause::point("transmit.start.checked").await;
+                routes.start(speaker, community, target);
+                Ok(())
+            }
+            .boxed()
+        })
+        .await;
+    match answer {
+        Ok(started) => started?,
+        Err(Refused::Busy) => return Err(ApiError::unavailable("Voice is busy, try again")),
+        Err(Refused::Failed) => return Err(ApiError::internal("voice request failed")),
     }
-    match check(&state, community, session.user_id, channel, &input.target).await {
-        Ok(Checked::Allowed) => {}
-        Ok(Checked::NotHere) => {
-            return Err(ApiError::conflict(
-                "Whispers and transmissions are for voice channels, not stream channels",
-            ));
-        }
-        Ok(Checked::Forbidden) => return Err(ApiError::forbidden()),
-        Ok(Checked::NotFound) => return Err(ApiError::not_found()),
-        Err(error) => return Err(ApiError::internal(error)),
-    }
-    server
-        .transmissions
-        .start(session.user_id, community, input.target);
-    super::routing::resync(&state, community);
-    Ok(StatusCode::NO_CONTENT)
+    super::routing::resync(state, community);
+    Ok(())
+}
+
+/// Where `user` is in voice: community and channel.
+async fn located(state: &AppState, user: Uuid) -> sqlx::Result<Option<(Uuid, Uuid)>> {
+    sqlx::query_as("SELECT community_id, channel_id FROM voice_states WHERE user_id = $1")
+        .bind(user)
+        .fetch_optional(&state.db)
+        .await
+}
+
+fn join_first() -> ApiError {
+    ApiError::conflict("Join a voice channel first")
 }
 
 /// `DELETE /api/v1/voice/transmit`: back to the caller's own channel.
@@ -207,7 +205,7 @@ async fn stop(State(state): State<AppState>, session: Authenticated) -> ApiResul
         return Err(super::voice_unavailable());
     };
     limited(session.user_id)?;
-    if let Some(community) = server.transmissions.end(session.user_id) {
+    if let Some(community) = server.end_transmission(session.user_id).await {
         super::routing::resync(&state, community);
     }
     Ok(StatusCode::NO_CONTENT)

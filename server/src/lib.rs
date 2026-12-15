@@ -37,6 +37,7 @@ mod metadata;
 pub mod notifications;
 pub mod outbound;
 mod pages;
+pub(crate) mod pause;
 pub mod permissions;
 mod polls;
 mod rate_limit;
@@ -46,6 +47,8 @@ pub mod steam;
 pub mod storage;
 pub mod streams;
 mod tasks;
+#[cfg(test)]
+mod testkit;
 pub mod users;
 pub mod voice;
 pub mod web;

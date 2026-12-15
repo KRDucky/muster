@@ -26,7 +26,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Router;
-use futures_util::future::BoxFuture;
+use futures_util::{FutureExt, future::BoxFuture};
 use uuid::Uuid;
 
 use crate::{
@@ -46,18 +46,49 @@ pub(crate) struct Server {
     routes: Arc<Actors<routing::Routes>>,
     /// Communities with a background pass waiting in their task (`resync`).
     queued: Queued,
-    /// Whispers and broadcasts in progress.
-    transmissions: transmit::Transmissions,
 }
 
 impl Server {
+    /// Ends `speaker`'s whisper, broadcast or net transmission, wherever it
+    /// is held, returning its community. Waits for room in each routing
+    /// task, so an end is never lost.
+    pub(crate) async fn end_transmission(&self, speaker: Uuid) -> Option<Uuid> {
+        let mut ended = None;
+        for community in self.routes.keys() {
+            let answer = self
+                .routes
+                .ask_waiting(community, move |routes| async move { routes.end(speaker) }.boxed())
+                .await;
+            if matches!(answer, Ok(true)) {
+                ended = Some(community);
+            }
+        }
+        ended
+    }
+
+    /// The community `speaker` is transmitting in, if any.
+    #[cfg(test)]
+    pub(crate) async fn transmitting(&self, speaker: Uuid) -> Option<Uuid> {
+        for community in self.routes.keys() {
+            let held = self
+                .routes
+                .ask_waiting(community, move |routes| {
+                    async move { routes.current(speaker, community).is_some() }.boxed()
+                })
+                .await;
+            if matches!(held, Ok(true)) {
+                return Some(community);
+            }
+        }
+        None
+    }
+
     pub(crate) fn new(media: Arc<Media>) -> Self {
         Self {
             media,
             wake: tokio::sync::Notify::new(),
             routes: Arc::new(Actors::new(media::MAILBOX, routing::Routes::is_idle)),
             queued: Queued::default(),
-            transmissions: transmit::Transmissions::default(),
         }
     }
 }
@@ -269,32 +300,13 @@ mod tests {
         assert_eq!(passes(&actors, key).await, 1);
     }
 
-    /// A server with voice on, against the test database.
-    async fn with_voice(
-        ports: std::ops::RangeInclusive<u16>,
-    ) -> anyhow::Result<(crate::AppState, Arc<crate::media::Media>)> {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect(&std::env::var("DATABASE_URL")?)
-            .await?;
-        sqlx::migrate!("./migrations").run(&pool).await?;
-        let ip: std::net::IpAddr = "127.0.0.1".parse()?;
-        let media = Arc::new(
-            crate::media::Media::start(crate::media::Settings::new(ip, None, ports, 1)?).await?,
-        );
-        let storage = opendal::Operator::new(opendal::services::Memory::default())?;
-        let state = crate::AppState::new(pool, storage, uuid::Uuid::now_v7(), vec![])
-            .await?
-            .with_media(Some(media.clone()));
-        Ok((state, media))
-    }
-
     /// A community whose pass is stuck on its media task (mediasoup slow
     /// to answer) holds up no other community's routing.
     #[tokio::test]
     #[ignore = "requires a dedicated PostgreSQL test database"]
     async fn a_stuck_community_does_not_hold_up_anothers_routing() -> anyhow::Result<()> {
         use std::time::Duration;
-        let (state, media) = with_voice(44500..=44599).await?;
+        let (state, media) = crate::testkit::with_voice(44500..=44599).await?;
         let (a, b) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
         let (release, until) = tokio::sync::oneshot::channel();
         media.hold(a, until).await;
@@ -310,4 +322,81 @@ mod tests {
         other??;
         Ok(())
     }
+
+    /// A whisper started while a move is being saved ends with the move:
+    /// it read where the speaker was, so it cannot outlive their leaving.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_whisper_started_during_a_move_ends() -> anyhow::Result<()> {
+        use super::transmit::{Target, start_for};
+        let (state, _media) = crate::testkit::with_voice(44600..=44649).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let owner = seeded.owner;
+        crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
+        let armed = crate::pause::arm("voice.join.commit");
+        let moving = tokio::spawn({
+            let state = state.clone();
+            async move { super::states::join_channel(&state, owner, seeded.b).await }
+        });
+        armed.reached.await?;
+        let starting = tokio::spawn({
+            let state = state.clone();
+            async move { start_for(&state, owner, Target::Channel { channel_id: seeded.b }).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = armed.release.send(());
+        crate::testkit::api(moving.await?)?;
+        crate::testkit::api(starting.await?)?;
+        let server = state.voice.as_ref().expect("voice on");
+        assert_eq!(server.transmitting(owner).await, None);
+        Ok(())
+    }
+
+    /// A move while a whisper start is between its check and recording it
+    /// ends the whisper: the start cannot land after the move's end.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL test database"]
+    async fn a_move_during_a_whisper_start_ends_it() -> anyhow::Result<()> {
+        use super::transmit::{Target, start_for};
+        let (state, _media) = crate::testkit::with_voice(44650..=44699).await?;
+        let seeded = crate::testkit::seed(&state).await?;
+        let owner = seeded.owner;
+        crate::testkit::api(super::states::join_channel(&state, owner, seeded.a).await)?;
+        let armed = crate::pause::arm("transmit.start.checked");
+        let starting = tokio::spawn({
+            let state = state.clone();
+            async move { start_for(&state, owner, Target::Channel { channel_id: seeded.b }).await }
+        });
+        armed.reached.await?;
+        let moving = tokio::spawn({
+            let state = state.clone();
+            async move { super::states::join_channel(&state, owner, seeded.b).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = armed.release.send(());
+        crate::testkit::api(starting.await?)?;
+        crate::testkit::api(moving.await?)?;
+        let server = state.voice.as_ref().expect("voice on");
+        assert_eq!(server.transmitting(owner).await, None);
+        Ok(())
+    }
+
+    /// A transmission held past `MAX_HOLD` is gone at the next read, and a
+    /// routing task holding only expired ones may stop.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_transmission_is_gone() {
+        use super::transmit::{MAX_HOLD, Target};
+        let mut routes = super::routing::Routes::default();
+        let (speaker, community) = (Uuid::now_v7(), Uuid::now_v7());
+        let target = Target::Channel {
+            channel_id: Uuid::now_v7(),
+        };
+        routes.start(speaker, community, target.clone());
+        assert_eq!(routes.current(speaker, community), Some(target));
+        assert!(!routes.is_idle());
+        tokio::time::advance(MAX_HOLD + std::time::Duration::from_secs(1)).await;
+        assert!(routes.is_idle());
+        assert_eq!(routes.current(speaker, community), None);
+    }
 }
+

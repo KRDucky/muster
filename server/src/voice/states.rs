@@ -103,6 +103,14 @@ async fn join(
         return Err(super::voice_unavailable());
     }
     limited(session.user_id)?;
+    join_channel(&state, session.user_id, id).await.map(Json)
+}
+
+/// Puts `user` in voice channel `id`, moving them from wherever they were.
+pub(super) async fn join_channel(state: &AppState, user: Uuid, id: Uuid) -> ApiResult<VoiceState> {
+    if state.voice.is_none() {
+        return Err(super::voice_unavailable());
+    }
     let mut tx = state.db.begin().await?;
     let channel: Option<(Uuid, String, bool)> =
         sqlx::query_as("SELECT community_id, type, archived FROM channels WHERE id = $1")
@@ -116,7 +124,7 @@ async fn join(
     permissions::check_in_shared(
         &mut tx,
         community,
-        session.user_id,
+        user,
         Scope::Channel(id),
         Need::Permission(Permission::VoiceConnect),
     )
@@ -130,31 +138,41 @@ async fn join(
     if archived {
         return Err(ApiError::channel_archived());
     }
-    let previous = remove(&mut tx, session.user_id).await?;
-    // Moving ends any whisper or broadcast: it was for where they were.
-    if let Some(server) = &state.voice {
-        server.transmissions.end(session.user_id);
-    }
+    let previous = remove(&mut tx, user).await?;
     let joined: VoiceState = sqlx::query_as(concat!(
         "WITH v AS (INSERT INTO voice_states (user_id, community_id, channel_id)
                     VALUES ($1, $2, $3) RETURNING *) ",
         with_moderation!("v")
     ))
-    .bind(session.user_id)
+    .bind(user)
     .bind(community)
     .bind(id)
     .fetch_one(&mut *tx)
     .await?;
+    crate::pause::point("voice.join.commit").await;
     tx.commit().await?;
-    if let Some(previous) = previous {
-        announce(&state, "voice.left", &previous).await;
+    // Moving ends any whisper or broadcast: it was for where they were.
+    // After the commit, so a start that read the old channel is ended here,
+    // and one that runs later reads the new one.
+    let ended = match &state.voice {
+        Some(server) => server.end_transmission(user).await,
+        None => None,
+    };
+    if let Some(previous) = &previous {
+        announce(state, "voice.left", previous).await;
         if previous.community_id != community {
-            super::routing::resync(&state, previous.community_id);
+            super::routing::resync(state, previous.community_id);
         }
     }
-    announce(&state, "voice.joined", &joined).await;
-    super::routing::resync(&state, community);
-    Ok(Json(joined))
+    announce(state, "voice.joined", &joined).await;
+    super::routing::resync(state, community);
+    if let Some(ended) = ended
+        && ended != community
+        && previous.as_ref().is_none_or(|previous| previous.community_id != ended)
+    {
+        super::routing::resync(state, ended);
+    }
+    Ok(joined)
 }
 
 /// `POST /api/v1/voice/leave`: takes the caller out of their voice channel.
@@ -162,12 +180,20 @@ async fn join(
 async fn leave(State(state): State<AppState>, session: Authenticated) -> ApiResult<StatusCode> {
     limited(session.user_id)?;
     let mut conn = state.db.acquire().await?;
-    if let Some(server) = &state.voice {
-        server.transmissions.end(session.user_id);
-    }
-    if let Some(previous) = remove(&mut conn, session.user_id).await? {
-        announce(&state, "voice.left", &previous).await;
+    let previous = remove(&mut conn, session.user_id).await?;
+    // After the removal, as for a move (`join_channel`).
+    let ended = match &state.voice {
+        Some(server) => server.end_transmission(session.user_id).await,
+        None => None,
+    };
+    if let Some(previous) = &previous {
+        announce(&state, "voice.left", previous).await;
         super::routing::resync(&state, previous.community_id);
+    }
+    if let Some(ended) = ended
+        && previous.as_ref().is_none_or(|previous| previous.community_id != ended)
+    {
+        super::routing::resync(&state, ended);
     }
     Ok(StatusCode::NO_CONTENT)
 }
