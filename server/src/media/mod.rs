@@ -820,7 +820,8 @@ impl Media {
             .create_webrtc_transport(options)
             .await
             .map_err(ApiError::internal)?;
-        self.attach(
+        Self::attach(
+            &mut self.engine.owners(),
             &mut rooms,
             community,
             user,
@@ -872,7 +873,8 @@ impl Media {
                 (Direction::Recv, Some(capabilities))
             }
         };
-        self.attach(
+        Self::attach(
+            &mut self.engine.owners(),
             &mut rooms,
             community,
             user,
@@ -885,8 +887,9 @@ impl Media {
     }
 
     /// Makes `transport` `user`'s one in `direction`, closing the old one.
+    #[allow(clippy::too_many_arguments)] // Until the room is passed alone (one community per actor).
     fn attach(
-        &self,
+        owners: &mut HashMap<TransportId, (Uuid, Uuid)>,
         rooms: &mut Rooms,
         community: Uuid,
         user: Uuid,
@@ -915,9 +918,9 @@ impl Media {
             Direction::Recv => peer.consumers.clear(),
         }
         if let Some(old) = old {
-            self.engine.owners().remove(&old.id());
+            owners.remove(&old.id());
         }
-        self.engine.owners().insert(id, (community, user));
+        owners.insert(id, (community, user));
     }
 
     /// `user`'s transport `id`, with its direction and community.
