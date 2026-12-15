@@ -824,10 +824,13 @@ impl Snapshot {
         .bind(community)
         .fetch_optional(&mut *tx)
         .await?;
-        let members: HashSet<Uuid> = sqlx::query_scalar(
-            "SELECT user_id FROM community_members
-             WHERE community_id = $1 AND ($2::uuid[] IS NULL OR user_id = ANY($2))",
-        )
+        // Separate statements for all and some members, so a prepared
+        // plan for some searches the index on both columns.
+        let members: HashSet<Uuid> = sqlx::query_scalar(if only.is_some() {
+            "SELECT user_id FROM community_members WHERE community_id = $1 AND user_id = ANY($2)"
+        } else {
+            "SELECT user_id FROM community_members WHERE community_id = $1 AND $2::uuid[] IS NULL"
+        })
         .bind(community)
         .bind(&only)
         .fetch_all(&mut *tx)
@@ -841,21 +844,31 @@ impl Snapshot {
         .bind(community)
         .fetch_all(&mut *tx)
         .await?;
-        let held_rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        let held_rows: Vec<(Uuid, Uuid)> = sqlx::query_as(if only.is_some() {
             "SELECT user_id, role_id FROM community_member_roles
-             WHERE community_id = $1 AND ($2::uuid[] IS NULL OR user_id = ANY($2))",
-        )
+             WHERE community_id = $1 AND user_id = ANY($2)"
+        } else {
+            "SELECT user_id, role_id FROM community_member_roles
+             WHERE community_id = $1 AND $2::uuid[] IS NULL"
+        })
         .bind(community)
         .bind(&only)
         .fetch_all(&mut *tx)
         .await?;
-        let overrides: Vec<OverrideRow> = sqlx::query_as(concat!(
-            "SELECT ",
-            override_columns!(),
-            " FROM permission_overrides
-             WHERE community_id = $1
-               AND (role_id IS NOT NULL OR $2::uuid[] IS NULL OR user_id = ANY($2))"
-        ))
+        let overrides: Vec<OverrideRow> = sqlx::query_as(if only.is_some() {
+            concat!(
+                "SELECT ",
+                override_columns!(),
+                " FROM permission_overrides
+                 WHERE community_id = $1 AND (role_id IS NOT NULL OR user_id = ANY($2))"
+            )
+        } else {
+            concat!(
+                "SELECT ",
+                override_columns!(),
+                " FROM permission_overrides WHERE community_id = $1 AND $2::uuid[] IS NULL"
+            )
+        })
         .bind(community)
         .bind(&only)
         .fetch_all(&mut *tx)
