@@ -36,6 +36,17 @@ pub(crate) struct Actors<S> {
     idle: fn(&S) -> bool,
 }
 
+impl<S> Clone for Actors<S> {
+    /// Another handle on the same actors.
+    fn clone(&self) -> Self {
+        Self {
+            registry: self.registry.clone(),
+            capacity: self.capacity,
+            idle: self.idle,
+        }
+    }
+}
+
 impl<S: Default + Send + 'static> Actors<S> {
     /// Actors with `capacity` waiting requests each, stopping once `idle`.
     pub(crate) fn new(capacity: usize, idle: fn(&S) -> bool) -> Self {
@@ -63,20 +74,55 @@ impl<S: Default + Send + 'static> Actors<S> {
         answered.await.map_err(|_| Refused::Failed)
     }
 
+    /// [`Self::ask`], waiting for room in a full mailbox rather than
+    /// answering `Busy`. The wait runs in a task of its own, so a caller
+    /// that stops waiting never drops the request.
+    pub(crate) async fn ask_waiting<R: Send + 'static>(
+        &self,
+        key: Uuid,
+        request: impl for<'a> FnOnce(&'a mut S) -> BoxFuture<'a, R> + Send + 'static,
+    ) -> Result<R, Refused> {
+        let (answer, answered) = oneshot::channel();
+        let job: Job<S> = Box::new(move |state| {
+            Box::pin(async move {
+                let _ = answer.send(request(state).await);
+            })
+        });
+        let actors = self.clone();
+        tokio::spawn(async move { actors.deliver(key, job).await });
+        answered.await.map_err(|_| Refused::Failed)
+    }
+
     /// Keys with a running actor.
     pub(crate) fn keys(&self) -> Vec<Uuid> {
         lock(&self.registry).keys().copied().collect()
     }
 
+    /// Queues `job` for `key`, waiting for room while its mailbox is full.
+    /// Every attempt is a `try_send` under the registry lock: waiting on the
+    /// mailbox itself could land the job in one whose actor, finding it
+    /// empty, has just stopped.
+    async fn deliver(&self, key: Uuid, mut job: Job<S>) {
+        while let Err(back) = self.try_send(key, job) {
+            job = back;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     /// Queues `job` for `key`, starting its actor if none runs. Sent under
     /// the registry lock, which a stopping actor also takes, so no job lands
     /// in a mailbox nobody reads.
-    fn send(&self, key: Uuid, mut job: Job<S>) -> Result<(), Refused> {
+    fn send(&self, key: Uuid, job: Job<S>) -> Result<(), Refused> {
+        self.try_send(key, job).map_err(|_| Refused::Busy)
+    }
+
+    /// [`Self::send`], handing the job back when the mailbox is full.
+    fn try_send(&self, key: Uuid, mut job: Job<S>) -> Result<(), Job<S>> {
         let mut registry = lock(&self.registry);
         if let Some(mailbox) = registry.get(&key) {
             match mailbox.try_send(job) {
                 Ok(()) => return Ok(()),
-                Err(mpsc::error::TrySendError::Full(_)) => return Err(Refused::Busy),
+                Err(mpsc::error::TrySendError::Full(back)) => return Err(back),
                 Err(mpsc::error::TrySendError::Closed(back)) => {
                     registry.remove(&key);
                     job = back;
@@ -84,8 +130,9 @@ impl<S: Default + Send + 'static> Actors<S> {
             }
         }
         let (mailbox, jobs) = mpsc::channel(self.capacity);
+        // A fresh mailbox has room (`capacity > 0`).
         if mailbox.try_send(job).is_err() {
-            return Err(Refused::Busy);
+            unreachable!("a fresh mailbox has room");
         }
         registry.insert(key, mailbox);
         tokio::spawn(run(self.registry.clone(), key, jobs, self.idle));
@@ -142,6 +189,81 @@ mod tests {
     }
     fn count(capacity: usize) -> Actors<u32> {
         Actors::new(capacity, |s| *s == 0)
+    }
+
+    /// Holds `key`'s actor (counting 1) until the answer is sent; returns
+    /// once it holds.
+    async fn hold(actors: &Arc<Actors<u32>>, key: Uuid) -> oneshot::Sender<()> {
+        let (release, held) = oneshot::channel::<()>();
+        let (running, started) = oneshot::channel();
+        let actors = actors.clone();
+        tokio::spawn(async move {
+            actors
+                .ask(key, move |n| {
+                    async move {
+                        *n += 1;
+                        let _ = running.send(());
+                        let _ = held.await;
+                    }
+                    .boxed()
+                })
+                .await
+        });
+        started.await.unwrap();
+        release
+    }
+
+    /// Queues `add` on `key` behind what is there, without waiting.
+    async fn fill(actors: &Arc<Actors<u32>>, key: Uuid, add: u32) {
+        let actors = actors.clone();
+        tokio::spawn(async move {
+            actors
+                .ask(key, move |n| async move { *n += add }.boxed())
+                .await
+        });
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test]
+    async fn ask_waiting_waits_for_room() {
+        let actors = Arc::new(count(1));
+        let key = Uuid::now_v7();
+        let release = hold(&actors, key).await;
+        fill(&actors, key, 10).await;
+        let asked = tokio::spawn({
+            let actors = actors.clone();
+            async move { actors.ask_waiting(key, |n| async move { *n }.boxed()).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!asked.is_finished(), "waits while the mailbox is full");
+        release.send(()).unwrap();
+        assert_eq!(asked.await.unwrap(), Ok(11));
+    }
+
+    /// A caller that stops waiting for room still has its request run, as
+    /// any request runs to the end once asked.
+    #[tokio::test]
+    async fn a_dropped_ask_waiting_still_runs() {
+        let actors = Arc::new(count(1));
+        let key = Uuid::now_v7();
+        let release = hold(&actors, key).await;
+        fill(&actors, key, 10).await;
+        let asked = tokio::spawn({
+            let actors = actors.clone();
+            async move {
+                actors
+                    .ask_waiting(key, |n| async move { *n += 100 }.boxed())
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        asked.abort();
+        let _ = asked.await;
+        release.send(()).unwrap();
+        // Let its retry find room before this test reads.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let seen = actors.ask_waiting(key, |n| async move { *n }.boxed()).await;
+        assert_eq!(seen, Ok(111), "the dropped request ran");
     }
 
     #[tokio::test]

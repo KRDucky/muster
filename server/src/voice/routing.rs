@@ -29,6 +29,7 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 
 use anyhow::Result;
+use futures_util::FutureExt;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -36,38 +37,66 @@ use super::transmit;
 use crate::{
     AppState,
     api::{ApiError, ApiResult},
-    media::{RouteFailed, Routed, Source},
+    media::{RouteFailed, Routed, Source, actors::Refused},
     permissions::{self, Need, Permission, Scope},
 };
 
+/// One community's routing state, kept by its own task (`Server::routes`).
+/// Nothing yet: a pass keeps no state between runs, so the task stops once
+/// its mailbox is empty.
+#[derive(Default)]
+pub(crate) struct Routes {}
+
+impl Routes {
+    /// Nothing kept: the task may stop.
+    pub(crate) fn is_idle(&self) -> bool {
+        true
+    }
+}
+
 /// Works out `community`'s routing again in the background, logging a
-/// failure; the next regular check retries it. Requests while a pass runs
-/// queue one more pass, not one each.
+/// failure; the next regular check retries it. Requests while a pass waits
+/// add nothing, and requests while one runs queue one more pass.
 pub(crate) fn resync(state: &AppState, community: Uuid) {
     let Some(server) = &state.voice else {
         return;
     };
     let state = state.clone();
-    server.passes.start(community, move || {
-        let state = state.clone();
+    super::queue_pass(&server.routes, &server.queued, community, move |routes| {
         async move {
-            if let Err(error) = sync(&state, community).await {
+            if let Err(error) = pass(&state, community, routes).await {
                 tracing::warn!(%community, error = format!("{error:#}"), "voice routing failed");
             }
         }
+        .boxed()
     });
 }
 
 /// Resumes, for everyone with media in `community`, what they may receive
 /// (the microphones they may hear, and the cameras and screens in their
 /// channel), and pauses every other microphone. Takes down any camera or
-/// screen its sender may no longer send.
+/// screen its sender may no longer send. Runs in the community's own task,
+/// after the passes queued before it, waiting for room if its mailbox is
+/// full.
 pub async fn sync(state: &AppState, community: Uuid) -> Result<()> {
     let Some(server) = &state.voice else {
         return Ok(());
     };
-    // One at a time: two passes interleaving could leave either's view.
-    let _turn = server.routing.lock().await;
+    let state = state.clone();
+    server
+        .routes
+        .ask_waiting(community, move |routes| {
+            async move { pass(&state, community, routes).await }.boxed()
+        })
+        .await
+        .map_err(|_: Refused| anyhow::anyhow!("voice routing pass failed"))?
+}
+
+/// One routing pass over `community` (`sync`), in its task.
+async fn pass(state: &AppState, community: Uuid, _routes: &mut Routes) -> Result<()> {
+    let Some(server) = &state.voice else {
+        return Ok(());
+    };
     let media = &server.media;
     let senders = media.senders(community).await;
     let speakers: Vec<Uuid> = senders
