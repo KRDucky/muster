@@ -32,8 +32,9 @@ export function DeviceSettings({ inputId, outputId, onChange }: {
   return (
     <>
       {note && (
-        <div role="note" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--mu-text-3)', padding: '8px 0' }}>
-          <span style={{ flex: 1 }}>{note}</span>
+        <div role="note" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, padding: '8px 0' }}>
+          {/* Only the hint is muted: the button inside must not look disabled. */}
+          <span style={{ flex: 1, color: 'var(--mu-text-3)' }}>{note}</span>
           {found?.available && !found.named && <Button onClick={() => void showNames()} disabled={asking}>Show device names</Button>}
         </div>
       )}
