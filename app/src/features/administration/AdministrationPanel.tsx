@@ -2,9 +2,12 @@ import { useRef, useState } from 'react';
 import * as Tabs from '@radix-ui/react-tabs';
 import { useQueryClient } from '@tanstack/react-query';
 import { ArrowDown, ArrowUp, Copy, Plus, Trash2 } from 'lucide-react';
-import type { Role } from '@/types/models';
+import type { Community, Role } from '@/types/models';
+import { VOICE_PROFILES, type VoiceProfileId } from '@/services/media';
+import { can } from '@/lib/permissions';
+import { profileLabel } from '@/lib/voiceQuality';
 import { services } from '@/services/container';
-import { qk, useApplications, useCapabilities, useChannels, useCommunities, useModLog, usePermissionCatalogue, useRoles, useUsers } from '@/hooks/queries';
+import { qk, useApplications, useCapabilities, useChannels, useCommunities, useModLog, useMyPermissions, usePermissionCatalogue, useRoles, useUsers } from '@/hooks/queries';
 import { useUi } from '@/stores/uiStore';
 import { Avatar, Button, IconButton, Row, Section } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
@@ -16,6 +19,35 @@ import { EmotesTab } from './EmotesTab';
 import { IconPicker } from '@/features/communities/IconPicker';
 
 const TABS = [['community', 'Community'], ['members', 'Members'], ['roles', 'Roles & permissions'], ['channels', 'Channels'], ['emotes', 'Emotes'], ['applications', 'Applications'], ['log', 'Moderation log'], ['templates', 'Templates'], ['danger', 'Ownership & deletion']] as const;
+
+/** The community's voice quality limit: the most any member may send in its voice and stream channels. */
+function CommunityVoice({ community }: { community: Community }) {
+  const qc = useQueryClient();
+  const canManage = can(useMyPermissions(community.id).data, 'community.manage');
+  const ceiling = useCapabilities(community.instanceId).data?.limits.maxAudioKbps;
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const choose = async (preset: VoiceProfileId) => {
+    setSaving(true); setError(null);
+    try {
+      await services().communities.setVoiceQuality(community.id, preset);
+      await qc.invalidateQueries({ queryKey: qk.communities });
+    } catch (e) { setError(problemOf(e)); } finally { setSaving(false); }
+  };
+  return (
+    <Section label="Voice" note="Members can pick any quality up to this. Voice and stream channels can set their own.">
+      <div style={{ padding: '10px 14px', display: 'grid', gap: 6 }}>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <span style={{ flex: 1 }}>Voice quality limit</span>
+          <select className="mu-input" aria-label="Voice quality limit" value={community.voiceQuality} disabled={!canManage || saving} onChange={(e) => void choose(e.target.value as VoiceProfileId)}>
+            {VOICE_PROFILES.map((p) => { const above = ceiling !== undefined && p.kbps > ceiling; return <option key={p.id} value={p.id} disabled={above}>{profileLabel(p.id)}{above ? " (above this server's ceiling)" : ''}</option>; })}
+          </select>
+        </label>
+        {error && <p role="alert" className="mu-error-text" style={{ fontSize: 12, margin: 0 }}>{error}</p>}
+      </div>
+    </Section>
+  );
+}
 
 /** One management workspace with a section rail, instead of scattered settings dialogs. */
 export function AdministrationPanel() {
@@ -29,7 +61,10 @@ export function AdministrationPanel() {
         {TABS.filter(([v]) => v !== 'emotes' || emotesOffered).map(([v, l]) => <Tabs.Trigger key={v} value={v} className="mu-row">{l}</Tabs.Trigger>)}
       </Tabs.List>
       <div className="mu-panel-scroll">
-        <Tabs.Content value="community">{community && <Section label="Icon" note="Shown in the server list. Members see it; only those who manage the community can change it."><div style={{ padding: '10px 14px' }}><IconPicker target={{ communityId: community.id }} name={community.name} iconId={community.iconId} /></div></Section>}</Tabs.Content>
+        <Tabs.Content value="community">{community && <>
+          <Section label="Icon" note="Shown in the server list. Members see it; only those who manage the community can change it."><div style={{ padding: '10px 14px' }}><IconPicker target={{ communityId: community.id }} name={community.name} iconId={community.iconId} /></div></Section>
+          <CommunityVoice community={community} />
+        </>}</Tabs.Content>
         <Tabs.Content value="members"><Members communityId={communityId} /></Tabs.Content>
         <Tabs.Content value="roles"><Roles communityId={communityId} /></Tabs.Content>
         <Tabs.Content value="channels"><Channels communityId={communityId} /></Tabs.Content>

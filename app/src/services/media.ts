@@ -55,6 +55,8 @@ export interface AudioSettings {
   mode: TransmitMode;
   activationThresholdDb: number;
   profile: VoiceProfileId;
+  /** Use the quality recommended by the connection test (Preferences → Voice). */
+  auto: boolean;
   processing: AudioProcessing;
 }
 

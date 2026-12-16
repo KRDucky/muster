@@ -2,14 +2,17 @@ import * as Dialog from '@radix-ui/react-dialog';
 import * as Tabs from '@radix-ui/react-tabs';
 import * as Switch from '@radix-ui/react-switch';
 import { VOICE_PROFILES, type AudioProcessing, type AudioSettings, type VoiceProfileId } from '@/services/media';
-import { media } from '@/services/container';
+import { media, services } from '@/services/container';
 import { useSettings, type Accent, type Density, type ShortcutId, type Theme } from '@/stores/settingsStore';
 import { useCapabilities, useCommunities } from '@/hooks/queries';
 import { findHotkeyConflicts } from '@/lib/hotkeys';
 import { HotkeyInput } from '@/components/ui/HotkeyInput';
 import { useSession } from '@/stores/sessionStore';
 import { useUi } from '@/stores/uiStore';
-import { Segmented } from '@/components/ui/primitives';
+import { Button, Segmented } from '@/components/ui/primitives';
+import { problemOf } from '@/lib/problem';
+import { allowedProfile, effectiveLimit, profileLabel, profileName, recommendProfile } from '@/lib/voiceQuality';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AccountSettings } from '@/features/servers/AccountSettings';
 import { DeviceSettings } from './DeviceSettings';
 import { Setting } from './Setting';
@@ -25,12 +28,66 @@ const PROCESSING: [Exclude<keyof AudioProcessing, 'noiseGateDb'>, string, string
   ['equalizer', 'Equalizer', 'Voice presence curve'], ['compressor', 'Compressor', 'Reduces level swings'], ['limiter', 'Limiter', 'Prevents clipping'],
 ];
 
+/**
+ * The voice quality: Automatic (from this device's connection test to the active community's
+ * server) or a chosen preset, within the active community's limit.
+ */
+function VoiceQuality({ setAudio }: { setAudio: (patch: Partial<AudioSettings>) => void }) {
+  const audio = useSettings((x) => x.audio);
+  const tests = useSettings((x) => x.connectionTests);
+  const active = useUi((x) => x.activeCommunityId);
+  const community = useCommunities().data?.find((c) => c.id === active);
+  const serverId = community?.instanceId;
+  const caps = useCapabilities(serverId).data;
+  const limit = community && caps ? effectiveLimit(community.voiceQuality, null, caps.limits.maxAudioKbps) : undefined;
+  const test = serverId ? tests[serverId] : undefined;
+  // Only once the limit is known: before that a recommendation could be above it.
+  const recommended = test && limit ? recommendProfile(test, limit) : undefined;
+  const auto = audio.auto !== false;
+  const [testing, setTesting] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const tried = useRef(new Set<string>());
+
+  const run = useCallback(async (server: string) => {
+    setTesting(true); setProblem(null);
+    try {
+      const result = await services().servers.testConnection(server);
+      useSettings.getState().set({ connectionTests: { ...useSettings.getState().connectionTests, [server]: result } });
+    } catch (e) { setProblem(problemOf(e)); } finally { setTesting(false); }
+  }, []);
+  // The first time this tab opens for a server never tested: test once on its own.
+  useEffect(() => {
+    if (!serverId || useSettings.getState().connectionTests[serverId] || tried.current.has(serverId)) return;
+    tried.current.add(serverId);
+    void run(serverId);
+  }, [serverId, run]);
+  // Automatic follows the recommendation as it changes (a new test, another community).
+  useEffect(() => {
+    if (auto && recommended && audio.profile !== recommended) setAudio({ profile: recommended });
+  }, [auto, recommended, audio.profile, setAudio]);
+
+  const choose = (value: string) => setAudio(value === 'auto' ? { auto: true, ...(recommended ? { profile: recommended } : {}) } : { auto: false, profile: value as VoiceProfileId });
+  const help = limit ? `This community allows up to ${limit.kbps} kbps${limit.stereo ? ' stereo' : ''}. Every quality is free.` : 'Every quality is free.';
+  const result = test
+    ? `Upload ${(test.uploadKbps / 1000).toFixed(1)} Mbps · ${Math.round(test.rttMs)} ms${recommended ? ` · recommended: ${profileName(recommended)}` : ''}`
+    : 'Not tested yet';
+  return <>
+    <Setting label="Voice quality" help={help}>
+      <select className="mu-input" aria-label="Voice quality" value={auto ? 'auto' : audio.profile} onChange={(e) => choose(e.target.value)}>
+        <option value="auto">Automatic{recommended ? ` (recommended: ${profileName(recommended)})` : ''}</option>
+        {VOICE_PROFILES.map((v) => { const above = !!limit && allowedProfile(v.id, limit) !== v.id; return <option key={v.id} value={v.id} disabled={above}>{profileLabel(v.id)}{above ? ' (above limit)' : ''}</option>; })}
+      </select>
+    </Setting>
+    {serverId && <Setting label="Connection" help={<><span>{result}</span>{problem && <span role="alert" className="mu-error-text" style={{ display: 'block' }}>{`Couldn't test the connection: ${problem}`}</span>}</>}>
+      <Button disabled={testing} onClick={() => void run(serverId)}>{testing ? 'Testing…' : 'Test connection'}</Button>
+    </Setting>}
+  </>;
+}
+
 export function PreferencesDialog() {
   const open = useUi((s) => s.preferencesOpen);
   const s = useSettings();
   const session = useSession();
-  const active = useUi((x) => x.activeCommunityId);
-  const caps = useCapabilities(useCommunities().data?.find((c) => c.id === active)?.instanceId).data;
   const setAudio = (patch: Partial<AudioSettings>) => { const audio = { ...s.audio, ...patch }; s.set({ audio }); void media().applyAudioSettings(audio); };
   const conflicts = findHotkeyConflicts([...Object.entries(s.shortcuts).map(([k, v]) => ({ label: SHORTCUT_LABEL[k as ShortcutId], hotkey: v })), ...s.transmitTargets]);
   return (
@@ -57,11 +114,7 @@ export function PreferencesDialog() {
               </Tabs.Content>
               <Tabs.Content value="voice">
                 <DeviceSettings inputId={s.audio.inputDeviceId} outputId={s.audio.outputDeviceId} onChange={setAudio} />
-                <Setting label="Voice quality" help={`Opus, 48 kHz. ${caps ? `This server allows up to ${caps.limits.maxAudioKbps} kbps.` : ''} Every profile is free.`}>
-                  <select className="mu-input" aria-label="Voice quality" value={s.audio.profile} onChange={(e) => setAudio({ profile: e.target.value as VoiceProfileId })}>
-                    {VOICE_PROFILES.map((v) => <option key={v.id} value={v.id} disabled={!!caps && v.kbps > caps.limits.maxAudioKbps}>{v.label} · {v.kbps} kbps {v.channels === 2 ? 'stereo' : 'mono'}{caps && v.kbps > caps.limits.maxAudioKbps ? ' (above server limit)' : ''}</option>)}
-                  </select>
-                </Setting>
+                <VoiceQuality setAudio={setAudio} />
                 {PROCESSING.map(([k, label, help]) => <Setting key={k} label={label} help={help}><Toggle label={label} checked={s.audio.processing[k]} onChange={(v) => setAudio({ processing: { ...s.audio.processing, [k]: v } })} /></Setting>)}
                 {s.audio.processing.noiseGate && <Setting label="Noise gate threshold" help={`${s.audio.processing.noiseGateDb} dB`}><input type="range" min={-80} max={-20} value={s.audio.processing.noiseGateDb} aria-label="Noise gate threshold" onChange={(e) => setAudio({ processing: { ...s.audio.processing, noiseGateDb: Number(e.target.value) } })} /></Setting>}
                 <p style={{ fontSize: 11.5, color: 'var(--mu-text-3)' }}>Processing is simulated in the prototype; the media adapter applies it in production.</p>

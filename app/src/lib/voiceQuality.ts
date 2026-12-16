@@ -5,6 +5,17 @@ export interface VoiceLimit { kbps: number; stereo: boolean }
 
 const profile = (id: VoiceProfileId) => VOICE_PROFILES.find((p) => p.id === id) ?? VOICE_PROFILES[1];
 
+/** "Standard · 64 kbps mono" */
+export const profileLabel = (id: VoiceProfileId) => {
+  const p = profile(id);
+  return `${p.label} · ${p.kbps} kbps ${p.channels === 2 ? 'stereo' : 'mono'}`;
+};
+
+export const profileName = (id: VoiceProfileId) => profile(id).label;
+
+/** "Standard · 64 kbps" */
+export const profileShort = (id: VoiceProfileId) => `${profile(id).label} · ${profile(id).kbps} kbps`;
+
 export const isVoiceProfileId = (value: unknown): value is VoiceProfileId =>
   typeof value === 'string' && VOICE_PROFILES.some((p) => p.id === value);
 
@@ -33,11 +44,11 @@ export function recommendProfile(test: { uploadKbps: number; rttMs: number }, li
   let index = 0;
   options.forEach((p, i) => { if (p.kbps <= budget) index = i; });
   if (test.rttMs > 300) index = Math.max(0, index - 1);
-  return options[index]!.id;
+  return (options[index] ?? VOICE_PROFILES[0]).id;
 }
 
 /** The chosen preset, or the highest the limit allows when it is above it. */
 export function allowedProfile(chosen: VoiceProfileId, limit: VoiceLimit): VoiceProfileId {
   const options = allowed(limit);
-  return options.some((p) => p.id === chosen) ? chosen : options[options.length - 1]!.id;
+  return options.some((p) => p.id === chosen) ? chosen : (options.at(-1) ?? VOICE_PROFILES[0]).id;
 }
