@@ -435,26 +435,34 @@ struct TopicRow {
 #[serde(untagged)]
 enum Listing {
     Cursor(Page<Thread>),
-    Numbered(Numbered<Topic>),
+    Numbered(Numbered<Topic, ForumTags>),
 }
 
-/// `?cursor&limit` or `?page`. Plain fields: numbers in a flattened
-/// query struct don't parse.
+/// Every tag used in the forum, sorted: the topic list's filter chips.
+#[derive(Serialize)]
+struct ForumTags {
+    tags: Vec<String>,
+}
+
+/// `?cursor&limit` or `?page` (with an optional `?tag`). Plain fields:
+/// numbers in a flattened query struct don't parse.
 #[derive(Deserialize)]
 struct ListQuery {
     cursor: Option<String>,
     limit: Option<u32>,
     page: Option<String>,
+    tag: Option<String>,
 }
 
 impl ListQuery {
-    fn split(self) -> (PageQuery, PageNumber) {
+    fn split(self) -> (PageQuery, PageNumber, Option<String>) {
         (
             PageQuery {
                 cursor: self.cursor,
                 limit: self.limit,
             },
             PageNumber { page: self.page },
+            self.tag,
         )
     }
 }
@@ -467,9 +475,9 @@ async fn list(
     Path(id): Path<Uuid>,
     Query(query): Query<ListQuery>,
 ) -> ApiResult<Json<Listing>> {
-    let (page, number) = query.split();
+    let (page, number, tag) = query.split();
     if let Some(number) = number.number()? {
-        return numbered_topics(&state, session.user_id, id, number)
+        return numbered_topics(&state, session.user_id, id, number, tag.as_deref())
             .await
             .map(|page| Json(Listing::Numbered(page)));
     }
@@ -505,20 +513,36 @@ async fn list(
     ))))
 }
 
-/// Page `number` of forum `channel`'s topics, as cards.
+/// Page `number` of forum `channel`'s topics, as cards; with `tag`, only the
+/// topics carrying it. The forum's threads are found by channel
+/// (forum_threads_channel_idx) and the tag checked on each: a forum holds few
+/// enough threads that a tag index would not pay for its writes.
 async fn numbered_topics(
     state: &AppState,
     user: Uuid,
     channel: Uuid,
     number: i64,
-) -> ApiResult<Numbered<Topic>> {
+    tag: Option<&str>,
+) -> ApiResult<Numbered<Topic, ForumTags>> {
     let mut tx = state.db.begin().await?;
     let access = Access::channel(&mut tx, channel, user, Need::View).await?;
     ensure_forum(&access)?;
-    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM forum_threads WHERE channel_id = $1")
-        .bind(channel)
-        .fetch_one(&mut *tx)
-        .await?;
+    let total: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM forum_threads
+         WHERE channel_id = $1 AND ($2::text IS NULL OR $2 = ANY(tags))",
+    )
+    .bind(channel)
+    .bind(tag)
+    .fetch_one(&mut *tx)
+    .await?;
+    let tags: Vec<String> = sqlx::query_scalar(
+        "SELECT coalesce(array_agg(DISTINCT tag ORDER BY tag), '{}')
+         FROM forum_threads t CROSS JOIN LATERAL unnest(t.tags) AS tag
+         WHERE t.channel_id = $1",
+    )
+    .bind(channel)
+    .fetch_one(&mut *tx)
+    .await?;
     // Per topic on the page, its posts are read through
     // messages_thread_number_idx (thread_id, post_number).
     let rows: Vec<TopicRow> = sqlx::query_as(concat!(
@@ -542,7 +566,7 @@ async fn numbered_topics(
          LEFT JOIN forum_thread_reads r ON r.thread_id = t.id AND r.user_id = $4
          LEFT JOIN (SELECT joined_at FROM community_members
                     WHERE community_id = $5 AND user_id = $4) j ON true
-         WHERE t.channel_id = $1
+         WHERE t.channel_id = $1 AND ($6::text IS NULL OR $6 = ANY(t.tags))
          ORDER BY t.pinned_at IS NOT NULL DESC, t.last_activity_at DESC, t.id DESC
          LIMIT $2 OFFSET $3"
     ))
@@ -551,6 +575,7 @@ async fn numbered_topics(
     .bind((number - 1) * TOPICS_PER_PAGE)
     .bind(user)
     .bind(access.community())
+    .bind(tag)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -567,7 +592,13 @@ async fn numbered_topics(
             first_unread_number: row.first_unread_number,
         })
         .collect();
-    Ok(Numbered::new(items, (), number, total, TOPICS_PER_PAGE))
+    Ok(Numbered::new(
+        items,
+        ForumTags { tags },
+        number,
+        total,
+        TOPICS_PER_PAGE,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -863,7 +894,7 @@ async fn posts(
     Path(id): Path<Uuid>,
     Query(query): Query<ListQuery>,
 ) -> ApiResult<Json<PostListing>> {
-    let (page, number) = query.split();
+    let (page, number, _tag) = query.split();
     if let Some(number) = number.number()? {
         return numbered_posts(&state, session.user_id, id, number)
             .await

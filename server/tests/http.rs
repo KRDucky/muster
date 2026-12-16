@@ -27808,3 +27808,66 @@ async fn forum_reads_seeded_from_channel_reads() {
 
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn forum_topics_filter_by_tag() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 9, 96]).await;
+    let (owner, member, _, forum) = forum_unit(&mut h, "ftag").await;
+    // 27 topics tagged Guide (more than one page) among 30, so the filter must reach past page 1.
+    for i in 0..30 {
+        let tags = match i {
+            0..=26 => json!(["Guide"]),
+            27 => json!(["Bug", "Guide"]),
+            _ => json!(["Bug"]),
+        };
+        let (status, _, thread) = h
+            .call(
+                Method::POST,
+                &format!("/api/v1/channels/{forum}/threads"),
+                // Two authors keep each under the send rate limit.
+                Some(if i < 15 { &owner } else { &member }),
+                Some(json!({ "title": format!("T{i:02}"), "tags": tags, "body": "b" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{thread}");
+    }
+    let get = |q: &str| {
+        let (h, member, forum) = (&h, &member, &forum);
+        let path = format!("/api/v1/channels/{forum}/threads?{q}");
+        async move { h.call(Method::GET, &path, Some(member), None).await }
+    };
+    let (status, _, all) = get("page=1").await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(
+        all["tags"],
+        json!(["Bug", "Guide"]),
+        "every tag in the forum, sorted"
+    );
+    let (_, _, bugs) = get("page=1&tag=Bug").await;
+    assert_eq!(bugs["total"], 3);
+    let titles: Vec<&str> = bugs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["T29", "T28", "T27"]);
+    assert_eq!(
+        bugs["tags"],
+        json!(["Bug", "Guide"]),
+        "the chips stay while filtering"
+    );
+    let (_, _, guides) = get("page=2&tag=Guide").await;
+    assert_eq!(
+        (guides["total"].clone(), guides["pageCount"].clone()),
+        (json!(28), json!(2))
+    );
+    assert_eq!(guides["items"].as_array().unwrap().len(), 3);
+    let (_, _, none) = get("page=1&tag=Nope").await;
+    assert_eq!(
+        (none["total"].clone(), none["items"].clone()),
+        (json!(0), json!([]))
+    );
+}

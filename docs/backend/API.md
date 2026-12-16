@@ -1770,9 +1770,12 @@ against the message rate limit.
 
 - `GET /api/v1/channels/{id}/threads?cursor&limit`: pinned threads first,
   then the most recently active.
-- `GET /api/v1/channels/{id}/threads?page=N`: the same order in numbered
+- `GET /api/v1/channels/{id}/threads?page=N&tag=T`: the same order in numbered
   pages of 25 (`N` from 1; anything else is `400` on `page`):
-  `{ items, page, pageCount, total }`. A page past the last has no `items`.
+  `{ items, tags, page, pageCount, total }`. A page past the last has no
+  `items`. With `tag`, only threads carrying that tag (exact match) are
+  listed and counted. `tags` is every tag used in the forum, sorted,
+  whatever the filter (the filter's choices).
   Each item is a thread plus what its card shows: `preview` (the opening
   post's first line with text, without Markdown markers, at most 140
   characters, ending `…` when cut), `lastPostNumber`, `lastPosterId`,
