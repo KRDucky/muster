@@ -25,7 +25,7 @@ const { useShell } = await import('@/stores/shellStore');
 
 const community = (myRole: string): Community => ({
   id: k1, instanceId: A, name: 'Hangar', tag: 'HG', description: '', memberCount: 2, onlineCount: null, myRole,
-  recruitment: 'closed', games: [], language: '', region: '', featured: false, affiliatedCommunityIds: [],
+  recruitment: 'closed', games: [], language: '', region: '', featured: false, affiliatedCommunityIds: [], voiceQuality: 'broadcast',
 });
 const groups: GameGroup[] = [
   { id: `${k1}#community`, communityId: k1, name: 'Community', game: null, categories: [{ id: `${A}|cat1`, name: 'General', channelIds: [] }] },
@@ -152,6 +152,23 @@ describe('community structure', () => {
     expect((screen.getByLabelText('Category') as HTMLSelectElement).value).toBe('');
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(communities.updateChannel).toHaveBeenCalledWith(k1, `${A}|c1`, { name: 'ops', topic: '', categoryId: null }));
+  });
+
+  it("sets a voice channel's own voice quality", async () => {
+    communities.updateChannel.mockResolvedValue({ id: `${A}|v1` });
+    const channel = { id: `${A}|v1`, communityId: k1, groupId: null, categoryId: null, name: 'ops', topic: '', type: 'voice', archived: false, voiceQuality: null } as never;
+    show(<ChannelSettingsDialog communityId={k1} channel={channel} groups={groups} communityQuality="standard" open onOpenChange={vi.fn()} />);
+    const quality = screen.getByLabelText('Voice quality limit') as HTMLSelectElement;
+    expect(quality.options[0]!.text).toBe('Use community setting (Standard · 64 kbps)');
+    select('Voice quality limit', 'low');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(communities.updateChannel).toHaveBeenCalledWith(k1, `${A}|v1`, { name: 'ops', topic: '', categoryId: null, voiceQuality: 'low' }));
+  });
+
+  it('offers no voice quality on a text channel', () => {
+    const channel = { id: `${A}|c1`, communityId: k1, groupId: null, categoryId: null, name: 'chat', topic: '', type: 'text', archived: false } as never;
+    show(<ChannelSettingsDialog communityId={k1} channel={channel} groups={groups} open onOpenChange={vi.fn()} />);
+    expect(screen.queryByLabelText('Voice quality limit')).toBeNull();
   });
 
   it('places a new channel in the first group when the groups arrive after the dialog opened', async () => {

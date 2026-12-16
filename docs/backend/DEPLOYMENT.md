@@ -83,6 +83,10 @@ proxy's address.
    `denied-peer-ip` for loopback and private ranges (`127.0.0.0/8`,
    `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7` and so on),
    or a caller could reach internal services through it.
+   **Voice quality**: community owners pick a limit from 24 to 256 kbps.
+   To cap every community on your server lower (bandwidth costs), set
+   `MUSTER_MAX_AUDIO_KBPS` (24 to 510, default 256); presets above it can't
+   be chosen.
    **External streams** in stream channels embed only the platforms'
    players (Twitch, YouTube without cookies, Kick). To allow your own
    Owncast, set `MUSTER_EMBED_ORIGINS` to its `https://` origin

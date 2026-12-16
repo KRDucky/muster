@@ -281,7 +281,7 @@ pub(super) async fn remove_category(
 
 macro_rules! channel_columns {
     () => {
-        "id, group_id, category_id, type, name, topic, position, archived"
+        "id, group_id, category_id, type, name, topic, position, archived, voice_quality"
     };
 }
 
@@ -298,6 +298,9 @@ pub(super) struct Channel {
     topic: String,
     position: i32,
     archived: bool,
+    /// Voice and stream channels: the voice quality limit (`voice::quality`
+    /// presets); `null` uses the community's.
+    voice_quality: Option<String>,
     /// The caller's unread messages, up to 1000.
     #[sqlx(default)]
     unread_count: i64,
@@ -344,6 +347,10 @@ pub(super) struct ChannelDetails {
     position: i32,
     #[serde(default)]
     archived: bool,
+    /// Voice and stream channels only. Absent keeps the current setting;
+    /// `null` uses the community's.
+    #[serde(default, deserialize_with = "crate::api::double_option")]
+    voice_quality: Option<Option<String>>,
 }
 
 /// Trims and validates the editable fields; the category must be in `group`.
@@ -351,6 +358,7 @@ async fn validate_details(
     conn: &mut PgConnection,
     community: Uuid,
     group: Option<Uuid>,
+    kind: &str,
     details: &mut ChannelDetails,
 ) -> ApiResult<()> {
     details.name = details.name.trim().to_owned();
@@ -367,6 +375,16 @@ async fn validate_details(
     }
     if !position_ok(details.position) {
         problems.push(("position", "Must be between 0 and 10000"));
+    }
+    if let Some(Some(preset)) = &details.voice_quality {
+        if !matches!(kind, "voice" | "stream") {
+            problems.push((
+                "voiceQuality",
+                "Only voice and stream channels have a voice quality limit",
+            ));
+        } else if crate::voice::quality::Preset::parse(preset).is_none() {
+            problems.push(("voiceQuality", crate::voice::quality::PRESET_PROBLEM));
+        }
     }
     if let Some(category) = details.category_id {
         let found: Option<Option<Uuid>> = sqlx::query_scalar(
@@ -440,7 +458,7 @@ pub(super) async fn create(
         Need::Permission(Permission::ChannelsManage),
     )
     .await?;
-    validate_details(&mut tx, id, input.group_id, &mut input.details).await?;
+    validate_details(&mut tx, id, input.group_id, &input.kind, &mut input.details).await?;
     if let Some(category) = input.details.category_id {
         require_manage(&mut tx, id, user.user_id, category).await?;
     }
@@ -448,8 +466,8 @@ pub(super) async fn create(
     let details = &input.details;
     let channel: Channel = sqlx::query_as(concat!(
         "INSERT INTO channels (id, community_id, group_id, category_id, type, name, topic,
-                               position, archived)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ",
+                               position, archived, voice_quality)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING ",
         channel_columns!()
     ))
     .bind(Uuid::now_v7())
@@ -461,6 +479,7 @@ pub(super) async fn create(
     .bind(&details.topic)
     .bind(details.position)
     .bind(details.archived)
+    .bind(details.voice_quality.clone().flatten())
     .fetch_one(&mut *tx)
     .await?;
     record(
@@ -511,16 +530,17 @@ pub(super) async fn clone(
         category_id: source.category_id,
         position: source.position,
         archived: false,
+        voice_quality: Some(source.voice_quality.clone()),
     };
-    validate_details(&mut tx, id, source.group_id, &mut details).await?;
+    validate_details(&mut tx, id, source.group_id, &source.kind, &mut details).await?;
     if let Some(category) = details.category_id {
         require_manage(&mut tx, id, user.user_id, category).await?;
     }
     ensure_channel_room(&mut tx, id).await?;
     let channel: Channel = sqlx::query_as(concat!(
         "INSERT INTO channels (id, community_id, group_id, category_id, type, name, topic,
-                               position, archived)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, false) RETURNING ",
+                               position, archived, voice_quality)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, false, $9) RETURNING ",
         channel_columns!()
     ))
     .bind(Uuid::now_v7())
@@ -531,6 +551,7 @@ pub(super) async fn clone(
     .bind(&details.name)
     .bind(&details.topic)
     .bind(details.position)
+    .bind(&source.voice_quality)
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query(
@@ -600,17 +621,18 @@ pub(super) async fn update(
         Need::Permission(Permission::ChannelsManage),
     )
     .await?;
-    let (group, category): (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
-        "SELECT group_id, category_id FROM channels WHERE community_id = $1 AND id = $2",
+    let (group, category, kind): (Option<Uuid>, Option<Uuid>, String) = sqlx::query_as(
+        "SELECT group_id, category_id, type FROM channels WHERE community_id = $1 AND id = $2",
     )
     .bind(id)
     .bind(channel_id)
     .fetch_one(&mut *tx)
     .await?;
-    validate_details(&mut tx, id, group, &mut details).await?;
+    validate_details(&mut tx, id, group, &kind, &mut details).await?;
     require_move(&mut tx, id, user.user_id, category, details.category_id).await?;
     let mut channel: Channel = sqlx::query_as(concat!(
-        "UPDATE channels SET category_id = $3, name = $4, topic = $5, position = $6, archived = $7
+        "UPDATE channels SET category_id = $3, name = $4, topic = $5, position = $6, archived = $7,
+             voice_quality = CASE WHEN $8 THEN $9 ELSE voice_quality END
          WHERE community_id = $1 AND id = $2 RETURNING ",
         channel_columns!()
     ))
@@ -621,6 +643,8 @@ pub(super) async fn update(
     .bind(&details.topic)
     .bind(details.position)
     .bind(details.archived)
+    .bind(details.voice_quality.is_some())
+    .bind(details.voice_quality.clone().flatten())
     .fetch_one(&mut *tx)
     .await?;
     record(

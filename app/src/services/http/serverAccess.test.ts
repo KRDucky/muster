@@ -105,6 +105,17 @@ describe('server access', () => {
     expect((await servers.list())[0]?.name).toBe('Example <b>Muster</b>');
   });
 
+  it('reads the voice bitrate ceiling, 128 when an older server publishes none', async () => {
+    const { fetcher } = fakeNetwork({
+      [ORIGIN]: standardServer({ 'GET /api/capabilities': () => json(capabilities(undefined, { limits: { maxAudioKbps: 96 } })) }),
+      [OTHER]: standardServer(),
+    });
+    const { servers } = createServerAccess({ fetcher, primaryOrigin: ORIGIN });
+    expect((await servers.capabilities(ORIGIN)).limits.maxAudioKbps).toBe(96);
+    await servers.remember(OTHER);
+    expect((await servers.capabilities(OTHER)).limits.maxAudioKbps).toBe(128);
+  });
+
   it('reports unreachable and incompatible servers', async () => {
     const { fetcher } = fakeNetwork({
       [OTHER]: () => json({ ...capabilities(), apiVersions: ['v2'] }),

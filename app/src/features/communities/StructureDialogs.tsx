@@ -18,6 +18,8 @@ import { CHANNEL_TYPE_META } from '@/features/channels/channelTypes';
 import { openChannel } from '@/features/workspaces/actions';
 import { Problem, Shell } from './CommunityDialogs';
 import { IconPicker } from './IconPicker';
+import { VOICE_PROFILES, type VoiceProfileId } from '@/services/media';
+import { profileLabel, profileShort } from '@/lib/voiceQuality';
 
 interface DialogProps { open: boolean; onOpenChange: (open: boolean) => void }
 
@@ -197,17 +199,22 @@ export function ImportTemplateDialog({ community, open, onOpenChange }: DialogPr
   );
 }
 
-export function ChannelSettingsDialog({ communityId, channel, groups, open, onOpenChange }: DialogProps & { communityId: Id; channel: Channel; groups: GameGroup[] }) {
+/** `communityQuality`: the community's voice quality, named in the "Use community setting" option of voice and stream channels. */
+export function ChannelSettingsDialog({ communityId, channel, groups, communityQuality, open, onOpenChange }: DialogProps & { communityId: Id; channel: Channel; groups: GameGroup[]; communityQuality?: VoiceProfileId }) {
   const group = groups.find((g) => g.id === (channel.groupId ?? `${communityId}#community`));
   // A category this group no longer has (moved or deleted elsewhere) counts as none, so the channel can be saved.
   const known = channel.categoryId && realCategories(group).some((c) => c.id === channel.categoryId) ? channel.categoryId : '';
-  const [form, setForm] = useState({ name: channel.name, topic: channel.topic, category: known });
-  const change = useChange(communityId, ['name', 'topic', 'categoryId']);
+  const [form, setForm] = useState({ name: channel.name, topic: channel.topic, category: known, quality: (channel.voiceQuality ?? '') as string });
+  const change = useChange(communityId, ['name', 'topic', 'categoryId', 'voiceQuality']);
+  const hasVoice = channel.type === 'voice' || channel.type === 'stream';
   const qc = useQueryClient();
   const done = async () => { await qc.invalidateQueries({ queryKey: qk.channel(channel.id) }); onOpenChange(false); };
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    const updated = await change.run(() => services().communities.updateChannel(communityId, channel.id, { name: form.name, topic: form.topic, categoryId: form.category || null }));
+    // Voice quality only when it changed: the server keeps it when it is left out.
+    const quality = (form.quality || null) as VoiceProfileId | null;
+    const voice = hasVoice && quality !== (channel.voiceQuality ?? null) ? { voiceQuality: quality } : {};
+    const updated = await change.run(() => services().communities.updateChannel(communityId, channel.id, { name: form.name, topic: form.topic, categoryId: form.category || null, ...voice }));
     if (updated) await done();
   };
   const archive = async () => { if (await change.run(() => services().communities.updateChannel(communityId, channel.id, { archived: !channel.archived }))) await done(); };
@@ -219,6 +226,11 @@ export function ChannelSettingsDialog({ communityId, channel, groups, open, onOp
         <Field label="Topic" maxLength={1024} value={form.topic} error={change.field('topic')} onChange={(e) => setForm({ ...form, topic: e.target.value })} />
         <CategorySelect group={group} value={form.category} onChange={(v) => setForm({ ...form, category: v })} />
         {change.field('categoryId') && <Problem>{change.field('categoryId')}</Problem>}
+        {hasVoice && <Select label="Voice quality limit" value={form.quality} onChange={(v) => setForm({ ...form, quality: v })}>
+          <option value="">Use community setting{communityQuality ? ` (${profileShort(communityQuality)})` : ''}</option>
+          {VOICE_PROFILES.map((p) => <option key={p.id} value={p.id}>{profileLabel(p.id)}</option>)}
+        </Select>}
+        {change.field('voiceQuality') && <Problem>{change.field('voiceQuality')}</Problem>}
         {change.general}
         <Actions busy={change.busy} label="Save" busyLabel="Saving…" onCancel={() => onOpenChange(false)}>
           <Button type="button" onClick={() => void archive()}>{channel.archived ? 'Restore' : 'Archive'}</Button>

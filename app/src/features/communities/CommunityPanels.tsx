@@ -92,7 +92,7 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
         </ServerGate>
       </div>
       </div>
-      {editing && 'channel' in editing && <ChannelSettingsDialog key={editing.channel.id} communityId={active} channel={editing.channel} groups={groups.data ?? []} open onOpenChange={closeEditing} />}
+      {editing && 'channel' in editing && <ChannelSettingsDialog key={editing.channel.id} communityId={active} channel={editing.channel} groups={groups.data ?? []} communityQuality={community?.voiceQuality} open onOpenChange={closeEditing} />}
       {editing && 'category' in editing && <CategorySettingsDialog key={editing.category.id} communityId={active} category={editing.category} open onOpenChange={closeEditing} />}
       {editing && 'group' in editing && <GroupSettingsDialog key={editing.group.id} communityId={active} group={editing.group} open onOpenChange={closeEditing} />}
     </div>

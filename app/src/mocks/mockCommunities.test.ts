@@ -12,6 +12,17 @@ describe('mock communities', () => {
     await expect(communities.joinByInvite('https://x.example/invite/nope1')).rejects.toThrow('unknown, used up, expired or revoked');
   });
 
+  it('keeps a voice quality per community: existing ones at broadcast, new ones at standard', async () => {
+    const { communities, servers } = createMockServices();
+    const [server] = await communities.listInstances();
+    const vgc = (await communities.listMyCommunities()).find((c) => c.id === 'vgc');
+    expect(vgc?.voiceQuality).toBe('broadcast');
+    const made = await communities.createCommunity(server!.id, { name: 'Quiet', tag: 'qt', description: '' });
+    expect(made.voiceQuality).toBe('standard');
+    expect((await communities.setVoiceQuality(made.id, 'studio')).voiceQuality).toBe('studio');
+    expect(await servers.testConnection(server!.id)).toMatchObject({ uploadKbps: 20000, rttMs: 40 });
+  });
+
   it('lays out a starter kind and lists the kinds like the server', async () => {
     const { communities } = createMockServices();
     const [server] = await communities.listInstances();

@@ -1,3 +1,4 @@
+import type { VoiceProfileId } from '@/services/media';
 // Application domain models. These mirror the planned REST/WebSocket payloads
 // from the Rust backend. Keep them serialisable (no functions, no Dates: ISO strings).
 
@@ -55,6 +56,8 @@ export interface Community {
   region: string;
   featured: boolean;
   affiliatedCommunityIds: Id[];
+  /** The voice quality limit for the community's voice and stream channels. */
+  voiceQuality: VoiceProfileId;
 }
 
 /** Independently organised subdivision of a community with its own channels, roles and members. */
@@ -101,6 +104,8 @@ export interface Channel {
   unreadCount: number;
   mentionCount: number;
   participantIds?: Id[]; // DMs
+  /** Voice and stream channels: their own voice quality limit; null uses the community's. */
+  voiceQuality?: VoiceProfileId | null;
 }
 
 export interface Reaction { emoji: string; count: number; byMe: boolean }

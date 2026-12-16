@@ -13,6 +13,13 @@ describe('saved settings', () => {
     expect(mergeSettings(undefined, defaults).shortcuts).toEqual(defaults.shortcuts);
   });
 
+  it('keep saved audio settings and treat a missing Automatic quality as on', () => {
+    const defaults = useSettings.getState();
+    const { auto: _, ...older } = { ...defaults.audio, profile: 'low' as const };
+    const merged = mergeSettings({ audio: older }, defaults);
+    expect(merged.audio).toMatchObject({ profile: 'low', auto: true });
+  });
+
   it('drop shortcuts that no longer exist', () => {
     const merged = mergeSettings({ shortcuts: { customize: 'Ctrl+Shift+E', palette: 'Ctrl+P' } }, useSettings.getState());
     expect(Object.keys(merged.shortcuts).sort()).toEqual(Object.keys(useSettings.getState().shortcuts).sort());

@@ -22,6 +22,32 @@ describe('administration', () => {
   beforeEach(() => { fresh = createMockServices(); useUi.setState({ activeCommunityId: 'vgc' }); });
   afterEach(() => vi.restoreAllMocks());
 
+  describe('community voice quality', () => {
+    const limit = () => screen.findByLabelText('Voice quality limit') as Promise<HTMLSelectElement>;
+
+    it('lets a manager set it', async () => {
+      const set = vi.spyOn(services().communities, 'setVoiceQuality');
+      show();
+      fireEvent.change(await limit(), { target: { value: 'studio' } });
+      await waitFor(() => expect(set).toHaveBeenCalledWith('vgc', 'studio'));
+    });
+
+    it('shows it read-only to members who cannot manage the community', async () => {
+      vi.spyOn(services().communities, 'getMyPermissions').mockResolvedValue(['messages.send']);
+      show();
+      await waitFor(async () => expect((await limit()).disabled).toBe(true));
+    });
+
+    it("disables presets above the server's ceiling", async () => {
+      const caps = await services().servers.capabilities('opsnet');
+      vi.spyOn(services().servers, 'capabilities').mockResolvedValue({ ...caps, limits: { ...caps.limits, maxAudioKbps: 160 } });
+      show();
+      const select = await limit();
+      await waitFor(() => expect([...select.options].find((o) => o.value === 'studio')!.disabled).toBe(true));
+      expect([...select.options].find((o) => o.value === 'broadcast')!.disabled).toBe(false);
+    });
+  });
+
   it('deletes a role after confirming', async () => {
     const remove = vi.spyOn(services().administration, 'deleteRole');
     show();

@@ -132,6 +132,7 @@ impl Harness {
             embed_origins: Default::default(),
             hls: None,
             web_root: None,
+            max_audio_kbps: 256,
         })
         .await
         .expect("storage");
@@ -26871,5 +26872,228 @@ async fn document_order() {
 
     let (_, list) = call(Method::GET, docs.clone(), &member, None).await;
     assert_eq!(titles(&list), ["Mid", "Alpha"]);
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn community_voice_quality() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 9, 84]).await;
+    let (_, owner) = h.account("vq_owner", false).await;
+    let (_, member) = h.account("vq_member", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let unit = community(&h, &owner, "Quality Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, _, body) = h.call(Method::GET, &base, Some(&owner), None).await;
+    assert_eq!(body["voiceQuality"], "standard", "{body}");
+    let put = |token: &str, body: Value| {
+        let (h, base, token) = (&h, &base, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(Method::PUT, base, Some(&token), Some(body)).await;
+            (status, body)
+        }
+    };
+    let (status, body) = put(
+        &owner,
+        json!({ "name": "Quality Unit", "tag": "t1", "voiceQuality": "studio" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["voiceQuality"], "studio");
+    // An app that doesn't know the setting keeps it.
+    let (status, body) = put(&owner, json!({ "name": "Quality Unit", "tag": "t1" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["voiceQuality"], "studio");
+    let (_, _, body) = h.call(Method::GET, &base, Some(&member), None).await;
+    assert_eq!(body["voiceQuality"], "studio");
+
+    let (status, body) = put(
+        &owner,
+        json!({ "name": "Quality Unit", "tag": "t1", "voiceQuality": "ultra" }),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["voiceQuality"].is_string(), "{body}");
+    let (status, body) = put(
+        &member,
+        json!({ "name": "Quality Unit", "tag": "t1", "voiceQuality": "low" }),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn channel_voice_quality() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 9, 85]).await;
+    let (_, owner) = h.account("cvq_owner", false).await;
+    let owner = h.login(&owner).await;
+    let unit = community(&h, &owner, "Channel Quality").await;
+    let base = format!("/api/v1/communities/{unit}/channels");
+    let make = |kind: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    base,
+                    Some(owner),
+                    Some(json!({ "type": kind, "name": kind })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body
+        }
+    };
+    let voice = make("voice").await;
+    let stream = make("stream").await;
+    let text = make("text").await;
+    assert_eq!(stream["voiceQuality"], Value::Null, "{stream}");
+    let put = |channel: &Value, extra: Value| {
+        let (h, owner) = (&h, &owner);
+        let path = format!("{base}/{}", channel["id"].as_str().unwrap());
+        let mut body = json!({ "name": channel["name"], "topic": "" });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        async move {
+            let (status, _, body) = h.call(Method::PUT, &path, Some(owner), Some(body)).await;
+            (status, body)
+        }
+    };
+    let (status, body) = put(&voice, json!({ "voiceQuality": "low" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["voiceQuality"], "low");
+    // An app that doesn't know the setting keeps it.
+    let (status, body) = put(&voice, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["voiceQuality"], "low");
+    let (status, body) = put(&voice, json!({ "voiceQuality": null })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["voiceQuality"], Value::Null);
+    let (status, body) = put(&voice, json!({ "voiceQuality": "loud" })).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["voiceQuality"].is_string(), "{body}");
+    let (status, body) = put(&text, json!({ "voiceQuality": "low" })).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["voiceQuality"].is_string(), "{body}");
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn capabilities_publish_the_audio_ceiling() {
+    let _serial = serial().await;
+    let h = Harness::new([127, 0, 9, 86]).await;
+    let (status, _, body) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["limits"]["maxAudioKbps"], 256, "{body}");
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_join_reports_the_audio_limit() {
+    let _serial = serial().await;
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
+    let mut h = Harness::build_with([127, 0, 9, 87], "", None, move |state| {
+        state.with_media(Some(media))
+    })
+    .await;
+    let (_, owner) = h.account("vjl_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Voice Limit").await;
+    let (status, _, channel) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/communities/{id}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "voice", "name": "ops" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{channel}");
+    let (status, _, joined) = h
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/voice/channels/{}/join",
+                channel["id"].as_str().unwrap()
+            ),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{joined}");
+    assert_eq!(joined["audio"], json!({ "maxKbps": 64, "stereo": false }));
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn bandwidth_test() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 9, 88]).await;
+    let (_, owner) = h.account("bw_owner", false).await;
+    let owner = h.login(&owner).await;
+    let path = "/api/v1/voice/bandwidth-test";
+    let upload = |token: Option<&str>, size: usize| {
+        let mut request = Request::builder().method(Method::POST).uri(path);
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let request = request
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(vec![7_u8; size]))
+            .unwrap();
+        let h = &h;
+        async move {
+            let (status, _, body) = h.send(request).await;
+            (status, body)
+        }
+    };
+
+    let (status, body) = upload(Some(&owner), 100_000).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["bytes"], 100_000);
+    assert!(body["micros"].as_u64().is_some(), "{body}");
+    let (status, _) = upload(Some(&owner), 300_000).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let (status, _, body) = h.call(Method::GET, path, Some(&owner), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _) = upload(None, 10).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = h.call(Method::GET, path, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 40 uploads a minute: two so far, then 38 more, then refused.
+    for _ in 0..38 {
+        let (status, body) = upload(Some(&owner), 10).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = upload(Some(&owner), 10).await;
+    assert_error(status, &body, StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     h.cleanup().await;
 }

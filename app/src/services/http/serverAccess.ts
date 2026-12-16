@@ -9,6 +9,7 @@ import {
   ApiError, createHttpClient, isInstanceCapabilities, negotiateApiVersion, normalizeServerOrigin, type InstanceCapabilities, type RequestOptions,
 } from './client';
 import { hostOf } from './scopedId';
+import { measureConnection } from './connectionTest';
 
 /**
  * Real server connections and accounts (API.md "Authentication", "Session lifecycle",
@@ -120,9 +121,9 @@ export function capabilitiesFromDocument(doc: InstanceCapabilities): ServerCapab
     serverVersion: doc.version,
     profile: 'custom',
     modules,
-    // Placeholders: the capability document does not publish limits yet. The UI shows `features` instead.
+    // Placeholders, except maxAudioKbps (128 from servers before it was published). The UI shows `features` instead.
     limits: {
-      uploadMb: 0, voiceRoomCapacity: 0, maxAudioKbps: 128, maxVideoHeight: 1080, maxFps: 30,
+      uploadMb: 0, voiceRoomCapacity: 0, maxAudioKbps: typeof doc.limits?.maxAudioKbps === 'number' ? doc.limits.maxAudioKbps : 128, maxVideoHeight: 1080, maxFps: 30,
       streamKbps: 0, screenShareViewers: 0, obsIngest: doc.features.includes('media.whip'), sfuGroupVideo: media,
     },
     collaborativeEditing: false,
@@ -340,6 +341,8 @@ export function createServerAccess(options: ServerAccessOptions = {}): ServerAcc
       const s = find(origin);
       if (s && s.favorite !== favorite) { s.favorite = favorite; await save(); }
     },
+    // Called after setup, so `api` (below) is there by then.
+    testConnection: (origin) => measureConnection(api, origin),
   };
 
   async function login(origin: string, body: object): Promise<SignInResult> {

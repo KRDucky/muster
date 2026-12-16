@@ -86,6 +86,16 @@ pub struct Capabilities {
     single_community: bool,
     /// Whether that community (or any) exists yet.
     has_community: bool,
+    limits: Limits,
+}
+
+/// Limits the operator set for the whole server.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Limits {
+    /// The highest voice bitrate any community or channel may allow
+    /// (`MUSTER_MAX_AUDIO_KBPS`).
+    max_audio_kbps: u32,
 }
 
 /// `FEATURES`, with the media ones when the media engine runs, and
@@ -122,5 +132,8 @@ pub(crate) async fn capabilities(State(state): State<AppState>) -> ApiResult<Jso
         has_community: sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM communities)")
             .fetch_one(&state.db)
             .await?,
+        limits: Limits {
+            max_audio_kbps: state.max_audio_kbps,
+        },
     }))
 }

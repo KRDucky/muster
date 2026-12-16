@@ -109,6 +109,8 @@ pub struct AppState {
     /// One community per server (self-hosted): only an instance
     /// administrator creates it, and never a second. On by default.
     pub(crate) single_community: bool,
+    /// The operator's voice bitrate ceiling, in kbps (`MUSTER_MAX_AUDIO_KBPS`).
+    pub(crate) max_audio_kbps: u32,
 }
 
 impl AppState {
@@ -145,6 +147,7 @@ impl AppState {
             web: None,
             listing_changed: Arc::default(),
             single_community: true,
+            max_audio_kbps: voice::quality::DEFAULT_CEILING_KBPS,
         })
     }
 
@@ -230,6 +233,12 @@ impl AppState {
             self.realtime.send(&[user], event);
         }
         self.realtime.close_user(user);
+    }
+
+    /// Sets the operator's voice bitrate ceiling (`MUSTER_MAX_AUDIO_KBPS`).
+    pub fn with_max_audio_kbps(mut self, kbps: u32) -> Self {
+        self.max_audio_kbps = kbps;
+        self
     }
 
     /// Turns the one-community rule off, for tests that need several

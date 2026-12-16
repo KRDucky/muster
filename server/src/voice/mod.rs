@@ -15,8 +15,10 @@
 //! Voice is optional. Without the media engine (`MUSTER_MEDIA_LISTEN_IP`)
 //! the voice endpoints answer `503`.
 
+mod bandwidth;
 mod moderation;
 mod nets;
+pub(crate) mod quality;
 mod rooms;
 mod routing;
 mod states;
@@ -222,6 +224,7 @@ pub(crate) fn nudge(state: &AppState) {
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .merge(states::router())
+        .merge(bandwidth::router())
         .merge(transmit::router())
         .merge(nets::router())
         .merge(moderation::router())

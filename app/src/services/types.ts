@@ -5,6 +5,7 @@ import type {
 } from '@/types/models';
 import type { RegistrationPolicy, ServerCapabilities, ServerConnectionState } from '@/types/capabilities';
 import type { DevicePlatform } from '@/lib/addresses';
+import type { VoiceProfileId } from './media';
 
 /**
  * Typed service contracts. The UI only talks to these interfaces.
@@ -24,6 +25,8 @@ export interface IdentityService {
 }
 
 export interface CommunityService {
+  /** Sets the community's voice quality limit (owner or Manage community). */
+  setVoiceQuality(communityId: Id, preset: VoiceProfileId): Promise<Community>;
   listInstances(): Promise<Instance[]>;
   listMyCommunities(): Promise<Community[]>;
   getGroups(communityId: Id): Promise<GameGroup[]>;
@@ -65,7 +68,11 @@ export interface CommunityService {
 }
 
 export interface NewChannelInput { name: string; type: ChannelType; groupId: Id | null; categoryId: Id | null; topic?: string }
-export interface ChannelPatch { name?: string; topic?: string; categoryId?: Id | null; archived?: boolean; position?: number }
+/** `voiceQuality`: voice and stream channels only; null uses the community's. Left out, the server keeps it. */
+export interface ChannelPatch { name?: string; topic?: string; categoryId?: Id | null; archived?: boolean; position?: number; voiceQuality?: VoiceProfileId | null }
+
+/** A measured connection to one server (`servers.testConnection`). */
+export interface ConnectionTest { uploadKbps: number; rttMs: number; testedAt: string }
 
 export interface MessagingService {
   /** Newest first; `cursor` is the previous page's `nextCursor`, for older messages. */
@@ -293,6 +300,8 @@ export interface ServerConnectionService {
   setTrusted(serverId: Id, trusted: boolean): Promise<void>; // local only
   /** Local only. The primary server is always listed first, as a favorite, whatever its flag. */
   setFavorite(serverId: Id, favorite: boolean): Promise<void>;
+  /** Measures upload rate and round trip to the server, for recommending a voice quality. */
+  testConnection(serverId: Id): Promise<ConnectionTest>;
 }
 
 export interface AccountService {

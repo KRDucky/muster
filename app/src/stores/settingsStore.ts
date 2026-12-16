@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 import type { AudioSettings, TransmitTarget } from '@/services/media';
+import type { ConnectionTest } from '@/services/types';
 import { bridgeStorage } from './storage';
 
 export type Theme = 'system' | 'dark' | 'light' | 'oled' | 'contrast';
@@ -32,6 +33,8 @@ export interface SettingsState {
   audio: AudioSettings;
   /** Tactical voice: saved targets, each bound to a hold-to-talk hotkey. */
   transmitTargets: TransmitTarget[];
+  /** The last connection test per server, for the Automatic voice quality. */
+  connectionTests: Record<string, ConnectionTest>;
   set: (patch: Partial<Omit<SettingsState, 'set'>>) => void;
 }
 
@@ -47,10 +50,11 @@ export const useSettings = create<SettingsState>()(persist((set) => ({
   mutedChannels: {},
   shortcuts: { palette: 'Ctrl+K', mute: 'Ctrl+Shift+M', deafen: 'Ctrl+Shift+D', pushToTalk: '`', nextPanel: 'Ctrl+]', previousPanel: 'Ctrl+[' },
   audio: {
-    inputDeviceId: 'default', outputDeviceId: 'default', mode: 'push-to-talk', activationThresholdDb: -45, profile: 'high',
+    inputDeviceId: 'default', outputDeviceId: 'default', mode: 'push-to-talk', activationThresholdDb: -45, profile: 'high', auto: true,
     processing: { noiseSuppression: true, echoCancellation: true, autoGain: false, noiseGate: false, noiseGateDb: -50, equalizer: false, compressor: false, limiter: true },
   },
   transmitTargets: DEFAULT_TRANSMIT_TARGETS,
+  connectionTests: {},
   set: (patch) => set(patch),
 }), {
   name: 'muster.settings.v1',
@@ -69,10 +73,10 @@ export function resolveScale(scale: SettingsState['scale'], width: number): numb
   return 1;
 }
 
-/** Saved settings over the defaults, one level deeper for shortcuts. */
+/** Saved settings over the defaults, one level deeper for shortcuts and audio (so audio settings added later, like `auto`, get their defaults). */
 export function mergeSettings(persisted: unknown, current: SettingsState): SettingsState {
   const saved = (persisted ?? {}) as Partial<SettingsState>;
   // Only shortcuts that still exist: a removed one would show as an unlabelled row and still block its keys.
   const known = Object.fromEntries(Object.entries(saved.shortcuts ?? {}).filter(([id]) => id in current.shortcuts));
-  return { ...current, ...saved, shortcuts: { ...current.shortcuts, ...known } };
+  return { ...current, ...saved, shortcuts: { ...current.shortcuts, ...known }, audio: { ...current.audio, ...saved.audio } };
 }
