@@ -25,7 +25,7 @@ const { useShell } = await import('@/stores/shellStore');
 
 const community = (myRole: string): Community => ({
   id: k1, instanceId: A, name: 'Hangar', tag: 'HG', description: '', memberCount: 2, onlineCount: null, myRole,
-  recruitment: 'closed', games: [], language: '', region: '', featured: false, affiliatedCommunityIds: [],
+  recruitment: 'closed', games: [], language: '', region: '', featured: false, affiliatedCommunityIds: [], voiceQuality: 'broadcast',
 });
 const groups: GameGroup[] = [
   { id: `${k1}#community`, communityId: k1, name: 'Community', game: null, categories: [{ id: `${A}|cat1`, name: 'General', channelIds: [] }] },

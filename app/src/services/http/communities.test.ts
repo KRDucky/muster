@@ -342,6 +342,28 @@ describe('structure', () => {
     expect(updated.archived).toBe(true);
   });
 
+  it('sends a channel voice quality only when it changes, and maps it', async () => {
+    const { communities, calls } = setup({ [A]: {
+      'GET /communities/k1/channels/c1': channel('c1', { type: 'voice', voiceQuality: 'low' }),
+      'PUT /communities/k1/channels/c1': channel('c1', { type: 'voice', voiceQuality: null }),
+    } });
+    await communities.updateChannel(k1, tag(A, 'c1'), { name: 'ops' });
+    expect(calls.find((c) => c.method === 'PUT')?.body).not.toHaveProperty('voiceQuality');
+    const updated = await communities.updateChannel(k1, tag(A, 'c1'), { voiceQuality: null });
+    expect(calls.filter((c) => c.method === 'PUT')[1]?.body).toMatchObject({ voiceQuality: null });
+    expect(updated.voiceQuality).toBeNull();
+  });
+
+  it('sets the community voice quality, sending the rest back', async () => {
+    const { communities, calls } = setup({ [A]: {
+      'GET /communities/k1': community('k1', 'Hogan'),
+      'PUT /communities/k1': { ...community('k1', 'Hogan'), voiceQuality: 'studio' },
+    } });
+    const updated = await communities.setVoiceQuality(k1, 'studio');
+    expect(calls.find((c) => c.method === 'PUT')?.body).toEqual({ name: 'Hogan', tag: 'HGN', description: 'd', voiceQuality: 'studio' });
+    expect(updated.voiceQuality).toBe('studio');
+  });
+
   it('moves a channel out of its category', async () => {
     const { communities, calls } = setup({ [A]: {
       'GET /communities/k1/channels/c1': channel('c1', { categoryId: 'cat1', position: 2 }),

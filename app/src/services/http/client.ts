@@ -17,6 +17,8 @@ export interface InstanceCapabilities extends Capabilities {
   instance: { name: string; description: string; accentColor: string | null };
   registration: RegistrationPolicy;
   signIn: { keys: boolean; steam: boolean };
+  /** Operator limits; servers before 0.3.1 publish none. */
+  limits?: { maxAudioKbps: number };
 }
 
 export class ApiError extends Error {

@@ -124,6 +124,11 @@ export function createMockServices(): Services {
       setPresence: (p) => call('identity', () => { const me = db.users.find((u) => u.id === d.ME_ID); if (me) me.presence = p; }),
     },
     communities: {
+      setVoiceQuality: (communityId, preset) => call('communities', () => {
+        const c = db.communities.find((x) => x.id === communityId) ?? notFound(`Community ${communityId}`);
+        c.voiceQuality = preset;
+        return c;
+      }),
       listInstances: () => call('communities', () => db.instances),
       listMyCommunities: () => call('communities', () => db.communities),
       getGroups: (cid) => call('communities', () => db.groups.filter((g) => g.communityId === cid)),
@@ -146,7 +151,7 @@ export function createMockServices(): Services {
       getMyPermissions: () => call('communities', () => ['*']),
       markRead: (id) => call('communities', () => { const c = db.channels.find((x) => x.id === id); if (c) { c.unreadCount = 0; c.mentionCount = 0; } }),
       createCommunity: (serverId, input) => call('communities', () => {
-        const c: Community = { id: nextId('k'), instanceId: serverId, name: input.name, tag: input.tag.toUpperCase(), description: input.description, memberCount: 1, onlineCount: 1, myRole: 'Owner', recruitment: 'closed', games: [], language: '', region: '', featured: false, affiliatedCommunityIds: [] };
+        const c: Community = { id: nextId('k'), instanceId: serverId, name: input.name, tag: input.tag.toUpperCase(), description: input.description, memberCount: 1, onlineCount: 1, myRole: 'Owner', recruitment: 'closed', games: [], language: '', region: '', featured: false, affiliatedCommunityIds: [], voiceQuality: 'standard' };
         db.communities.push(c);
         memberIds.set(c.id, [d.ME_ID]);
         const group: (typeof db.groups)[number] = { id: nextId('g'), communityId: c.id, name: 'Community', game: null, categories: [] };
@@ -552,6 +557,7 @@ export function createMockServices(): Services {
       capabilities: (id) => call('servers', () => db.capabilities[id] ?? notFound(`Capabilities for ${id}`)),
       setTrusted: (id, trusted) => call('servers', () => { const i = db.instances.find((x) => x.id === id); if (i) i.trustedByUser = trusted; }),
       setFavorite: (id, favorite) => call('servers', () => { const i = db.instances.find((x) => x.id === id); if (i) i.favorite = favorite; }),
+      testConnection: () => call('servers', () => ({ uploadKbps: 20000, rttMs: 40, testedAt: new Date().toISOString() })),
     },
     accounts: {
       signIn: (id, input) => call('accounts', (): SignInResult => {

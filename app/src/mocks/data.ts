@@ -26,9 +26,9 @@ export const users: User[] = people.map(([n, presence, activity]) => ({ id: n.to
 export const ME_ID = 'kestrel';
 
 export const communities: Community[] = [
-  { id: 'vgc', instanceId: 'opsnet', name: 'Vanguard Collective', tag: 'VG', description: 'Scheduled multi-game operations with a structured command net.', memberCount: 1840, onlineCount: 312, myRole: 'Officer', recruitment: 'application', games: ['Star Citizen', 'Arma Reforger', 'Helldivers 2'], language: 'English', region: 'EU', featured: true, affiliatedCommunityIds: ['dcm'] },
-  { id: 'blk', instanceId: 'frontier', name: 'Blockhaus', tag: 'BH', description: 'Long-running Minecraft survival world.', memberCount: 620, onlineCount: 88, myRole: 'Member', recruitment: 'open', games: ['Minecraft'], language: 'English', region: 'NA', featured: false, affiliatedCommunityIds: [] },
-  { id: 'fnc', instanceId: 'home', name: 'Friday Night Crew', tag: 'FN', description: 'Private group of friends.', memberCount: 9, onlineCount: 5, myRole: 'Owner', recruitment: 'closed', games: ['General'], language: 'English', region: 'EU', featured: false, affiliatedCommunityIds: [] },
+  { id: 'vgc', instanceId: 'opsnet', name: 'Vanguard Collective', tag: 'VG', description: 'Scheduled multi-game operations with a structured command net.', memberCount: 1840, onlineCount: 312, myRole: 'Officer', recruitment: 'application', games: ['Star Citizen', 'Arma Reforger', 'Helldivers 2'], language: 'English', region: 'EU', featured: true, affiliatedCommunityIds: ['dcm'], voiceQuality: 'broadcast' },
+  { id: 'blk', instanceId: 'frontier', name: 'Blockhaus', tag: 'BH', description: 'Long-running Minecraft survival world.', memberCount: 620, onlineCount: 88, myRole: 'Member', recruitment: 'open', games: ['Minecraft'], language: 'English', region: 'NA', featured: false, affiliatedCommunityIds: [], voiceQuality: 'broadcast' },
+  { id: 'fnc', instanceId: 'home', name: 'Friday Night Crew', tag: 'FN', description: 'Private group of friends.', memberCount: 9, onlineCount: 5, myRole: 'Owner', recruitment: 'closed', games: ['General'], language: 'English', region: 'EU', featured: false, affiliatedCommunityIds: [], voiceQuality: 'broadcast' },
 ];
 
 type ChSeed = [id: string, type: ChannelType, topic?: string];

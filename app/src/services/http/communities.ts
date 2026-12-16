@@ -1,6 +1,7 @@
 import type { Category, Channel, ChannelType, Community, CommunityKind, GameGroup, Id, RecruitmentStatus, User } from '@/types/models';
 import { CHANNEL_TYPES } from '@/types/models';
 import type { ChannelPatch, CommunityService, NewChannelInput, Page, ServerConnectionService } from '../types';
+import type { VoiceProfileId } from '../media';
 import type { ServerApi } from './serverAccess';
 import type { UserDirectory, WireUser } from './identity';
 import { ApiError } from './client';
@@ -8,15 +9,16 @@ import { acrossServers, readAllPages } from './acrossServers';
 import { notAvailable } from './notAvailable';
 import { sameServer, tag, tagOrNull, untag } from './scopedId';
 import { inviteLink, parseInvite } from '@/lib/inviteLink';
+import { isVoiceProfileId } from '@/lib/voiceQuality';
 import { isRec, num, str, strOrNull } from './guards';
 
 /** API.md "Communities": what the server sends, checked before use. */
-interface WireCommunity { id: string; name: string; tag: string; description: string; ownerId: string; recruitment: string; memberCount: number; iconId?: string | null }
+interface WireCommunity { id: string; name: string; tag: string; description: string; ownerId: string; recruitment: string; memberCount: number; iconId?: string | null; voiceQuality?: string }
 interface WireGroup { id: string; name: string; game: string | null; position: number; iconId?: string | null }
 interface WireCategory { id: string; groupId: string | null; name: string; position: number }
 interface WireChannel {
   id: string; groupId: string | null; categoryId: string | null; type: string; name: string; topic: string;
-  position: number; archived: boolean; unreadCount: number; mentionCount: number;
+  position: number; archived: boolean; unreadCount: number; mentionCount: number; voiceQuality?: string | null;
 }
 interface WireMember { userId: string; username: string; displayName: string }
 
@@ -42,6 +44,8 @@ export function toCommunity(origin: string, w: WireCommunity, myId: string | und
     recruitment: (RECRUITMENT.has(w.recruitment) ? w.recruitment : 'closed') as RecruitmentStatus,
     iconId: tagOrNull(origin, typeof w.iconId === 'string' ? w.iconId : null),
     games: [], language: '', region: '', featured: false, affiliatedCommunityIds: [],
+    // Servers before the setting carried today's level.
+    voiceQuality: isVoiceProfileId(w.voiceQuality) ? w.voiceQuality : 'broadcast',
   };
 }
 
@@ -53,6 +57,7 @@ function toChannel(origin: string, communityId: Id, w: WireChannel): Channel | n
     id: tag(origin, w.id), type: type as ChannelType, name: w.name, topic: w.topic, communityId,
     groupId: tagOrNull(origin, w.groupId), categoryId: tagOrNull(origin, w.categoryId), archived: w.archived,
     unreadCount: w.unreadCount, mentionCount: w.mentionCount,
+    voiceQuality: isVoiceProfileId(w.voiceQuality) ? w.voiceQuality : null,
   };
 }
 
@@ -284,6 +289,18 @@ export function createCommunities(
       });
     },
 
+    async setVoiceQuality(communityId: Id, preset: VoiceProfileId): Promise<Community> {
+      const { origin, id } = untag(communityId);
+      const path = `/communities/${id}` as const;
+      // PUT replaces name, tag and description: send back what the server has now.
+      const current = await api.call<unknown>(origin, path);
+      if (!isCommunity(current)) throw unexpected();
+      const body = { name: current.name, tag: current.tag, description: current.description, voiceQuality: preset };
+      const updated = await api.call<unknown>(origin, path, { method: 'PUT', body });
+      if (!isCommunity(updated)) throw unexpected();
+      return toCommunity(origin, updated, await myId(origin));
+    },
+
     async createCommunity(serverId: Id, input: { name: string; tag: string; description: string; kind?: string }): Promise<Community> {
       const created = await api.call<unknown>(serverId, '/communities', { method: 'POST', body: input });
       if (!isCommunity(created)) throw new ApiError('invalid_response', 'The server sent an unexpected answer.');
@@ -370,6 +387,8 @@ export function createCommunities(
         categoryId: patch.categoryId === undefined ? current.categoryId : wireRef(communityId, patch.categoryId),
         position: patch.position ?? current.position,
         archived: patch.archived ?? current.archived,
+        // Absent keeps the server's setting; only send it when it changes.
+        ...(patch.voiceQuality === undefined ? {} : { voiceQuality: patch.voiceQuality }),
       };
       const updated = await api.call<unknown>(origin, path, { method: 'PUT', body });
       const channel = isChannel(updated) ? toChannel(origin, communityId, updated) : null;
