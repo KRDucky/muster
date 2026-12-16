@@ -138,11 +138,11 @@ export const threads: ForumThread[] = [
   { id: 'f3', channelId: 'sc-forum', title: 'Bug: quantum spool desync after patch', tags: ['Bug'], authorId: 'sable', replyCount: 1, lastActivityAt: iso(30, 9), pinned: false, locked: true },
 ];
 export const forumPosts: ForumPost[] = [
-  { id: 'fp1', threadId: 'f1', authorId: 'juno', body: 'C2 runs: **two** shield generators, keep one gunner seat filled. Post your loadout below.', markup: 'markdown', createdAt: iso(29, 18), editedAt: null, replyToId: null },
-  { id: 'fp2', threadId: 'f1', authorId: 'ash', body: 'Running grade A coolers helps with the heat on long hauls.', markup: 'markdown', createdAt: iso(30, 10), editedAt: null, replyToId: 'fp1' },
-  { id: 'fp3', threadId: 'f1', authorId: 'rook', body: 'Pinned. [b]Read before Fleet Week.[/b]', markup: 'bbcode', createdAt: iso(1, 7), editedAt: null, replyToId: null },
-  { id: 'fp4', threadId: 'f3', authorId: 'sable', body: 'Spool desyncs when the party leader jumps first. Repro steps in the issue tracker.', markup: 'markdown', createdAt: iso(29, 9), editedAt: null, replyToId: null },
-  { id: 'fp5', threadId: 'f3', authorId: 'juno', body: 'Fixed in the latest patch. Locking.', markup: 'markdown', createdAt: iso(30, 9), editedAt: null, replyToId: null },
+  { id: 'fp1', number: 1, threadId: 'f1', authorId: 'juno', body: 'C2 runs: **two** shield generators, keep one gunner seat filled. Post your loadout below.', markup: 'markdown', createdAt: iso(29, 18), editedAt: null, replyToId: null },
+  { id: 'fp2', number: 2, threadId: 'f1', authorId: 'ash', body: 'Running grade A coolers helps with the heat on long hauls.', markup: 'markdown', createdAt: iso(30, 10), editedAt: null, replyToId: 'fp1' },
+  { id: 'fp3', number: 3, threadId: 'f1', authorId: 'rook', body: 'Pinned. [b]Read before Fleet Week.[/b]', markup: 'bbcode', createdAt: iso(1, 7), editedAt: null, replyToId: null },
+  { id: 'fp4', number: 1, threadId: 'f3', authorId: 'sable', body: 'Spool desyncs when the party leader jumps first. Repro steps in the issue tracker.', markup: 'markdown', createdAt: iso(29, 9), editedAt: null, replyToId: null },
+  { id: 'fp5', number: 2, threadId: 'f3', authorId: 'juno', body: 'Fixed in the latest patch. Locking.', markup: 'markdown', createdAt: iso(30, 9), editedAt: null, replyToId: null },
 ];
 export const tasks: TaskItem[] = [
   { id: 'l1', channelId: 'logistics', creatorId: 'rook', title: 'Fuel Hull C #1', assigneeId: 'ash', due: '2026-12-17', priority: 'high', done: true },

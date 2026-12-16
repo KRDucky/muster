@@ -1,6 +1,6 @@
 import type {
   AppNotification, Attachment, Availability, Emote, FormDefinition, FormField, FormResponse, CalendarEvent, EventInput, Category, Channel, ChannelType, Community, CommunityKind, DocumentComment, DocumentContent,
-  ChannelPage, DocumentNode, DocumentRevision, DocumentRevisionContent, DocumentStatus, RulesAcceptance, ForumPost, ForumSummary, ForumThread, GameGroup, Id, Instance, LiveStream, MemberApplication, Message, MessageMarkup,
+  ChannelPage, DocumentNode, DocumentRevision, DocumentRevisionContent, DocumentStatus, RulesAcceptance, ForumBoardData, ForumPost, ForumPostLocation, ForumThread, ForumTopic, ForumTopicPage, Paged, GameGroup, Id, Instance, LiveStream, MemberApplication, Message, MessageMarkup,
   MediaItem, ModerationLogEntry, MyRsvp, Poll, StorageUse, Role, RsvpChoice, RsvpLists, TaskItem, User, VoiceRoom,
 } from '@/types/models';
 import type { RegistrationPolicy, ServerCapabilities, ServerConnectionState } from '@/types/capabilities';
@@ -181,8 +181,18 @@ export interface TaskInput { title: string; assigneeId?: Id | null; due?: string
 
 export interface CollaborationService {
   listThreads(channelId: Id): Promise<ForumThread[]>;
-  /** The community's forum board: each forum channel the member can view, with counts and its latest thread. */
-  getForumSummaries(communityId: Id): Promise<ForumSummary[]>;
+  /** The community's forum board: each forum channel the member can view, with counts, its latest thread and unread; and the newest member. */
+  getForumSummaries(communityId: Id): Promise<ForumBoardData>;
+  /** Page `page` (from 1) of a forum's topics, 25 a page, pinned first. */
+  listTopics(channelId: Id, page: number): Promise<Paged<ForumTopic>>;
+  /** Page `page` (from 1) of a topic's posts, 20 a page by number, with their authors' stats. */
+  getTopicPage(threadId: Id, page: number): Promise<ForumTopicPage>;
+  /** I've read the topic up to post `number`; markers only move forward. */
+  markTopicRead(threadId: Id, number: number): Promise<void>;
+  /** Marks every topic I can see in the community-wide forums (`groupId` null or the base group) or a game group's read. */
+  markForumAreaRead(communityId: Id, groupId: Id | null): Promise<void>;
+  /** Where a forum post is, for links and notifications. */
+  locatePost(postId: Id): Promise<ForumPostLocation>;
   getThread(threadId: Id): Promise<{ thread: ForumThread; posts: ForumPost[] }>;
   reply(threadId: Id, body: string, opts?: { replyToId?: Id; markup?: MessageMarkup }): Promise<ForumPost>;
   createThread(channelId: Id, input: { title: string; tags: string[]; body: string }): Promise<ForumThread>;

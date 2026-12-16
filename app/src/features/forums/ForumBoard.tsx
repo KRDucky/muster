@@ -31,7 +31,7 @@ const isLoose = (id: Id) => id.endsWith('#uncategorized');
 export function buildBoard(groups: GameGroup[], channels: Channel[], summaries: ForumSummary[], keepEmpty = false): BoardArea[] {
   const byId = new Map(channels.map((c) => [c.id, c]));
   const summaryOf = (c: Channel): ForumSummary => summaries.find((s) => s.channelId === c.id)
-    ?? { channelId: c.id, archived: c.archived, threadCount: 0, postCount: 0, lastActivityAt: null, latestThread: null };
+    ?? { channelId: c.id, archived: c.archived, threadCount: 0, postCount: 0, lastActivityAt: null, latestThread: null, unread: false };
   return groups.map((g) => {
     const sections = [...g.categories.filter((c) => !isLoose(c.id)), ...g.categories.filter((c) => isLoose(c.id))].map((cat) => ({
       id: cat.id,
@@ -87,7 +87,7 @@ export function ForumBoard({ communityId }: { communityId: Id }) {
     {prev && <IconButton icon={ArrowUp} label={`Move ${label} up`} disabled={busy} onClick={() => go(prev)} />}
     {next && <IconButton icon={ArrowDown} label={`Move ${label} down`} disabled={busy} onClick={() => go(next)} />}
   </>;
-  const authorIds = [...new Set((summaries.data ?? []).flatMap((s) => (s.latestThread?.authorId ? [s.latestThread.authorId] : [])))];
+  const authorIds = [...new Set((summaries.data?.forums ?? []).flatMap((s) => (s.latestThread?.authorId ? [s.latestThread.authorId] : [])))];
   const authors = useUsers(authorIds).data ?? [];
   const nameOf = (id: Id | null) => (id ? authors.find((u) => u.id === id)?.displayName ?? 'Someone' : 'Deleted account');
   return (
@@ -102,7 +102,7 @@ export function ForumBoard({ communityId }: { communityId: Id }) {
           {(gs) => <QueryState query={channels}>
             {(cs) => <QueryState query={summaries}>
               {(ss) => {
-                const board = buildBoard(gs, cs, ss, editing);
+                const board = buildBoard(gs, cs, ss.forums, editing);
                 const allGroups = gs;
                 const visible = new Set(cs.map((c) => c.id));
                 if (!board.length) return <StateMessage icon={<MessagesSquare size={20} aria-hidden />} title="No forums yet" body="Forum channels appear here, grouped by game group and category." />;

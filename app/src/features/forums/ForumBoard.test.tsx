@@ -19,7 +19,7 @@ let groups: GameGroup[] = [];
 let channels: Channel[] = [];
 let summaries: ForumSummary[] = [];
 const sum = (c: Channel, extra: Partial<ForumSummary> = {}): ForumSummary =>
-  ({ channelId: c.id, archived: c.archived, threadCount: 0, postCount: 0, lastActivityAt: null, latestThread: null, ...extra });
+  ({ channelId: c.id, archived: c.archived, threadCount: 0, postCount: 0, lastActivityAt: null, latestThread: null, unread: false, ...extra });
 let perms: string[] = [];
 const communities = {
   getGroups: vi.fn(async () => groups), getChannels: vi.fn(async () => channels), getMyPermissions: vi.fn(async () => perms),
@@ -32,7 +32,7 @@ vi.mock('@/services/container', () => ({
   services: () => ({
     communities,
     servers: { capabilities: async () => undefined },
-    collaboration: { getForumSummaries: async () => summaries },
+    collaboration: { getForumSummaries: async () => ({ forums: summaries, newestMemberId: null }) },
     identity: { getUsers: async (ids: string[]) => people.filter((u) => ids.includes(u.id)) },
   }),
 }));
@@ -77,7 +77,7 @@ describe('buildBoard', () => {
 
   it('gives a forum without a summary zero counts instead of dropping it', () => {
     const misc0 = buildBoard(groups, channels, summaries)[0]!.sections[1]!.forums[0]!;
-    expect(misc0.summary).toEqual({ channelId: misc.id, archived: false, threadCount: 0, postCount: 0, lastActivityAt: null, latestThread: null });
+    expect(misc0.summary).toEqual({ channelId: misc.id, archived: false, threadCount: 0, postCount: 0, lastActivityAt: null, latestThread: null, unread: false });
   });
 });
 
