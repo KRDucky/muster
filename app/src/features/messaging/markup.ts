@@ -130,7 +130,7 @@ export function quoteFor(post: { body: string; authorName: string; number: numbe
   const stack: { kind: string; at: number }[] = [];
   for (const m of post.body.matchAll(TAG)) {
     if (code.some(([a, b]) => m.index >= a && m.index < b)) continue;
-    const kind = m[0].includes('quote') ? 'quote' : 'details';
+    const kind = m[0].startsWith('[quote') || m[0] === '[/quote]' ? 'quote' : 'details';
     if (!m[0].startsWith('[/')) { stack.push({ kind, at: m.index }); continue; }
     if (stack.at(-1)?.kind !== kind) continue;
     paired.add(stack.pop()!.at).add(m.index);

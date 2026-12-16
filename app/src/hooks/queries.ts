@@ -139,10 +139,11 @@ export const useRevisions = (id: Id) => useQuery({ queryKey: qk.revisions(id), q
 export const useDocComments = (id: Id) => useQuery({ queryKey: qk.comments(id), queryFn: () => services().documents.listComments(id), enabled: !!id, refetchInterval: 60_000 });
 export const useMedia = (ch: Id, kind?: 'image' | 'video') => useQuery({ queryKey: qk.media(ch, kind), queryFn: () => services().files.listMedia(ch, kind) });
 export const useForumSummaries = (communityId: Id | null | undefined) => useQuery({ queryKey: qk.forumSummaries(communityId ?? ''), queryFn: () => services().collaboration.getForumSummaries(communityId!), enabled: !!communityId, refetchInterval: 60_000 });
-/** Keeps the last page on screen while the next loads, but only of the same forum or topic (the key's second part). */
-const keepWithin = (id: Id) => <T,>(previous: T | undefined, prior: { queryKey: readonly unknown[] } | undefined) => (prior?.queryKey[1] === id ? previous : undefined);
+/** Keeps the last page on screen while the next loads, but only of the same forum (and tag) or topic. */
+const keepWithin = (id: Id, tag?: string | null) => <T,>(previous: T | undefined, prior: { queryKey: readonly unknown[] } | undefined) =>
+  (prior?.queryKey[1] === id && (tag === undefined || prior.queryKey[3] === tag) ? previous : undefined);
 /** A numbered page of a forum's topics (25 a page). */
-export const useTopics = (ch: Id, page: number, tag: string | null = null) => useQuery({ queryKey: qk.topics(ch, page, tag), queryFn: () => services().collaboration.listTopics(ch, page, tag), placeholderData: keepWithin(ch) });
+export const useTopics = (ch: Id, page: number, tag: string | null = null) => useQuery({ queryKey: qk.topics(ch, page, tag), queryFn: () => services().collaboration.listTopics(ch, page, tag), placeholderData: keepWithin(ch, tag) });
 /** A numbered page of a topic's posts (20 a page), with its authors' stats. */
 export const useTopicPage = (id: Id, page: number) => useQuery({ queryKey: qk.topicPage(id, page), queryFn: () => services().collaboration.getTopicPage(id, page), placeholderData: keepWithin(id) });
 export const useTasks = (ch: Id | null) => useQuery({ queryKey: qk.tasks(ch), queryFn: () => services().collaboration.listTasks(ch), refetchInterval: 30_000 });

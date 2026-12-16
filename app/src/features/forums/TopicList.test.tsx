@@ -120,6 +120,15 @@ describe('TopicList', () => {
     expect(await screen.findByRole('article', { name: 'Old patch notes' })).toBeTruthy();
   });
 
+  it('goes to the last page when its page is gone (topics deleted)', async () => {
+    show();
+    await screen.findByRole('article', { name: 'Old patch notes' });
+    pages[2] = { items: [], tags: TAGS, page: 2, pageCount: 1, total: 3 };
+    fireEvent.click(screen.getByRole('button', { name: 'Page 2' }));
+    await waitFor(() => expect(listTopics).toHaveBeenLastCalledWith(forum.id, 1, null));
+    expect(await screen.findByRole('article', { name: 'Old patch notes' })).toBeTruthy();
+  });
+
   it('moves between pages of topics', async () => {
     show();
     await screen.findByRole('article', { name: 'Old patch notes' });

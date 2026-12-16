@@ -22,6 +22,14 @@ describe('forum hooks while the next page loads', () => {
     expect(hook.result.current.data).toBeUndefined();
   });
 
+  it("never show another tag's topics", async () => {
+    const hook = renderHook(({ tag }) => useTopics('f1', 1, tag), { wrapper: wrapper(), initialProps: { tag: null as string | null } });
+    await waitFor(() => expect(hook.result.current.data).toBeTruthy());
+    listTopics.mockImplementationOnce(async () => never);
+    hook.rerender({ tag: 'Bug' });
+    expect(hook.result.current.data).toBeUndefined();
+  });
+
   it("never show another topic's posts, but keep this topic's page while the next loads", async () => {
     const hook = renderHook(({ id, page }) => useTopicPage(id, page), { wrapper: wrapper(), initialProps: { id: 't1', page: 1 } });
     await waitFor(() => expect(hook.result.current.data).toBeTruthy());

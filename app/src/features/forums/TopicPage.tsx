@@ -75,14 +75,20 @@ export function TopicPage({ threadId, channel, page: firstPage, focusPost, onBac
   // Reading: once a page is on screen, the topic is read up to its highest post.
   const readUpTo = useRef(0);
   const highest = shown?.posts.at(-1)?.number ?? 0;
+  // A failed attempt is tried again a little later, a few times.
+  const [readTries, setReadTries] = useState(0);
   useEffect(() => {
     if (!highest || highest <= readUpTo.current) return;
+    const before = readUpTo.current;
     readUpTo.current = highest;
     void services().collaboration.markTopicRead(threadId, highest).then(
       () => Promise.all([qc.invalidateQueries({ queryKey: ['topics', channel.id] }), qc.invalidateQueries({ queryKey: ['forumSummaries'] })]),
-      () => undefined,
+      () => {
+        if (readUpTo.current === highest) readUpTo.current = before;
+        if (readTries < 3) setTimeout(() => setReadTries((n) => n + 1), 2000 * (readTries + 1));
+      },
     );
-  }, [highest, threadId, channel.id, qc]);
+  }, [highest, threadId, channel.id, qc, readTries]);
 
   // A page past the end (posts removed since the link was made): show the last one.
   // Only this page's own answer counts: while it loads, the page before it is still on screen.

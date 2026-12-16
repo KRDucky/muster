@@ -38,6 +38,9 @@ export function TopicList({ channel }: { channel: Channel }) {
   const [composing, setComposing] = useState(false);
   const query = useTopics(channel.id, page, tag);
   const topics = query.data?.items ?? [];
+  // A page past the end (topics deleted meanwhile): show the last one. Only this page's own answer counts.
+  const listedPages = query.isPlaceholderData ? undefined : query.data?.pageCount;
+  if (listedPages && page > listedPages) setPage(listedPages);
   const people = useUsers([...new Set(topics.flatMap((t) => [t.authorId, t.lastPosterId, ...t.recentRepliers.slice(0, 3)].filter((id): id is Id => !!id)))]).data ?? [];
   const nameOf = (id: Id | null) => (id ? people.find((u) => u.id === id)?.displayName ?? 'Someone' : 'Deleted account');
   const filter = (next: string | null) => { setTag(next); setPage(1); };

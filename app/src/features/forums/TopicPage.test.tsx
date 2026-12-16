@@ -157,6 +157,13 @@ describe('topic page', () => {
     expect(await screen.findByRole('article', { name: 'Post #21 by Bob' })).toBeTruthy();
   });
 
+  it('tries marking read again when it failed', async () => {
+    collaboration.markTopicRead.mockRejectedValueOnce(new Error('offline'));
+    show();
+    await waitFor(() => expect(collaboration.markTopicRead).toHaveBeenCalledTimes(2), { timeout: 4000 });
+    expect(collaboration.markTopicRead).toHaveBeenLastCalledWith(T, 3);
+  });
+
   it("marks the page read up to its highest post", async () => {
     show();
     await waitFor(() => expect(collaboration.markTopicRead).toHaveBeenCalledWith(T, 3));

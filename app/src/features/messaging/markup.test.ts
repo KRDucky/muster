@@ -183,6 +183,11 @@ describe('quoteFor', () => {
     }
   });
 
+  it('keeps a details block whose summary says quote', () => {
+    const box = quoted('[details="quotes"]x[/details]');
+    expect(box.querySelectorAll('blockquote.mu-quote details')).toHaveLength(1);
+  });
+
   it('reads tags in code the way the post renders them: as text', () => {
     const box = quoted('`[quote]` then [/quote] and more');
     const quotes = box.querySelectorAll('blockquote.mu-quote');
