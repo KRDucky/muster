@@ -84,15 +84,17 @@ export function TopicPage({ threadId, channel, page: firstPage, focusPost, onBac
     );
   }, [highest, threadId, channel.id, qc]);
 
-  // Opened at a post (a link, a notification, the first unread): scroll it into view once its page is shown.
+  // Opened at a post (a link, a notification, the first unread) or just replied: scroll that post into view
+  // once its page is shown.
+  const [target, setTarget] = useState(focusPost);
   const scrolledTo = useRef<number | null>(null);
   useEffect(() => {
-    if (!focusPost || !shown || scrolledTo.current === focusPost) return;
-    const article = list.current?.querySelector(`[data-number="${focusPost}"]`);
+    if (!target || !shown || scrolledTo.current === target) return;
+    const article = list.current?.querySelector(`[data-number="${target}"]`);
     if (!article) return;
-    scrolledTo.current = focusPost;
+    scrolledTo.current = target;
     article.scrollIntoView({ block: 'start' });
-  }, [focusPost, shown]);
+  }, [target, shown]);
 
   const change = async (patch: Parameters<ReturnType<typeof services>['collaboration']['updateThread']>[1]) => {
     try {
@@ -134,7 +136,7 @@ export function TopicPage({ threadId, channel, page: firstPage, focusPost, onBac
       const posted = await services().collaboration.reply(threadId, text, replyTo ? { replyToId: replyTo.id, markup: 'markdown' } : { markup: 'markdown' });
       setText(''); setReplyTo(null); setError(null);
       setPage(Math.max(1, Math.ceil(posted.number / POSTS_PER_PAGE)));
-      scrolledTo.current = null;
+      setTarget(posted.number);
       await refresh();
     } catch (e) { setError(problemOf(e)); }
   };
@@ -149,7 +151,7 @@ export function TopicPage({ threadId, channel, page: firstPage, focusPost, onBac
         {({ thread, posts, authors, pageCount }) => {
           const mine = !!me && thread.authorId === me.id;
           const mayReply = !thread.locked || moderator;
-          const pager = <Pager page={page} count={pageCount} onPage={(n) => { scrolledTo.current = null; setPage(n); }} />;
+          const pager = <Pager page={page} count={pageCount} onPage={(n) => { setTarget(undefined); setPage(n); }} />;
           return <>
             <div className="mu-topic-head">
               <h2>{thread.title}</h2>

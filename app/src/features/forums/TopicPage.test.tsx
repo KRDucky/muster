@@ -120,6 +120,15 @@ describe('topic page', () => {
     await waitFor(() => expect(collaboration.getTopicPage).toHaveBeenCalledWith(T, 3));
   });
 
+  it('scrolls to your reply once it is posted', async () => {
+    collaboration.getTopicPage.mockImplementation(async (_t: string, page: number) => (page === 3 ? topicPage([post(41)], { page, pageCount: 3 }) : topicPage([post(1), post(3)], { page, pageCount: 3 })));
+    show();
+    fireEvent.change(await screen.findByLabelText('Write a reply'), { target: { value: 'Agreed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Post reply' }));
+    const mine = await screen.findByRole('article', { name: 'Post #41 by Bob' });
+    await waitFor(() => expect(scrolled).toContain(mine));
+  });
+
   it("marks the page read up to its highest post", async () => {
     show();
     await waitFor(() => expect(collaboration.markTopicRead).toHaveBeenCalledWith(T, 3));

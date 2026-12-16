@@ -218,7 +218,7 @@ img.mu-emote { display: inline-block; width: auto; height: 1.6em; max-width: 4em
 .mu-forum-name { display: flex; gap: 10px; align-items: center; min-width: 0; }
 .mu-forum-icon { width: 26px; height: 26px; border-radius: 5px; background: var(--mu-bg-3); display: inline-flex; align-items: center; justify-content: center; flex: none; color: var(--mu-text-2); }
 .mu-forum-icon[data-unread] { background: var(--mu-accent); color: var(--mu-accent-text); }
-.mu-unread-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--mu-accent); margin-right: 5px; vertical-align: middle; }
+.mu-unread-dot { position: relative; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--mu-accent); margin-right: 5px; vertical-align: middle; }
 .mu-forum-n { text-align: center; font-size: 14px; }
 .mu-forum-unit { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .mu-forum-last { border-left: 1px solid var(--mu-line); padding-left: 12px; font-size: 12px; min-width: 0; }
@@ -260,6 +260,11 @@ img.mu-emote { display: inline-block; width: auto; height: 1.6em; max-width: 4em
 .mu-post-strip { display: flex; gap: 10px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--mu-line); background: var(--mu-bg-0); border-radius: var(--mu-radius-lg) var(--mu-radius-lg) 0 0; font-size: 12px; }
 .mu-post-strip strong { font-size: 13px; color: var(--mu-text); }
 .mu-post-body { padding: 10px 12px; }
+.mu-post-body .mu-prose { max-width: none; margin: 0; padding: 0; line-height: 1.55; }
+.mu-post-body .mu-prose > :first-child { margin-top: 0; }
+.mu-post-body .mu-prose > :last-child { margin-bottom: 0; }
+.mu-post-body .mu-prose p { margin: 0 0 8px; }
+.mu-post-body :not(pre) > code { font: 12.5px var(--mu-font-mono); background: var(--mu-bg-3); border-radius: var(--mu-radius-sm); padding: 0 4px; }
 .mu-post-actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 6px; }
 .mu-post-removed { margin-top: 8px; padding: 4px 12px; border: 1px dashed var(--mu-line-2); border-radius: var(--mu-radius-lg); font-size: 12px; color: var(--mu-text-3); }
 .mu-quote { border-left: 3px solid var(--mu-accent-soft); background: var(--mu-bg-2); padding: 6px 10px; margin: 6px 0; color: var(--mu-text-2); }
