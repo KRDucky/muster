@@ -3,6 +3,22 @@ import { ApiError } from '@/services/http/client';
 import { createMockServices } from './mockServices';
 
 describe('mock documents', () => {
+  it('keeps pages in the order editors set, new ones at the bottom of their level', async () => {
+    const { documents } = createMockServices();
+    const a = await documents.createDocument('ops-docs', { title: 'A' });
+    const b = await documents.createDocument('ops-docs', { title: 'B' });
+    const c = await documents.createDocument('ops-docs', { title: 'C' });
+    const top = async () => (await documents.listTree('ops-docs')).filter((n) => n.parentId === null).map((n) => n.title);
+    expect(await top()).toEqual(['Operations Handbook', 'A', 'B', 'C']);
+    await documents.updateDocument(c.id, { position: 0 });
+    await documents.updateDocument('ops-handbook', { position: 1 });
+    await documents.updateDocument(a.id, { position: 2 });
+    await documents.updateDocument(b.id, { position: 3 });
+    expect(await top()).toEqual(['C', 'Operations Handbook', 'A', 'B']);
+    const moved = await documents.updateDocument(a.id, { parentId: 'ops-handbook' });
+    expect(moved.position).toBe(2);
+  });
+
   it('keeps revisions from what was saved, and refuses a stale save like the server', async () => {
     const { documents } = createMockServices();
     const start = await documents.getContent('sop-hlz');

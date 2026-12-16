@@ -7,6 +7,7 @@ pub(crate) mod bans;
 mod channels;
 pub mod discord;
 mod groups;
+pub(crate) use groups::MAX_POSITION;
 mod icons;
 pub(crate) mod invites;
 pub(crate) mod levels;

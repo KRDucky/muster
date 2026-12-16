@@ -223,6 +223,8 @@ struct Node {
     title: String,
     status: String,
     revision: i32,
+    /// Order among its siblings (same parent), lowest first.
+    position: i32,
     #[serde(with = "time::serde::rfc3339")]
     updated_at: OffsetDateTime,
     /// When it was first published; `null` until then. Kept if it is made
@@ -238,7 +240,7 @@ macro_rules! node_columns {
         "d.id, d.channel_id AS space_id,
          CASE WHEN $2 OR (SELECT p.status FROM documents p WHERE p.id = d.parent_id) = 'published'
               THEN d.parent_id END AS parent_id,
-         d.title, d.status, d.revision, d.updated_at, d.published_at"
+         d.title, d.status, d.revision, d.position, d.updated_at, d.published_at"
     };
 }
 
@@ -310,7 +312,7 @@ async fn check_parent(
 }
 
 /// `GET /api/v1/channels/{id}/documents`: every document the caller may
-/// see, by title, for clients to build the tree.
+/// see, in order among its siblings, for clients to build the tree.
 async fn list(
     State(state): State<AppState>,
     session: Authenticated,
@@ -322,7 +324,7 @@ async fn list(
         "SELECT ",
         node_columns!(),
         " FROM documents d WHERE d.channel_id = $1 AND ($2 OR d.status = 'published')
-          ORDER BY lower(d.title), d.id"
+          ORDER BY d.position, lower(d.title), d.id"
     ))
     .bind(id)
     .bind(space.editor())
@@ -438,8 +440,9 @@ async fn create(
     }
     let document = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO documents (id, channel_id, parent_id, title, markdown, author_id)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO documents (id, channel_id, parent_id, title, markdown, author_id, position)
+         VALUES ($1, $2, $3, $4, $5, $6, (SELECT coalesce(max(position) + 1, 0) FROM documents
+             WHERE channel_id = $2 AND parent_id IS NOT DISTINCT FROM $3))",
     )
     .bind(document)
     .bind(id)
@@ -500,10 +503,13 @@ struct DocumentChange {
     #[serde(default, deserialize_with = "crate::api::double_option")]
     parent_id: Option<Option<Uuid>>,
     status: Option<String>,
+    /// Order among its siblings. A move to another parent without one puts
+    /// the page at the bottom of its new level.
+    position: Option<i32>,
 }
 
-/// `PATCH /api/v1/documents/{id}` `{ title?, parentId?, status? }`: editors.
-/// `status` is `draft` or `published`.
+/// `PATCH /api/v1/documents/{id}` `{ title?, parentId?, status?, position? }`:
+/// editors. `status` is `draft` or `published`.
 async fn update(
     State(state): State<AppState>,
     session: Authenticated,
@@ -522,6 +528,12 @@ async fn update(
     {
         problems.push(("status", "Must be draft or published"));
     }
+    if input
+        .position
+        .is_some_and(|position| !(0..=communities::MAX_POSITION).contains(&position))
+    {
+        problems.push(("position", "Must be between 0 and 10000"));
+    }
     if !problems.is_empty() {
         return Err(ApiError::validation(problems));
     }
@@ -529,9 +541,10 @@ async fn update(
     let space = open_document(&mut tx, id, session.user_id, Need::Active, Hold::Edit).await?;
     space.ensure_editor()?;
     space.ensure_open(&mut tx).await?;
-    if input.parent_id.is_some() {
+    if input.parent_id.is_some() || input.position.is_some() {
         // Moves in a channel take turns: two crossing moves checked at once
-        // could each pass and make a loop.
+        // could each pass and make a loop, or two pages could both take the
+        // bottom of a level.
         lock_tree(&mut tx, space.channel).await?;
     }
     lock(&mut tx, id).await?;
@@ -544,6 +557,13 @@ async fn update(
              title = coalesce($2, title),
              parent_id = CASE WHEN $3 THEN $4 ELSE parent_id END,
              status = coalesce($5, status),
+             position = CASE
+                 WHEN $6::integer IS NOT NULL THEN $6
+                 WHEN $3 AND parent_id IS DISTINCT FROM $4 THEN
+                     (SELECT coalesce(max(s.position) + 1, 0) FROM documents s
+                      WHERE s.channel_id = documents.channel_id
+                        AND s.parent_id IS NOT DISTINCT FROM $4 AND s.id <> documents.id)
+                 ELSE position END,
              published_at = CASE WHEN coalesce($5, status) = 'published'
                                  THEN coalesce(published_at, now()) ELSE published_at END,
              updated_at = now()
@@ -554,6 +574,7 @@ async fn update(
     .bind(input.parent_id.is_some())
     .bind(input.parent_id.flatten())
     .bind(input.status.as_deref())
+    .bind(input.position)
     .execute(&mut *tx)
     .await?;
     let node = load(&mut tx, id, true).await?;
@@ -571,6 +592,7 @@ async fn publish(
         title: None,
         parent_id: None,
         status: Some("published".to_owned()),
+        position: None,
     };
     update(state, session, id, Json(change)).await
 }

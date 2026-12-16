@@ -9,12 +9,13 @@ import { draftKey, useDocumentDrafts } from '@/stores/documentDraftStore';
 const A = 'https://a.example';
 const D = `${A}|d1`;
 const node = (id: string, extra: Partial<DocumentNode> = {}): DocumentNode => ({
-  id: `${A}|${id}`, spaceId: D, parentId: null, title: id, status: 'published', revision: 2, updatedAt: '2026-12-10T00:00:00Z', publishedAt: '2026-12-09T00:00:00Z', ...extra,
+  id: `${A}|${id}`, spaceId: D, parentId: null, title: id, status: 'published', revision: 2, position: 0, updatedAt: '2026-12-10T00:00:00Z', publishedAt: '2026-12-09T00:00:00Z', ...extra,
 });
 const tree = [node('Handbook'), node('Comms', { parentId: `${A}|Handbook` }), node('Radio', { parentId: `${A}|Comms` }), node('Orphan', { parentId: `${A}|hidden-draft` })];
 let perms: string[] = [];
+let pages = tree;
 const documents = {
-  listTree: vi.fn(async () => tree),
+  listTree: vi.fn(async () => pages),
   getContent: vi.fn(async (id: string) => ({ id, markdown: `# ${id.split('|')[1]} text`, revision: 2 })),
   createDocument: vi.fn(async (_c: string, input: { title: string }) => node('New', { title: input.title, status: 'draft' })),
   updateDocument: vi.fn(async (id: string) => node(id.split('|')[1]!)),
@@ -38,7 +39,7 @@ const channel = { id: D, name: 'wiki', type: 'documents', communityId: `${A}|k1`
 const show = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><Tooltip.Provider><DocumentChannelView channel={channel} /></Tooltip.Provider></QueryClientProvider>);
 const select = (id: string) => useUi.setState({ selectedDocument: { id: `${A}|${id}`, channelId: D } });
 
-beforeEach(() => { vi.clearAllMocks(); perms = []; select('Comms'); vi.spyOn(window, 'confirm').mockReturnValue(true); });
+beforeEach(() => { vi.clearAllMocks(); perms = []; pages = tree; select('Comms'); vi.spyOn(window, 'confirm').mockReturnValue(true); });
 
 describe('documents channel', () => {
   it('shows a reader the page and the tree, with nothing to edit', async () => {
@@ -86,6 +87,54 @@ describe('documents channel', () => {
     fireEvent.change(screen.getByLabelText('Move under'), { target: { value: '' } });
     fireEvent.click(screen.getByRole('button', { name: 'Move page' }));
     await waitFor(() => expect(documents.updateDocument).toHaveBeenCalledWith(`${A}|Comms`, { parentId: null }));
+  });
+
+  it('moves a page up and down among its siblings', async () => {
+    perms = ['documents.edit'];
+    pages = [node('Handbook'), node('Zeta', { position: 1 }), ...tree.slice(1)];
+    select('Zeta');
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Move Zeta up' }, { timeout: 5000 }));
+    await waitFor(() => expect(documents.updateDocument).toHaveBeenCalledWith(`${A}|Handbook`, { position: 1 }));
+    expect(documents.updateDocument).toHaveBeenCalledWith(`${A}|Zeta`, { position: 0 });
+    expect(documents.updateDocument).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('button', { name: 'Move Zeta down' })).toBeNull();
+  });
+
+  it('holds the arrows until a move is saved', async () => {
+    perms = ['documents.edit'];
+    pages = [node('Handbook'), node('Zeta', { position: 1 }), node('Mid', { position: 2 }), ...tree.slice(1)];
+    select('Zeta');
+    let finish = () => {};
+    documents.updateDocument.mockImplementationOnce((id: string) => new Promise((done) => { finish = () => done(node(id.split('|')[1]!)); }));
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Move Zeta up' }, { timeout: 5000 }));
+    expect((screen.getByRole('button', { name: 'Move Zeta down' }) as HTMLButtonElement).disabled).toBe(true);
+    finish();
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Move Zeta down' }) as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it('offers no move up for the first page, and nothing to a reader', async () => {
+    perms = ['documents.edit'];
+    pages = [node('Handbook'), node('Zeta', { position: 1 }), ...tree.slice(1)];
+    select('Handbook');
+    const { unmount } = show();
+    expect(await screen.findByRole('button', { name: 'Move Handbook down' }, { timeout: 5000 })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Move Handbook up' })).toBeNull();
+    unmount();
+    perms = [];
+    show();
+    expect(await screen.findByRole('heading', { name: 'Handbook text' }, { timeout: 5000 })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Move Handbook/ })).toBeNull();
+  });
+
+  it('lists the pages to move or create under by title, whatever their order', async () => {
+    perms = ['documents.edit'];
+    pages = [node('Zeta'), node('Alpha', { position: 1 }), ...tree.slice(1)];
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Move' }, { timeout: 5000 }));
+    const options = [...(screen.getByLabelText('Move under') as HTMLSelectElement).options].map((o) => o.textContent);
+    expect(options).toEqual(['Top level', 'Alpha', 'Orphan', 'Zeta']);
   });
 
   it('renames, unpublishes and deletes after asking', async () => {

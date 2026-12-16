@@ -9,7 +9,7 @@ import { useUi } from '@/stores/uiStore';
 
 const A = 'https://a.example';
 const D = `${A}|d1`;
-const node: DocumentNode = { id: `${A}|p1`, spaceId: D, parentId: null, title: 'Comms', status: 'published', revision: 2, updatedAt: '2026-12-10T00:00:00Z', publishedAt: null };
+const node: DocumentNode = { id: `${A}|p1`, spaceId: D, parentId: null, title: 'Comms', status: 'published', revision: 2, position: 0, updatedAt: '2026-12-10T00:00:00Z', publishedAt: null };
 const channel = { id: D, name: 'wiki', type: 'documents', communityId: `${A}|k1`, archived: false };
 const documents = { listTree: vi.fn(async () => [node]), getContent: vi.fn(async (id: string) => ({ id, markdown: 'Text', revision: 2 })), listComments: vi.fn(async () => []) };
 vi.mock('@/services/container', () => ({

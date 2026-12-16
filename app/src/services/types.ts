@@ -145,7 +145,7 @@ export interface DocumentService {
   getDocument(docId: Id): Promise<DocumentNode>;
   createDocument(channelId: Id, input: { title: string; parentId?: Id | null; markdown?: string }): Promise<DocumentNode>;
   /** `parentId: null` moves it to the top level. */
-  updateDocument(docId: Id, patch: { title?: string; parentId?: Id | null; status?: DocumentStatus }): Promise<DocumentNode>;
+  updateDocument(docId: Id, patch: { title?: string; parentId?: Id | null; status?: DocumentStatus; position?: number }): Promise<DocumentNode>;
   publish(docId: Id): Promise<DocumentNode>;
   /** Deletes the documents below it too. */
   deleteDocument(docId: Id): Promise<void>;

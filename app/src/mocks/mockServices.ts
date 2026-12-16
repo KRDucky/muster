@@ -89,6 +89,8 @@ export function createMockServices(): Services {
   };
   const groupOf = (c: Channel) => db.groups.find((g) => g.id === c.groupId) ?? db.groups.find((g) => g.categories.some((x) => x.channelIds.includes(c.id)));
   /** Revisions per document, newest first, starting from the seeded text. */
+  /** The position below the last page of a level (`except` leaves out the page being moved). */
+  const bottomOf = (space: Id, parent: Id | null, except?: Id) => db.documents.filter((x) => x.spaceId === space && x.parentId === parent && x.id !== except).reduce((top, x) => Math.max(top, x.position + 1), 0);
   const revisions = new Map<Id, DocumentRevisionContent[]>();
   const historyOf = (id: Id) => {
     let list = revisions.get(id);
@@ -341,16 +343,23 @@ export function createMockServices(): Services {
       }),
     },
     documents: {
-      listTree: (space) => call('documents', () => db.documents.filter((x) => x.spaceId === space)),
+      listTree: (space) => call('documents', () => db.documents.filter((x) => x.spaceId === space).sort((x, y) => x.position - y.position || x.title.toLowerCase().localeCompare(y.title.toLowerCase()))),
       getDocument: (id) => call('documents', () => db.documents.find((x) => x.id === id) ?? notFound('Document')),
       listPosts: (space) => call('documents', () => db.documents.filter((x) => x.spaceId === space && x.status === 'published').sort((x, y) => (y.publishedAt ?? '').localeCompare(x.publishedAt ?? ''))),
       createDocument: (space, input) => call('documents', () => {
-        const n: DocumentNode = { id: nextId('doc'), spaceId: space, parentId: input.parentId ?? null, title: input.title, status: 'draft', revision: 1, updatedAt: new Date().toISOString(), publishedAt: null };
+        const n: DocumentNode = { id: nextId('doc'), spaceId: space, parentId: input.parentId ?? null, title: input.title, status: 'draft', revision: 1, position: bottomOf(space, input.parentId ?? null), updatedAt: new Date().toISOString(), publishedAt: null };
         db.documents.push(n); db.documentBodies[n.id] = input.markdown ?? '';
         revisions.set(n.id, [{ revision: 1, authorId: d.ME_ID, createdAt: n.updatedAt, note: '', markdown: input.markdown ?? '' }]);
         return n;
       }),
-      updateDocument: (id, patch) => call('documents', () => { const n = db.documents.find((x) => x.id === id) ?? notFound('Document'); Object.assign(n, patch); return n; }),
+      updateDocument: (id, patch) => call('documents', () => {
+        const n = db.documents.find((x) => x.id === id) ?? notFound('Document');
+        // A move to another level without a position goes to its bottom, as on the server.
+        const moved = patch.parentId !== undefined && patch.parentId !== n.parentId && patch.position === undefined;
+        Object.assign(n, patch);
+        if (moved) n.position = bottomOf(n.spaceId, n.parentId, n.id);
+        return n;
+      }),
       publish: (id) => call('documents', () => { const n = db.documents.find((x) => x.id === id) ?? notFound('Document'); n.status = 'published'; n.publishedAt ??= new Date().toISOString(); return n; }),
       deleteDocument: (id) => call('documents', () => {
         const gone = new Set([id]);
