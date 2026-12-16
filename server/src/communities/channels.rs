@@ -309,14 +309,19 @@ pub(super) struct Channel {
     mention_count: i64,
 }
 
-/// Fills in the caller's unread counts.
+/// Fills in the caller's unread counts. Forum channels count none: their
+/// topics have read markers of their own (`messages::forum`).
 async fn with_unread(
     conn: &mut PgConnection,
     user: Uuid,
     community: Uuid,
     channels: &mut [Channel],
 ) -> Result<(), sqlx::Error> {
-    let ids: Vec<Uuid> = channels.iter().map(|channel| channel.id).collect();
+    let ids: Vec<Uuid> = channels
+        .iter()
+        .filter(|channel| channel.kind != "forum")
+        .map(|channel| channel.id)
+        .collect();
     let counts = messages::unread_counts(conn, user, community, &ids).await?;
     for channel in channels {
         let unread = counts.get(&channel.id).copied().unwrap_or_default();

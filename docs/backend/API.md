@@ -990,7 +990,9 @@ written by others, up to 1000 (show "999+"). Only messages sent since the
 member last joined the community ever count: without a position, counting
 starts at the join; positions are only ever messages sent since joining;
 and leaving (or being removed from) the community forgets its positions.
-Sending a message moves the sender's position to it.
+Sending a message moves the sender's position to it. Forum channels always
+report `unreadCount` and `mentionCount` 0: their topics have read markers
+of their own (see Forums). Mentions in forum posts still notify.
 
 - `POST /api/v1/channels/{id}/read` `{ messageId? }`: moves the caller's
   position to `messageId` (a message in this channel, `400` otherwise), or to
@@ -1802,15 +1804,32 @@ the same post.
   message, as sending a message (`Idempotency-Key` included); `replyToId`
   must be a post in the same thread. Moves the thread's `lastActivityAt`.
 
-- `GET /api/v1/communities/{id}/forums` (members): the forum board. One
-  entry per `forum` channel the caller can view, archived ones included, in
-  channel order; channels they cannot view are left out entirely:
+- `GET /api/v1/communities/{id}/forums` (members): the forum board,
+  `{ forums, newestMemberId }`. `forums` has one entry per `forum` channel
+  the caller can view, archived ones included, in channel order; channels
+  they cannot view are left out entirely:
   `{ "channelId", "archived", "threadCount", "postCount", "lastActivityAt",
-  "latestThread": { "id", "title", "authorId", "lastActivityAt" } }`.
+  "latestThread": { "id", "title", "authorId", "lastActivityAt" }, "unread" }`.
   `postCount` includes opening posts; `lastActivityAt` and `latestThread`
-  (the most recently active thread) are `null` for a forum with no threads.
-  As in Guilded, sections and sub-forums of a board are the community's
-  groups, categories and forum channels.
+  (the most recently active thread) are `null` for a forum with no threads;
+  `unread` is whether any of its threads is unread to the caller.
+  `newestMemberId` is the member who joined the community last. Clients
+  show one board per area: the community-wide forums (no group) and each
+  game group's, with the categories as sections.
+- `POST /api/v1/threads/{id}/read` `{ number }` → `204`: the caller has read
+  the thread up to post `number` (from 1). Markers only move forward and
+  stop at the last post.
+- `POST /api/v1/communities/{id}/forums/read` `{ groupId }` → `204`: marks
+  every thread the caller can see in the community-wide forums
+  (`groupId: null`) or one game group's read.
+
+**Read markers.** Each member has a marker per thread: the highest post
+number read. A thread is unread while it has posts after the marker,
+written by others and sent since the member last joined the community; on
+numbered pages each thread has `unread` and `firstUnreadNumber` (`null`
+when nothing is unread). Leaving the community forgets its markers. When
+markers arrived, each started from the member's read position in that
+forum channel.
 
 Events go to members who can view the channel: `forum.thread.created` and
 then `message.created` for a new thread, `message.created` for replies,

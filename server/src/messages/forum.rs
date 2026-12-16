@@ -13,7 +13,7 @@ use axum::{
     Router,
     extract::State,
     http::{HeaderMap, StatusCode},
-    routing::get,
+    routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -53,6 +53,8 @@ pub(super) fn router() -> Router<AppState> {
         )
         .route("/api/v1/threads/{id}/posts", get(posts).post(reply))
         .route("/api/v1/communities/{id}/forums", get(summaries))
+        .route("/api/v1/communities/{id}/forums/read", post(read_area))
+        .route("/api/v1/threads/{id}/read", post(read_topic))
         .route("/api/v1/forum-posts/{id}", get(locate))
 }
 
@@ -146,6 +148,16 @@ struct ForumSummary {
     #[serde(with = "time::serde::rfc3339::option")]
     last_activity_at: Option<OffsetDateTime>,
     latest_thread: Option<LatestThread>,
+    /// Whether any topic has posts the caller hasn't read.
+    unread: bool,
+}
+
+/// The forum board: its forums, and the community's newest member.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Board {
+    forums: Vec<ForumSummary>,
+    newest_member_id: Option<Uuid>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -160,6 +172,22 @@ struct SummaryRow {
     latest_title: Option<String>,
     latest_author: Option<Uuid>,
     latest_activity: Option<OffsetDateTime>,
+    unread: bool,
+}
+
+/// What is unread to `$U` in topic `t`, with its marker `r` and the
+/// reader's join `j`: posts after the marker, by others, sent since joining.
+/// Read through messages_thread_number_idx.
+macro_rules! unread_posts {
+    ($user:literal) => {
+        concat!(
+            "FROM messages p WHERE p.thread_id = t.id
+               AND p.post_number > coalesce(r.last_read_number, 0)
+               AND p.author_id IS DISTINCT FROM ",
+            $user,
+            " AND (p.created_at > j.joined_at) IS TRUE"
+        )
+    };
 }
 
 /// `GET /api/v1/communities/{id}/forums`: every forum channel the caller can
@@ -169,11 +197,18 @@ async fn summaries(
     State(state): State<AppState>,
     user: Authenticated,
     Path(id): Path<Uuid>,
-) -> ApiResult<Json<Vec<ForumSummary>>> {
+) -> ApiResult<Json<Board>> {
     let mut conn = state.db.acquire().await?;
     let me = permissions::check_shared(&mut conn, id, user.user_id, Need::View).await?;
-    let rows: Vec<SummaryRow> = sqlx::query_as(
+    let rows: Vec<SummaryRow> = sqlx::query_as(concat!(
         "SELECT ch.id, ch.group_id, ch.category_id, ch.archived,
+                EXISTS (SELECT 1 FROM forum_threads t
+                        LEFT JOIN forum_thread_reads r ON r.thread_id = t.id AND r.user_id = $2
+                        WHERE t.channel_id = ch.id
+                          AND t.last_post_number > coalesce(r.last_read_number, 0)
+                          AND EXISTS (SELECT 1 ",
+        unread_posts!("$2"),
+        ")) AS unread,
                 (SELECT count(*) FROM forum_threads t WHERE t.channel_id = ch.id) AS thread_count,
                 (SELECT count(*) FROM messages m JOIN forum_threads t ON t.id = m.thread_id
                   WHERE t.channel_id = ch.id) AS post_count,
@@ -185,11 +220,21 @@ async fn summaries(
              WHERE t.channel_id = ch.id
              ORDER BY t.last_activity_at DESC, t.id DESC LIMIT 1
          ) latest ON true
+         LEFT JOIN (SELECT joined_at FROM community_members
+                    WHERE community_id = $1 AND user_id = $2) j ON true
          WHERE ch.community_id = $1 AND ch.type = 'forum'
-         ORDER BY ch.position, ch.id",
+         ORDER BY ch.position, ch.id"
+    ))
+    .bind(id)
+    .bind(user.user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let newest_member_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM community_members WHERE community_id = $1
+         ORDER BY joined_at DESC, user_id DESC LIMIT 1",
     )
     .bind(id)
-    .fetch_all(&mut *conn)
+    .fetch_optional(&mut *conn)
     .await?;
     let items = rows
         .into_iter()
@@ -216,10 +261,14 @@ async fn summaries(
                 post_count: row.post_count,
                 last_activity_at: row.latest_activity,
                 latest_thread,
+                unread: row.unread,
             }
         })
         .collect();
-    Ok(Json(items))
+    Ok(Json(Board {
+        forums: items,
+        newest_member_id,
+    }))
 }
 
 /// A thread as clients see it (`ForumThread` in `app/src/types/models.ts`).
@@ -363,6 +412,9 @@ struct Topic {
     recent_repliers: Vec<Uuid>,
     /// Everyone who replied, counted once each.
     replier_count: i64,
+    /// Whether it has posts the caller hasn't read, and the first of them.
+    unread: bool,
+    first_unread_number: Option<i32>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -374,6 +426,7 @@ struct TopicRow {
     last_poster_id: Option<Uuid>,
     recent_repliers: Vec<Uuid>,
     replier_count: i64,
+    first_unread_number: Option<i32>,
 }
 
 /// The listing of a forum: by cursor (`?cursor=`), or one numbered page of
@@ -481,14 +534,23 @@ async fn numbered_topics(
                      GROUP BY p.author_id ORDER BY latest DESC LIMIT 3) r
                  ORDER BY r.latest DESC) AS recent_repliers,
            (SELECT count(DISTINCT p.author_id) FROM messages p
-             WHERE p.thread_id = t.id AND p.id <> t.id) AS replier_count
-         FROM forum_threads t WHERE t.channel_id = $1
+             WHERE p.thread_id = t.id AND p.id <> t.id) AS replier_count,
+           (SELECT min(p.post_number) ",
+        unread_posts!("$4"),
+        ") AS first_unread_number
+         FROM forum_threads t
+         LEFT JOIN forum_thread_reads r ON r.thread_id = t.id AND r.user_id = $4
+         LEFT JOIN (SELECT joined_at FROM community_members
+                    WHERE community_id = $5 AND user_id = $4) j ON true
+         WHERE t.channel_id = $1
          ORDER BY t.pinned_at IS NOT NULL DESC, t.last_activity_at DESC, t.id DESC
          LIMIT $2 OFFSET $3"
     ))
     .bind(channel)
     .bind(TOPICS_PER_PAGE)
     .bind((number - 1) * TOPICS_PER_PAGE)
+    .bind(user)
+    .bind(access.community())
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -501,6 +563,8 @@ async fn numbered_topics(
             last_poster_id: row.last_poster_id,
             recent_repliers: row.recent_repliers,
             replier_count: row.replier_count,
+            unread: row.first_unread_number.is_some(),
+            first_unread_number: row.first_unread_number,
         })
         .collect();
     Ok(Numbered::new(items, (), number, total, TOPICS_PER_PAGE))
@@ -898,6 +962,96 @@ async fn numbered_posts(
         total,
         POSTS_PER_PAGE,
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadUpTo {
+    number: i64,
+}
+
+/// `POST /api/v1/threads/{id}/read` `{ number }`: the caller has read the
+/// topic up to post `number`. Moves forward only, and never past the last
+/// post.
+async fn read_topic(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<ReadUpTo>,
+) -> ApiResult<StatusCode> {
+    if input.number < 1 {
+        return Err(ApiError::validation([("number", "A post number from 1")]));
+    }
+    let number = i32::try_from(input.number).unwrap_or(i32::MAX);
+    let mut tx = state.db.begin().await?;
+    Access::thread(&mut tx, id, session.user_id, Need::View).await?;
+    sqlx::query(
+        "INSERT INTO forum_thread_reads (user_id, thread_id, last_read_number)
+         SELECT $1, t.id, least($3, t.last_post_number) FROM forum_threads t
+         WHERE t.id = $2 AND t.last_post_number > 0
+         ON CONFLICT (user_id, thread_id) DO UPDATE
+             SET last_read_number = greatest(forum_thread_reads.last_read_number,
+                                             excluded.last_read_number)",
+    )
+    .bind(session.user_id)
+    .bind(id)
+    .bind(number)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AreaRead {
+    /// A game group's id; `null` for the community-wide forums.
+    #[serde(default)]
+    group_id: Option<Uuid>,
+}
+
+/// `POST /api/v1/communities/{id}/forums/read` `{ groupId }`: marks every
+/// topic the caller can see in the community's (or a group's) forums read.
+async fn read_area(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+    Json(input): Json<AreaRead>,
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    let me = permissions::check_shared(&mut tx, id, session.user_id, Need::View).await?;
+    let forums: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT id, group_id, category_id FROM channels
+         WHERE community_id = $1 AND type = 'forum' AND group_id IS NOT DISTINCT FROM $2",
+    )
+    .bind(id)
+    .bind(input.group_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let visible: Vec<Uuid> = forums
+        .into_iter()
+        .filter(|(channel, group, category)| {
+            me.is_owner
+                || me
+                    .in_channel(*group, *category, *channel)
+                    .contains(&Permission::ChannelsView)
+        })
+        .map(|(channel, _, _)| channel)
+        .collect();
+    sqlx::query(
+        "INSERT INTO forum_thread_reads (user_id, thread_id, last_read_number)
+         SELECT $1, t.id, t.last_post_number FROM forum_threads t
+         WHERE t.channel_id = ANY($2) AND t.last_post_number > 0
+         ON CONFLICT (user_id, thread_id) DO UPDATE
+             SET last_read_number = greatest(forum_thread_reads.last_read_number,
+                                             excluded.last_read_number)",
+    )
+    .bind(session.user_id)
+    .bind(&visible)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Where a forum post is: its topic, number and page.
