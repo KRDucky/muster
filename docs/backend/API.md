@@ -22,9 +22,14 @@ implements them, through a recorded Weft decision.
   "registration": "invite",
   "signIn": { "steam": false, "keys": true },
   "singleCommunity": true,
-  "hasCommunity": false
+  "hasCommunity": false,
+  "limits": { "maxAudioKbps": 256 }
 }
 ```
+
+- `limits.maxAudioKbps`: the highest voice bitrate any community or channel on
+  this server may allow (`MUSTER_MAX_AUDIO_KBPS`). Servers before 0.3.1 send no
+  `limits`; clients assume 128.
 
 - `singleCommunity`: the server holds one community, created by an instance
   administrator (see Communities); `hasCommunity` says whether one exists yet,
@@ -595,6 +600,18 @@ creating another is `409 community_exists`; after the old one is deleted, an
 administrator can create a new one. Servers that already held several keep
 them. (An account owns at most 10.) `tag` is 1–4 letters or digits, stored uppercase.
 
+**Voice quality limit** (design 2026-12-16). A community carries
+`voiceQuality`, the most any member may send in its voice and stream
+channels: one of `low` (24 kbps), `standard` (64), `high` (96), `broadcast`
+(128, all mono) or `studio` (256, stereo). New communities start at
+`standard`; communities made before 0.3.1 kept today's level, `broadcast`.
+`PUT /api/v1/communities/{id}` (`community.manage`) takes it alongside
+`name`, `tag` and `description`; left out, it is kept; any other value is
+`400` keyed `voiceQuality`. Create ignores it. The effective limit is the
+channel's own preset (see Channels), else the community's, capped by the
+server's `limits.maxAudioKbps`; stereo only at `studio` with a ceiling of at
+least 256. Phase 1 reports the limit and enforces nothing.
+
 **Starter kinds** (design 2026-12-12). Create may also take `"kind"`:
 `milsim`, `clan`, `friends`, `creator` or `blank`. A kind makes its
 categories and channels in the same transaction as the community, with no
@@ -796,7 +813,11 @@ Messages, and Notifications).
 `rules`, `calendar`, `scheduling`, `application`, `form`, `poll`, `blog`,
 `media`, `list`, `documents`, `net` (a radio net, see Voice; direct messages are not community channels).
 `type` and `groupId` are fixed at creation; `PUT …/channels/{channelId}`
-replaces `name`, `topic`, `categoryId`, `position` and `archived`. A channel's
+replaces `name`, `topic`, `categoryId`, `position` and `archived`. Voice and
+`stream` channels also carry `voiceQuality`: a preset (see "Voice quality
+limit" under Communities) or `null` to use the community's, the default.
+Create and `PUT` take it; a `PUT` without it keeps it, and on any other channel
+type it is `400` keyed `voiceQuality`. A channel's
 category must be in the channel's group. `GET …/channels` lists only channels
 the caller can view, by position, and `GET …/categories` only categories
 they can view (`channels.view` there); a channel or category they cannot view
@@ -1442,12 +1463,25 @@ LiveKit.)
 they can view; `404` otherwise, `400` for a channel that is not `voice`
 or `stream`,
 `409` when archived, `503` without the media engine). It returns
-`{ userId, communityId, channelId, joinedAt, muted, deafened }`. An account is in one voice
+`{ userId, communityId, channelId, joinedAt, muted, deafened, audio }`, where
+`audio` is `{ maxKbps, stereo }`, what the member may send there (the
+effective voice quality limit; only in the join response). An account is in one voice
 channel at a time: joining another, in any community, moves it.
 `POST /api/v1/voice/leave` leaves (`204`, also when not in one).
 `GET /api/v1/voice/communities/{id}/states` lists `{ items: [...] }` in the
 same shape for the channels the caller can view. Joins and leaves are sent as
 `voice.joined` and `voice.left` events; at most 20 per account per minute.
+
+**Connection test.** For recommending a voice quality, apps measure their
+connection the way OBS does before picking a bitrate. `GET
+/api/v1/voice/bandwidth-test` answers `204` (for round trips; 60 per account
+per minute). `POST /api/v1/voice/bandwidth-test` with up to 256 KiB of raw
+bytes answers `{ bytes, micros }`, how long the server spent receiving them
+(`413` above 256 KiB; 40 per account per minute). Both need a session and
+not the media engine. The web app sends three pings, then 64 KiB chunks one
+after another until 5 seconds or 64 chunks, and recommends the highest preset
+using at most a quarter of the upload, one lower when the round trip is over
+300 ms.
 **Stream channels** are joined the same way, to watch: there only members
 with `stream.live` (not in the default role) are heard, and they alone may
 send a camera, screen or screen sound, which everyone in the channel
