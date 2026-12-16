@@ -18,7 +18,10 @@ const below = (nodes: DocumentNode[], id: string): Set<string> => {
   return out;
 };
 
-/** Reorder, rename, move, unpublish and delete one page (editors). Publishing is in the editor, after saving. */
+/** Pages to pick from, by title: the tree's order is per level, so the flat list in it would be a jumble. */
+const byTitle = (nodes: DocumentNode[]) => [...nodes].sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }));
+
+/** Reorder (nestable channels; a blog is newest first), rename, move, unpublish and delete one page (editors). Publishing is in the editor, after saving. */
 export function PageActions({ node, nodes, channelId, nestable = true }: { node: DocumentNode; nodes: DocumentNode[]; channelId: string; nestable?: boolean }) {
   const qc = useQueryClient();
   const [open, setOpen] = useState<'rename' | 'move' | null>(null);
@@ -52,8 +55,8 @@ export function PageActions({ node, nodes, channelId, nestable = true }: { node:
     <div style={{ display: 'grid', gap: 6, padding: '6px 10px', borderBottom: '1px solid var(--mu-line)' }}>
       <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
         <strong style={{ flex: 1, minWidth: 0 }}>{node.title}</strong>
-        {at > 0 && <IconButton icon={ArrowUp} label={`Move ${node.title} up`} disabled={moving} onClick={() => reorder(at - 1)} />}
-        {at >= 0 && at < siblings.length - 1 && <IconButton icon={ArrowDown} label={`Move ${node.title} down`} disabled={moving} onClick={() => reorder(at + 1)} />}
+        {nestable && at > 0 && <IconButton icon={ArrowUp} label={`Move ${node.title} up`} disabled={moving} onClick={() => reorder(at - 1)} />}
+        {nestable && at >= 0 && at < siblings.length - 1 && <IconButton icon={ArrowDown} label={`Move ${node.title} down`} disabled={moving} onClick={() => reorder(at + 1)} />}
         <Button variant="ghost" onClick={() => { setTitle(node.title); setOpen(open === 'rename' ? null : 'rename'); }}>Rename</Button>
         {nestable && <Button variant="ghost" onClick={() => { setParent(node.parentId ?? ''); setOpen(open === 'move' ? null : 'move'); }}>Move</Button>}
         {node.status === 'published' && <Button variant="ghost" onClick={() => void run(() => services().documents.updateDocument(node.id, { status: 'draft' }))}>Unpublish</Button>}
@@ -64,7 +67,7 @@ export function PageActions({ node, nodes, channelId, nestable = true }: { node:
         <div style={{ display: 'flex', gap: 6 }}>
           <select className="mu-input" style={{ flex: 1 }} aria-label="Move under" value={parent} onChange={(e) => setParent(e.target.value)}>
             <option value="">Top level</option>
-            {nodes.filter((n) => !excluded.has(n.id)).map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
+            {byTitle(nodes.filter((n) => !excluded.has(n.id))).map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
           </select>
           <Button variant="primary" onClick={() => void run(() => services().documents.updateDocument(node.id, { parentId: parent || null }))}>Move page</Button>
         </div>
@@ -92,7 +95,7 @@ export function NewPage({ nodes, channelId, onDone }: { nodes: DocumentNode[]; c
   return (
     <div style={{ display: 'grid', gap: 6, padding: 8, borderBottom: '1px solid var(--mu-line)', fontSize: 12 }}>
       <label style={{ display: 'grid', gap: 3 }}>Title<input className="mu-input" value={title} onChange={(e) => setTitle(e.target.value)} /></label>
-      <label style={{ display: 'grid', gap: 3 }}>Under<select className="mu-input" value={nodes.some((n) => n.id === parent) ? parent : ''} onChange={(e) => setParent(e.target.value)}><option value="">Top level</option>{nodes.map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}</select></label>
+      <label style={{ display: 'grid', gap: 3 }}>Under<select className="mu-input" value={nodes.some((n) => n.id === parent) ? parent : ''} onChange={(e) => setParent(e.target.value)}><option value="">Top level</option>{byTitle(nodes).map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}</select></label>
       {problem && <p role="alert" className="mu-error-text">{problem}</p>}
       <div style={{ display: 'flex', gap: 6 }}><Button variant="primary" onClick={() => void create()}>Create page</Button><Button variant="ghost" onClick={onDone}>Cancel</Button></div>
     </div>

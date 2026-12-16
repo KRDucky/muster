@@ -128,6 +128,15 @@ describe('documents channel', () => {
     expect(screen.queryByRole('button', { name: /^Move Handbook/ })).toBeNull();
   });
 
+  it('lists the pages to move or create under by title, whatever their order', async () => {
+    perms = ['documents.edit'];
+    pages = [node('Zeta'), node('Alpha', { position: 1 }), ...tree.slice(1)];
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Move' }));
+    const options = [...(screen.getByLabelText('Move under') as HTMLSelectElement).options].map((o) => o.textContent);
+    expect(options).toEqual(['Top level', 'Alpha', 'Orphan', 'Zeta']);
+  });
+
   it('renames, unpublishes and deletes after asking', async () => {
     perms = ['documents.edit'];
     show();

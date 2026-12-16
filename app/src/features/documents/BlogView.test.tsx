@@ -88,6 +88,14 @@ describe('blog', () => {
     await waitFor(() => expect(documents.updateDocument).toHaveBeenCalledWith(`${A}|Op report`, { status: 'draft' }));
   });
 
+  it('gives posts no manual order: the blog is newest first', async () => {
+    perms = ['documents.edit'];
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: /Op report/ }));
+    expect(await screen.findByRole('button', { name: 'Unpublish' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Move .* (up|down)$/ })).toBeNull();
+  });
+
   it('does not keep fetching published posts for editors, who see the whole tree', async () => {
     perms = ['documents.edit'];
     vi.useFakeTimers({ shouldAdvanceTime: true });
