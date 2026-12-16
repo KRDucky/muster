@@ -1478,8 +1478,11 @@ connection the way OBS does before picking a bitrate. `GET
 per minute). `POST /api/v1/voice/bandwidth-test` with up to 256 KiB of raw
 bytes answers `{ bytes, micros }`, how long the server spent receiving them
 (`413` above 256 KiB; 40 per account per minute). Both need a session and
-not the media engine. The web app sends three pings, then 64 KiB chunks one
-after another until 5 seconds or 64 chunks, and recommends the highest preset
+not the media engine. The web app sends three pings, then 256 KiB chunks one
+after another until 5 seconds or 16 chunks (two whole tests fit in the limit).
+It takes the slower of the server's time and its own (each upload less a
+round trip), since a proxy that buffers request bodies, like nginx by
+default, makes the server's time read near zero. It recommends the highest preset
 using at most a quarter of the upload, one lower when the round trip is over
 300 ms.
 **Stream channels** are joined the same way, to watch: there only members

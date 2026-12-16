@@ -25,7 +25,8 @@ use crate::{
 
 /// The most one upload may carry.
 pub(crate) const MAX_CHUNK: usize = 256 * 1024;
-/// Uploads and pings one account may make per `WINDOW`.
+/// Uploads and pings one account may make per `WINDOW`. The web app's test
+/// sends at most 16 uploads (`connectionTest.ts` `MAX_CHUNKS`), so two fit.
 const UPLOADS: u32 = 40;
 const PINGS: u32 = 60;
 const WINDOW: Duration = Duration::from_secs(60);

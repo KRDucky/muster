@@ -67,7 +67,7 @@ What an owner really controls is **how good voice sounds versus how much bandwid
 2. **The full limit, server side and app side.**
    - Both server checks: refusal when a member starts talking, and measured enforcement with a cooldown.
    - Live notices when the limit changes.
-   - The app's live voice send path, which joins with the limit, sends at the right preset and switches down. That path is part of the "full voice/audio" roadmap item, so phase 2 runs alongside it, and its own design follows from that brainstorm.
+   - The app's live voice send path, which joins with the limit, sends at the right preset and switches down. It derives the preset at join time from the join's `audio`: Automatic is `recommendProfile(that server's stored test, audio)`, a chosen preset is `allowedProfile(profile, audio)`. The stored `audio.profile` is only what Preferences last showed, for whichever community was active then (final review, finding 3). That path is part of the "full voice/audio" roadmap item, so phase 2 runs alongside it, and its own design follows from that brainstorm.
 
 ## Rules settled after the builder check (Claude's calls)
 
