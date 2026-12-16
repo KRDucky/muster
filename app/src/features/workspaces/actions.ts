@@ -159,13 +159,17 @@ export function openConversation(channelId: Id) {
   openModule('direct-messages', { channelId });
 }
 
-/** Shows a community's forums board: the open board is pointed at it (there is one board panel), else one opens. */
-export function openForumBoard(communityId: Id) {
+/**
+ * Shows one area's forum board (a game group's, or the community-wide one as the base group `<community>#community`):
+ * the open board is pointed at it (there is one board panel), else one opens.
+ */
+export function openForumBoard(communityId: Id, groupId: Id) {
   const api = current;
   if (!api) return;
+  const params = { communityScope: communityId, groupScope: groupId };
   const panel = api.panels.find((p) => p.api.component === 'forum-board');
-  if (panel) { panel.api.updateParameters({ communityScope: communityId }); panel.api.setActive(); return; }
-  openModule('forum-board', { communityScope: communityId });
+  if (panel) { panel.api.updateParameters(params); panel.api.setActive(); return; }
+  openModule('forum-board', params);
 }
 
 /** Keyboard focus to the next (or previous) panel group in reading order, into its active panel. */

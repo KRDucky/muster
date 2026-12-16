@@ -51,12 +51,12 @@ describe('openChannel', () => {
 });
 
 describe('openForumBoard', () => {
-  it('points an open board at the community asked for, instead of showing the one it had', () => {
+  it('points an open board at the community and group asked for, instead of showing the one it had', () => {
     const board = { api: { component: 'forum-board', updateParameters: vi.fn(), setActive: vi.fn() }, params: { communityScope: 'https://a.example|k1' } };
     const api = { panels: [board], activePanel: null, addPanel: vi.fn() } as unknown as DockviewApi;
     bindDockviewApi(api);
-    openForumBoard('https://a.example|k2');
-    expect(board.api.updateParameters).toHaveBeenCalledWith({ communityScope: 'https://a.example|k2' });
+    openForumBoard('https://a.example|k2', 'https://a.example|g7');
+    expect(board.api.updateParameters).toHaveBeenCalledWith({ communityScope: 'https://a.example|k2', groupScope: 'https://a.example|g7' });
     expect(board.api.setActive).toHaveBeenCalled();
     expect(api.addPanel).not.toHaveBeenCalled();
     unbindDockviewApi(api);
@@ -135,8 +135,8 @@ describe('where things open', () => {
     useShell.setState({ view: 'events', lastPreset: 'events', pending: null });
     const { api } = fakeDock(fg(200, 800, fp('navigator')), fg(900, 800, fp('calendar')));
     bindDockviewApi(api);
-    openForumBoard('k1');
-    expect(useShell.getState()).toMatchObject({ view: 'community', pending: { module: 'forum-board', params: { communityScope: 'k1' } } });
+    openForumBoard('k1', 'k1#community');
+    expect(useShell.getState()).toMatchObject({ view: 'community', pending: { module: 'forum-board', params: { communityScope: 'k1', groupScope: 'k1#community' } } });
     unbindDockviewApi(api);
   });
 });

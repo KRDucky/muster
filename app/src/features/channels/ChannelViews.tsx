@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Check, CheckSquare, LayoutList, Lock, LockOpen, Pencil, Pin, Plus, Reply, Square, Trash2, Upload } from 'lucide-react';
 import { openForumBoard } from '@/features/workspaces/actions';
+import { groupOfChannel } from '@/features/communities/groups';
 import MarkdownIt from 'markdown-it';
 import { sanitize } from '@/lib/sanitize';
 import type { Channel, TaskItem } from '@/types/models';
@@ -112,7 +113,7 @@ export function ForumView({ channel }: { channel: Channel }) {
     if (!latest || document.visibilityState === 'hidden') return;
     void services().communities.markRead(channel.id).catch(() => undefined);
   }, [latest, channel.id]);
-  const allForums = channel.communityId ? <Button icon={LayoutList} variant="ghost" onClick={() => openForumBoard(channel.communityId!)}>All forums</Button> : null;
+  const allForums = channel.communityId ? <Button icon={LayoutList} variant="ghost" onClick={() => openForumBoard(channel.communityId!, groupOfChannel({ groupId: channel.groupId, communityId: channel.communityId! }))}>All forums</Button> : null;
   if (open) return <ThreadView threadId={open} channel={channel} onBack={() => setOpen(null)} />;
   if (composing) return <NewThread channelId={channel.id} onDone={(id) => { setComposing(false); if (id) setOpen(id); }} />;
   return (

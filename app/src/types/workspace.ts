@@ -20,6 +20,8 @@ export interface ModuleParams {
   documentId?: Id;
   calendarView?: 'month' | 'week' | 'day' | 'agenda';
   communityScope?: Id | 'all';
+  /** The forum board's area: a game group, or the community's base group (`<community>#community`). */
+  groupScope?: Id;
 }
 
 /**

@@ -14,8 +14,9 @@ const deleteChannel = vi.fn(async () => undefined);
 const getGroups = vi.fn(async () => groups);
 const channel = (id: string, name: string, extra: Partial<Channel> = {}) =>
   ({ id: `${S}|${id}`, communityId: COMMUNITY, name, type: 'text', unreadCount: 0, mentionCount: 0, archived: false, ...extra } as Channel);
-const channels = [channel('c1', 'general', { unreadCount: 3 }), channel('c2', 'ops'), channel('c3', 'sc-chat', { groupId: `${S}|g1` })];
-const base = { id: `${COMMUNITY}#community`, communityId: COMMUNITY, name: 'Community', game: null, categories: [{ id: `${S}|cat1`, name: 'Text', channelIds: [`${S}|c1`, `${S}|c2`] }] } as unknown as GameGroup;
+const channels = [channel('c1', 'general', { unreadCount: 3 }), channel('c2', 'ops'), channel('c3', 'sc-chat', { groupId: `${S}|g1` }), channel('f1', 'fleet-ops', { type: 'forum' })];
+let forumUnread = false;
+const base = { id: `${COMMUNITY}#community`, communityId: COMMUNITY, name: 'Community', game: null, categories: [{ id: `${S}|cat1`, name: 'Text', channelIds: [`${S}|c1`, `${S}|c2`, `${S}|f1`] }] } as unknown as GameGroup;
 const starCitizen = { id: `${S}|g1`, communityId: COMMUNITY, name: 'Star Citizen', game: 'Star Citizen', categories: [{ id: `${S}|cat2`, name: 'Ships', channelIds: [`${S}|c3`] }] } as unknown as GameGroup;
 let groups: GameGroup[] = [base];
 const media = { on: false };
@@ -31,11 +32,13 @@ vi.mock('@/services/container', () => ({
       markRead, deleteChannel,
     },
     servers: { state: () => 'authenticated', capabilities: async () => null },
+    collaboration: { getForumSummaries: async () => ({ forums: [{ channelId: `${S}|f1`, archived: false, threadCount: 1, postCount: 1, lastActivityAt: null, latestThread: null, unread: forumUnread }], newestMemberId: null }) },
   }),
   desktop: () => ({ storage: { get: async () => null, set: async () => undefined, remove: async () => undefined } }),
 }));
 const openChannel = vi.fn();
-vi.mock('@/features/workspaces/actions', () => ({ openChannel: (...a: unknown[]) => openChannel(...a), openForumBoard: vi.fn(), openModule: vi.fn() }));
+const openForumBoard = vi.fn();
+vi.mock('@/features/workspaces/actions', () => ({ openChannel: (...a: unknown[]) => openChannel(...a), openForumBoard: (...a: unknown[]) => openForumBoard(...a), openModule: vi.fn() }));
 const { NavigatorPanel } = await import('./CommunityPanels');
 const { useUi } = await import('@/stores/uiStore');
 const { useSettings } = await import('@/stores/settingsStore');
@@ -55,7 +58,8 @@ beforeEach(() => {
   groups = [base];
   narrow(false);
   useShell.setState({ lastGroup: {} });
-  markRead.mockClear(); deleteChannel.mockClear(); getGroups.mockClear();
+  markRead.mockClear(); deleteChannel.mockClear(); getGroups.mockClear(); openForumBoard.mockClear();
+  forumUnread = false;
   useUi.getState().set({ activeCommunityId: COMMUNITY });
   useSettings.getState().set({ mutedChannels: {} });
 });
@@ -182,5 +186,37 @@ describe('game groups', () => {
     fireEvent.change(screen.getByRole('textbox', { name: 'Filter channels' }), { target: { value: 'e' } });
     expect(await screen.findByText('Server home')).toBeTruthy();
     expect(screen.queryByText('Community')).toBeNull();
+  });
+});
+
+describe('the Forum entry', () => {
+  it("leads the selected group's list and opens that group's board; forum channels get no row of their own", async () => {
+    await show();
+    const forum = await screen.findByRole('button', { name: /^Forum/ });
+    expect(screen.queryByRole('button', { name: /fleet-ops/ })).toBeNull();
+    expect(screen.queryByText('Every forum, by group and category')).toBeNull();
+    fireEvent.click(forum);
+    expect(openForumBoard).toHaveBeenCalledWith(COMMUNITY, `${COMMUNITY}#community`);
+  });
+
+  it('is left out for a group without a forum the member can see, and while filtering', async () => {
+    groups = [base, starCitizen];
+    await show();
+    await screen.findByRole('button', { name: /^Forum/ });
+    fireEvent.click(screen.getByRole('button', { name: 'Star Citizen' }));
+    await screen.findByRole('button', { name: /^Text sc-chat$/ });
+    expect(screen.queryByRole('button', { name: /^Forum/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /^Server home/ }));
+    await screen.findByRole('button', { name: /^Forum/ });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Filter channels' }), { target: { value: 'fleet' } });
+    await waitFor(() => expect(screen.queryByRole('button', { name: /^Forum/ })).toBeNull());
+    expect(screen.queryByRole('button', { name: /fleet-ops/ })).toBeNull();
+  });
+
+  it('shows a dot while any of the forums has unread topics', async () => {
+    forumUnread = true;
+    await show();
+    const forum = await screen.findByRole('button', { name: /^Forum/ });
+    await waitFor(() => expect(within(forum).getByText('New posts')).toBeTruthy());
   });
 });

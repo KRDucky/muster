@@ -74,10 +74,10 @@ describe('forum', () => {
     await waitFor(() => expect(collaboration.updateThread).toHaveBeenCalledWith(`${A}|t1`, { title: 'C2 loadouts', tags: ['Guide', 'C2'] }));
   });
 
-  it('goes back to the forums board', async () => {
+  it('goes back to the forum board of its group', async () => {
     show();
     fireEvent.click(await screen.findByRole('button', { name: 'All forums' }));
-    expect(actions.openForumBoard).toHaveBeenCalledWith(`${A}|k1`);
+    expect(actions.openForumBoard).toHaveBeenCalledWith(`${A}|k1`, `${A}|k1#community`);
   });
 
   it('marks the forum read when its board is opened', async () => {
