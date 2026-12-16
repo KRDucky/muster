@@ -27050,3 +27050,50 @@ async fn voice_join_reports_the_audio_limit() {
     assert_eq!(joined["audio"], json!({ "maxKbps": 64, "stereo": false }));
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn bandwidth_test() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 9, 88]).await;
+    let (_, owner) = h.account("bw_owner", false).await;
+    let owner = h.login(&owner).await;
+    let path = "/api/v1/voice/bandwidth-test";
+    let upload = |token: Option<&str>, size: usize| {
+        let mut request = Request::builder().method(Method::POST).uri(path);
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let request = request
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(vec![7_u8; size]))
+            .unwrap();
+        let h = &h;
+        async move {
+            let (status, _, body) = h.send(request).await;
+            (status, body)
+        }
+    };
+
+    let (status, body) = upload(Some(&owner), 100_000).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["bytes"], 100_000);
+    assert!(body["micros"].as_u64().is_some(), "{body}");
+    let (status, _) = upload(Some(&owner), 300_000).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let (status, _, body) = h.call(Method::GET, path, Some(&owner), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _) = upload(None, 10).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = h.call(Method::GET, path, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 40 uploads a minute: two so far, then 38 more, then refused.
+    for _ in 0..38 {
+        let (status, body) = upload(Some(&owner), 10).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = upload(Some(&owner), 10).await;
+    assert_error(status, &body, StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    h.cleanup().await;
+}
