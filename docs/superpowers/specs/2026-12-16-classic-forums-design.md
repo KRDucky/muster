@@ -32,8 +32,7 @@ unread markers.
   - Topic page: **header strip**. Each post has a strip across its top: avatar, name, role
     badge, "N posts · joined Mon YYYY", time, and the post number `#n` as a permalink. Quote and
     Reply on each post; quotes render as "X wrote:" blocks. Page links at top and bottom. Reply
-    box at the bottom with a toolbar (Bold, Italic, Quote, Link, Code, Spoiler) and
-    "Markdown or BBCode".
+    box at the bottom with a toolbar (Bold, Italic, Quote, Link, Code, Spoiler).
 - **First version (now):** board index, topic list with pages, the author strip, quote, post
   permalinks, unread markers, pinned topics and locks.
 - **Later:** signatures, view counts (no Views column until then), subforums, moving /
@@ -49,10 +48,15 @@ unread markers.
   @mentions in forum posts still notify like any mention, and the notification opens the post.
   On upgrade, each member's topic read markers start from their existing read position in that
   forum channel, so long-time members don't see every old topic as new.
-- **Markdown first.** Ian: "markdown is better than bbcode these days anyway." Replies are
-  Markdown by default and the toolbar writes Markdown. A small Markdown/BBCode switch in the reply
-  box (remembered per member) stays for people who want BBCode; existing BBCode posts keep
-  rendering. *(My call on keeping the switch; drop it if Ian prefers Markdown only.)*
+- **Markdown, plus a few tags (the Discourse model).** Ian: "markdown is better than bbcode these
+  days anyway… bbcode should only be available for specific things." New posts are GitHub-flavoured
+  Markdown only; no format switch. Code stays Markdown fences. Three BBCode-style tags cover what
+  Markdown can't:
+  - `[quote="name, post:N"]…[/quote]`: renders as an "name wrote:" block linking to post #N. The
+    Quote button writes it.
+  - `[spoiler]…[/spoiler]`: hidden until clicked; has a toolbar button.
+  - `[details="Summary"]…[/details]`: a collapsible section.
+  Existing BBCode posts (`markup = bbcode`) keep rendering as they are; new posts can't choose it.
 
 ## How it works
 
@@ -99,8 +103,9 @@ unread markers.
 
 - A board panel (the community's or a group's), a forum panel (topic list), and a topic panel,
   all opened in the dock like other panels, with the breadcrumb linking back up.
-- Quote inserts the quoted post into the reply box as a quote block naming the author (Markdown
-  by default; `[quote=name]` when the switch is on BBCode), and renders as an "X wrote:" block.
+- Quote inserts `[quote="name, post:N"]` with the quoted text into the reply box. The three tags
+  render through the existing sanitiser, in forum posts (whether they also work in chat is the
+  builder's call; default: forum posts only).
 - The existing `ForumView` and `ThreadView` (app/src/features/channels/ChannelViews.tsx) are
   replaced by the new panels. Opening a forum channel any other way (a link, search, a
   notification) opens the new forum or topic panel.
@@ -135,4 +140,4 @@ unread markers.
   sizes; index for it).
 - Page sizes (defaults above), how presence feeds "reading now".
 - The narrow-panel breakpoint.
-- How BBCode quote nesting renders, within the existing sanitiser.
+- How nested quotes render, within the existing sanitiser.
