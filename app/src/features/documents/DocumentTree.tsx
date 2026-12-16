@@ -1,12 +1,13 @@
 import { useState, type JSX } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { FileText, Folder } from 'lucide-react';
+import { ArrowDown, ArrowUp, FileText, Folder } from 'lucide-react';
 import type { DocumentNode } from '@/types/models';
 import { services } from '@/services/container';
 import { qk, useMeFor } from '@/hooks/queries';
 import { problemOf } from '@/lib/problem';
 import { useUi } from '@/stores/uiStore';
-import { Button, Row } from '@/components/ui/primitives';
+import { Button, IconButton, Row } from '@/components/ui/primitives';
+import { reorderPositions } from '@/lib/reorder';
 import { draftKey, useDocumentDrafts } from '@/stores/documentDraftStore';
 import { selectDoc, titleProblem } from './documents';
 
@@ -17,7 +18,7 @@ const below = (nodes: DocumentNode[], id: string): Set<string> => {
   return out;
 };
 
-/** Rename, move, unpublish and delete one page (editors). Publishing is in the editor, after saving. */
+/** Reorder, rename, move, unpublish and delete one page (editors). Publishing is in the editor, after saving. */
 export function PageActions({ node, nodes, channelId, nestable = true }: { node: DocumentNode; nodes: DocumentNode[]; channelId: string; nestable?: boolean }) {
   const qc = useQueryClient();
   const [open, setOpen] = useState<'rename' | 'move' | null>(null);
@@ -28,6 +29,16 @@ export function PageActions({ node, nodes, channelId, nestable = true }: { node:
   const refresh = async () => { await qc.invalidateQueries({ queryKey: qk.docTree(channelId) }); await qc.invalidateQueries({ queryKey: qk.posts(channelId) }); await qc.invalidateQueries({ queryKey: qk.doc(node.id) }); };
   const run = async (work: () => Promise<unknown>) => { try { await work(); setProblem(null); setOpen(null); } catch (e) { setProblem(problemOf(e)); } await refresh(); };
   const rename = () => { const p = titleProblem(title); if (p) { setProblem(p); return; } void run(() => services().documents.updateDocument(node.id, { title: title.trim() })); };
+  // Editors see every page, so its siblings are the pages with the same parent, in the server's order.
+  const siblings = nodes.filter((n) => n.parentId === node.parentId);
+  const at = siblings.findIndex((n) => n.id === node.id);
+  const [moving, setMoving] = useState(false);
+  const reorder = (to: number) => {
+    const changed = reorderPositions(siblings.map((n) => n.id), at, to).filter((e) => siblings.find((n) => n.id === e.id)?.position !== e.position);
+    setMoving(true);
+    // Disabled until the tree is refetched, so the next move starts from the new order.
+    void run(async () => { for (const e of changed) await services().documents.updateDocument(e.id, { position: e.position }); }).finally(() => setMoving(false));
+  };
   const remove = () => {
     if (!window.confirm(`Delete “${node.title}” and the pages below it? This cannot be undone.`)) return;
     void run(async () => {
@@ -41,6 +52,8 @@ export function PageActions({ node, nodes, channelId, nestable = true }: { node:
     <div style={{ display: 'grid', gap: 6, padding: '6px 10px', borderBottom: '1px solid var(--mu-line)' }}>
       <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
         <strong style={{ flex: 1, minWidth: 0 }}>{node.title}</strong>
+        {at > 0 && <IconButton icon={ArrowUp} label={`Move ${node.title} up`} disabled={moving} onClick={() => reorder(at - 1)} />}
+        {at >= 0 && at < siblings.length - 1 && <IconButton icon={ArrowDown} label={`Move ${node.title} down`} disabled={moving} onClick={() => reorder(at + 1)} />}
         <Button variant="ghost" onClick={() => { setTitle(node.title); setOpen(open === 'rename' ? null : 'rename'); }}>Rename</Button>
         {nestable && <Button variant="ghost" onClick={() => { setParent(node.parentId ?? ''); setOpen(open === 'move' ? null : 'move'); }}>Move</Button>}
         {node.status === 'published' && <Button variant="ghost" onClick={() => void run(() => services().documents.updateDocument(node.id, { status: 'draft' }))}>Unpublish</Button>}
