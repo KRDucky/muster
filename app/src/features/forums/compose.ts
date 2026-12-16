@@ -18,8 +18,8 @@ export function applyFormat(value: string, start: number, end: number, format: F
     case 'code': return around('\n```\n', '\n```\n', 'code');
     case 'link': {
       // Selected text becomes the link text, and "url" is selected to type over.
-      // `[`, `]` and line breaks would end the link text early.
-      const text = picked ? picked.replace(/[[\]]/g, '\\$&').replace(/\s*\n\s*/g, ' ') : 'text';
+      // `[`, `]` and line breaks would end the link text early; `\` is escaped too, so it can't undo an escape.
+      const text = picked ? picked.replace(/[\\[\]]/g, '\\$&').replace(/\s*\n\s*/g, ' ') : 'text';
       const before = `${value.slice(0, start)}[${text}](`;
       return { value: `${before}url)${value.slice(end)}`, start: before.length, end: before.length + 3 };
     }

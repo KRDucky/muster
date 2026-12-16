@@ -7,4 +7,9 @@ describe('applyFormat link', () => {
     const { value: out } = applyFormat(value, 4, value.length, 'link');
     expect(out).toBe('see [\\[a\\] b c](url)');
   });
+
+  it('escapes a backslash too, so one before ] cannot undo its escape', () => {
+    const value = 'a\\]b';
+    expect(applyFormat(value, 0, value.length, 'link').value).toBe('[a\\\\\\]b](url)');
+  });
 });
