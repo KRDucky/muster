@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mentionsMe, renderMessage } from './markup';
+import { mentionsMe, quoteFor, renderMessage } from './markup';
 
 const O7 = 'data:image/png;base64,AAAA';
 const opts = { meHandle: 'kestrel', emotes: new Map([['o7', O7]]) };
@@ -101,4 +101,75 @@ describe('message markup', () => {
   });
 
   it('detects mentions of the current user', () => { expect(mentionsMe('hey @kestrel', 'kestrel')).toBe(true); expect(mentionsMe('kestrel', 'kestrel')).toBe(false); });
+});
+
+describe('forum tags', () => {
+  const forum = { ...opts, forumTags: true };
+  const dom = (html: string) => Object.assign(document.createElement('div'), { innerHTML: html });
+
+  it('renders a quote naming its author and post, with Markdown inside', () => {
+    const box = dom(renderMessage('[quote="Jun, post:15"]**wired** is fine[/quote]\n\nAgreed.', 'markdown', forum));
+    const quote = box.querySelector('blockquote.mu-quote');
+    expect(quote?.getAttribute('data-post')).toBe('15');
+    expect(quote?.querySelector('.mu-quote-head')?.textContent).toBe('Jun wrote:');
+    expect(quote?.querySelector('strong')?.textContent).toBe('wired');
+    expect(box.textContent).toContain('Agreed.');
+  });
+
+  it('nests quotes, and a quote without a post number has none', () => {
+    const box = dom(renderMessage('[quote="A"]outer [quote="B, post:2"]inner[/quote][/quote]', 'markdown', forum));
+    const outer = box.querySelector('blockquote.mu-quote');
+    expect(outer?.hasAttribute('data-post')).toBe(false);
+    expect(outer?.querySelector('blockquote.mu-quote')?.getAttribute('data-post')).toBe('2');
+  });
+
+  it('renders spoilers inline and details as a collapsible section', () => {
+    const box = dom(renderMessage('The end: [spoiler]**he** lives[/spoiler]!\n\n[details="Logs"]line one[/details]', 'markdown', forum));
+    const spoiler = box.querySelector('span.mu-spoiler');
+    expect(spoiler?.getAttribute('tabindex')).toBe('0');
+    expect(spoiler?.querySelector('strong')?.textContent).toBe('he');
+    expect(box.querySelector('details > summary')?.textContent).toBe('Logs');
+    expect(box.querySelector('details')?.textContent).toContain('line one');
+  });
+
+  it('leaves tags in code alone, and renders fenced code blocks', () => {
+    const box = dom(renderMessage('`[spoiler]x[/spoiler]`\n\n```\n[quote="A"]y[/quote]\n```', 'markdown', forum));
+    expect(box.querySelector('.mu-spoiler, .mu-quote')).toBeNull();
+    expect(box.querySelector('pre code')?.textContent).toContain('[quote="A"]y[/quote]');
+  });
+
+  it('keeps tags as text outside forum posts, and when unclosed', () => {
+    expect(dom(renderMessage('[spoiler]x[/spoiler]', 'markdown', opts)).querySelector('.mu-spoiler')).toBeNull();
+    const box = dom(renderMessage('[spoiler]never closed and [quote="A"]open', 'markdown', forum));
+    expect(box.querySelector('.mu-spoiler, .mu-quote')).toBeNull();
+    expect(box.textContent).toContain('[spoiler]never closed');
+  });
+
+  it('never lets a quote carry markup out of the sanitiser', () => {
+    const box = dom(renderMessage('[quote="<img src=x onerror=alert(1)>, post:1"]<script>alert(1)</script>[/quote][details="<b onclick=x>s</b>"]d[/details]', 'markdown', forum));
+    expect(box.querySelector('script, img, [onerror], [onclick]')).toBeNull();
+    expect(box.querySelector('.mu-quote-head')?.textContent).toBe('<img src=x onerror=alert(1)> wrote:');
+  });
+});
+
+describe('quoteFor', () => {
+  it('writes the quote the Quote button inserts', () => {
+    expect(quoteFor({ body: 'Wired is fine', authorName: 'Jun', number: 15 })).toBe('[quote="Jun, post:15"]\nWired is fine\n[/quote]\n\n');
+  });
+
+  it('keeps a name from ending the attribute, and a stray closing tag from ending the quote', () => {
+    const text = quoteFor({ body: 'see [/quote] here', authorName: 'J"u]n', number: 3 });
+    const box = Object.assign(document.createElement('div'), { innerHTML: renderMessage(`${text}after`, 'markdown', { ...opts, forumTags: true }) });
+    const quotes = box.querySelectorAll('blockquote.mu-quote');
+    expect(quotes).toHaveLength(1);
+    expect(quotes[0]?.textContent).toContain('see [/quote] here');
+    expect(quotes[0]?.getAttribute('data-post')).toBe('3');
+    expect(box.lastElementChild?.textContent).toBe('after');
+  });
+
+  it('keeps quotes already in the post, nested', () => {
+    const text = quoteFor({ body: '[quote="A, post:1"]first[/quote]\nme too', authorName: 'B', number: 2 });
+    const box = Object.assign(document.createElement('div'), { innerHTML: renderMessage(text, 'markdown', { ...opts, forumTags: true }) });
+    expect(box.querySelectorAll('blockquote.mu-quote blockquote.mu-quote')).toHaveLength(1);
+  });
 });
