@@ -209,6 +209,7 @@ async fn instance() -> (String, PgPool) {
         embed_origins: Default::default(),
         hls: None,
         web_root: None,
+        max_audio_kbps: 256,
     })
     .await
     .unwrap();

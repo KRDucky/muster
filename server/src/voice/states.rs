@@ -80,6 +80,10 @@ pub(super) struct VoiceState {
     pub(super) muted: bool,
     #[sqlx(default)]
     pub(super) deafened: bool,
+    /// What the caller may send in the channel; only in the join response.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) audio: Option<super::quality::Limit>,
 }
 
 fn limited(user: Uuid) -> ApiResult<()> {
@@ -112,14 +116,23 @@ pub(super) async fn join_channel(state: &AppState, user: Uuid, id: Uuid) -> ApiR
         return Err(super::voice_unavailable());
     }
     let mut tx = state.db.begin().await?;
-    let channel: Option<(Uuid, String, bool)> =
-        sqlx::query_as("SELECT community_id, type, archived FROM channels WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((community, kind, archived)) = channel else {
+    let channel: Option<(Uuid, String, bool, String, Option<String>)> = sqlx::query_as(
+        "SELECT ch.community_id, ch.type, ch.archived, c.voice_quality, ch.voice_quality
+         FROM channels ch JOIN communities c ON c.id = ch.community_id WHERE ch.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((community, kind, archived, community_quality, channel_quality)) = channel else {
         return Err(ApiError::not_found());
     };
+    use super::quality::{Preset, effective};
+    // The columns hold only preset ids (CHECK), so parsing cannot fail.
+    let audio = effective(
+        Preset::parse(&community_quality).unwrap_or(Preset::Standard),
+        channel_quality.as_deref().and_then(Preset::parse),
+        state.max_audio_kbps,
+    );
     // Unviewable channels are 404 here, before their type is revealed.
     permissions::check_in_shared(
         &mut tx,
@@ -175,7 +188,10 @@ pub(super) async fn join_channel(state: &AppState, user: Uuid, id: Uuid) -> ApiR
             super::routing::resync(state, ended);
         }
     }
-    Ok(joined)
+    Ok(VoiceState {
+        audio: Some(audio),
+        ..joined
+    })
 }
 
 /// `POST /api/v1/voice/leave`: takes the caller out of their voice channel.
@@ -250,6 +266,7 @@ async fn list(
             joined_at: row.joined_at,
             muted: row.muted,
             deafened: row.deafened,
+            audio: None,
         })
         .collect();
     Ok(Json(json!({ "items": items })))

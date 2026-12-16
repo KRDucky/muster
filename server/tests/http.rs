@@ -132,6 +132,7 @@ impl Harness {
             embed_origins: Default::default(),
             hls: None,
             web_root: None,
+            max_audio_kbps: 256,
         })
         .await
         .expect("storage");
@@ -26939,5 +26940,113 @@ async fn community_voice_quality() {
     )
     .await;
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn channel_voice_quality() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 9, 85]).await;
+    let (_, owner) = h.account("cvq_owner", false).await;
+    let owner = h.login(&owner).await;
+    let unit = community(&h, &owner, "Channel Quality").await;
+    let base = format!("/api/v1/communities/{unit}/channels");
+    let make = |kind: &'static str| {
+        let (h, owner, base) = (&h, &owner, &base);
+        async move {
+            let (status, _, body) = h
+                .call(
+                    Method::POST,
+                    base,
+                    Some(owner),
+                    Some(json!({ "type": kind, "name": kind })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body
+        }
+    };
+    let voice = make("voice").await;
+    let stream = make("stream").await;
+    let text = make("text").await;
+    assert_eq!(stream["voiceQuality"], Value::Null, "{stream}");
+    let put = |channel: &Value, extra: Value| {
+        let (h, owner) = (&h, &owner);
+        let path = format!("{base}/{}", channel["id"].as_str().unwrap());
+        let mut body = json!({ "name": channel["name"], "topic": "" });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        async move {
+            let (status, _, body) = h.call(Method::PUT, &path, Some(owner), Some(body)).await;
+            (status, body)
+        }
+    };
+    let (status, body) = put(&voice, json!({ "voiceQuality": "low" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["voiceQuality"], "low");
+    // An app that doesn't know the setting keeps it.
+    let (status, body) = put(&voice, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["voiceQuality"], "low");
+    let (status, body) = put(&voice, json!({ "voiceQuality": null })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["voiceQuality"], Value::Null);
+    let (status, body) = put(&voice, json!({ "voiceQuality": "loud" })).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["voiceQuality"].is_string(), "{body}");
+    let (status, body) = put(&text, json!({ "voiceQuality": "low" })).await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["voiceQuality"].is_string(), "{body}");
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn capabilities_publish_the_audio_ceiling() {
+    let _serial = serial().await;
+    let h = Harness::new([127, 0, 9, 86]).await;
+    let (status, _, body) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["limits"]["maxAudioKbps"], 256, "{body}");
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn voice_join_reports_the_audio_limit() {
+    let _serial = serial().await;
+    let rig = Rig::start().await;
+    let media = rig.media.clone();
+    let mut h = Harness::build_with([127, 0, 9, 87], "", None, move |state| {
+        state.with_media(Some(media))
+    })
+    .await;
+    let (_, owner) = h.account("vjl_owner", false).await;
+    let owner = h.login(&owner).await;
+    let id = community(&h, &owner, "Voice Limit").await;
+    let (status, _, channel) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/communities/{id}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "voice", "name": "ops" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{channel}");
+    let (status, _, joined) = h
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/voice/channels/{}/join",
+                channel["id"].as_str().unwrap()
+            ),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{joined}");
+    assert_eq!(joined["audio"], json!({ "maxKbps": 64, "stereo": false }));
     h.cleanup().await;
 }

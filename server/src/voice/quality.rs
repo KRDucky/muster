@@ -3,9 +3,6 @@
 //! operator's ceiling (`MUSTER_MAX_AUDIO_KBPS`). The same presets are
 //! `VOICE_PROFILES` in `app/src/services/media.ts`.
 
-/// The preset ids, lowest first.
-pub(crate) const PRESET_IDS: [&str; 5] = ["low", "standard", "high", "broadcast", "studio"];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Preset {
     Low,
@@ -52,6 +49,31 @@ impl Preset {
     }
 }
 
+/// The default operator ceiling, in kbps: every preset.
+pub const DEFAULT_CEILING_KBPS: u32 = 256;
+/// The range `MUSTER_MAX_AUDIO_KBPS` may take (Opus's own range).
+pub const CEILING_RANGE: std::ops::RangeInclusive<u32> = 24..=510;
+
+/// What a member in a channel may send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Limit {
+    #[serde(rename = "maxKbps")]
+    pub(crate) kbps: u32,
+    pub(crate) stereo: bool,
+}
+
+/// The channel's preset (or the community's, when the channel has none),
+/// capped by the operator's ceiling. Stereo only at `studio`, and only when
+/// the ceiling leaves it its full bitrate.
+pub(crate) fn effective(community: Preset, channel: Option<Preset>, ceiling_kbps: u32) -> Limit {
+    let preset = channel.unwrap_or(community);
+    Limit {
+        kbps: preset.kbps().min(ceiling_kbps),
+        stereo: preset.stereo() && ceiling_kbps >= preset.kbps(),
+    }
+}
+
 /// Why a `voiceQuality` is refused.
 pub(crate) const PRESET_PROBLEM: &str = "Must be low, standard, high, broadcast or studio";
 
@@ -67,9 +89,17 @@ mod tests {
         assert_eq!(Preset::parse("low").unwrap().kbps(), 24);
         assert!(!Preset::parse("broadcast").unwrap().stereo());
         assert!(Preset::parse("x").is_none());
-        assert_eq!(
-            PRESET_IDS,
-            ["low", "standard", "high", "broadcast", "studio"]
-        );
+        assert_eq!(Preset::Studio.id(), "studio");
+    }
+
+    #[test]
+    fn effective_limit() {
+        use Preset::*;
+        let limit = |kbps, stereo| Limit { kbps, stereo };
+        assert_eq!(effective(Broadcast, None, 256), limit(128, false));
+        assert_eq!(effective(Studio, None, 256), limit(256, true));
+        assert_eq!(effective(Studio, None, 160), limit(160, false));
+        assert_eq!(effective(Standard, Some(Studio), 256), limit(256, true));
+        assert_eq!(effective(Studio, Some(Low), 256), limit(24, false));
     }
 }

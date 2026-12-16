@@ -61,6 +61,7 @@ async fn main() -> Result<()> {
         .with_calls(config.calls.clone())
         .with_embed_origins(config.embed_origins.clone())
         .with_hls(config.hls.clone())
+        .with_max_audio_kbps(config.max_audio_kbps)
         .with_web(match &config.web_root {
             Some(root) => {
                 let web = muster_server::web::Web::open(root)?;

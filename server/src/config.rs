@@ -33,6 +33,9 @@ pub struct Config {
     pub hls: Option<crate::hls::Settings>,
     /// The built web client to serve (`MUSTER_WEB_ROOT`).
     pub web_root: Option<std::path::PathBuf>,
+    /// The highest voice bitrate any community or channel may allow, in
+    /// kbps (`MUSTER_MAX_AUDIO_KBPS`, default 256: every preset).
+    pub max_audio_kbps: u32,
 }
 
 impl Config {
@@ -69,6 +72,9 @@ impl Config {
                 env::var("MUSTER_EMBED_ORIGINS").ok().as_deref(),
             )?,
             hls: crate::hls::Settings::from_env(|name| env::var(name).ok())?,
+            max_audio_kbps: parse_max_audio_kbps(
+                env::var("MUSTER_MAX_AUDIO_KBPS").ok().as_deref(),
+            )?,
             web_root: env::var("MUSTER_WEB_ROOT")
                 .ok()
                 .map(|value| value.trim().to_owned())
@@ -90,6 +96,22 @@ pub fn parse_flag(name: &str, value: Option<&str>) -> Result<bool> {
         None | Some("" | "false" | "0") => Ok(false),
         Some("true" | "1") => Ok(true),
         Some(other) => bail!("{name} must be true or false, not {other}"),
+    }
+}
+
+/// Parses `MUSTER_MAX_AUDIO_KBPS`: unset or empty is the default (256).
+pub fn parse_max_audio_kbps(value: Option<&str>) -> Result<u32> {
+    use crate::voice::quality::{CEILING_RANGE, DEFAULT_CEILING_KBPS};
+    match value.map(str::trim) {
+        None | Some("") => Ok(DEFAULT_CEILING_KBPS),
+        Some(text) => match text.parse::<u32>() {
+            Ok(kbps) if CEILING_RANGE.contains(&kbps) => Ok(kbps),
+            _ => bail!(
+                "MUSTER_MAX_AUDIO_KBPS must be a whole number from {} to {}, not {text}",
+                CEILING_RANGE.start(),
+                CEILING_RANGE.end()
+            ),
+        },
     }
 }
 
@@ -137,6 +159,16 @@ pub fn parse_trusted_proxies(value: &str) -> Result<Vec<IpNet>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_audio_kbps_defaults_to_every_preset_and_keeps_to_opus() {
+        assert_eq!(parse_max_audio_kbps(None).unwrap(), 256);
+        assert_eq!(parse_max_audio_kbps(Some(" ")).unwrap(), 256);
+        assert_eq!(parse_max_audio_kbps(Some("160")).unwrap(), 160);
+        assert!(parse_max_audio_kbps(Some("8")).is_err());
+        assert!(parse_max_audio_kbps(Some("600")).is_err());
+        assert!(parse_max_audio_kbps(Some("fast")).is_err());
+    }
 
     #[test]
     fn trusted_proxy_parsing() {
