@@ -41,6 +41,13 @@ const placeholderSvg = (label: string) => `<svg xmlns="http://www.w3.org/2000/sv
 
 export function createMockServices(): Services {
   const db = structuredClone({ ...d, ...srv });
+  // Forums, as server/src/messages/forum.rs: fixed post numbers, 25 topics and 20 posts a page, a read marker per topic.
+  const TOPICS_PER_PAGE = 25;
+  const POSTS_PER_PAGE = 20;
+  const forumReads = new Map<string, number>();
+  const postsOf = (threadId: string) => db.forumPosts.filter((p) => p.threadId === threadId).sort((a, b) => a.number - b.number);
+  const nextNumber = (threadId: string) => Math.max(0, ...db.forumPosts.filter((p) => p.threadId === threadId).map((p) => p.number)) + 1;
+  const firstUnread = (threadId: string) => postsOf(threadId).find((p) => p.number > (forumReads.get(threadId) ?? 0) && p.authorId !== d.ME_ID)?.number ?? null;
   /** A role name as the server takes it (roles.rs `validate`): trimmed, 1 to 40 characters on one line. */
   const roleName = (name: string) => {
     const trimmed = name.trim();
@@ -415,20 +422,64 @@ export function createMockServices(): Services {
       listAcceptances: () => call('pages', () => []),
     },
     collaboration: {
-      listThreads: (cid) => call('collaboration', () => db.threads.filter((t) => t.channelId === cid)),
-      getForumSummaries: (communityId) => call('collaboration', () => db.channels.filter((c) => c.type === 'forum' && c.communityId === communityId).map((c) => {
-        const threads = db.threads.filter((t) => t.channelId === c.id).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
-        const latest = threads[0];
-        return { channelId: c.id, archived: c.archived, threadCount: threads.length, postCount: threads.reduce((n, t) => n + 1 + t.replyCount, 0), lastActivityAt: latest?.lastActivityAt ?? null,
-          latestThread: latest ? { id: latest.id, title: latest.title, authorId: latest.authorId, lastActivityAt: latest.lastActivityAt } : null };
+      getForumSummaries: (communityId) => call('collaboration', () => ({
+        forums: db.channels.filter((c) => c.type === 'forum' && c.communityId === communityId).map((c) => {
+          const threads = db.threads.filter((t) => t.channelId === c.id).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+          const latest = threads[0];
+          return { channelId: c.id, archived: c.archived, threadCount: threads.length, postCount: threads.reduce((n, t) => n + 1 + t.replyCount, 0), lastActivityAt: latest?.lastActivityAt ?? null,
+            latestThread: latest ? { id: latest.id, title: latest.title, authorId: latest.authorId, lastActivityAt: latest.lastActivityAt } : null,
+            unread: threads.some((t) => firstUnread(t.id) !== null) };
+        }),
+        newestMemberId: null,
       })),
-      getThread: (tid) => call('collaboration', () => ({ thread: db.threads.find((t) => t.id === tid) ?? notFound('Thread'), posts: db.forumPosts.filter((p) => p.threadId === tid) })),
+      listTopics: (cid, page, tag) => call('collaboration', () => {
+        const forum = db.threads.filter((t) => t.channelId === cid);
+        const tags = [...new Set(forum.flatMap((t) => t.tags))].sort();
+        const all = forum.filter((t) => !tag || t.tags.includes(tag))
+          .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.lastActivityAt.localeCompare(a.lastActivityAt));
+        const items = all.slice((page - 1) * TOPICS_PER_PAGE, page * TOPICS_PER_PAGE).map((t) => {
+          const posts = postsOf(t.id);
+          const replies = posts.slice(1);
+          const repliers = [...new Set(replies.toReversed().flatMap((p) => (p.authorId ? [p.authorId] : [])))];
+          const first = firstUnread(t.id);
+          return { ...t, preview: (posts[0]?.body.split('\n').find((l) => l.trim()) ?? '').replace(/^[#>*+\-\s]+/, '').slice(0, 140),
+            lastPostNumber: posts.at(-1)?.number ?? 0, lastPosterId: posts.at(-1)?.authorId ?? null, recentRepliers: repliers.slice(0, 3),
+            replierCount: repliers.length, unread: first !== null, firstUnreadNumber: first,
+            firstUnreadPage: first === null ? null : Math.ceil((posts.findIndex((p) => p.number === first) + 1) / 20) };
+        });
+        return { items, tags, page, pageCount: Math.ceil(all.length / TOPICS_PER_PAGE), total: all.length };
+      }),
+      getTopicPage: (tid, page) => call('collaboration', () => {
+        const thread = db.threads.find((t) => t.id === tid) ?? notFound('Thread');
+        const all = postsOf(tid);
+        const posts = all.slice((page - 1) * POSTS_PER_PAGE, page * POSTS_PER_PAGE);
+        const authors = Object.fromEntries([...new Set(posts.flatMap((p) => (p.authorId ? [p.authorId] : [])))].map((id) => [id, {
+          postCount: db.forumPosts.filter((p) => p.authorId === id).length, joinedAt: '2026-01-15T00:00:00Z',
+        }]));
+        return { thread, posts, authors, previousNumber: all[(page - 1) * POSTS_PER_PAGE - 1]?.number ?? null, page, pageCount: Math.ceil(all.length / POSTS_PER_PAGE), total: all.length };
+      }),
+      markTopicRead: (tid, number) => call('collaboration', () => {
+        const last = postsOf(tid).at(-1)?.number ?? 0;
+        forumReads.set(tid, Math.max(forumReads.get(tid) ?? 0, Math.min(number, last)));
+      }),
+      markForumAreaRead: (communityId, groupId) => call('collaboration', () => {
+        const base = groupId === null || groupId.endsWith('#community');
+        const forums = db.channels.filter((c) => c.type === 'forum' && c.communityId === communityId && (base ? !c.groupId : c.groupId === groupId));
+        for (const t of db.threads.filter((t) => forums.some((c) => c.id === t.channelId))) forumReads.set(t.id, postsOf(t.id).at(-1)?.number ?? 0);
+      }),
+      locatePost: (postId) => call('collaboration', () => {
+        const post = db.forumPosts.find((p) => p.id === postId) ?? notFound('Post');
+        const thread = db.threads.find((t) => t.id === post.threadId) ?? notFound('Thread');
+        const index = postsOf(thread.id).indexOf(post);
+        return { threadId: thread.id, channelId: thread.channelId, postNumber: post.number, page: Math.floor(index / POSTS_PER_PAGE) + 1 };
+      }),
       reply: (tid, body, opts) => call('collaboration', () => {
         const t = db.threads.find((x) => x.id === tid) ?? notFound('Thread');
         if (t.locked) throw new Error('This thread is locked');
         if (!body.trim()) throw new Error('Reply is empty');
-        const p = { id: nextId('fp'), threadId: tid, authorId: d.ME_ID, body, markup: opts?.markup ?? 'markdown' as const, createdAt: new Date().toISOString(), editedAt: null, replyToId: opts?.replyToId ?? null };
+        const p = { id: nextId('fp'), threadId: tid, number: nextNumber(tid), authorId: d.ME_ID, body, markup: opts?.markup ?? 'markdown' as const, createdAt: new Date().toISOString(), editedAt: null, replyToId: opts?.replyToId ?? null };
         db.forumPosts.push(p); t.replyCount++; t.lastActivityAt = p.createdAt;
+        forumReads.set(tid, Math.max(forumReads.get(tid) ?? 0, p.number));
         return p;
       }),
       createThread: (cid, input) => call('collaboration', () => {
@@ -436,7 +487,8 @@ export function createMockServices(): Services {
         const now = new Date().toISOString();
         const t = { id: nextId('f'), channelId: cid, title: input.title.trim(), tags: input.tags, authorId: d.ME_ID, replyCount: 0, lastActivityAt: now, pinned: false, locked: false };
         db.threads.push(t);
-        db.forumPosts.push({ id: nextId('fp'), threadId: t.id, authorId: d.ME_ID, body: input.body, markup: 'markdown', createdAt: now, editedAt: null, replyToId: null });
+        db.forumPosts.push({ id: nextId('fp'), threadId: t.id, number: 1, authorId: d.ME_ID, body: input.body, markup: 'markdown', createdAt: now, editedAt: null, replyToId: null });
+        forumReads.set(t.id, 1);
         return t;
       }),
       updateThread: (tid, patch) => call('collaboration', () => Object.assign(db.threads.find((t) => t.id === tid) ?? notFound('Thread'), patch)),

@@ -939,7 +939,8 @@ posts. `webhook` is `{ id, name }` for a message an incoming webhook posted
 (see Incoming webhooks): show `name` as its author; `id` is `null` once the
 webhook is deleted. It is `null` for messages people wrote. `automation` is
 the same for a message an automation posted (see Automations). `threadId` is the
-forum thread of a forum post, `null` otherwise. `reactions` lists
+forum thread of a forum post, `null` otherwise; a forum post also has
+`postNumber`, its number in the thread (see Forums). `reactions` lists
 each emoji in the order it was first added; `byMe` is whether the account
 reading it reacted with it. `attachments` lists the files sent with it
 (see Files); `embeds` is always empty for now (link embeds come later).
@@ -989,7 +990,9 @@ written by others, up to 1000 (show "999+"). Only messages sent since the
 member last joined the community ever count: without a position, counting
 starts at the join; positions are only ever messages sent since joining;
 and leaving (or being removed from) the community forgets its positions.
-Sending a message moves the sender's position to it.
+Sending a message moves the sender's position to it. Forum channels always
+report `unreadCount` and `mentionCount` 0: their topics have read markers
+of their own (see Forums). Mentions in forum posts still notify.
 
 - `POST /api/v1/channels/{id}/read` `{ messageId? }`: moves the caller's
   position to `messageId` (a message in this channel, `400` otherwise), or to
@@ -1767,6 +1770,18 @@ against the message rate limit.
 
 - `GET /api/v1/channels/{id}/threads?cursor&limit`: pinned threads first,
   then the most recently active.
+- `GET /api/v1/channels/{id}/threads?page=N&tag=T`: the same order in numbered
+  pages of 25 (`N` from 1; anything else is `400` on `page`):
+  `{ items, tags, page, pageCount, total }`. A page past the last has no
+  `items`. With `tag`, only threads carrying that tag (exact match) are
+  listed and counted; an empty `tag` is no filter, and `tag` without
+  `page` is `400`. `tags` is every tag used in the forum, sorted,
+  whatever the filter (the filter's choices).
+  Each item is a thread plus what its card shows: `preview` (the opening
+  post's first line with text, without Markdown markers, at most 140
+  characters, ending `…` when cut), `lastPostNumber`, `lastPosterId`,
+  `recentRepliers` (up to three who replied, the latest first) and
+  `replierCount` (everyone who replied, once each).
 - `POST /api/v1/channels/{id}/threads` `{ title, tags?, body, markup? }` →
   `201` thread. `title` is 1–120 characters on one line; at most 5 `tags`,
   each 1–24 characters on one line and distinct ignoring case (both are
@@ -1777,19 +1792,51 @@ against the message rate limit.
   `{ title, tags, pinned, locked }`.
 - `GET /api/v1/threads/{id}/posts?cursor&limit`: oldest first, the opening
   post first.
+- `GET /api/v1/threads/{id}/posts?page=N`: numbered pages of 20 posts by
+  `postNumber`: `{ items, authors, previousNumber, page, pageCount, total }`.
+  `authors` maps each author on the page to `{ postCount, joinedAt }`: their
+  posts in this community's forums the caller can view, and when they joined
+  it (`null` if they left). `previousNumber` is the last post before this
+  page (`null` on the first), so a gap at the page's start can be shown.
+- `GET /api/v1/forum-posts/{id}` → `{ threadId, channelId, postNumber,
+  page }`: where a forum post is, for links and notifications. `404` for a
+  chat message, or a post in a forum the caller can't view.
+
+**Post numbers.** Each post in a thread has a `postNumber`: the opening post
+is 1 and each reply takes the next. Numbers are fixed: deleting a post
+leaves a gap, and the posts after it keep theirs, so a number always means
+the same post.
 - `POST /api/v1/threads/{id}/posts` `{ body, markup?, replyToId? }` → `201`
   message, as sending a message (`Idempotency-Key` included); `replyToId`
   must be a post in the same thread. Moves the thread's `lastActivityAt`.
 
-- `GET /api/v1/communities/{id}/forums` (members): the forum board. One
-  entry per `forum` channel the caller can view, archived ones included, in
-  channel order; channels they cannot view are left out entirely:
+- `GET /api/v1/communities/{id}/forums` (members): the forum board,
+  `{ forums, newestMemberId }`. `forums` has one entry per `forum` channel
+  the caller can view, archived ones included, in channel order; channels
+  they cannot view are left out entirely:
   `{ "channelId", "archived", "threadCount", "postCount", "lastActivityAt",
-  "latestThread": { "id", "title", "authorId", "lastActivityAt" } }`.
+  "latestThread": { "id", "title", "authorId", "lastActivityAt" }, "unread" }`.
   `postCount` includes opening posts; `lastActivityAt` and `latestThread`
-  (the most recently active thread) are `null` for a forum with no threads.
-  As in Guilded, sections and sub-forums of a board are the community's
-  groups, categories and forum channels.
+  (the most recently active thread) are `null` for a forum with no threads;
+  `unread` is whether any of its threads is unread to the caller.
+  `newestMemberId` is the member who joined the community last. Clients
+  show one board per area: the community-wide forums (no group) and each
+  game group's, with the categories as sections.
+- `POST /api/v1/threads/{id}/read` `{ number }` → `204`: the caller has read
+  the thread up to post `number` (from 1). Markers only move forward and
+  stop at the last post.
+- `POST /api/v1/communities/{id}/forums/read` `{ groupId }` → `204`: marks
+  every thread the caller can see in the community-wide forums
+  (`groupId: null`) or one game group's read.
+
+**Read markers.** Each member has a marker per thread: the highest post
+number read. A thread is unread while it has posts after the marker,
+written by others and sent since the member last joined the community; on
+numbered pages each thread has `unread`, `firstUnreadNumber` and
+`firstUnreadPage` (both `null` when nothing is unread; the page counts posts
+by position, since removed posts leave gaps in the numbers). Leaving the community forgets its markers. When
+markers arrived, each started from the member's read position in that
+forum channel.
 
 Events go to members who can view the channel: `forum.thread.created` and
 then `message.created` for a new thread, `message.created` for replies,

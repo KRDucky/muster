@@ -202,19 +202,19 @@ describe('bindRealtime', () => {
     expect(dmKeys(spy)).toBe(0);
   });
 
-  it('refreshes a forum thread and its list on thread events and on posts in the thread', () => {
+  it("refreshes a topic's pages and its forum's topic list on thread events and on posts in it", () => {
     const qc = new QueryClient();
     const spy = vi.spyOn(qc, 'invalidateQueries');
     bindRealtime(qc);
     const keys = () => spy.mock.calls.map(([f]) => JSON.stringify(f?.queryKey));
     push({ type: 'forum.thread.updated', thread: { id: 't1', channelId: 'f1', title: 'T', tags: [], authorId: null, replyCount: 0, lastActivityAt: '2026-12-11T10:00:00Z', pinned: true, locked: false } });
-    expect(keys()).toEqual(expect.arrayContaining([JSON.stringify(qk.threads('f1')), JSON.stringify(qk.thread('t1'))]));
+    expect(keys()).toEqual(expect.arrayContaining([JSON.stringify(['topics', 'f1']), JSON.stringify(['topicPage', 't1'])]));
     spy.mockClear();
     push({ type: 'forum.thread.deleted', threadId: 't2', channelId: 'f1' });
-    expect(keys()).toEqual(expect.arrayContaining([JSON.stringify(qk.threads('f1')), JSON.stringify(qk.thread('t2'))]));
+    expect(keys()).toEqual(expect.arrayContaining([JSON.stringify(['topics', 'f1']), JSON.stringify(['topicPage', 't2'])]));
     spy.mockClear();
     push({ type: 'message.created', message: { ...message('f1', 'u2'), threadId: 't3' } });
-    expect(keys()).toEqual(expect.arrayContaining([JSON.stringify(qk.threads('f1')), JSON.stringify(qk.thread('t3'))]));
+    expect(keys()).toEqual(expect.arrayContaining([JSON.stringify(['topics', 'f1']), JSON.stringify(['topicPage', 't3'])]));
   });
 
   it('a forum thread event or a thread post refreshes the forum board', () => {
@@ -285,17 +285,17 @@ describe('bindRealtime', () => {
 
   const post = { id: 'p2', threadId: 't3', authorId: 'u2', body: 'Reply', markup: 'markdown' as const, createdAt: '2026-12-11T10:00:00Z', editedAt: null, replyToId: null };
 
-  it('refreshes the open thread and the board when a forum post is edited or deleted', () => {
+  it('refreshes the open topic page and the board when a forum post is edited or deleted', () => {
     const qc = new QueryClient();
-    qc.setQueryData(qk.thread('t3'), { thread: { id: 't3', channelId: 'f1' }, posts: [{ ...post, id: 't3' }, post] });
+    qc.setQueryData(qk.topicPage('t3', 2), { thread: { id: 't3', channelId: 'f1' }, posts: [{ ...post, id: 't3', number: 21 }, { ...post, number: 22 }], authors: {}, page: 2, pageCount: 2, total: 22 });
     const spy = vi.spyOn(qc, 'invalidateQueries');
     bindRealtime(qc);
     const keys = () => spy.mock.calls.map(([f]) => JSON.stringify(f?.queryKey));
     push({ type: 'message.updated', message: { ...message('f1', 'u2'), id: 'p2', threadId: 't3' } });
-    expect(keys()).toEqual(expect.arrayContaining([JSON.stringify(qk.thread('t3')), JSON.stringify(qk.threads('f1')), JSON.stringify(['forumSummaries'])]));
+    expect(keys()).toEqual(expect.arrayContaining([JSON.stringify(['topicPage', 't3']), JSON.stringify(['topics', 'f1']), JSON.stringify(['forumSummaries'])]));
     spy.mockClear();
     push({ type: 'message.deleted', messageId: 'p2', channelId: 'f1' });
-    expect(keys()).toEqual(expect.arrayContaining([JSON.stringify(qk.thread('t3')), JSON.stringify(qk.threads('f1')), JSON.stringify(['forumSummaries'])]));
+    expect(keys()).toEqual(expect.arrayContaining([JSON.stringify(['topicPage', 't3']), JSON.stringify(['topics', 'f1']), JSON.stringify(['forumSummaries'])]));
   });
 
   it("shows a member's new presence in the loaded member lists without refetching them", () => {

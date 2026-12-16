@@ -9,6 +9,7 @@ import { Avatar, Button, IconButton, Row, Section } from '@/components/ui/primit
 import { QueryState } from '@/components/ui/QueryState';
 import { TaskListView } from '@/features/channels/ChannelViews';
 import { openChannel, openModule } from '@/features/workspaces/actions';
+import { openForumPost } from '@/features/forums/openPost';
 import { isSnoozed, useSnoozeExpiry } from '@/lib/notifications';
 
 /** Overview widgets: across all my communities. */
@@ -25,6 +26,13 @@ export function openTarget(n: AppNotification) {
     // Without its channel the page would open read-only: ask the server which channel it is in.
     if (channelId) open(channelId);
     else void services().documents.getDocument(documentId).then((doc) => open(doc.spaceId), () => open(null));
+  } else if (n.target.channelId && n.target.messageId) {
+    // A mention in a forum post opens the topic at that post; elsewhere, the channel.
+    const { channelId: channel, messageId } = n.target;
+    void services().communities.getChannel(channel).then(
+      (c) => (c.type === 'forum' ? openForumPost(messageId, channel) : openChannel(channel)),
+      () => openChannel(channel),
+    );
   } else if (n.target.channelId) openChannel(n.target.channelId);
   else if (n.target.eventId) { useUi.getState().set({ selectedOccurrence: { eventId: n.target.eventId, occurrence: n.target.occurrence ?? '' } }); openModule('event-details'); }
   else if (n.target.streamId) { useSession.getState().watch(n.target.streamId); openModule('stream-player'); }

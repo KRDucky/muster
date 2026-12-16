@@ -244,11 +244,37 @@ export interface RulesAcceptance { userId: Id; revision: number; acceptedAt: Iso
 export interface ForumSummary {
   channelId: Id; archived: boolean; threadCount: number; postCount: number; lastActivityAt: IsoDateTime | null;
   latestThread: { id: Id; title: string; authorId: Id | null; lastActivityAt: IsoDateTime } | null;
+  /** Whether any of its topics has posts I haven't read. */
+  unread: boolean;
 }
+/** A forum area's board: its forums, and the community's newest member. */
+export interface ForumBoardData { forums: ForumSummary[]; newestMemberId: Id | null }
+/** One numbered page of a listing. */
+export interface Paged<T> { items: T[]; page: number; pageCount: number; total: number }
+/** A numbered page of a forum's topics, and every tag used in the forum (the filter's choices, whatever the filter). */
+export interface TopicListing extends Paged<ForumTopic> { tags: string[] }
 /** `authorId` is `null` once the author's account is deleted. */
 export interface ForumThread { id: Id; channelId: Id; title: string; tags: string[]; authorId: Id | null; replyCount: number; lastActivityAt: IsoDateTime; pinned: boolean; locked: boolean }
-/** First post of a thread is the opening post. `authorId` is `null` once the author's account is deleted. */
-export interface ForumPost { id: Id; threadId: Id; authorId: Id | null; body: string; markup: MessageMarkup; createdAt: IsoDateTime; editedAt: IsoDateTime | null; replyToId: Id | null; attachments?: Attachment[] }
+/**
+ * A topic as its card shows it: the thread, the opening post's first line, who replied, and what I haven't read.
+ * `firstUnreadNumber` and `firstUnreadPage` (counted by position, as removed posts leave gaps) are `null` when nothing is unread.
+ */
+export interface ForumTopic extends ForumThread {
+  preview: string; lastPostNumber: number; lastPosterId: Id | null; recentRepliers: Id[]; replierCount: number;
+  unread: boolean; firstUnreadNumber: number | null; firstUnreadPage: number | null;
+}
+/**
+ * First post of a thread is the opening post (#1). `number` is fixed: a deleted post leaves a gap.
+ * `authorId` is `null` once the author's account is deleted.
+ */
+export interface ForumPost { id: Id; threadId: Id; number: number; authorId: Id | null; body: string; markup: MessageMarkup; createdAt: IsoDateTime; editedAt: IsoDateTime | null; replyToId: Id | null; attachments?: Attachment[] }
+/** What a post's header strip shows about its author: forum posts in the community, and when they joined (`null` if they left). */
+export interface ForumAuthorStats { postCount: number; joinedAt: IsoDateTime | null }
+/** One page of a topic. */
+/** `previousNumber`: the last post before this page (`null` on the first), so a gap at its start shows. */
+export interface ForumTopicPage { thread: ForumThread; posts: ForumPost[]; authors: Record<Id, ForumAuthorStats>; previousNumber: number | null; page: number; pageCount: number; total: number }
+/** Where a forum post is. */
+export interface ForumPostLocation { threadId: Id; channelId: Id; postNumber: number; page: number }
 /** `channelId` null = a personal task; `due` a calendar day `YYYY-MM-DD`; `creatorId` null once that account is gone. */
 export interface TaskItem { id: Id; channelId: Id | null; creatorId: Id | null; title: string; assigneeId: Id | null; due: string | null; priority: 'high' | 'medium' | 'low'; done: boolean }
 /** Votes are secret: counts (mine included) and my own choice, never who chose what. */

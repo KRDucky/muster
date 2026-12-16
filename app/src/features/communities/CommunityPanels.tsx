@@ -6,7 +6,7 @@ import { canManageStructure, CategorySettingsDialog, ChannelSettingsDialog, Grou
 import type { Category, Channel, GameGroup, Id } from '@/types/models';
 import type { IDockviewPanelProps } from 'dockview-react';
 import type { ModuleParams } from '@/types/workspace';
-import { useCapabilities, useChannels, useCommunities, useGroups } from '@/hooks/queries';
+import { useCapabilities, useChannels, useCommunities, useForumSummaries, useGroups } from '@/hooks/queries';
 import { isChannelAvailable } from '@/types/capabilities';
 import { ServerGate } from '@/components/ui/ServerGates';
 import { originOf } from '@/services/http/scopedId';
@@ -18,7 +18,7 @@ import { useNarrow } from '@/features/workspaces/narrow';
 import { useShell } from '@/stores/shellStore';
 import { useSettings } from '@/stores/settingsStore';
 import { GroupPicker, GroupStrip } from './GroupStrip';
-import { groupLabel, selectedGroup } from './groups';
+import { groupLabel, groupOfChannel, selectedGroup } from './groups';
 
 /** Groups → categories → channels for one community. Collapsible; not a permanent sidebar. */
 export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
@@ -53,6 +53,17 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
   }, [listed, loaded, asking, refetch, answeredAt, remembered, active]);
   const select = (id: string) => useShell.getState().rememberGroup(active, id);
   const strip = all.length > 1;
+  // Forums live on each group's board (one "Forum" entry), not as rows of their own.
+  const forums = channels.filter((c) => c.type === 'forum');
+  const rowChannels = channels.filter((c) => c.type !== 'forum');
+  const board = useForumSummaries(forums.length ? active : null).data;
+  const forumEntry = (g: GameGroup) => {
+    const mine = forums.filter((c) => groupOfChannel(c) === g.id);
+    if (!mine.length) return null;
+    const unread = board?.forums.some((f) => f.unread && mine.some((c) => c.id === f.channelId));
+    return <Row onClick={() => openForumBoard(active, g.id)} leading={<LayoutList size={16} aria-hidden />} title="Forum"
+      meta={unread ? <span className="mu-unread-dot"><span className="mu-sr-only">New posts</span></span> : undefined} />;
+  };
   const settingsFor = (g: GameGroup) => owner && !g.id.endsWith('#community')
     ? <span className="mu-row-actions"><IconButton icon={Settings} label={`Group settings for ${g.name}`} onClick={() => setEditing({ group: g })} /></span> : null;
   return (
@@ -69,7 +80,6 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
       </div>
       <div className="mu-panel-scroll">
         <ServerGate serverId={serverId}>
-        {channels.some((c) => c.type === 'forum') && !q && <Row onClick={() => openForumBoard(active)} leading={<LayoutList size={16} aria-hidden />} title="Forums" sub="Every forum, by group and category" />}
         <QueryState query={groups}>
           {(gs) => <>{(q ? gs : gs.filter((g) => g.id === selected?.id)).map((g) => {
             // Searching lists every group under its heading; otherwise only the selected group, with its settings for owners.
@@ -77,10 +87,11 @@ export function NavigatorPanel(_props: IDockviewPanelProps<ModuleParams>) {
             return (
               <div key={g.id}>
                 {heading && <Row title={groupLabel(g, gs.indexOf(g))} sub={gs.indexOf(g) === 0 ? 'Community-wide' : g.game ? `Game group · ${g.game}` : 'Game group'} trailing={settingsFor(g)} />}
-                {g.categories.map((cat) => (
+                {!q && forumEntry(g)}
+                {g.categories.filter((cat) => !cat.channelIds.length || cat.channelIds.some((id) => !forums.some((c) => c.id === id))).map((cat) => (
                   <div key={cat.id}>
                     <div className="mu-section-label mu-category" style={{ paddingLeft: 30 }}><span style={{ flex: 1 }}>{cat.name}</span>{owner && !cat.id.endsWith('#uncategorized') && <span className="mu-row-actions"><IconButton icon={Settings} label={`Category settings for ${cat.name}`} onClick={() => setEditing({ category: cat })} /></span>}</div>
-                    {cat.channelIds.map((id) => channels.find((c) => c.id === id)).filter((c): c is Channel => !!c && c.name.includes(q)).map((c) => (
+                    {cat.channelIds.map((id) => rowChannels.find((c) => c.id === id)).filter((c): c is Channel => !!c && c.name.includes(q)).map((c) => (
                       <ChannelRow key={c.id} communityId={active} channel={c} manage={owner} onSettings={() => setEditing({ channel: c })} />
                     ))}
                   </div>

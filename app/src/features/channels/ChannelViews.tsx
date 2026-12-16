@@ -1,18 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Check, CheckSquare, LayoutList, Lock, LockOpen, Pencil, Pin, Plus, Reply, Square, Trash2, Upload } from 'lucide-react';
-import { openForumBoard } from '@/features/workspaces/actions';
+import { Check, CheckSquare, Plus, Square, Trash2, Upload } from 'lucide-react';
 import MarkdownIt from 'markdown-it';
 import { sanitize } from '@/lib/sanitize';
 import type { Channel, TaskItem } from '@/types/models';
 import { services } from '@/services/container';
-import { qk, useCommunities, useMedia, useMeFor, useMembers, useMessages, usePolls, useTasks, useThread, useThreads, useUsers } from '@/hooks/queries';
-import { renderMessage } from '@/features/messaging/markup';
-import { AttachmentList, MediaPreview, MediaViewer } from '@/features/messaging/Attachments';
-import { useEmoteImages } from '@/features/messaging/emotes';
+import { qk, useCommunities, useMedia, useMeFor, useMembers, useMessages, usePolls, useTasks, useUsers } from '@/hooks/queries';
+import { MediaPreview, MediaViewer } from '@/features/messaging/Attachments';
 import { canManageStructure } from '@/features/communities/StructureDialogs';
 import { useUi } from '@/stores/uiStore';
-import { Avatar, Button, Chip, IconButton, Row, Section, Segmented } from '@/components/ui/primitives';
+import { Button, IconButton, Row, Section, Segmented } from '@/components/ui/primitives';
 import { QueryState } from '@/components/ui/QueryState';
 import { LeftOutNotice } from '@/components/ui/LeftOutNotice';
 import { useSignedInServers } from '@/components/ui/ServerPicker';
@@ -95,156 +92,6 @@ export function MediaView({ channel }: { channel: Channel }) {
         </QueryState>
       </div>
     </div>
-  );
-}
-
-export function ForumView({ channel }: { channel: Channel }) {
-  const query = useThreads(channel.id);
-  const [tag, setTag] = useState<string | null>(null);
-  const [open, setOpen] = useState<string | null>(null);
-  const [composing, setComposing] = useState(false);
-  const authors = useUsers([...new Set((query.data ?? []).flatMap((t) => (t.authorId ? [t.authorId] : [])))]).data ?? [];
-  const nameOf = (id: string | null) => (id ? authors.find((u) => u.id === id)?.displayName ?? 'Someone' : 'Deleted account');
-  // As in Guilded, a forum channel is one sub-forum of the community's board.
-  // Opening the forum reads it, as opening a text channel does; new posts while it is open are read too.
-  const latest = (query.data ?? []).reduce((max, t) => (t.lastActivityAt > max ? t.lastActivityAt : max), '');
-  useEffect(() => {
-    if (!latest || document.visibilityState === 'hidden') return;
-    void services().communities.markRead(channel.id).catch(() => undefined);
-  }, [latest, channel.id]);
-  const allForums = channel.communityId ? <Button icon={LayoutList} variant="ghost" onClick={() => openForumBoard(channel.communityId!)}>All forums</Button> : null;
-  if (open) return <ThreadView threadId={open} channel={channel} onBack={() => setOpen(null)} />;
-  if (composing) return <NewThread channelId={channel.id} onDone={(id) => { setComposing(false); if (id) setOpen(id); }} />;
-  return (
-    <div className="mu-panel">
-      <QueryState query={query} isEmpty={(t) => !t.length} empty={{ title: 'No threads yet', body: 'Start a thread for long-form questions, guides and bug reports.', action: <div style={{ display: 'flex', gap: 6 }}><Button icon={Plus} variant="primary" onClick={() => setComposing(true)}>New thread</Button>{allForums}</div> }}>
-        {(threads) => <>
-          <div style={{ display: 'flex', gap: 4, padding: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            <Chip pressed={!tag} onClick={() => setTag(null)}>All</Chip>{[...new Set(threads.flatMap((t) => t.tags))].map((t) => <Chip key={t} pressed={tag === t} onClick={() => setTag(t)}>{t}</Chip>)}
-            <span style={{ flex: 1 }} />{allForums}<Button icon={Plus} onClick={() => setComposing(true)}>New thread</Button>
-          </div>
-          <div className="mu-panel-scroll">{threads.filter((t) => !tag || t.tags.includes(tag)).sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.lastActivityAt.localeCompare(a.lastActivityAt)).map((t) => <Row key={t.id} leading={t.pinned ? <Pin size={16} color="var(--mu-accent)" aria-label="Pinned" /> : t.locked ? <Lock size={16} aria-label="Locked" /> : null} title={t.title} sub={`${t.tags.length ? `${t.tags.join(', ')} · ` : ''}by ${nameOf(t.authorId)}`} meta={`${t.replyCount} replies`} onClick={() => setOpen(t.id)} />)}</div>
-        </>}
-      </QueryState>
-    </div>
-  );
-}
-
-/** Thread detail: opening post, replies (Markdown or BBCode, sanitised) and a reply composer. */
-function ThreadView({ threadId, channel, onBack }: { threadId: string; channel: Channel; onBack: () => void }) {
-  const channelId = channel.id;
-  const query = useThread(threadId);
-  const qc = useQueryClient();
-  const me = useMeFor(channelId).data;
-  const moderator = canManageStructure(useCommunities().data?.find((c) => c.id === channel.communityId));
-  const authors = useUsers([...new Set(query.data?.posts.flatMap((p) => (p.authorId ? [p.authorId] : [])) ?? [])]).data ?? [];
-  const [editing, setEditing] = useState<{ title: string; tags: string } | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const refreshThread = () => Promise.all([qc.invalidateQueries({ queryKey: qk.thread(threadId) }), qc.invalidateQueries({ queryKey: qk.threads(channelId) })]);
-  /** A thread change in the server's words when refused (locked, archived, not allowed). */
-  const change = async (patch: Parameters<ReturnType<typeof services>['collaboration']['updateThread']>[1]) => {
-    try {
-      await services().collaboration.updateThread(threadId, patch);
-      setError(null);
-      // Pinning or locking leaves a title edit in progress open.
-      if (patch.title !== undefined || patch.tags !== undefined) setEditing(null);
-      await refreshThread();
-    }
-    catch (e) { setError((e as Error).message); }
-  };
-  const remove = async () => {
-    if (!window.confirm('Delete this thread and every post in it?')) return;
-    try { await services().collaboration.deleteThread(threadId); await qc.invalidateQueries({ queryKey: qk.threads(channelId) }); onBack(); }
-    catch (e) { setError((e as Error).message); }
-  };
-  const [text, setText] = useState('');
-  const [replyTo, setReplyTo] = useState<string | null>(null);
-  const emotes = useEmoteImages(channel.communityId);
-  const opts = { meHandle: me?.handle ?? '', emotes };
-  const send = async () => {
-    try {
-      await services().collaboration.reply(threadId, text, replyTo ? { replyToId: replyTo } : undefined);
-      setText(''); setReplyTo(null); setError(null);
-      await Promise.all([qc.invalidateQueries({ queryKey: qk.thread(threadId) }), qc.invalidateQueries({ queryKey: qk.threads(channelId) })]);
-    } catch (e) { setError((e as Error).message); }
-  };
-  const mayReply = (locked: boolean) => !locked || moderator;
-  return (
-    <div className="mu-panel">
-      {query.isError && <div style={{ padding: '6px 10px', borderBottom: '1px solid var(--mu-line)' }}><Button icon={ArrowLeft} variant="ghost" onClick={onBack}>Threads</Button></div>}
-      <QueryState query={query}>
-        {({ thread, posts }) => <>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '6px 10px', borderBottom: '1px solid var(--mu-line)' }}>
-            <Button icon={ArrowLeft} variant="ghost" onClick={onBack}>Threads</Button>
-            <strong style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{thread.title}</strong>
-            {thread.tags.map((t) => <span key={t} className="mu-tag">{t}</span>)}
-            {thread.locked && <span className="mu-tag" style={{ color: 'var(--mu-text-3)', display: 'inline-flex', gap: 3, alignItems: 'center' }}><Lock size={11} aria-hidden />Locked</span>}
-            {(moderator || (!!me && thread.authorId === me.id)) && <IconButton icon={Pencil} label="Edit thread" onClick={() => setEditing({ title: thread.title, tags: thread.tags.join(', ') })} />}
-            {moderator && <IconButton icon={Pin} label={thread.pinned ? 'Unpin thread' : 'Pin thread'} onClick={() => void change({ pinned: !thread.pinned })} />}
-            {moderator && <IconButton icon={thread.locked ? LockOpen : Lock} label={thread.locked ? 'Unlock thread' : 'Lock thread'} onClick={() => void change({ locked: !thread.locked })} />}
-            {(moderator || (!!me && thread.authorId === me.id)) && <IconButton icon={Trash2} label="Delete thread" onClick={() => void remove()} />}
-          </div>
-          {editing && (
-            <form style={{ display: 'flex', gap: 6, padding: 8, borderBottom: '1px solid var(--mu-line)', flexWrap: 'wrap' }} onSubmit={(e) => { e.preventDefault(); void change({ title: editing.title, tags: editing.tags.split(',').map((t) => t.trim()).filter(Boolean) }); }}>
-              <input className="mu-input" style={{ flex: 2, minWidth: 160 }} aria-label="Thread title" required maxLength={120} value={editing.title} onChange={(e) => setEditing({ ...editing, title: e.target.value })} />
-              <input className="mu-input" style={{ flex: 1, minWidth: 120 }} aria-label="Thread tags, comma separated" value={editing.tags} onChange={(e) => setEditing({ ...editing, tags: e.target.value })} />
-              <Button variant="primary" type="submit">Save</Button><Button variant="ghost" onClick={() => setEditing(null)}>Cancel</Button>
-            </form>
-          )}
-          <div className="mu-panel-scroll" style={{ padding: 12, gap: 10 }}>
-            {posts.map((p, i) => {
-              const author = p.authorId ? authors.find((u) => u.id === p.authorId)?.displayName ?? 'Someone' : 'Deleted account';
-              const parent = p.replyToId ? posts.find((x) => x.id === p.replyToId) : undefined;
-              return (
-                <article key={p.id} aria-label={`${i === 0 ? 'Opening post' : 'Reply'} by ${author}`} style={{ display: 'flex', gap: 10, maxWidth: 760, padding: '8px 0', borderBottom: '1px solid var(--mu-line)' }}>
-                  <Avatar name={author} size={30} />
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', fontSize: 12 }}><strong>{author}</strong><span style={{ color: 'var(--mu-text-3)' }}>{new Date(p.createdAt).toLocaleString()}</span>{i === 0 && <span className="mu-tag">Original post</span>}</div>
-                    {parent && <div style={{ fontSize: 11.5, color: 'var(--mu-text-3)', margin: '2px 0' }}>Replying to {authors.find((u) => u.id === parent.authorId)?.displayName ?? 'a post'}</div>}
-                    <div className="mu-prose" dangerouslySetInnerHTML={{ __html: renderMessage(p.body, p.markup, opts) }} />
-                    <AttachmentList attachments={p.attachments ?? []} from={p} />
-                    {mayReply(thread.locked) && <Button icon={Reply} variant="ghost" onClick={() => setReplyTo(p.id)}>Reply</Button>}
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-          {error && !mayReply(thread.locked) && <p role="alert" className="mu-error-text" style={{ padding: '6px 10px', fontSize: 12 }}>{error}</p>}
-          {!mayReply(thread.locked) ? <p role="note" style={{ margin: 0, padding: 10, borderTop: '1px solid var(--mu-line)', fontSize: 12, color: 'var(--mu-text-3)' }}>Moderators locked this thread. Replies are closed.</p> : (
-            <form style={{ display: 'grid', gap: 6, padding: 8, borderTop: '1px solid var(--mu-line)' }} onSubmit={(e) => { e.preventDefault(); void send(); }}>
-              {thread.locked && <span role="note" style={{ fontSize: 12, color: 'var(--mu-text-3)', display: 'inline-flex', gap: 4, alignItems: 'center' }}><Lock size={12} aria-hidden />Locked: only moderators can reply.</span>}
-              {replyTo && <span style={{ fontSize: 12, color: 'var(--mu-text-2)' }}>Replying to a post · <button type="button" className="mu-chip" onClick={() => setReplyTo(null)}>cancel</button></span>}
-              <textarea className="mu-input" style={{ height: 'auto', padding: 8 }} rows={3} aria-label="Write a reply" placeholder="Write a reply. Markdown supported." value={text} onChange={(e) => setText(e.target.value)} />
-              {error && <p role="alert" className="mu-error-text" style={{ fontSize: 12 }}>{error}</p>}
-              <div><Button variant="primary" type="submit" disabled={!text.trim()}>Post reply</Button></div>
-            </form>
-          )}
-        </>}
-      </QueryState>
-    </div>
-  );
-}
-
-function NewThread({ channelId, onDone }: { channelId: string; onDone: (threadId: string | null) => void }) {
-  const qc = useQueryClient();
-  const [form, setForm] = useState({ title: '', tags: '', body: '' });
-  const [error, setError] = useState<string | null>(null);
-  const submit = async () => {
-    try {
-      const t = await services().collaboration.createThread(channelId, { title: form.title, tags: form.tags.split(',').map((s) => s.trim()).filter(Boolean), body: form.body });
-      await qc.invalidateQueries({ queryKey: qk.threads(channelId) });
-      onDone(t.id);
-    } catch (e) { setError((e as Error).message); }
-  };
-  return (
-    <form className="mu-panel mu-panel-scroll" style={{ padding: 16, gap: 10, maxWidth: 680 }} onSubmit={(e) => { e.preventDefault(); void submit(); }}>
-      <h2 style={{ margin: 0, fontSize: 16 }}>New thread</h2>
-      <input className="mu-input" aria-label="Title" placeholder="Title" required value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} />
-      <input className="mu-input" aria-label="Tags, comma separated" placeholder="Tags, comma separated" value={form.tags} onChange={(e) => setForm({ ...form, tags: e.target.value })} />
-      <textarea className="mu-input" style={{ height: 'auto', padding: 8 }} rows={8} aria-label="Opening post" placeholder="Opening post. Markdown supported." value={form.body} onChange={(e) => setForm({ ...form, body: e.target.value })} />
-      {error && <p role="alert" className="mu-error-text">{error}</p>}
-      <div style={{ display: 'flex', gap: 8 }}><Button variant="primary" type="submit">Post thread</Button><Button variant="ghost" onClick={() => onDone(null)}>Cancel</Button></div>
-    </form>
   );
 }
 

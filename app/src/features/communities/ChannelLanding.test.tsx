@@ -15,10 +15,12 @@ vi.mock('@/services/container', () => ({
   }),
 }));
 vi.mock('@/features/workspaces/actions', () => ({ openChannel: (...a: unknown[]) => openChannel(...a) }));
+const openForumPost = vi.fn();
+vi.mock('@/features/forums/openPost', () => ({ openForumPost: (...a: unknown[]) => openForumPost(...a) }));
 const { ChannelLanding } = await import('./ChannelLanding');
 
-function land() {
-  window.history.replaceState(null, '', '/channel/c1');
+function land(path = '/channel/c1') {
+  window.history.replaceState(null, '', path);
   render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><ChannelLanding /></QueryClientProvider>);
 }
 
@@ -53,5 +55,15 @@ describe('channel link page', () => {
     getChannel.mockRejectedValue(new Error('Channel not found'));
     land();
     expect(await screen.findByText("This channel link can't be opened: Channel not found")).toBeInTheDocument();
+  });
+
+  it('opens a forum post link at that post, in its community', async () => {
+    state = 'authenticated';
+    getChannel.mockResolvedValue({ id: `${A}|f1`, communityId: `${A}|k1`, name: 'guides', type: 'forum' });
+    land('/channel/f1/post/p45');
+    await waitFor(() => expect(openForumPost).toHaveBeenCalledWith(`${A}|p45`, `${A}|f1`));
+    expect(useUi.getState().activeCommunityId).toBe(`${A}|k1`);
+    expect(openChannel).not.toHaveBeenCalled();
+    expect(window.location.pathname).toBe('/');
   });
 });

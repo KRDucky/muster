@@ -29,3 +29,33 @@ describe('mock collaboration matches the server', () => {
     expect(list.map((r) => r.answers)).toEqual([{ snack: 'Crisps' }]);
   });
 });
+
+describe('mock forums page and read like the server', () => {
+  it('pages topics by 25 and reports the page count', async () => {
+    const { collaboration } = createMockServices();
+    await Promise.all(Array.from({ length: 30 }, (_, i) => collaboration.createThread('sc-forum', { title: `Topic ${i}`, tags: [], body: `Body ${i}` })));
+    const first = await collaboration.listTopics('sc-forum', 1);
+    expect(first.items).toHaveLength(25);
+    expect(first).toMatchObject({ page: 1, pageCount: 2, total: 32 });
+    expect((await collaboration.listTopics('sc-forum', 2)).items).toHaveLength(7);
+  });
+
+  it('numbers posts and clears unread when read up to the last post', async () => {
+    const { collaboration } = createMockServices();
+    const before = (await collaboration.listTopics('sc-forum', 1)).items.find((t) => t.id === 'f1');
+    expect(before).toMatchObject({ unread: true, firstUnreadNumber: 1, lastPostNumber: 3 });
+    const page = await collaboration.getTopicPage('f1', 1);
+    expect(page.posts.map((p) => p.number)).toEqual([1, 2, 3]);
+    await collaboration.markTopicRead('f1', 3);
+    expect((await collaboration.listTopics('sc-forum', 1)).items.find((t) => t.id === 'f1')).toMatchObject({ unread: false, firstUnreadNumber: null });
+    expect(await collaboration.locatePost('fp3')).toEqual({ threadId: 'f1', channelId: 'sc-forum', postNumber: 3, page: 1 });
+  });
+
+  it('filters topics by tag across pages and lists every tag', async () => {
+    const { collaboration } = createMockServices();
+    const bugs = await collaboration.listTopics('sc-forum', 1, 'Bug');
+    expect(bugs.items.map((t) => t.id)).toEqual(['f3']);
+    expect(bugs.total).toBe(1);
+    expect(bugs.tags).toEqual(['Bug', 'Guide']);
+  });
+});
