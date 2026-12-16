@@ -168,6 +168,69 @@ jobs:
           path: out/*
           if-no-files-found: error
 
+  desktop-linux:
+    name: Build the Linux alpha
+    # 22.04 keeps the glibc floor low, so the AppImage runs on older distributions.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      # rustup ships on the runner image: no third-party action, nothing mutable to pin.
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+      - name: Install Tauri system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libdbus-1-dev libssl-dev file rpm python3-pil
+      - name: Install dependencies
+        working-directory: app
+        run: npm ci --no-audit --no-fund
+      # The icons are generated, not committed (app/src-tauri/.gitignore).
+      - name: Generate the app icons
+        run: |
+          python3 scripts/make-icon.py "$RUNNER_TEMP/muster-icon.png"
+          cd app && npx tauri icon "$RUNNER_TEMP/muster-icon.png"
+      - name: Build the packages
+        working-directory: app
+        env:
+          VITE_API_MODE: http
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if [ "$PUBLISH" = true ]; then
+            npx tauri build --bundles appimage,deb,rpm --config "{\"version\":\"${version}\"}"
+          else
+            npx tauri build --bundles appimage,deb,rpm
+          fi
+      - name: Name the packages
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [ "$PUBLISH" = true ] || version="dev-${GITHUB_SHA::12}"
+          bundle=app/src-tauri/target/release/bundle
+          mkdir -p out
+          cp "$bundle"/appimage/*.AppImage "out/Muster-${version}-alpha-linux-x86_64.AppImage"
+          cp "$bundle"/deb/*.deb "out/Muster-${version}-alpha-linux-amd64.deb"
+          cp "$bundle"/rpm/*.rpm "out/Muster-${version}-alpha-linux-x86_64.rpm"
+          cd out
+          for f in Muster-*; do
+            test "$(stat -c %s "$f")" -gt 1000000
+            sha256sum "$f" > "$f.sha256"
+          done
+          ls -l
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-linux
+          path: out/*
+          if-no-files-found: error
+
   image:
     name: Publish the image
     needs: build
@@ -251,21 +314,36 @@ jobs:
             --draft $prerelease --generate-notes --title "Muster $GITHUB_REF_NAME" \
             dist/*.tar.gz dist/*.sha256
 
-  # The Windows alpha joins the draft on its own, so a failed desktop build
-  # never holds back the server release.
+  # The desktop alphas join the draft on their own, so a failed desktop build
+  # never holds back the server release, and one platform's failure never
+  # holds back the other.
   desktop-release:
-    name: Attach the Windows alpha
-    needs: [desktop-windows, release]
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Attach the ${{ matrix.platform }} alpha
+    needs: [desktop-windows, desktop-linux, release]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.release.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows, linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - name: Skip a platform that didn't build
+        id: built
+        env:
+          RESULT: ${{ matrix.platform == 'windows' && needs.desktop-windows.result || needs.desktop-linux.result }}
+        run: |
+          echo "ok=$([ "$RESULT" = success ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          [ "$RESULT" = success ] || echo "::warning::The ${{ matrix.platform }} alpha didn't build ($RESULT); not attached."
       - uses: actions/download-artifact@v8
+        if: steps.built.outputs.ok == 'true'
         with:
-          name: desktop-windows
+          name: desktop-${{ matrix.platform }}
           path: dist
       - name: Upload to the draft
+        if: steps.built.outputs.ok == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" dist/*.exe dist/*.sha256
+        # --clobber: a re-run after a partial upload replaces what is already there.
+        run: gh release upload --clobber "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" dist/*
