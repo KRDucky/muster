@@ -17,6 +17,7 @@
 
 mod moderation;
 mod nets;
+pub(crate) mod quality;
 mod rooms;
 mod routing;
 mod states;

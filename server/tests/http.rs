@@ -26873,3 +26873,71 @@ async fn document_order() {
     assert_eq!(titles(&list), ["Mid", "Alpha"]);
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn community_voice_quality() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 9, 84]).await;
+    let (_, owner) = h.account("vq_owner", false).await;
+    let (_, member) = h.account("vq_member", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let unit = community(&h, &owner, "Quality Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, _, body) = h.call(Method::GET, &base, Some(&owner), None).await;
+    assert_eq!(body["voiceQuality"], "standard", "{body}");
+    let put = |token: &str, body: Value| {
+        let (h, base, token) = (&h, &base, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(Method::PUT, base, Some(&token), Some(body)).await;
+            (status, body)
+        }
+    };
+    let (status, body) = put(
+        &owner,
+        json!({ "name": "Quality Unit", "tag": "t1", "voiceQuality": "studio" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["voiceQuality"], "studio");
+    // An app that doesn't know the setting keeps it.
+    let (status, body) = put(&owner, json!({ "name": "Quality Unit", "tag": "t1" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["voiceQuality"], "studio");
+    let (_, _, body) = h.call(Method::GET, &base, Some(&member), None).await;
+    assert_eq!(body["voiceQuality"], "studio");
+
+    let (status, body) = put(
+        &owner,
+        json!({ "name": "Quality Unit", "tag": "t1", "voiceQuality": "ultra" }),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["voiceQuality"].is_string(), "{body}");
+    let (status, body) = put(
+        &member,
+        json!({ "name": "Quality Unit", "tag": "t1", "voiceQuality": "low" }),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+    h.cleanup().await;
+}

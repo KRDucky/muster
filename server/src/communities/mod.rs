@@ -242,7 +242,7 @@ async fn record_kind(
 macro_rules! community_columns {
     () => {
         "c.id, c.name, c.tag, c.description, c.owner_id, c.status, c.recruitment,
-         c.application_questions, c.created_at,
+         c.application_questions, c.created_at, c.voice_quality,
          c.deleting_at + interval '7 days' AS deletes_at,
          lower(c.name) AS sort_key,
          (SELECT count(*) FROM community_members cm WHERE cm.community_id = c.id) AS member_count,
@@ -271,6 +271,9 @@ pub(crate) struct Community {
     deletes_at: Option<OffsetDateTime>,
     /// The community's custom icon, served at `/api/v1/icons/{iconId}`.
     icon_id: Option<Uuid>,
+    /// The voice quality limit (`voice::quality` presets); voice and stream
+    /// channels may set their own.
+    voice_quality: String,
     #[serde(skip)]
     sort_key: String,
 }
@@ -314,10 +317,20 @@ struct CommunityInput {
     /// A starter kind (`starter::KINDS`); create only, ignored on update.
     #[serde(default)]
     kind: Option<String>,
+    /// The voice quality limit; update only, kept when absent.
+    #[serde(default, rename = "voiceQuality")]
+    voice_quality: Option<String>,
 }
 
-/// Trims and validates, returning (name, TAG, description).
-fn validate(input: CommunityInput) -> ApiResult<(String, String, String)> {
+/// Trims and validates, returning (name, TAG, description, voice quality).
+fn validate(
+    input: CommunityInput,
+) -> ApiResult<(
+    String,
+    String,
+    String,
+    Option<crate::voice::quality::Preset>,
+)> {
     let name = input.name.trim().to_owned();
     let tag = input.tag.trim().to_ascii_uppercase();
     let description = input.description.trim().to_owned();
@@ -334,8 +347,15 @@ fn validate(input: CommunityInput) -> ApiResult<(String, String, String)> {
     if !metadata::description_ok(&description) {
         problems.push(("description", "Must be at most 500 characters"));
     }
+    let voice = input
+        .voice_quality
+        .as_deref()
+        .map(crate::voice::quality::Preset::parse);
+    if voice == Some(None) {
+        problems.push(("voiceQuality", crate::voice::quality::PRESET_PROBLEM));
+    }
     if problems.is_empty() {
-        Ok((name, tag, description))
+        Ok((name, tag, description, voice.flatten()))
     } else {
         Err(ApiError::validation(problems))
     }
@@ -352,7 +372,7 @@ async fn create(
 ) -> ApiResult<(StatusCode, Json<CommunityDetail>)> {
     let user = user.person()?;
     let kind = starter::resolve(input.kind.as_deref())?;
-    let (name, tag, description) = validate(input)?;
+    let (name, tag, description, _) = validate(input)?;
     if state.single_community && !user.is_instance_admin {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -489,7 +509,7 @@ async fn update(
     Path(id): Path<Uuid>,
     Json(input): Json<CommunityInput>,
 ) -> ApiResult<Json<CommunityDetail>> {
-    let (name, tag, description) = validate(input)?;
+    let (name, tag, description, voice) = validate(input)?;
     let mut tx = state.db.begin().await?;
     let membership = permissions::check(
         &mut tx,
@@ -499,13 +519,15 @@ async fn update(
     )
     .await?;
     sqlx::query(
-        "UPDATE communities SET name = $2, tag = $3, description = $4, updated_at = now()
+        "UPDATE communities SET name = $2, tag = $3, description = $4,
+             voice_quality = coalesce($5, voice_quality), updated_at = now()
          WHERE id = $1",
     )
     .bind(id)
     .bind(&name)
     .bind(&tag)
     .bind(&description)
+    .bind(voice.map(crate::voice::quality::Preset::id))
     .execute(&mut *tx)
     .await?;
     record(&mut tx, id, user.user_id, "community.update", None).await?;
