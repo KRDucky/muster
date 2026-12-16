@@ -939,7 +939,8 @@ posts. `webhook` is `{ id, name }` for a message an incoming webhook posted
 (see Incoming webhooks): show `name` as its author; `id` is `null` once the
 webhook is deleted. It is `null` for messages people wrote. `automation` is
 the same for a message an automation posted (see Automations). `threadId` is the
-forum thread of a forum post, `null` otherwise. `reactions` lists
+forum thread of a forum post, `null` otherwise; a forum post also has
+`postNumber`, its number in the thread (see Forums). `reactions` lists
 each emoji in the order it was first added; `byMe` is whether the account
 reading it reacted with it. `attachments` lists the files sent with it
 (see Files); `embeds` is always empty for now (link embeds come later).
@@ -1767,6 +1768,14 @@ against the message rate limit.
 
 - `GET /api/v1/channels/{id}/threads?cursor&limit`: pinned threads first,
   then the most recently active.
+- `GET /api/v1/channels/{id}/threads?page=N`: the same order in numbered
+  pages of 25 (`N` from 1; anything else is `400` on `page`):
+  `{ items, page, pageCount, total }`. A page past the last has no `items`.
+  Each item is a thread plus what its card shows: `preview` (the opening
+  post's first line with text, without Markdown markers, at most 140
+  characters, ending `…` when cut), `lastPostNumber`, `lastPosterId`,
+  `recentRepliers` (up to three who replied, the latest first) and
+  `replierCount` (everyone who replied, once each).
 - `POST /api/v1/channels/{id}/threads` `{ title, tags?, body, markup? }` →
   `201` thread. `title` is 1–120 characters on one line; at most 5 `tags`,
   each 1–24 characters on one line and distinct ignoring case (both are
@@ -1777,6 +1786,18 @@ against the message rate limit.
   `{ title, tags, pinned, locked }`.
 - `GET /api/v1/threads/{id}/posts?cursor&limit`: oldest first, the opening
   post first.
+- `GET /api/v1/threads/{id}/posts?page=N`: numbered pages of 20 posts by
+  `postNumber`: `{ items, authors, page, pageCount, total }`. `authors` maps
+  each author on the page to `{ postCount, joinedAt }`: their posts in this
+  community's forums, and when they joined it (`null` if they left).
+- `GET /api/v1/forum-posts/{id}` → `{ threadId, channelId, postNumber,
+  page }`: where a forum post is, for links and notifications. `404` for a
+  chat message, or a post in a forum the caller can't view.
+
+**Post numbers.** Each post in a thread has a `postNumber`: the opening post
+is 1 and each reply takes the next. Numbers are fixed: deleting a post
+leaves a gap, and the posts after it keep theirs, so a number always means
+the same post.
 - `POST /api/v1/threads/{id}/posts` `{ body, markup?, replyToId? }` → `201`
   message, as sending a message (`Idempotency-Key` included); `replyToId`
   must be a post in the same thread. Moves the thread's `lastActivityAt`.

@@ -38,6 +38,11 @@ const MAX_TITLE: usize = 120;
 /// Tags per thread, and the longest tag, in characters.
 const MAX_TAGS: usize = 5;
 const MAX_TAG: usize = 24;
+/// Topics on a numbered page of a forum, and posts on a page of a topic.
+const TOPICS_PER_PAGE: i64 = 25;
+const POSTS_PER_PAGE: i64 = 20;
+/// The longest card preview, in characters, ellipsis included.
+const MAX_PREVIEW: usize = 140;
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
@@ -48,6 +53,74 @@ pub(super) fn router() -> Router<AppState> {
         )
         .route("/api/v1/threads/{id}/posts", get(posts).post(reply))
         .route("/api/v1/communities/{id}/forums", get(summaries))
+        .route("/api/v1/forum-posts/{id}", get(locate))
+}
+
+/// `?page=N` (from 1), for the numbered pages of forums and topics.
+#[derive(Default)]
+struct PageNumber {
+    page: Option<String>,
+}
+
+impl PageNumber {
+    /// The requested page, if any; `400` unless it is a whole number from 1.
+    fn number(&self) -> ApiResult<Option<i64>> {
+        self.page
+            .as_deref()
+            .map(|page| {
+                page.parse::<i64>()
+                    .ok()
+                    .filter(|page| (1..=i64::from(i32::MAX)).contains(page))
+                    .ok_or_else(|| ApiError::validation([("page", "A whole number from 1")]))
+            })
+            .transpose()
+    }
+}
+
+/// One numbered page of a listing.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Numbered<T, E = ()> {
+    items: Vec<T>,
+    #[serde(flatten)]
+    extra: E,
+    page: i64,
+    page_count: i64,
+    total: i64,
+}
+
+impl<T, E> Numbered<T, E> {
+    fn new(items: Vec<T>, extra: E, page: i64, total: i64, per_page: i64) -> Self {
+        Self {
+            items,
+            extra,
+            page,
+            page_count: (total + per_page - 1) / per_page,
+            total,
+        }
+    }
+}
+
+/// A card's preview: the opening post's first line with text in it, without
+/// Markdown markers, cut to `MAX_PREVIEW` characters with an ellipsis.
+fn preview(body: &str) -> String {
+    let line = body
+        .lines()
+        .map(|line| {
+            line.trim()
+                .trim_start_matches(['#', '>', '-', '+', '*'])
+                .trim()
+                .replace(['*', '_', '`', '~'], "")
+        })
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default();
+    let line = line.trim();
+    if line.chars().count() <= MAX_PREVIEW {
+        line.to_owned()
+    } else {
+        let cut: String = line.chars().take(MAX_PREVIEW - 1).collect();
+        format!("{}…", cut.trim_end())
+    }
 }
 
 /// The latest active thread of a forum, on the board.
@@ -275,14 +348,78 @@ fn cursor_of(thread: &Thread) -> String {
     )
 }
 
+/// A topic on a numbered page of its forum: the thread, and what its card
+/// shows.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Topic {
+    #[serde(flatten)]
+    thread: Thread,
+    preview: String,
+    last_post_number: i32,
+    /// The latest post's author; `null` once their account is deleted.
+    last_poster_id: Option<Uuid>,
+    /// Up to three of those who replied, the latest first.
+    recent_repliers: Vec<Uuid>,
+    /// Everyone who replied, counted once each.
+    replier_count: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct TopicRow {
+    #[sqlx(flatten)]
+    thread: Thread,
+    opening: Option<String>,
+    last_post_number: i32,
+    last_poster_id: Option<Uuid>,
+    recent_repliers: Vec<Uuid>,
+    replier_count: i64,
+}
+
+/// The listing of a forum: by cursor (`?cursor=`), or one numbered page of
+/// `TOPICS_PER_PAGE` topics (`?page=`).
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Listing {
+    Cursor(Page<Thread>),
+    Numbered(Numbered<Topic>),
+}
+
+/// `?cursor&limit` or `?page`. Plain fields: numbers in a flattened
+/// query struct don't parse.
+#[derive(Deserialize)]
+struct ListQuery {
+    cursor: Option<String>,
+    limit: Option<u32>,
+    page: Option<String>,
+}
+
+impl ListQuery {
+    fn split(self) -> (PageQuery, PageNumber) {
+        (
+            PageQuery {
+                cursor: self.cursor,
+                limit: self.limit,
+            },
+            PageNumber { page: self.page },
+        )
+    }
+}
+
 /// `GET /api/v1/channels/{id}/threads`: pinned threads first, then the most
 /// recently active.
 async fn list(
     State(state): State<AppState>,
     session: Authenticated,
     Path(id): Path<Uuid>,
-    Query(page): Query<PageQuery>,
-) -> ApiResult<Json<Page<Thread>>> {
+    Query(query): Query<ListQuery>,
+) -> ApiResult<Json<Listing>> {
+    let (page, number) = query.split();
+    if let Some(number) = number.number()? {
+        return numbered_topics(&state, session.user_id, id, number)
+            .await
+            .map(|page| Json(Listing::Numbered(page)));
+    }
     let after = page
         .cursor
         .as_deref()
@@ -310,7 +447,63 @@ async fn list(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Json(Page::from_rows(rows, &page, cursor_of)))
+    Ok(Json(Listing::Cursor(Page::from_rows(
+        rows, &page, cursor_of,
+    ))))
+}
+
+/// Page `number` of forum `channel`'s topics, as cards.
+async fn numbered_topics(
+    state: &AppState,
+    user: Uuid,
+    channel: Uuid,
+    number: i64,
+) -> ApiResult<Numbered<Topic>> {
+    let mut tx = state.db.begin().await?;
+    let access = Access::channel(&mut tx, channel, user, Need::View).await?;
+    ensure_forum(&access)?;
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM forum_threads WHERE channel_id = $1")
+        .bind(channel)
+        .fetch_one(&mut *tx)
+        .await?;
+    // Per topic on the page, its posts are read through
+    // messages_thread_number_idx (thread_id, post_number).
+    let rows: Vec<TopicRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        thread_columns!(),
+        ", (SELECT o.body FROM messages o WHERE o.id = t.id) AS opening,
+           t.last_post_number,
+           (SELECT p.author_id FROM messages p WHERE p.thread_id = t.id
+             ORDER BY p.post_number DESC LIMIT 1) AS last_poster_id,
+           ARRAY(SELECT r.author_id FROM (
+                     SELECT p.author_id, max(p.post_number) AS latest FROM messages p
+                     WHERE p.thread_id = t.id AND p.id <> t.id AND p.author_id IS NOT NULL
+                     GROUP BY p.author_id ORDER BY latest DESC LIMIT 3) r
+                 ORDER BY r.latest DESC) AS recent_repliers,
+           (SELECT count(DISTINCT p.author_id) FROM messages p
+             WHERE p.thread_id = t.id AND p.id <> t.id) AS replier_count
+         FROM forum_threads t WHERE t.channel_id = $1
+         ORDER BY t.pinned_at IS NOT NULL DESC, t.last_activity_at DESC, t.id DESC
+         LIMIT $2 OFFSET $3"
+    ))
+    .bind(channel)
+    .bind(TOPICS_PER_PAGE)
+    .bind((number - 1) * TOPICS_PER_PAGE)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let items = rows
+        .into_iter()
+        .map(|row| Topic {
+            preview: preview(row.opening.as_deref().unwrap_or_default()),
+            thread: row.thread,
+            last_post_number: row.last_post_number,
+            last_poster_id: row.last_poster_id,
+            recent_repliers: row.recent_repliers,
+            replier_count: row.replier_count,
+        })
+        .collect();
+    Ok(Numbered::new(items, (), number, total, TOPICS_PER_PAGE))
 }
 
 #[derive(Deserialize)]
@@ -574,13 +767,44 @@ async fn remove(
 
 // ---- Posts ----
 
-/// `GET /api/v1/threads/{id}/posts`: oldest first, the opening post first.
+/// What a post's header strip shows about its author.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthorStats {
+    /// Their posts in this community's forums.
+    post_count: i64,
+    /// When they joined the community; `null` if they left.
+    #[serde(with = "time::serde::rfc3339::option")]
+    joined_at: Option<OffsetDateTime>,
+}
+
+#[derive(Serialize)]
+struct Authors {
+    authors: std::collections::HashMap<Uuid, AuthorStats>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum PostListing {
+    Cursor(Page<Message>),
+    Numbered(Numbered<Message, Authors>),
+}
+
+/// `GET /api/v1/threads/{id}/posts`: oldest first, the opening post first;
+/// by cursor, or one numbered page of `POSTS_PER_PAGE` posts with their
+/// authors' stats (`?page=`).
 async fn posts(
     State(state): State<AppState>,
     session: Authenticated,
     Path(id): Path<Uuid>,
-    Query(page): Query<PageQuery>,
-) -> ApiResult<Json<Page<Message>>> {
+    Query(query): Query<ListQuery>,
+) -> ApiResult<Json<PostListing>> {
+    let (page, number) = query.split();
+    if let Some(number) = number.number()? {
+        return numbered_posts(&state, session.user_id, id, number)
+            .await
+            .map(|page| Json(PostListing::Numbered(page)));
+    }
     let after = page
         .cursor
         .as_deref()
@@ -605,9 +829,118 @@ async fn posts(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Json(Page::from_rows(rows, &page, |message| {
-        message.id.to_string()
-    })))
+    Ok(Json(PostListing::Cursor(Page::from_rows(
+        rows,
+        &page,
+        |message| message.id.to_string(),
+    ))))
+}
+
+/// Page `number` of `thread`'s posts, by post number, with their authors.
+async fn numbered_posts(
+    state: &AppState,
+    user: Uuid,
+    thread: Uuid,
+    number: i64,
+) -> ApiResult<Numbered<Message, Authors>> {
+    let mut tx = state.db.begin().await?;
+    let access = Access::thread(&mut tx, thread, user, Need::View).await?;
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE thread_id = $1")
+        .bind(thread)
+        .fetch_one(&mut *tx)
+        .await?;
+    let rows: Vec<Message> = sqlx::query_as(concat!(
+        "SELECT ",
+        message_columns!("$4"),
+        " FROM messages m WHERE m.thread_id = $1
+          ORDER BY m.post_number LIMIT $2 OFFSET $3"
+    ))
+    .bind(thread)
+    .bind(POSTS_PER_PAGE)
+    .bind((number - 1) * POSTS_PER_PAGE)
+    .bind(user)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut ids: Vec<Uuid> = rows.iter().filter_map(|post| post.author_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    // Forum posts by author go through messages_forum_author_idx.
+    let stats: Vec<(Uuid, i64, Option<OffsetDateTime>)> = sqlx::query_as(
+        "SELECT a.id,
+                (SELECT count(*) FROM messages p JOIN channels c ON c.id = p.channel_id
+                  WHERE p.author_id = a.id AND p.thread_id IS NOT NULL
+                    AND c.community_id = $2),
+                cm.joined_at
+         FROM unnest($1::uuid[]) AS a(id)
+         LEFT JOIN community_members cm ON cm.community_id = $2 AND cm.user_id = a.id",
+    )
+    .bind(&ids)
+    .bind(access.community())
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let authors = stats
+        .into_iter()
+        .map(|(id, post_count, joined_at)| {
+            (
+                id,
+                AuthorStats {
+                    post_count,
+                    joined_at,
+                },
+            )
+        })
+        .collect();
+    Ok(Numbered::new(
+        rows,
+        Authors { authors },
+        number,
+        total,
+        POSTS_PER_PAGE,
+    ))
+}
+
+/// Where a forum post is: its topic, number and page.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Location {
+    thread_id: Uuid,
+    channel_id: Uuid,
+    post_number: i32,
+    page: i64,
+}
+
+/// `GET /api/v1/forum-posts/{id}`: where forum post `id` is, for links and
+/// notifications. `404` for a chat message or a forum the caller can't see.
+async fn locate(
+    State(state): State<AppState>,
+    session: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Location>> {
+    let mut tx = state.db.begin().await?;
+    let (thread_id, channel_id, post_number): (Uuid, Uuid, i32) = sqlx::query_as(
+        "SELECT thread_id, channel_id, post_number FROM messages
+         WHERE id = $1 AND thread_id IS NOT NULL",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    Access::thread(&mut tx, thread_id, session.user_id, Need::View).await?;
+    let before: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM messages WHERE thread_id = $1 AND post_number <= $2",
+    )
+    .bind(thread_id)
+    .bind(post_number)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(Location {
+        thread_id,
+        channel_id,
+        post_number,
+        page: (before + POSTS_PER_PAGE - 1) / POSTS_PER_PAGE,
+    }))
 }
 
 /// `POST /api/v1/threads/{id}/posts`: replies, like sending a message
@@ -676,6 +1009,20 @@ mod tests {
         assert!(checked_tags(&tags(&["a", "b", "c", "d", "e", "f"])).is_err());
         assert!(checked_tags(&tags(&[&"x".repeat(24)])).is_ok());
         assert!(checked_tags(&tags(&[&"x".repeat(25)])).is_err());
+    }
+
+    #[test]
+    fn previews_take_the_first_line_of_text() {
+        assert_eq!(preview("## Hello\n\nworld"), "Hello");
+        assert_eq!(preview("\n\n> **Quoted** _text_"), "Quoted text");
+        assert_eq!(preview(""), "");
+        let long = preview(&"word ".repeat(40));
+        assert_eq!(long.chars().count(), MAX_PREVIEW);
+        assert!(long.ends_with('…'));
+        assert_eq!(
+            preview(&"x".repeat(MAX_PREVIEW)).chars().count(),
+            MAX_PREVIEW
+        );
     }
 
     #[test]
