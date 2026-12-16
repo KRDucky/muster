@@ -1,5 +1,5 @@
 import type { InfiniteData, Query, QueryClient } from '@tanstack/react-query';
-import type { Channel, ForumPost, ForumThread, Id, Message, User } from '@/types/models';
+import type { Channel, ForumTopicPage, Id, Message, User } from '@/types/models';
 import type { Page } from '@/services/types';
 import { services } from '@/services/container';
 import { qk } from '@/hooks/queries';
@@ -16,7 +16,6 @@ function patchMessages(qc: QueryClient, channelId: Id, change: (items: Message[]
   void qc.invalidateQueries({ queryKey: [...qk.messages(channelId), 'search'] });
 }
 
-type ThreadData = { thread: ForumThread; posts: ForumPost[] };
 
 /** Maps server push events onto the query cache. Production: WebSocket from the Rust backend. */
 export function bindRealtime(qc: QueryClient): () => void {
@@ -63,15 +62,15 @@ export function bindRealtime(qc: QueryClient): () => void {
   };
   /** The loaded community channel lists that hold a channel (normally one). */
   const listsHolding = (channelId: Id) => qc.getQueriesData<Channel[]>({ queryKey: ['channels'] }).filter(([, list]) => list?.some((c) => c.id === channelId)).map(([key]) => key);
-  /** A forum post changed: its thread (if open), the forum's thread list and the board's summaries. */
+  /** A topic changed: its loaded pages, its forum's topic list pages and the board's summaries. */
   const refreshForum = (channelId: Id, threadId: Id) => {
-    void qc.invalidateQueries({ queryKey: qk.thread(threadId) });
-    void qc.invalidateQueries({ queryKey: qk.threads(channelId) });
+    void qc.invalidateQueries({ queryKey: ['topicPage', threadId] });
+    void qc.invalidateQueries({ queryKey: ['topics', channelId] });
     void qc.invalidateQueries({ queryKey: ['forumSummaries'] });
   };
   const isForum = (channelId: Id) => qc.getQueriesData<Channel[]>({ queryKey: ['channels'] }).some(([, list]) => list?.some((c) => c.id === channelId && c.type === 'forum'));
-  /** The loaded thread holding a post, if any: `message.deleted` does not say which thread it was in. */
-  const threadOf = (postId: Id) => qc.getQueriesData<ThreadData>({ queryKey: ['thread'] }).find(([, d]) => d?.posts.some((p) => p.id === postId))?.[1]?.thread.id;
+  /** The loaded topic page holding a post, if any: `message.deleted` does not say which topic it was in. */
+  const threadOf = (postId: Id) => qc.getQueriesData<ForumTopicPage>({ queryKey: ['topicPage'] }).find(([, d]) => d?.posts.some((p) => p.id === postId))?.[1]?.thread.id;
   /**
    * My read reached the newest message this client holds for the channel (typically my own read of the open
    * channel, right after `message.created` refreshed the lists): clear its counts in place rather than refetch.
@@ -104,14 +103,10 @@ export function bindRealtime(qc: QueryClient): () => void {
       }
       case 'forum.thread.created':
       case 'forum.thread.updated':
-        void qc.invalidateQueries({ queryKey: qk.threads(e.thread.channelId) });
-        void qc.invalidateQueries({ queryKey: qk.thread(e.thread.id) });
-        void qc.invalidateQueries({ queryKey: ['forumSummaries'] });
+        refreshForum(e.thread.channelId, e.thread.id);
         break;
       case 'forum.thread.deleted':
-        void qc.invalidateQueries({ queryKey: qk.threads(e.channelId) });
-        void qc.invalidateQueries({ queryKey: qk.thread(e.threadId) });
-        void qc.invalidateQueries({ queryKey: ['forumSummaries'] });
+        refreshForum(e.channelId, e.threadId);
         break;
       case 'message.updated':
         patchMessages(qc, e.message.channelId, (items) => items.map((x) => (x.id === e.message.id ? e.message : x)));
@@ -131,8 +126,8 @@ export function bindRealtime(qc: QueryClient): () => void {
         {
           const threadId = threadOf(e.messageId);
           if (threadId) refreshForum(e.channelId, threadId);
-          else if (qc.getQueryData(qk.threads(e.channelId)) || isForum(e.channelId)) {
-            void qc.invalidateQueries({ queryKey: qk.threads(e.channelId) });
+          else if (qc.getQueriesData({ queryKey: ['topics', e.channelId] }).length || isForum(e.channelId)) {
+            void qc.invalidateQueries({ queryKey: ['topics', e.channelId] });
             void qc.invalidateQueries({ queryKey: ['forumSummaries'] });
           }
         }

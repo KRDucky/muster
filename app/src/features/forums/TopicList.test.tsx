@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { useUi } from '@/stores/uiStore';
 import type { Channel, ForumTopic, GameGroup, TopicListing, User } from '@/types/models';
 
 const A = 'https://a.example';
@@ -152,3 +153,23 @@ describe('pageList', () => {
     expect(pageList(2, 9)).toEqual([1, 2, 3, '…', 9]);
   });
 });
+
+describe('a post opened from elsewhere', () => {
+  beforeEach(() => { vi.clearAllMocks(); pages = { 1: { items: [topic('t1')], tags: [], page: 1, pageCount: 1, total: 1 } }; });
+
+  it('opens the topic at its page, at the post (a link or a notification)', async () => {
+    useUi.setState({ forumFocus: { channelId: forum.id, threadId: `${A}|t9`, page: 3, postNumber: 45 } });
+    show();
+    expect((await screen.findByTestId('topic-page')).textContent).toBe(`${A}|t9 page 3 post 45`);
+    expect(useUi.getState().forumFocus).toBeNull();
+  });
+
+  it("leaves another forum's post alone", async () => {
+    useUi.setState({ forumFocus: { channelId: `${A}|f2`, threadId: `${A}|t9`, page: 3, postNumber: 45 } });
+    show();
+    await screen.findByText('Topic t1');
+    expect(screen.queryByTestId('topic-page')).toBeNull();
+    expect(useUi.getState().forumFocus).not.toBeNull();
+  });
+});
+

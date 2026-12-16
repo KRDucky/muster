@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { channelFromLocation, channelLink } from './channelLink';
+import { channelFromLocation, channelLink, postFromLocation, postLink } from './channelLink';
 
 describe('channel links', () => {
   it('a live channel links to its own server', () => {
@@ -19,5 +19,20 @@ describe('channel links', () => {
     expect(channelFromLocation('/invite/abcd', 'https://a.example')).toBeNull();
     expect(channelFromLocation('/channel/', 'https://a.example')).toBeNull();
     expect(channelFromLocation('/channel/a/b', 'https://a.example')).toBeNull();
+  });
+
+  it('a forum post links to its channel and post on its own server', () => {
+    expect(postLink('https://a.example|f1', 'https://a.example|p3', 'https://web.example')).toBe('https://a.example/channel/f1/post/p3');
+  });
+
+  it('opening a post link names the channel and the post', () => {
+    expect(postFromLocation('/channel/f1/post/p3', 'https://a.example')).toEqual({ channelId: 'https://a.example|f1', postId: 'https://a.example|p3' });
+    expect(postFromLocation(new URL(postLink('https://a.example|f%1', 'https://a.example|p 3', '')).pathname, 'https://a.example'))
+      .toEqual({ channelId: 'https://a.example|f%1', postId: 'https://a.example|p 3' });
+  });
+
+  it('a channel link is not a post link', () => {
+    expect(postFromLocation('/channel/f1', 'https://a.example')).toBeNull();
+    expect(postFromLocation('/channel/f1/post/', 'https://a.example')).toBeNull();
   });
 });

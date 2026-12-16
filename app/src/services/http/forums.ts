@@ -2,7 +2,6 @@ import type { ForumAuthorStats, ForumPost, ForumSummary, ForumThread, ForumTopic
 import type { CollaborationService } from '../types';
 import type { ServerApi } from './serverAccess';
 import { ApiError } from './client';
-import { readAllPages } from './acrossServers';
 import { notAvailable } from './notAvailable';
 import { sameServer, toMessage } from './messages';
 import { tag, tagOrNull, untag } from './scopedId';
@@ -32,18 +31,8 @@ function toPost(origin: string, threadId: string, w: unknown): ForumPost {
   };
 }
 
-const PAGE = '100';
-const pageOf = <T,>(w: unknown, map: (item: unknown) => T) => {
-  if (!isRec(w) || !Array.isArray(w.items)) throw unexpected();
-  return { items: w.items.map(map), nextCursor: str(w.nextCursor) ? w.nextCursor : null };
-};
-const query = (cursor: string | null) => {
-  const q = new URLSearchParams({ limit: PAGE });
-  if (cursor) q.set('cursor', cursor);
-  return q;
-};
 
-type Forums = Pick<CollaborationService, 'listThreads' | 'getForumSummaries' | 'getThread' | 'reply' | 'createThread' | 'updateThread' | 'deleteThread'
+type Forums = Pick<CollaborationService, 'getForumSummaries' | 'reply' | 'createThread' | 'updateThread' | 'deleteThread'
   | 'listTopics' | 'getTopicPage' | 'markTopicRead' | 'markForumAreaRead' | 'locatePost'>;
 
 const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
@@ -129,18 +118,6 @@ export function createForums(api: ServerApi): Forums {
       const w = await api.call(origin, `/forum-posts/${id}`);
       if (!isRec(w) || !str(w.threadId) || !str(w.channelId) || !num(w.postNumber) || !num(w.page)) throw unexpected();
       return { threadId: tag(origin, w.threadId), channelId: tag(origin, w.channelId), postNumber: w.postNumber, page: w.page };
-    },
-    async listThreads(channelId) {
-      const { origin, id } = untag(channelId);
-      return readAllPages(async (cursor) => pageOf(await api.call(origin, `/channels/${id}/threads`, { query: query(cursor) }), (t) => toThread(origin, t)));
-    },
-    async getThread(threadId) {
-      const { origin, id } = untag(threadId);
-      const [thread, posts] = await Promise.all([
-        api.call(origin, `/threads/${id}`).then((t) => toThread(origin, t)),
-        readAllPages(async (cursor) => pageOf(await api.call(origin, `/threads/${id}/posts`, { query: query(cursor) }), (p) => toPost(origin, threadId, p))),
-      ]);
-      return { thread, posts };
     },
     async reply(threadId, body, opts = {}) {
       const { origin, id } = untag(threadId);

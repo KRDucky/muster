@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createForums } from './forums';
-import { fakeApi, page, wireMessage } from './fakeApi.testutil';
+import { fakeApi, wireMessage } from './fakeApi.testutil';
 import { tag } from './scopedId';
 
 const A = 'https://a.example';
@@ -10,27 +10,6 @@ const wireThread = (id: string, extra: object = {}) => ({
 });
 
 describe('live forums', () => {
-  it('lists threads across pages, tagged, with a deleted author as null', async () => {
-    let n = 0;
-    const { api, calls } = fakeApi({ [A]: { 'GET /channels/c1/threads': () => (n++ === 0 ? { items: [wireThread('t1')], nextCursor: 'p2' } : page([wireThread('t2', { authorId: null })])) } });
-    const threads = await createForums(api).listThreads(tag(A, 'c1'));
-    expect(threads.map((t) => [t.id, t.channelId, t.authorId])).toEqual([[tag(A, 't1'), tag(A, 'c1'), tag(A, 'u1')], [tag(A, 't2'), tag(A, 'c1'), null]]);
-    expect(calls[1]?.settings.query?.get('cursor')).toBe('p2');
-  });
-
-  it('opens a thread with every post, oldest first, as posts of that thread', async () => {
-    let n = 0;
-    const att = { id: 'f1', name: 'a.png', sizeBytes: 1, kind: 'image', url: '/api/v1/files/f1' };
-    const { api } = fakeApi({ [A]: {
-      'GET /threads/t1': wireThread('t1'),
-      'GET /threads/t1/posts': () => (n++ === 0 ? { items: [wireMessage('t1', { threadId: 't1' })], nextCursor: 'p2' } : page([wireMessage('m2', { threadId: 't1', replyToId: 't1', attachments: [att] })])),
-    } });
-    const { thread, posts } = await createForums(api).getThread(tag(A, 't1'));
-    expect(thread.title).toBe('Thread t1');
-    expect(posts.map((p) => [p.id, p.threadId, p.replyToId])).toEqual([[tag(A, 't1'), tag(A, 't1'), null], [tag(A, 'm2'), tag(A, 't1'), tag(A, 't1')]]);
-    expect(posts[1]?.attachments?.[0]?.id).toBe(tag(A, 'f1'));
-  });
-
   it('starts a thread and replies, once each even if retried', async () => {
     const { api, calls } = fakeApi({ [A]: { 'POST /channels/c1/threads': wireThread('t9'), 'POST /threads/t9/posts': wireMessage('m3', { threadId: 't9' }) } });
     const forums = createForums(api);

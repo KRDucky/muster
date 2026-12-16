@@ -422,7 +422,6 @@ export function createMockServices(): Services {
       listAcceptances: () => call('pages', () => []),
     },
     collaboration: {
-      listThreads: (cid) => call('collaboration', () => db.threads.filter((t) => t.channelId === cid)),
       getForumSummaries: (communityId) => call('collaboration', () => ({
         forums: db.channels.filter((c) => c.type === 'forum' && c.communityId === communityId).map((c) => {
           const threads = db.threads.filter((t) => t.channelId === c.id).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
@@ -473,7 +472,6 @@ export function createMockServices(): Services {
         const index = postsOf(thread.id).indexOf(post);
         return { threadId: thread.id, channelId: thread.channelId, postNumber: post.number, page: Math.floor(index / POSTS_PER_PAGE) + 1 };
       }),
-      getThread: (tid) => call('collaboration', () => ({ thread: db.threads.find((t) => t.id === tid) ?? notFound('Thread'), posts: postsOf(tid) })),
       reply: (tid, body, opts) => call('collaboration', () => {
         const t = db.threads.find((x) => x.id === tid) ?? notFound('Thread');
         if (t.locked) throw new Error('This thread is locked');

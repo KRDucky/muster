@@ -8,6 +8,8 @@ export interface UiState {
   selectedOccurrence: { eventId: Id; occurrence: string } | null;
   /** The document the documents panels show, with its channel (null when not known, e.g. from a notification). */
   selectedDocument: { id: Id; channelId: Id | null } | null;
+  /** A forum post to show (from a link or a notification): its forum's topic list opens the topic there, then clears it. */
+  forumFocus: { channelId: Id; threadId: Id; page: number; postNumber: number } | null;
   paletteOpen: boolean;
   preferencesOpen: boolean;
   toasts: { id: number; text: string }[];
@@ -20,6 +22,7 @@ export const useUi = create<UiState>()((set, get) => ({
   activeCommunityId: 'vgc',
   selectedOccurrence: null,
   selectedDocument: null,
+  forumFocus: null,
   paletteOpen: false,
   preferencesOpen: false,
   toasts: [],

@@ -80,7 +80,7 @@ const pageQuery = (cursor: string | null) => {
 };
 const nextOf = (w: unknown) => (isRec(w) && str(w.nextCursor) ? w.nextCursor : null);
 
-type Live = Omit<CollaborationService, 'listThreads' | 'getForumSummaries' | 'getThread' | 'reply' | 'createThread' | 'updateThread' | 'deleteThread'
+type Live = Omit<CollaborationService, 'getForumSummaries' | 'reply' | 'createThread' | 'updateThread' | 'deleteThread'
   | 'listTopics' | 'getTopicPage' | 'markTopicRead' | 'markForumAreaRead' | 'locatePost'>;
 
 /** Polls, task lists and forms over HTTP. Every id names its server; calls go there only. */

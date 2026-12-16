@@ -1,5 +1,8 @@
 import { Button } from '@/components/ui/primitives';
 
+/** Posts on a page of a topic, as the server pages them. */
+export const POSTS_PER_PAGE = 20;
+
 /** Which page numbers a pager shows: the first, the last, the current and its neighbours, `…` for each gap. */
 export function pageList(current: number, count: number): (number | '…')[] {
   const keep = [...new Set([1, current - 1, current, current + 1, count])].filter((n) => n >= 1 && n <= count).sort((a, b) => a - b);

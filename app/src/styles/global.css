@@ -251,3 +251,25 @@ img.mu-emote { display: inline-block; width: auto; height: 1.6em; max-width: 4em
 .mu-pages { display: flex; gap: 4px; align-items: center; font-size: 12px; }
 .mu-page { all: unset; cursor: pointer; border: 1px solid var(--mu-line-2); border-radius: 4px; padding: 1px 7px; }
 .mu-page[aria-current='page'] { background: var(--mu-accent); color: var(--mu-accent-text); border-color: var(--mu-accent); }
+
+/* Forum topic page: a strip over each post (the header-strip layout), quotes, spoilers and the reply box. */
+.mu-topic-head { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 4px 12px 8px; }
+.mu-topic-head h2 { font-size: 15px; margin: 0 6px 0 0; }
+.mu-topic-edit { display: flex; gap: 6px; flex-wrap: wrap; padding: 0 12px 8px; }
+.mu-post { background: var(--mu-bg-1); border: 1px solid var(--mu-line); border-radius: var(--mu-radius-lg); margin-top: 8px; scroll-margin-top: 8px; }
+.mu-post-strip { display: flex; gap: 10px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--mu-line); background: var(--mu-bg-0); border-radius: var(--mu-radius-lg) var(--mu-radius-lg) 0 0; font-size: 12px; }
+.mu-post-strip strong { font-size: 13px; color: var(--mu-text); }
+.mu-post-body { padding: 10px 12px; }
+.mu-post-actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 6px; }
+.mu-post-removed { margin-top: 8px; padding: 4px 12px; border: 1px dashed var(--mu-line-2); border-radius: var(--mu-radius-lg); font-size: 12px; color: var(--mu-text-3); }
+.mu-quote { border-left: 3px solid var(--mu-accent-soft); background: var(--mu-bg-2); padding: 6px 10px; margin: 6px 0; color: var(--mu-text-2); }
+.mu-quote-head { font-weight: 600; font-size: 12px; color: var(--mu-text-2); margin-bottom: 2px; }
+.mu-spoiler { background: var(--mu-text-3); color: transparent; border-radius: var(--mu-radius-sm); cursor: pointer; padding: 0 2px; }
+.mu-spoiler:focus-visible { outline: 2px solid var(--mu-accent); outline-offset: 1px; }
+.mu-spoiler.mu-spoiler-shown { background: var(--mu-bg-3); color: inherit; cursor: auto; }
+.mu-spoiler:not(.mu-spoiler-shown) * { visibility: hidden; }
+.mu-prose details { border: 1px solid var(--mu-line); border-radius: var(--mu-radius); padding: 4px 8px; margin: 6px 0; }
+.mu-prose summary { cursor: pointer; font-weight: 600; }
+.mu-topic-closed { margin: 0; padding: 10px 12px; border-top: 1px solid var(--mu-line); font-size: 12px; color: var(--mu-text-3); }
+.mu-reply-box { display: grid; gap: 6px; padding: 8px 12px; border-top: 1px solid var(--mu-line); }
+.mu-reply-tools { display: flex; gap: 2px; }

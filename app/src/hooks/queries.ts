@@ -36,12 +36,10 @@ export const qk = {
   posts: (channelId: Id) => ['posts', channelId] as const,
   page: (channelId: Id) => ['page', channelId] as const,
   permissions: (communityId: Id) => ['permissions', communityId] as const,
-  threads: (ch: Id) => ['threads', ch] as const,
   forumSummaries: (c: Id) => ['forumSummaries', c] as const,
   tasks: (ch: Id | null) => ['tasks', ch ?? 'mine'] as const,
   polls: (ch: Id) => ['polls', ch] as const,
   form: (ch: Id) => ['form', ch] as const,
-  thread: (id: Id) => ['thread', id] as const,
   topics: (ch: Id, page: number, tag: string | null = null) => ['topics', ch, page, tag] as const,
   topicPage: (id: Id, page: number) => ['topicPage', id, page] as const,
   file: (id: Id) => ['file', id] as const,
@@ -141,8 +139,6 @@ export const useRevisions = (id: Id) => useQuery({ queryKey: qk.revisions(id), q
 export const useDocComments = (id: Id) => useQuery({ queryKey: qk.comments(id), queryFn: () => services().documents.listComments(id), enabled: !!id, refetchInterval: 60_000 });
 export const useMedia = (ch: Id, kind?: 'image' | 'video') => useQuery({ queryKey: qk.media(ch, kind), queryFn: () => services().files.listMedia(ch, kind) });
 export const useForumSummaries = (communityId: Id | null | undefined) => useQuery({ queryKey: qk.forumSummaries(communityId ?? ''), queryFn: () => services().collaboration.getForumSummaries(communityId!), enabled: !!communityId, refetchInterval: 60_000 });
-export const useThreads = (ch: Id) => useQuery({ queryKey: qk.threads(ch), queryFn: () => services().collaboration.listThreads(ch) });
-export const useThread = (id: Id) => useQuery({ queryKey: qk.thread(id), queryFn: () => services().collaboration.getThread(id) });
 /** A numbered page of a forum's topics (25 a page). */
 export const useTopics = (ch: Id, page: number, tag: string | null = null) => useQuery({ queryKey: qk.topics(ch, page, tag), queryFn: () => services().collaboration.listTopics(ch, page, tag), placeholderData: keepPreviousData });
 /** A numbered page of a topic's posts (20 a page), with its authors' stats. */

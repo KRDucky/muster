@@ -1,19 +1,18 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Lock, Pin, Plus } from 'lucide-react';
 import type { Channel, ForumTopic, Id } from '@/types/models';
 import { services } from '@/services/container';
-import { useGroups, useTopics, useUsers } from '@/hooks/queries';
+import { useTopics, useUsers } from '@/hooks/queries';
 import { Avatar, Button, Chip } from '@/components/ui/primitives';
 import { QueryState, StateMessage } from '@/components/ui/QueryState';
-import { openForumBoard } from '@/features/workspaces/actions';
-import { groupOfChannel } from '@/features/communities/groups';
 import { formatDateTime } from '@/lib/dates';
-import { Pager } from './Pages';
+import { useUi, type UiState } from '@/stores/uiStore';
+import { Pager, POSTS_PER_PAGE } from './Pages';
 import { TopicPage } from './TopicPage';
+import { ForumCrumbs } from './Crumbs';
 
-/** Posts on a page of a topic, as the server pages them. */
-export const POSTS_PER_PAGE = 20;
+export { POSTS_PER_PAGE };
 const pagesOf = (posts: number) => Math.max(1, Math.ceil(posts / POSTS_PER_PAGE));
 
 /** "Jun", "Jun and Ana", "Jun, Ana and 12 others": the latest repliers by name, then how many more replied. */
@@ -37,17 +36,25 @@ export function TopicList({ channel }: { channel: Channel }) {
   const [open, setOpen] = useState<Open | null>(null);
   const [composing, setComposing] = useState(false);
   const query = useTopics(channel.id, page, tag);
-  const groups = useGroups(channel.communityId).data;
   const topics = query.data?.items ?? [];
   const people = useUsers([...new Set(topics.flatMap((t) => [t.authorId, t.lastPosterId, ...t.recentRepliers.slice(0, 2)].filter((id): id is Id => !!id)))]).data ?? [];
   const nameOf = (id: Id | null) => (id ? people.find((u) => u.id === id)?.displayName ?? 'Someone' : 'Deleted account');
   const filter = (next: string | null) => { setTag(next); setPage(1); };
+  // A post opened from a link or a notification: this forum's, so show its topic page here (now, or when it comes).
+  useEffect(() => {
+    const take = (focus: UiState['forumFocus']) => {
+      if (focus?.channelId !== channel.id) return;
+      useUi.getState().set({ forumFocus: null });
+      setComposing(false);
+      setOpen({ threadId: focus.threadId, page: focus.page, focusPost: focus.postNumber });
+    };
+    take(useUi.getState().forumFocus);
+    return useUi.subscribe((s) => take(s.forumFocus));
+  }, [channel.id]);
 
   if (open) return <TopicPage key={`${open.threadId} ${open.page}`} threadId={open.threadId} channel={channel} page={open.page} focusPost={open.focusPost} onBack={() => setOpen(null)} />;
   if (composing) return <NewTopic channelId={channel.id} onDone={(id) => { setComposing(false); if (id) setOpen({ threadId: id, page: 1 }); }} />;
 
-  const groupId = channel.communityId ? groupOfChannel({ groupId: channel.groupId, communityId: channel.communityId }) : null;
-  const category = groups?.find((g) => g.id === groupId)?.categories.find((c) => c.channelIds.includes(channel.id) && !c.id.endsWith('#uncategorized'));
   const openTopic = (t: ForumTopic, at?: number) => setOpen(at !== undefined ? { threadId: t.id, page: at }
     : t.firstUnreadNumber ? { threadId: t.id, page: pagesOf(t.firstUnreadNumber), focusPost: t.firstUnreadNumber } : { threadId: t.id, page: 1 });
   const card = (t: ForumTopic) => {
@@ -81,13 +88,7 @@ export function TopicList({ channel }: { channel: Channel }) {
   return (
     <div className="mu-panel">
       <div style={{ padding: '8px 12px 0' }}>
-        <nav aria-label="Breadcrumb" className="mu-crumbs">
-          {channel.communityId && groupId
-            ? <button type="button" className="mu-link-button" onClick={() => openForumBoard(channel.communityId!, groupId)}>Forum</button>
-            : <span>Forum</span>}
-          {category && <><span aria-hidden>›</span><span>{category.name}</span></>}
-          <span aria-hidden>›</span><span aria-current="page">{channel.name}</span>
-        </nav>
+        <ForumCrumbs channel={channel} />
         <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', padding: '4px 0 8px' }}>
           <h2 style={{ fontSize: 15, margin: '0 6px 0 0' }}>{channel.name}</h2>
           {!!query.data?.tags.length && <>

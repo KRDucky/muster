@@ -180,7 +180,6 @@ export interface PagesService {
 export interface TaskInput { title: string; assigneeId?: Id | null; due?: string | null; priority?: TaskItem['priority'] }
 
 export interface CollaborationService {
-  listThreads(channelId: Id): Promise<ForumThread[]>;
   /** The community's forum board: each forum channel the member can view, with counts, its latest thread and unread; and the newest member. */
   getForumSummaries(communityId: Id): Promise<ForumBoardData>;
   /** Page `page` (from 1) of a forum's topics, 25 a page, pinned first; with `tag`, only topics carrying it (across every page). */
@@ -193,7 +192,6 @@ export interface CollaborationService {
   markForumAreaRead(communityId: Id, groupId: Id | null): Promise<void>;
   /** Where a forum post is, for links and notifications. */
   locatePost(postId: Id): Promise<ForumPostLocation>;
-  getThread(threadId: Id): Promise<{ thread: ForumThread; posts: ForumPost[] }>;
   reply(threadId: Id, body: string, opts?: { replyToId?: Id; markup?: MessageMarkup }): Promise<ForumPost>;
   createThread(channelId: Id, input: { title: string; tags: string[]; body: string }): Promise<ForumThread>;
   /** The author or a moderator changes title and tags; moderators pin and lock (API.md "Forums"). */
