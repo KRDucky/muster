@@ -35,4 +35,8 @@ describe('channel links', () => {
     expect(postFromLocation('/channel/f1', 'https://a.example')).toBeNull();
     expect(postFromLocation('/channel/f1/post/', 'https://a.example')).toBeNull();
   });
+  it('ignores a link that is not valid URL encoding', () => {
+    expect(postFromLocation('/channel/f1/post/%ZZ', 'https://a.example')).toBeNull();
+    expect(channelFromLocation('/channel/%ZZ', 'https://a.example')).toBeNull();
+  });
 });

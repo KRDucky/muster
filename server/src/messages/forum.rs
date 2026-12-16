@@ -503,6 +503,12 @@ async fn list(
         .await
         .map(|page| Json(Listing::Numbered(page)));
     }
+    if tag.is_some() {
+        return Err(ApiError::validation([(
+            "tag",
+            "Filtering by tag needs a page",
+        )]));
+    }
     let after = page
         .cursor
         .as_deref()

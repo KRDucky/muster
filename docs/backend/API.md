@@ -1774,7 +1774,8 @@ against the message rate limit.
   pages of 25 (`N` from 1; anything else is `400` on `page`):
   `{ items, tags, page, pageCount, total }`. A page past the last has no
   `items`. With `tag`, only threads carrying that tag (exact match) are
-  listed and counted; an empty `tag` is no filter. `tags` is every tag used in the forum, sorted,
+  listed and counted; an empty `tag` is no filter, and `tag` without
+  `page` is `400`. `tags` is every tag used in the forum, sorted,
   whatever the filter (the filter's choices).
   Each item is a thread plus what its card shows: `preview` (the opening
   post's first line with text, without Markdown markers, at most 140

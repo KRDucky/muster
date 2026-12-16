@@ -27877,6 +27877,8 @@ async fn forum_topics_filter_by_tag() {
         (json!(28), json!(2))
     );
     assert_eq!(guides["items"].as_array().unwrap().len(), 3);
+    let (status, _, body) = get("tag=Bug").await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
     let (_, _, empty) = get("page=1&tag=").await;
     assert_eq!(empty["total"], all["total"], "an empty tag is no filter");
     let (_, _, none) = get("page=1&tag=Nope").await;
