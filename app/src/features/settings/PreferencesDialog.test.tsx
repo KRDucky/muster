@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -72,6 +72,25 @@ describe('preferences: voice quality', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Test connection' }));
     expect(await screen.findByText("Couldn't test the connection: Too many requests")).toBeTruthy();
     expect(await screen.findByText('Upload 0.4 Mbps · 40 ms · recommended: High quality')).toBeTruthy();
+  });
+
+  it("keeps each server's test state apart when switching community mid-test", async () => {
+    // Opsnet's test hangs until released; frontier's (Blockhaus) fails.
+    let release: () => void = () => undefined;
+    const ok = { uploadKbps: 20000, rttMs: 40, testedAt: '2026-12-16T00:00:00Z' };
+    vi.spyOn(fresh.servers, 'testConnection').mockImplementation((server) => server === 'opsnet'
+      ? new Promise((resolve) => { release = () => resolve(ok); })
+      : Promise.reject(new ApiError('rate_limited', 'Too many requests', 429)));
+    openVoice();
+    expect((await screen.findByRole('button', { name: 'Testing…' })).hasAttribute('disabled')).toBe(true);
+    act(() => useUi.setState({ activeCommunityId: 'blk' }));
+    expect(await screen.findByText("Couldn't test the connection: Too many requests")).toBeTruthy();
+    // Back on Vanguard: Blockhaus's failure isn't shown, and opsnet is still testing.
+    act(() => useUi.setState({ activeCommunityId: 'vgc' }));
+    expect(screen.queryByText(/Couldn't test the connection/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Testing…' })).toBeTruthy();
+    await act(async () => release());
+    expect(await screen.findByRole('button', { name: 'Test connection' })).toBeTruthy();
   });
 
   it('disables qualities above the community limit', async () => {

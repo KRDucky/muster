@@ -44,16 +44,25 @@ function VoiceQuality({ setAudio }: { setAudio: (patch: Partial<AudioSettings>) 
   // Only once the limit is known: before that a recommendation could be above it.
   const recommended = test && limit ? recommendProfile(test, limit) : undefined;
   const auto = audio.auto !== false;
-  const [testing, setTesting] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
+  // Per server: a test for one community's server can still be running after switching to another.
+  const [running, setRunning] = useState<ReadonlySet<string>>(new Set());
+  const [problems, setProblems] = useState<Readonly<Record<string, string>>>({});
+  const testing = !!serverId && running.has(serverId);
+  const problem = serverId ? problems[serverId] : undefined;
   const tried = useRef(new Set<string>());
 
   const run = useCallback(async (server: string) => {
-    setTesting(true); setProblem(null);
+    const without = <T,>(record: Readonly<Record<string, T>>) => Object.fromEntries(Object.entries(record).filter(([k]) => k !== server));
+    setRunning((r) => new Set(r).add(server));
+    setProblems(without);
     try {
       const result = await services().servers.testConnection(server);
       useSettings.getState().set({ connectionTests: { ...useSettings.getState().connectionTests, [server]: result } });
-    } catch (e) { setProblem(problemOf(e)); } finally { setTesting(false); }
+    } catch (e) {
+      setProblems((p) => ({ ...p, [server]: problemOf(e) }));
+    } finally {
+      setRunning((r) => { const next = new Set(r); next.delete(server); return next; });
+    }
   }, []);
   // The first time this tab opens for a server never tested: test once on its own.
   useEffect(() => {
