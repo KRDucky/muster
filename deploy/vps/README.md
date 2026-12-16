@@ -78,6 +78,12 @@ your community. On `/admin` → Registration you can change it:
   left, then **Discover servers**, open the **Connect by address** tab, enter
   `https://<your domain>` and press **Check**. Then press **Connect and sign in**, and create an
   account or sign in.
+- **Linux (alpha, x86_64):** download one of these from the release:
+  - `Muster-<version>-alpha-linux-x86_64.AppImage` runs on any distribution: `chmod +x` it, then run it.
+  - `Muster-<version>-alpha-linux-amd64.deb` installs on Debian and Ubuntu: `sudo apt install ./Muster-…deb`.
+  - `Muster-<version>-alpha-linux-x86_64.rpm` installs on Fedora and openSUSE: `sudo dnf install ./Muster-…rpm`.
+  Then connect the same way as on Windows. The app keeps your sign-in in the desktop keyring
+  (GNOME Keyring or KWallet).
 
 What works in this alpha: accounts, communities, channels and messages (send, edit, reply,
 reactions, pins, search, unread counts, live updates). Other areas show "Not available on this
