@@ -38,7 +38,7 @@ export function TopicList({ channel }: { channel: Channel }) {
   const [composing, setComposing] = useState(false);
   const query = useTopics(channel.id, page, tag);
   const topics = query.data?.items ?? [];
-  const people = useUsers([...new Set(topics.flatMap((t) => [t.authorId, t.lastPosterId, ...t.recentRepliers.slice(0, 2)].filter((id): id is Id => !!id)))]).data ?? [];
+  const people = useUsers([...new Set(topics.flatMap((t) => [t.authorId, t.lastPosterId, ...t.recentRepliers.slice(0, 3)].filter((id): id is Id => !!id)))]).data ?? [];
   const nameOf = (id: Id | null) => (id ? people.find((u) => u.id === id)?.displayName ?? 'Someone' : 'Deleted account');
   const filter = (next: string | null) => { setTag(next); setPage(1); };
   // A post opened from a link or a notification: this forum's, so show its topic page here (now, or when it comes).

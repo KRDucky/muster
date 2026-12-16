@@ -24,7 +24,8 @@ export function toThread(origin: string, w: unknown): ForumThread {
 /** A thread's post is a message of its channel with `threadId` and `postNumber` set (API.md "Forums"). */
 function toPost(origin: string, threadId: string, w: unknown): ForumPost {
   const m = toMessage(origin, w);
-  const number = isRec(w) && typeof w.postNumber === 'number' ? w.postNumber : 0;
+  if (!isRec(w) || typeof w.postNumber !== 'number') throw unexpected();
+  const number = w.postNumber;
   return {
     id: m.id, threadId: m.threadId ?? threadId, number, authorId: m.authorId, body: m.body, markup: m.markup,
     createdAt: m.createdAt, editedAt: m.editedAt, replyToId: m.replyToId, attachments: m.attachments,
@@ -101,7 +102,9 @@ export function createForums(api: ServerApi): Forums {
         api.call(origin, `/threads/${id}/posts`, { query: new URLSearchParams({ page: String(page) }) }),
       ]);
       const listed = numberedOf(w, (p) => toPost(origin, threadId, p));
-      return { thread, posts: listed.items, authors: toAuthors(origin, listed.raw.authors), page: listed.page, pageCount: listed.pageCount, total: listed.total };
+      const previousNumber = listed.raw.previousNumber ?? null;
+      if (!(previousNumber === null || num(previousNumber))) throw unexpected();
+      return { thread, posts: listed.items, authors: toAuthors(origin, listed.raw.authors), previousNumber, page: listed.page, pageCount: listed.pageCount, total: listed.total };
     },
     async markTopicRead(threadId, number) {
       const { origin, id } = untag(threadId);

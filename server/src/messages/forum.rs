@@ -109,10 +109,23 @@ fn preview(body: &str) -> String {
     let line = body
         .lines()
         .map(|line| {
-            line.trim()
+            let line: Vec<char> = line
+                .trim()
                 .trim_start_matches(['#', '>', '-', '+', '*'])
                 .trim()
-                .replace(['*', '_', '`', '~'], "")
+                .chars()
+                .collect();
+            // A marker between two letters or digits is part of the word (`snake_case`).
+            let inside = |i: usize| {
+                i > 0
+                    && line[i - 1].is_alphanumeric()
+                    && line.get(i + 1).is_some_and(|c| c.is_alphanumeric())
+            };
+            line.iter()
+                .enumerate()
+                .filter(|&(i, c)| !matches!(c, '*' | '_' | '`' | '~') || inside(i))
+                .map(|(_, c)| *c)
+                .collect::<String>()
         })
         .find(|line| !line.trim().is_empty())
         .unwrap_or_default();
@@ -480,9 +493,15 @@ async fn list(
 ) -> ApiResult<Json<Listing>> {
     let (page, number, tag) = query.split();
     if let Some(number) = number.number()? {
-        return numbered_topics(&state, session.user_id, id, number, tag.as_deref())
-            .await
-            .map(|page| Json(Listing::Numbered(page)));
+        return numbered_topics(
+            &state,
+            session.user_id,
+            id,
+            number,
+            tag.as_deref().filter(|t| !t.is_empty()),
+        )
+        .await
+        .map(|page| Json(Listing::Numbered(page)));
     }
     let after = page
         .cursor
@@ -886,8 +905,12 @@ struct AuthorStats {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Authors {
     authors: std::collections::HashMap<Uuid, AuthorStats>,
+    /// The number of the last post before this page (`null` on the first),
+    /// so a gap at the page's start can be shown.
+    previous_number: Option<i32>,
 }
 
 #[derive(Serialize)]
@@ -943,6 +966,31 @@ async fn posts(
     ))))
 }
 
+/// The forum channels of `community` that `user` can see.
+async fn visible_forums(
+    conn: &mut PgConnection,
+    community: Uuid,
+    user: Uuid,
+) -> ApiResult<Vec<Uuid>> {
+    let me = permissions::check_shared(conn, community, user, Need::View).await?;
+    let forums: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT id, group_id, category_id FROM channels WHERE community_id = $1 AND type = 'forum'",
+    )
+    .bind(community)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(forums
+        .into_iter()
+        .filter(|(channel, group, category)| {
+            me.is_owner
+                || me
+                    .in_channel(*group, *category, *channel)
+                    .contains(&Permission::ChannelsView)
+        })
+        .map(|(channel, _, _)| channel)
+        .collect())
+}
+
 /// Page `number` of `thread`'s posts, by post number, with their authors.
 async fn numbered_posts(
     state: &AppState,
@@ -971,20 +1019,37 @@ async fn numbered_posts(
     let mut ids: Vec<Uuid> = rows.iter().filter_map(|post| post.author_id).collect();
     ids.sort_unstable();
     ids.dedup();
-    // Forum posts by author go through messages_forum_author_idx.
+    // Forum posts by author, in the forums the reader can see, go through
+    // messages_forum_author_idx.
+    let visible = match access.community() {
+        Some(community) => visible_forums(&mut tx, community, user).await?,
+        None => Vec::new(),
+    };
     let stats: Vec<(Uuid, i64, Option<OffsetDateTime>)> = sqlx::query_as(
         "SELECT a.id,
-                (SELECT count(*) FROM messages p JOIN channels c ON c.id = p.channel_id
+                (SELECT count(*) FROM messages p
                   WHERE p.author_id = a.id AND p.thread_id IS NOT NULL
-                    AND c.community_id = $2),
+                    AND p.channel_id = ANY($3)),
                 cm.joined_at
          FROM unnest($1::uuid[]) AS a(id)
          LEFT JOIN community_members cm ON cm.community_id = $2 AND cm.user_id = a.id",
     )
     .bind(&ids)
     .bind(access.community())
+    .bind(&visible)
     .fetch_all(&mut *tx)
     .await?;
+    let previous_number: Option<i32> =
+        match rows.first().and_then(|post| post.post_number) {
+            Some(first) => sqlx::query_scalar(
+                "SELECT max(post_number) FROM messages WHERE thread_id = $1 AND post_number < $2",
+            )
+            .bind(thread)
+            .bind(first)
+            .fetch_one(&mut *tx)
+            .await?,
+            None => None,
+        };
     tx.commit().await?;
     let authors = stats
         .into_iter()
@@ -1000,7 +1065,10 @@ async fn numbered_posts(
         .collect();
     Ok(Numbered::new(
         rows,
-        Authors { authors },
+        Authors {
+            authors,
+            previous_number,
+        },
         number,
         total,
         POSTS_PER_PAGE,
@@ -1212,6 +1280,11 @@ mod tests {
     fn previews_take_the_first_line_of_text() {
         assert_eq!(preview("## Hello\n\nworld"), "Hello");
         assert_eq!(preview("\n\n> **Quoted** _text_"), "Quoted text");
+        // Markers inside a word are the word's own.
+        assert_eq!(
+            preview("Fix my_variable in *config* and `snake_case`"),
+            "Fix my_variable in config and snake_case"
+        );
         assert_eq!(preview(""), "");
         let long = preview(&"word ".repeat(40));
         assert_eq!(long.chars().count(), MAX_PREVIEW);

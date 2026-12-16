@@ -69,6 +69,12 @@ describe('TopicList', () => {
     expect(within(card).getByText('New posts')).toBeTruthy();
   });
 
+  it("puts each of the three latest repliers' own initials on the card", async () => {
+    show();
+    const card = await screen.findByRole('article', { name: 'Best headset under $100?' });
+    await waitFor(() => expect([...card.querySelectorAll('.mu-topic-repliers .mu-avatar')].map((a) => a.textContent)).toEqual(['JU', 'AN', 'DE']));
+  });
+
   it('puts pinned topics in their own block on top', async () => {
     show();
     const pinned = await screen.findByRole('region', { name: 'Pinned' });

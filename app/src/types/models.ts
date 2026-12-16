@@ -271,7 +271,8 @@ export interface ForumPost { id: Id; threadId: Id; number: number; authorId: Id 
 /** What a post's header strip shows about its author: forum posts in the community, and when they joined (`null` if they left). */
 export interface ForumAuthorStats { postCount: number; joinedAt: IsoDateTime | null }
 /** One page of a topic. */
-export interface ForumTopicPage { thread: ForumThread; posts: ForumPost[]; authors: Record<Id, ForumAuthorStats>; page: number; pageCount: number; total: number }
+/** `previousNumber`: the last post before this page (`null` on the first), so a gap at its start shows. */
+export interface ForumTopicPage { thread: ForumThread; posts: ForumPost[]; authors: Record<Id, ForumAuthorStats>; previousNumber: number | null; page: number; pageCount: number; total: number }
 /** Where a forum post is. */
 export interface ForumPostLocation { threadId: Id; channelId: Id; postNumber: number; page: number }
 /** `channelId` null = a personal task; `due` a calendar day `YYYY-MM-DD`; `creatorId` null once that account is gone. */

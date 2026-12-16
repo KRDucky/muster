@@ -27493,6 +27493,9 @@ async fn forum_post_pages_and_locator() {
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
     let (status, _) = locate(&owner, &hidden).await;
     assert_eq!(status, StatusCode::OK);
+    // Post counts leave out what the reader can't see: the member's topic there.
+    let stats = &page(1).await["authors"][member_id.to_string()];
+    assert_eq!(stats["postCount"], 44, "{stats}");
     let (_, _, general) = h
         .call(
             Method::POST,
@@ -27874,6 +27877,8 @@ async fn forum_topics_filter_by_tag() {
         (json!(28), json!(2))
     );
     assert_eq!(guides["items"].as_array().unwrap().len(), 3);
+    let (_, _, empty) = get("page=1&tag=").await;
+    assert_eq!(empty["total"], all["total"], "an empty tag is no filter");
     let (_, _, none) = get("page=1&tag=Nope").await;
     assert_eq!(
         (none["total"].clone(), none["items"].clone()),
@@ -27905,6 +27910,29 @@ async fn forum_first_unread_page_counts_removed_posts() {
             card["firstUnreadPage"].clone()
         ),
         (json!(23), json!(1))
+    );
+    // A page names the post before it, so a gap at its start shows too.
+    sqlx::query("DELETE FROM messages WHERE thread_id = $1 AND post_number = 26")
+        .bind(Uuid::parse_str(&topic).unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let posts = |n: i64| {
+        let (h, member, path) = (
+            &h,
+            &member,
+            format!("/api/v1/threads/{topic}/posts?page={n}"),
+        );
+        async move { h.call(Method::GET, &path, Some(member), None).await.2 }
+    };
+    assert_eq!(posts(1).await["previousNumber"], Value::Null);
+    let second = posts(2).await;
+    assert_eq!(
+        (
+            second["items"][0]["postNumber"].clone(),
+            second["previousNumber"].clone()
+        ),
+        (json!(27), json!(25))
     );
     // Nothing unread: no page either.
     read_topic(&h, &member, &topic, 30).await;

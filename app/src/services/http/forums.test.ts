@@ -11,7 +11,7 @@ const wireThread = (id: string, extra: object = {}) => ({
 
 describe('live forums', () => {
   it('starts a thread and replies, once each even if retried', async () => {
-    const { api, calls } = fakeApi({ [A]: { 'POST /channels/c1/threads': wireThread('t9'), 'POST /threads/t9/posts': wireMessage('m3', { threadId: 't9' }) } });
+    const { api, calls } = fakeApi({ [A]: { 'POST /channels/c1/threads': wireThread('t9'), 'POST /threads/t9/posts': wireMessage('m3', { threadId: 't9', postNumber: 2 }) } });
     const forums = createForums(api);
     const t = await forums.createThread(tag(A, 'c1'), { title: 'Loadouts', tags: ['Guide', 'C2'], body: 'Here' });
     expect(t.id).toBe(tag(A, 't9'));
@@ -78,7 +78,16 @@ describe('live forums', () => {
     expect(page.thread.id).toBe(tag(A, 't1'));
     expect(page.posts.map((p) => [p.id, p.number])).toEqual([[tag(A, 'm41'), 41]]);
     expect(page.authors).toEqual({ [tag(A, 'u1')]: { postCount: 38, joinedAt: '2026-11-02T00:00:00Z' } });
-    expect(page).toMatchObject({ page: 3, pageCount: 3, total: 45 });
+    expect(page).toMatchObject({ page: 3, pageCount: 3, total: 45, previousNumber: null });
+  });
+
+  it('reads the post before the page, and refuses a post without its number', async () => {
+    const posts = (item: unknown) => fakeApi({ [A]: {
+      'GET /threads/t1': wireThread('t1'),
+      'GET /threads/t1/posts': { items: [item], authors: {}, previousNumber: 40, page: 3, pageCount: 3, total: 45 },
+    } }).api;
+    expect((await createForums(posts(wireMessage('m41', { threadId: 't1', postNumber: 41 }))).getTopicPage(tag(A, 't1'), 3)).previousNumber).toBe(40);
+    await expect(createForums(posts(wireMessage('m41', { threadId: 't1' }))).getTopicPage(tag(A, 't1'), 3)).rejects.toThrow();
   });
 
   it('marks a topic and a forum area read, and locates a post', async () => {

@@ -155,7 +155,7 @@ export function TopicPage({ threadId, channel, page: firstPage, focusPost, onBac
     <div className="mu-panel">
       <div style={{ padding: '8px 12px 0' }}><ForumCrumbs channel={channel} onForum={onBack} topic={query.data?.thread.title} /></div>
       <QueryState query={query}>
-        {({ thread, posts, authors, pageCount }) => {
+        {({ thread, posts, authors, previousNumber, pageCount }) => {
           const mine = !!me && thread.authorId === me.id;
           const mayReply = !thread.locked || moderator;
           const pager = <Pager page={page} count={pageCount} onPage={(n) => { setTarget(undefined); setPage(n); }} />;
@@ -181,8 +181,8 @@ export function TopicPage({ threadId, channel, page: firstPage, focusPost, onBac
               {posts.map((p, i) => {
                 const author = nameOf(p.authorId);
                 const stats = p.authorId ? authors[p.authorId] : undefined;
-                const previous = posts[i - 1]?.number;
-                const gap = previous === undefined ? [] : Array.from({ length: Math.max(0, p.number - previous - 1) }, (_, k) => previous + k + 1);
+                const previous = i === 0 ? previousNumber : posts[i - 1]?.number;
+                const gap = previous == null ? [] : Array.from({ length: Math.max(0, p.number - previous - 1) }, (_, k) => previous + k + 1);
                 return (
                   <Fragment key={p.id}>
                     {gap.map((n) => <div key={`gone${n}`} className="mu-post-removed">Post #{n} removed</div>)}

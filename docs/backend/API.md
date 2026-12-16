@@ -1774,7 +1774,7 @@ against the message rate limit.
   pages of 25 (`N` from 1; anything else is `400` on `page`):
   `{ items, tags, page, pageCount, total }`. A page past the last has no
   `items`. With `tag`, only threads carrying that tag (exact match) are
-  listed and counted. `tags` is every tag used in the forum, sorted,
+  listed and counted; an empty `tag` is no filter. `tags` is every tag used in the forum, sorted,
   whatever the filter (the filter's choices).
   Each item is a thread plus what its card shows: `preview` (the opening
   post's first line with text, without Markdown markers, at most 140
@@ -1792,9 +1792,11 @@ against the message rate limit.
 - `GET /api/v1/threads/{id}/posts?cursor&limit`: oldest first, the opening
   post first.
 - `GET /api/v1/threads/{id}/posts?page=N`: numbered pages of 20 posts by
-  `postNumber`: `{ items, authors, page, pageCount, total }`. `authors` maps
-  each author on the page to `{ postCount, joinedAt }`: their posts in this
-  community's forums, and when they joined it (`null` if they left).
+  `postNumber`: `{ items, authors, previousNumber, page, pageCount, total }`.
+  `authors` maps each author on the page to `{ postCount, joinedAt }`: their
+  posts in this community's forums the caller can view, and when they joined
+  it (`null` if they left). `previousNumber` is the last post before this
+  page (`null` on the first), so a gap at the page's start can be shown.
 - `GET /api/v1/forum-posts/{id}` → `{ threadId, channelId, postNumber,
   page }`: where a forum post is, for links and notifications. `404` for a
   chat message, or a post in a forum the caller can't view.

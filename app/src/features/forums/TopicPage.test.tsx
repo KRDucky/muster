@@ -16,7 +16,7 @@ let role: Community['myRole'] = 'Member';
 const thread = (extra: Partial<ForumThread> = {}): ForumThread => ({ id: T, channelId: `${A}|f1`, title: 'Loadouts', tags: ['Guide'], authorId: `${A}|u2`, replyCount: 2, lastActivityAt: '2026-12-11T10:00:00Z', pinned: false, locked: false, ...extra });
 const post = (n: number, extra: Partial<ForumPost> = {}): ForumPost => ({ id: `${A}|p${n}`, threadId: T, number: n, authorId: `${A}|u2`, body: `Body of ${n}`, markup: 'markdown', createdAt: '2026-12-11T10:00:00Z', editedAt: null, replyToId: null, ...extra });
 const topicPage = (posts: ForumPost[], extra: Partial<ForumTopicPage> = {}): ForumTopicPage => ({
-  thread: thread(), posts, authors: { [`${A}|u2`]: { postCount: 38, joinedAt: '2026-11-03T10:00:00Z' } }, page: 1, pageCount: 1, total: posts.length, ...extra,
+  thread: thread(), posts, authors: { [`${A}|u2`]: { postCount: 38, joinedAt: '2026-11-03T10:00:00Z' } }, previousNumber: null, page: 1, pageCount: 1, total: posts.length, ...extra,
 });
 const collaboration = {
   getTopicPage: vi.fn(async (_t: string, page: number) => topicPage([post(1), post(3)], { page })),
@@ -141,6 +141,14 @@ describe('topic page', () => {
     const mine = await screen.findByRole('article', { name: 'Post #22 by Bob' });
     await waitFor(() => expect(scrolled).toContain(mine));
     expect(collaboration.getTopicPage).not.toHaveBeenCalledWith(T, 2);
+  });
+
+  it('shows a removed post between the last page and this one', async () => {
+    collaboration.getTopicPage.mockImplementation(async (_t: string, page: number) => topicPage([post(27)], { page, pageCount: 2, previousNumber: 25 }));
+    show({ page: 2 });
+    await screen.findByRole('article', { name: 'Post #27 by Bob' });
+    expect(screen.getByText('Post #26 removed')).toBeTruthy();
+    expect(screen.queryByText('Post #25 removed')).toBeNull();
   });
 
   it('shows the last page when asked for one past the end', async () => {

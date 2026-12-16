@@ -456,7 +456,7 @@ export function createMockServices(): Services {
         const authors = Object.fromEntries([...new Set(posts.flatMap((p) => (p.authorId ? [p.authorId] : [])))].map((id) => [id, {
           postCount: db.forumPosts.filter((p) => p.authorId === id).length, joinedAt: '2026-01-15T00:00:00Z',
         }]));
-        return { thread, posts, authors, page, pageCount: Math.ceil(all.length / POSTS_PER_PAGE), total: all.length };
+        return { thread, posts, authors, previousNumber: all[(page - 1) * POSTS_PER_PAGE - 1]?.number ?? null, page, pageCount: Math.ceil(all.length / POSTS_PER_PAGE), total: all.length };
       }),
       markTopicRead: (tid, number) => call('collaboration', () => {
         const last = postsOf(tid).at(-1)?.number ?? 0;
