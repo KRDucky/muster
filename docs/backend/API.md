@@ -1829,8 +1829,9 @@ the same post.
 **Read markers.** Each member has a marker per thread: the highest post
 number read. A thread is unread while it has posts after the marker,
 written by others and sent since the member last joined the community; on
-numbered pages each thread has `unread` and `firstUnreadNumber` (`null`
-when nothing is unread). Leaving the community forgets its markers. When
+numbered pages each thread has `unread`, `firstUnreadNumber` and
+`firstUnreadPage` (both `null` when nothing is unread; the page counts posts
+by position, since removed posts leave gaps in the numbers). Leaving the community forgets its markers. When
 markers arrived, each started from the member's read position in that
 forum channel.
 

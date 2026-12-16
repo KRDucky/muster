@@ -48,11 +48,11 @@ const toTopic = (origin: string, w: unknown): ForumTopic => {
   const thread = toThread(origin, w);
   if (!isRec(w) || typeof w.preview !== 'string' || !num(w.lastPostNumber) || !(w.lastPosterId === null || str(w.lastPosterId))
     || !Array.isArray(w.recentRepliers) || !w.recentRepliers.every(str) || !num(w.replierCount) || typeof w.unread !== 'boolean'
-    || !(w.firstUnreadNumber === null || num(w.firstUnreadNumber))) throw unexpected();
+    || !(w.firstUnreadNumber === null || num(w.firstUnreadNumber)) || !(w.firstUnreadPage === null || num(w.firstUnreadPage))) throw unexpected();
   return {
     ...thread, preview: w.preview, lastPostNumber: w.lastPostNumber, lastPosterId: tagOrNull(origin, w.lastPosterId as string | null),
     recentRepliers: (w.recentRepliers as string[]).map((id) => tag(origin, id)), replierCount: w.replierCount, unread: w.unread,
-    firstUnreadNumber: w.firstUnreadNumber as number | null,
+    firstUnreadNumber: w.firstUnreadNumber as number | null, firstUnreadPage: w.firstUnreadPage as number | null,
   };
 };
 

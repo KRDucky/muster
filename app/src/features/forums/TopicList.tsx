@@ -23,7 +23,8 @@ export function repliersLine(names: string[], count: number): string {
   return shown.length > 1 ? `${shown[0]} and ${shown[1]}` : shown[0] ?? '';
 }
 
-interface Open { threadId: Id; page: number; focusPost?: number }
+/** `seq` tells each opening apart, so a second link into the topic already open starts it afresh. */
+interface Open { threadId: Id; page: number; focusPost?: number; seq?: number }
 
 /**
  * A forum channel as a classic forum's topic list: topic cards, pinned ones on top, numbered pages,
@@ -46,17 +47,17 @@ export function TopicList({ channel }: { channel: Channel }) {
       if (focus?.channelId !== channel.id) return;
       useUi.getState().set({ forumFocus: null });
       setComposing(false);
-      setOpen({ threadId: focus.threadId, page: focus.page, focusPost: focus.postNumber });
+      setOpen((was) => ({ threadId: focus.threadId, page: focus.page, focusPost: focus.postNumber, seq: (was?.seq ?? 0) + 1 }));
     };
     take(useUi.getState().forumFocus);
     return useUi.subscribe((s) => take(s.forumFocus));
   }, [channel.id]);
 
-  if (open) return <TopicPage key={`${open.threadId} ${open.page}`} threadId={open.threadId} channel={channel} page={open.page} focusPost={open.focusPost} onBack={() => setOpen(null)} />;
+  if (open) return <TopicPage key={`${open.threadId} ${open.page} ${open.seq ?? 0}`} threadId={open.threadId} channel={channel} page={open.page} focusPost={open.focusPost} onBack={() => setOpen(null)} />;
   if (composing) return <NewTopic channelId={channel.id} onDone={(id) => { setComposing(false); if (id) setOpen({ threadId: id, page: 1 }); }} />;
 
   const openTopic = (t: ForumTopic, at?: number) => setOpen(at !== undefined ? { threadId: t.id, page: at }
-    : t.firstUnreadNumber ? { threadId: t.id, page: pagesOf(t.firstUnreadNumber), focusPost: t.firstUnreadNumber } : { threadId: t.id, page: 1 });
+    : t.firstUnreadPage && t.firstUnreadNumber ? { threadId: t.id, page: t.firstUnreadPage, focusPost: t.firstUnreadNumber } : { threadId: t.id, page: 1 });
   const card = (t: ForumTopic) => {
     const pageCount = pagesOf(t.replyCount + 1);
     return (

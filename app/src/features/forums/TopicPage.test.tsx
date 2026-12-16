@@ -22,6 +22,7 @@ const collaboration = {
   getTopicPage: vi.fn(async (_t: string, page: number) => topicPage([post(1), post(3)], { page })),
   markTopicRead: vi.fn(async () => undefined),
   reply: vi.fn(async () => post(41)),
+  locatePost: vi.fn(async () => ({ threadId: T, channelId: `${A}|f1`, postNumber: 41, page: 3 })),
   updateThread: vi.fn(async () => thread()),
   deleteThread: vi.fn(async () => undefined),
 };
@@ -48,6 +49,7 @@ let scrolled: Element[] = [];
 
 beforeEach(() => {
   vi.clearAllMocks();
+  collaboration.getTopicPage.mockImplementation(async (_t: string, page: number) => topicPage([post(1), post(3)], { page }));
   role = 'Member';
   scrolled = [];
   useUi.setState({ toasts: [] });
@@ -127,6 +129,24 @@ describe('topic page', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Post reply' }));
     const mine = await screen.findByRole('article', { name: 'Post #41 by Bob' });
     await waitFor(() => expect(scrolled).toContain(mine));
+  });
+
+  it('after a reply, opens the page the server says it is on (removed posts leave gaps)', async () => {
+    collaboration.reply.mockResolvedValueOnce(post(22));
+    collaboration.locatePost.mockResolvedValueOnce({ threadId: T, channelId: `${A}|f1`, postNumber: 22, page: 1 });
+    show();
+    fireEvent.change(await screen.findByLabelText('Write a reply'), { target: { value: 'Agreed' } });
+    collaboration.getTopicPage.mockImplementation(async (_t: string, page: number) => topicPage(page === 1 ? [post(1), post(22)] : [], { page }));
+    fireEvent.click(screen.getByRole('button', { name: 'Post reply' }));
+    const mine = await screen.findByRole('article', { name: 'Post #22 by Bob' });
+    await waitFor(() => expect(scrolled).toContain(mine));
+    expect(collaboration.getTopicPage).not.toHaveBeenCalledWith(T, 2);
+  });
+
+  it('shows the last page when asked for one past the end', async () => {
+    collaboration.getTopicPage.mockImplementation(async (_t: string, page: number) => (page >= 3 ? topicPage([], { page, pageCount: 2 }) : topicPage([post(21)], { page, pageCount: 2 })));
+    show({ page: 3 });
+    expect(await screen.findByRole('article', { name: 'Post #21 by Bob' })).toBeTruthy();
   });
 
   it("marks the page read up to its highest post", async () => {

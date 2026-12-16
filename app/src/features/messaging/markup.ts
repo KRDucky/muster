@@ -123,12 +123,26 @@ function renderForum(nodes: ForumNode[]): string {
  */
 export function quoteFor(post: { body: string; authorName: string; number: number }): string {
   const name = post.authorName.replace(/"/g, "'").replace(/[\]\n]/g, ' ');
-  let depth = 0;
-  const body = post.body.replace(/\[quote(?:="[^"\]\n]*")?\]|\[\/quote\]/g, (tag) => {
-    if (tag !== '[/quote]') { depth++; return tag; }
-    if (depth > 0) { depth--; return tag; }
-    return '[\\/quote]';
-  });
+  // Pair the tags exactly as parseForumTags will (code skipped, quote and details on one stack); any tag left
+  // unpaired is escaped (`\]` renders as `]` but no longer reads as a tag), so it can't open or close this quote.
+  const code = codeRanges(post.body);
+  const paired = new Set<number>();
+  const stack: { kind: string; at: number }[] = [];
+  for (const m of post.body.matchAll(TAG)) {
+    if (code.some(([a, b]) => m.index >= a && m.index < b)) continue;
+    const kind = m[0].includes('quote') ? 'quote' : 'details';
+    if (!m[0].startsWith('[/')) { stack.push({ kind, at: m.index }); continue; }
+    if (stack.at(-1)?.kind !== kind) continue;
+    paired.add(stack.pop()!.at).add(m.index);
+  }
+  let body = '';
+  let last = 0;
+  for (const m of post.body.matchAll(TAG)) {
+    if (paired.has(m.index) || code.some(([a, b]) => m.index >= a && m.index < b)) continue;
+    body += `${post.body.slice(last, m.index)}${m[0].slice(0, -1)}\\]`;
+    last = m.index + m[0].length;
+  }
+  body += post.body.slice(last);
   return `[quote="${name}, post:${post.number}"]\n${body}\n[/quote]\n\n`;
 }
 

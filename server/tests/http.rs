@@ -27880,3 +27880,37 @@ async fn forum_topics_filter_by_tag() {
         (json!(0), json!([]))
     );
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn forum_first_unread_page_counts_removed_posts() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 9, 97]).await;
+    let (owner, member, _, forum) = forum_unit(&mut h, "fup").await;
+    let owner_id = h.users[h.users.len() - 2];
+    let topic = start_topic(&h, &owner, &forum, "Gaps").await;
+    seed_replies(&h, &topic, owner_id, 2, 30).await;
+    // Five early posts are deleted: #23 is now the 18th post, on page 1.
+    sqlx::query("DELETE FROM messages WHERE thread_id = $1 AND post_number BETWEEN 2 AND 6")
+        .bind(Uuid::parse_str(&topic).unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (status, _) = read_topic(&h, &member, &topic, 22).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let card = topic_card(&h, &member, &forum, &topic).await;
+    assert_eq!(
+        (
+            card["firstUnreadNumber"].clone(),
+            card["firstUnreadPage"].clone()
+        ),
+        (json!(23), json!(1))
+    );
+    // Nothing unread: no page either.
+    read_topic(&h, &member, &topic, 30).await;
+    assert_eq!(
+        topic_card(&h, &member, &forum, &topic).await["firstUnreadPage"],
+        Value::Null
+    );
+    h.cleanup().await;
+}

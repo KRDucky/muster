@@ -167,6 +167,30 @@ describe('quoteFor', () => {
     expect(box.lastElementChild?.textContent).toBe('after');
   });
 
+  const quoted = (body: string) => {
+    const text = quoteFor({ body, authorName: 'Ana', number: 3 });
+    return Object.assign(document.createElement('div'), { innerHTML: renderMessage(`${text}after`, 'markdown', { ...opts, forumTags: true }) });
+  };
+
+  it('keeps an opening tag the post had as text from swallowing the closing one', () => {
+    for (const body of ['how do I use [quote] tags?', 'see [details="x"] here']) {
+      const box = quoted(body);
+      const quotes = box.querySelectorAll('blockquote.mu-quote');
+      expect(quotes, body).toHaveLength(1);
+      expect(quotes[0]?.querySelector('.mu-quote-head')?.textContent).toBe('Ana wrote:');
+      expect(quotes[0]?.textContent).toContain(body);
+      expect(box.lastElementChild?.textContent).toBe('after');
+    }
+  });
+
+  it('reads tags in code the way the post renders them: as text', () => {
+    const box = quoted('`[quote]` then [/quote] and more');
+    const quotes = box.querySelectorAll('blockquote.mu-quote');
+    expect(quotes).toHaveLength(1);
+    expect(quotes[0]?.textContent).toContain('then [/quote] and more');
+    expect(box.lastElementChild?.textContent).toBe('after');
+  });
+
   it('keeps quotes already in the post, nested', () => {
     const text = quoteFor({ body: '[quote="A, post:1"]first[/quote]\nme too', authorName: 'B', number: 2 });
     const box = Object.assign(document.createElement('div'), { innerHTML: renderMessage(text, 'markdown', { ...opts, forumTags: true }) });

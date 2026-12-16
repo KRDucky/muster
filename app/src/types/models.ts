@@ -257,11 +257,11 @@ export interface TopicListing extends Paged<ForumTopic> { tags: string[] }
 export interface ForumThread { id: Id; channelId: Id; title: string; tags: string[]; authorId: Id | null; replyCount: number; lastActivityAt: IsoDateTime; pinned: boolean; locked: boolean }
 /**
  * A topic as its card shows it: the thread, the opening post's first line, who replied, and what I haven't read.
- * `firstUnreadNumber` is `null` when nothing is unread.
+ * `firstUnreadNumber` and `firstUnreadPage` (counted by position, as removed posts leave gaps) are `null` when nothing is unread.
  */
 export interface ForumTopic extends ForumThread {
   preview: string; lastPostNumber: number; lastPosterId: Id | null; recentRepliers: Id[]; replierCount: number;
-  unread: boolean; firstUnreadNumber: number | null;
+  unread: boolean; firstUnreadNumber: number | null; firstUnreadPage: number | null;
 }
 /**
  * First post of a thread is the opening post (#1). `number` is fixed: a deleted post leaves a gap.

@@ -50,7 +50,7 @@ describe('live forums', () => {
 
   it('reads a numbered page of topics as cards, tagging the people on them', async () => {
     const { api, calls } = fakeApi({ [A]: { 'GET /channels/c1/threads': { items: [wireThread('t1', {
-      preview: 'Hello', lastPostNumber: 7, lastPosterId: 'u2', recentRepliers: ['u2', 'u3'], replierCount: 4, unread: true, firstUnreadNumber: 5,
+      preview: 'Hello', lastPostNumber: 7, lastPosterId: 'u2', recentRepliers: ['u2', 'u3'], replierCount: 4, unread: true, firstUnreadNumber: 5, firstUnreadPage: 1,
     })], tags: ['Bug', 'Guide'], page: 2, pageCount: 3, total: 60 } } });
     const listed = await createForums(api).listTopics(tag(A, 'c1'), 2);
     expect(calls[0]?.settings.query?.get('page')).toBe('2');
@@ -58,7 +58,7 @@ describe('live forums', () => {
     expect(listed).toMatchObject({ page: 2, pageCount: 3, total: 60, tags: ['Bug', 'Guide'] });
     expect(listed.items[0]).toMatchObject({
       id: tag(A, 't1'), preview: 'Hello', lastPostNumber: 7, lastPosterId: tag(A, 'u2'), recentRepliers: [tag(A, 'u2'), tag(A, 'u3')],
-      replierCount: 4, unread: true, firstUnreadNumber: 5,
+      replierCount: 4, unread: true, firstUnreadNumber: 5, firstUnreadPage: 1,
     });
   });
 

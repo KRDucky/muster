@@ -415,6 +415,8 @@ struct Topic {
     /// Whether it has posts the caller hasn't read, and the first of them.
     unread: bool,
     first_unread_number: Option<i32>,
+    /// The page of `POSTS_PER_PAGE` that post is on.
+    first_unread_page: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -427,6 +429,7 @@ struct TopicRow {
     recent_repliers: Vec<Uuid>,
     replier_count: i64,
     first_unread_number: Option<i32>,
+    first_unread_position: i64,
 }
 
 /// The listing of a forum: by cursor (`?cursor=`), or one numbered page of
@@ -560,9 +563,10 @@ async fn numbered_topics(
                  ORDER BY r.latest DESC) AS recent_repliers,
            (SELECT count(DISTINCT p.author_id) FROM messages p
              WHERE p.thread_id = t.id AND p.id <> t.id) AS replier_count,
-           (SELECT min(p.post_number) ",
-        unread_posts!("$4"),
-        ") AS first_unread_number
+           fu.number AS first_unread_number,
+           -- Its position (not its number: removed posts leave gaps) gives its page.
+           (SELECT count(*) FROM messages q
+             WHERE q.thread_id = t.id AND q.post_number <= fu.number) AS first_unread_position
          FROM (SELECT * FROM forum_threads
                WHERE channel_id = $1 AND ($6::text IS NULL OR $6 = ANY(tags))
                ORDER BY pinned_at IS NOT NULL DESC, last_activity_at DESC, id DESC
@@ -570,6 +574,9 @@ async fn numbered_topics(
          LEFT JOIN forum_thread_reads r ON r.thread_id = t.id AND r.user_id = $4
          LEFT JOIN (SELECT joined_at FROM community_members
                     WHERE community_id = $5 AND user_id = $4) j ON true
+         LEFT JOIN LATERAL (SELECT min(p.post_number) AS number ",
+        unread_posts!("$4"),
+        ") fu ON true
          ORDER BY t.pinned_at IS NOT NULL DESC, t.last_activity_at DESC, t.id DESC"
     ))
     .bind(channel)
@@ -591,6 +598,9 @@ async fn numbered_topics(
             recent_repliers: row.recent_repliers,
             replier_count: row.replier_count,
             unread: row.first_unread_number.is_some(),
+            first_unread_page: row
+                .first_unread_number
+                .map(|_| (row.first_unread_position.max(1) + POSTS_PER_PAGE - 1) / POSTS_PER_PAGE),
             first_unread_number: row.first_unread_number,
         })
         .collect();

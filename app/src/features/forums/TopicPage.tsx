@@ -84,6 +84,11 @@ export function TopicPage({ threadId, channel, page: firstPage, focusPost, onBac
     );
   }, [highest, threadId, channel.id, qc]);
 
+  // A page past the end (posts removed since the link was made): show the last one.
+  // Only this page's own answer counts: while it loads, the page before it is still on screen.
+  const pageCount = query.isPlaceholderData ? undefined : query.data?.pageCount;
+  if (pageCount && page > pageCount) setPage(pageCount);
+
   // Opened at a post (a link, a notification, the first unread) or just replied: scroll that post into view
   // once its page is shown.
   const [target, setTarget] = useState(focusPost);
@@ -135,7 +140,9 @@ export function TopicPage({ threadId, channel, page: firstPage, focusPost, onBac
     try {
       const posted = await services().collaboration.reply(threadId, text, replyTo ? { replyToId: replyTo.id, markup: 'markdown' } : { markup: 'markdown' });
       setText(''); setReplyTo(null); setError(null);
-      setPage(Math.max(1, Math.ceil(posted.number / POSTS_PER_PAGE)));
+      // Its page by position: removed posts leave gaps in the numbers. If the server can't say, the last page.
+      const at = await services().collaboration.locatePost(posted.id).catch(() => null);
+      setPage(at?.page ?? Math.ceil(((query.data?.total ?? 0) + 1) / POSTS_PER_PAGE));
       setTarget(posted.number);
       await refresh();
     } catch (e) { setError(problemOf(e)); }

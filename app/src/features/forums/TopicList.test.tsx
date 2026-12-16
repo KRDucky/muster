@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,7 +13,7 @@ const people: User[] = ['Quill', 'Jun', 'Ana', 'Dex'].map((n) => ({ id: `${A}|${
 const topic = (id: string, extra: Partial<ForumTopic> = {}): ForumTopic => ({
   id: `${A}|${id}`, channelId: forum.id, title: `Topic ${id}`, tags: [], authorId: `${A}|quill`, replyCount: 0, lastActivityAt: '2026-12-16T10:00:00Z',
   pinned: false, locked: false, preview: `Preview of ${id}`, lastPostNumber: 1, lastPosterId: `${A}|quill`, recentRepliers: [], replierCount: 0,
-  unread: false, firstUnreadNumber: null, ...extra,
+  unread: false, firstUnreadNumber: null, firstUnreadPage: null, ...extra,
 });
 let pages: Record<number, TopicListing> = {};
 const TAGS = ['hardware', 'music'];
@@ -32,10 +32,16 @@ vi.mock('@/services/container', () => ({
 }));
 const actions = { openForumBoard: vi.fn() };
 vi.mock('@/features/workspaces/actions', () => actions);
-vi.mock('./TopicPage', () => ({
-  TopicPage: (p: { threadId: string; page: number; focusPost?: number; onBack: () => void }) =>
-    <div><span data-testid="topic-page">{`${p.threadId} page ${p.page} post ${p.focusPost ?? '-'}`}</span><button type="button" onClick={p.onBack}>Back</button></div>,
-}));
+vi.mock('./TopicPage', async () => {
+  const { useState } = await vi.importActual<typeof import('react')>('react');
+  return {
+    // Like the real page, it keeps the page and post it was opened at.
+    TopicPage: (p: { threadId: string; page: number; focusPost?: number; onBack: () => void }) => {
+      const [at] = useState({ page: p.page, post: p.focusPost });
+      return <div><span data-testid="topic-page">{`${p.threadId} page ${at.page} post ${at.post ?? '-'}`}</span><button type="button" onClick={p.onBack}>Back</button></div>;
+    },
+  };
+});
 const { TopicList } = await import('./TopicList');
 
 const show = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><Tooltip.Provider><TopicList channel={forum} /></Tooltip.Provider></QueryClientProvider>);
@@ -46,7 +52,7 @@ beforeEach(() => {
   pages = { 1: { items: [
     topic('rules', { pinned: true, title: 'Read this first' }),
     topic('headset', { title: 'Best headset under $100?', tags: ['hardware'], replyCount: 44, lastPostNumber: 45, lastPosterId: `${A}|jun`,
-      recentRepliers: [`${A}|jun`, `${A}|ana`, `${A}|dex`], replierCount: 14, unread: true, firstUnreadNumber: 45 }),
+      recentRepliers: [`${A}|jun`, `${A}|ana`, `${A}|dex`], replierCount: 14, unread: true, firstUnreadNumber: 45, firstUnreadPage: 3 }),
     topic('patch', { title: 'Old patch notes', locked: true, replyCount: 19, lastPostNumber: 20 }),
   ], tags: TAGS, page: 1, pageCount: 2, total: 26 }, 2: { items: [topic('later', { title: 'On page two' })], tags: TAGS, page: 2, pageCount: 2, total: 26 } };
 });
@@ -91,6 +97,13 @@ describe('TopicList', () => {
     show();
     fireEvent.click(await screen.findByRole('button', { name: 'Best headset under $100?' }));
     expect(await opened()).toBe(`${A}|headset page 3 post 45`);
+  });
+
+  it('opens at the page the server counted, not one worked out from the number', async () => {
+    pages[1]!.items[1] = { ...pages[1]!.items[1]!, firstUnreadPage: 2 };
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Best headset under $100?' }));
+    expect(await opened()).toBe(`${A}|headset page 2 post 45`);
   });
 
   it('opens a read topic at its first page, and goes back to the list', async () => {
@@ -162,6 +175,14 @@ describe('a post opened from elsewhere', () => {
     show();
     expect((await screen.findByTestId('topic-page')).textContent).toBe(`${A}|t9 page 3 post 45`);
     expect(useUi.getState().forumFocus).toBeNull();
+  });
+
+  it('opens a second post on the same page of the open topic', async () => {
+    useUi.setState({ forumFocus: { channelId: forum.id, threadId: `${A}|t9`, page: 3, postNumber: 45 } });
+    show();
+    expect((await screen.findByTestId('topic-page')).textContent).toBe(`${A}|t9 page 3 post 45`);
+    act(() => useUi.setState({ forumFocus: { channelId: forum.id, threadId: `${A}|t9`, page: 3, postNumber: 50 } }));
+    expect((await screen.findByTestId('topic-page')).textContent).toBe(`${A}|t9 page 3 post 50`);
   });
 
   it("leaves another forum's post alone", async () => {

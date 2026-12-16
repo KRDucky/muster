@@ -444,7 +444,8 @@ export function createMockServices(): Services {
           const first = firstUnread(t.id);
           return { ...t, preview: (posts[0]?.body.split('\n').find((l) => l.trim()) ?? '').replace(/^[#>*+\-\s]+/, '').slice(0, 140),
             lastPostNumber: posts.at(-1)?.number ?? 0, lastPosterId: posts.at(-1)?.authorId ?? null, recentRepliers: repliers.slice(0, 3),
-            replierCount: repliers.length, unread: first !== null, firstUnreadNumber: first };
+            replierCount: repliers.length, unread: first !== null, firstUnreadNumber: first,
+            firstUnreadPage: first === null ? null : Math.ceil((posts.findIndex((p) => p.number === first) + 1) / 20) };
         });
         return { items, tags, page, pageCount: Math.ceil(all.length / TOPICS_PER_PAGE), total: all.length };
       }),
