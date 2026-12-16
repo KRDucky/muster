@@ -14,8 +14,8 @@ const pageQuery = (cursor: string | null) => { const q = new URLSearchParams({ l
 
 function toNode(origin: string, w: unknown): DocumentNode {
   if (!isRec(w) || !str(w.id) || !str(w.spaceId) || !strOrNull(w.parentId) || !str(w.title) || (w.status !== 'draft' && w.status !== 'published')
-    || !num(w.revision) || !str(w.updatedAt) || !strOrNull(w.publishedAt ?? null)) throw unexpected();
-  return { id: tag(origin, w.id), spaceId: tag(origin, w.spaceId), parentId: tagOrNull(origin, w.parentId), title: w.title, status: w.status, revision: w.revision, updatedAt: w.updatedAt, publishedAt: (w.publishedAt as string | null | undefined) ?? null };
+    || !num(w.revision) || (w.position !== undefined && !num(w.position)) || !str(w.updatedAt) || !strOrNull(w.publishedAt ?? null)) throw unexpected();
+  return { id: tag(origin, w.id), spaceId: tag(origin, w.spaceId), parentId: tagOrNull(origin, w.parentId), title: w.title, status: w.status, revision: w.revision, position: (w.position as number | undefined) ?? 0, updatedAt: w.updatedAt, publishedAt: (w.publishedAt as string | null | undefined) ?? null };
 }
 function toContent(origin: string, w: unknown): DocumentContent {
   if (!isRec(w) || !str(w.id) || !str(w.markdown) || !num(w.revision)) throw unexpected();

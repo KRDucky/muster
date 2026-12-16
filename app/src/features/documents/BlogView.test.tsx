@@ -7,7 +7,7 @@ import type { Channel, DocumentNode } from '@/types/models';
 const A = 'https://a.example';
 const BLOG = `${A}|b1`;
 const post = (id: string, extra: Partial<DocumentNode> = {}): DocumentNode => ({
-  id: `${A}|${id}`, spaceId: BLOG, parentId: null, title: id, status: 'published', revision: 1, updatedAt: '2026-12-10T00:00:00Z', publishedAt: '2026-12-10T00:00:00Z', ...extra,
+  id: `${A}|${id}`, spaceId: BLOG, parentId: null, title: id, status: 'published', revision: 1, position: 0, updatedAt: '2026-12-10T00:00:00Z', publishedAt: '2026-12-10T00:00:00Z', ...extra,
 });
 const older = post('Patch notes', { publishedAt: '2026-11-01T00:00:00Z' });
 const newer = post('Op report', { publishedAt: '2026-12-01T00:00:00Z' });

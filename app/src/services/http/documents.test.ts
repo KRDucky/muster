@@ -19,6 +19,18 @@ describe('live documents', () => {
     expect([p2?.parentId, p2?.status, p2?.publishedAt]).toEqual([tag(A, 'p1'), 'draft', null]);
   });
 
+  it('keeps each page its order among its siblings, 0 from a server without one', async () => {
+    const { api } = fakeApi({ [A]: { 'GET /channels/d1/documents': [node('p1', { position: 3 }), node('p2')] } });
+    const [p1, p2] = await createDocuments(api).listTree(tag(A, 'd1'));
+    expect([p1?.position, p2?.position]).toEqual([3, 0]);
+  });
+
+  it('sends a new position', async () => {
+    const { api, calls } = fakeApi({ [A]: { 'PATCH /documents/p1': node('p1', { position: 2 }) } });
+    expect((await createDocuments(api).updateDocument(tag(A, 'p1'), { position: 2 })).position).toBe(2);
+    expect(calls[0]).toMatchObject({ method: 'PATCH', path: '/documents/p1', body: { position: 2 } });
+  });
+
   it('reads one document, which names its channel', async () => {
     const { api, calls } = fakeApi({ [A]: { 'GET /documents/p1': node('p1') } });
     const doc = await createDocuments(api).getDocument(tag(A, 'p1'));

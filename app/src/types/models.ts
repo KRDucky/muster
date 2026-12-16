@@ -216,6 +216,8 @@ export interface DocumentNode {
   title: string;
   status: DocumentStatus;
   revision: number;
+  /** Order among its siblings (same parent), lowest first; the server's tree list is already in this order. */
+  position: number;
   updatedAt: IsoDateTime;
   /** When first published; kept if it is made a draft and published again. */
   publishedAt: IsoDateTime | null;

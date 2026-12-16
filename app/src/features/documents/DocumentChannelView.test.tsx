@@ -9,7 +9,7 @@ import { draftKey, useDocumentDrafts } from '@/stores/documentDraftStore';
 const A = 'https://a.example';
 const D = `${A}|d1`;
 const node = (id: string, extra: Partial<DocumentNode> = {}): DocumentNode => ({
-  id: `${A}|${id}`, spaceId: D, parentId: null, title: id, status: 'published', revision: 2, updatedAt: '2026-12-10T00:00:00Z', publishedAt: '2026-12-09T00:00:00Z', ...extra,
+  id: `${A}|${id}`, spaceId: D, parentId: null, title: id, status: 'published', revision: 2, position: 0, updatedAt: '2026-12-10T00:00:00Z', publishedAt: '2026-12-09T00:00:00Z', ...extra,
 });
 const tree = [node('Handbook'), node('Comms', { parentId: `${A}|Handbook` }), node('Radio', { parentId: `${A}|Comms` }), node('Orphan', { parentId: `${A}|hidden-draft` })];
 let perms: string[] = [];
