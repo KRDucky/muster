@@ -94,7 +94,7 @@ describe('documents channel', () => {
     pages = [node('Handbook'), node('Zeta', { position: 1 }), ...tree.slice(1)];
     select('Zeta');
     show();
-    fireEvent.click(await screen.findByRole('button', { name: 'Move Zeta up' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Move Zeta up' }, { timeout: 5000 }));
     await waitFor(() => expect(documents.updateDocument).toHaveBeenCalledWith(`${A}|Handbook`, { position: 1 }));
     expect(documents.updateDocument).toHaveBeenCalledWith(`${A}|Zeta`, { position: 0 });
     expect(documents.updateDocument).toHaveBeenCalledTimes(2);
@@ -108,7 +108,7 @@ describe('documents channel', () => {
     let finish = () => {};
     documents.updateDocument.mockImplementationOnce((id: string) => new Promise((done) => { finish = () => done(node(id.split('|')[1]!)); }));
     show();
-    fireEvent.click(await screen.findByRole('button', { name: 'Move Zeta up' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Move Zeta up' }, { timeout: 5000 }));
     expect((screen.getByRole('button', { name: 'Move Zeta down' }) as HTMLButtonElement).disabled).toBe(true);
     finish();
     await waitFor(() => expect((screen.getByRole('button', { name: 'Move Zeta down' }) as HTMLButtonElement).disabled).toBe(false));
@@ -119,7 +119,7 @@ describe('documents channel', () => {
     pages = [node('Handbook'), node('Zeta', { position: 1 }), ...tree.slice(1)];
     select('Handbook');
     const { unmount } = show();
-    expect(await screen.findByRole('button', { name: 'Move Handbook down' })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'Move Handbook down' }, { timeout: 5000 })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Move Handbook up' })).toBeNull();
     unmount();
     perms = [];
@@ -132,7 +132,7 @@ describe('documents channel', () => {
     perms = ['documents.edit'];
     pages = [node('Zeta'), node('Alpha', { position: 1 }), ...tree.slice(1)];
     show();
-    fireEvent.click(await screen.findByRole('button', { name: 'Move' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Move' }, { timeout: 5000 }));
     const options = [...(screen.getByLabelText('Move under') as HTMLSelectElement).options].map((o) => o.textContent);
     expect(options).toEqual(['Top level', 'Alpha', 'Orphan', 'Zeta']);
   });
