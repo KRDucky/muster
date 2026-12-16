@@ -26722,3 +26722,154 @@ async fn community_and_group_icons() {
     }
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn document_order() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 9, 83]).await;
+    let (_, owner) = h.account("do_owner", false).await;
+    let (_, member) = h.account("do_member", false).await;
+    let owner = h.login(&owner).await;
+    let member = h.login(&member).await;
+    let unit = community(&h, &owner, "Order Unit").await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, wiki) = h
+        .call(
+            Method::POST,
+            &format!("{base}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "documents", "name": "wiki" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{wiki}");
+    let docs = format!(
+        "/api/v1/channels/{}/documents",
+        wiki["id"].as_str().unwrap()
+    );
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let (h, token) = (&h, token.to_owned());
+        async move {
+            let (status, _, body) = h.call(method, &path, Some(&token), body).await;
+            (status, body)
+        }
+    };
+    let doc = |id: &Value| format!("/api/v1/documents/{}", id.as_str().unwrap());
+    // The list is flat; clients group it by parent, keeping its order.
+    let titles = |list: &Value| -> Vec<String> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["parentId"].is_null())
+            .map(|n| n["title"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // New pages go to the bottom of their level, not alphabetical.
+    let mut made = Vec::new();
+    for title in ["Zeta", "Alpha", "Mid"] {
+        let (status, node) = call(
+            Method::POST,
+            docs.clone(),
+            &owner,
+            Some(json!({ "title": title })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{node}");
+        made.push(node);
+    }
+    let [zeta, alpha, mid] = [made[0].clone(), made[1].clone(), made[2].clone()];
+    assert_eq!(
+        [&zeta["position"], &alpha["position"], &mid["position"]],
+        [&json!(0), &json!(1), &json!(2)]
+    );
+    let (_, list) = call(Method::GET, docs.clone(), &owner, None).await;
+    assert_eq!(titles(&list), ["Zeta", "Alpha", "Mid"]);
+    let (status, child) = call(
+        Method::POST,
+        docs.clone(),
+        &owner,
+        Some(json!({ "title": "Child", "parentId": alpha["id"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{child}");
+    assert_eq!(child["position"], 0);
+
+    // Editors reorder.
+    for (node, position) in [(&mid, 0), (&zeta, 1), (&alpha, 2)] {
+        let (status, body) = call(
+            Method::PATCH,
+            doc(&node["id"]),
+            &owner,
+            Some(json!({ "position": position })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["position"], position);
+    }
+    let (_, list) = call(Method::GET, docs.clone(), &owner, None).await;
+    assert_eq!(titles(&list), ["Mid", "Zeta", "Alpha"]);
+
+    // A page moved to another level goes to its bottom.
+    let (status, moved) = call(
+        Method::PATCH,
+        doc(&child["id"]),
+        &owner,
+        Some(json!({ "parentId": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(moved["position"], 3);
+    let (_, list) = call(Method::GET, docs.clone(), &owner, None).await;
+    assert_eq!(titles(&list), ["Mid", "Zeta", "Alpha", "Child"]);
+
+    let (status, body) = call(
+        Method::PATCH,
+        doc(&mid["id"]),
+        &owner,
+        Some(json!({ "position": -1 })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(body["fields"]["position"].is_string(), "{body}");
+    // Readers (and non-editors) see only published pages.
+    for node in [&alpha, &mid] {
+        let (status, body) = call(
+            Method::POST,
+            format!("{}/publish", doc(&node["id"])),
+            &owner,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = call(
+        Method::PATCH,
+        doc(&mid["id"]),
+        &member,
+        Some(json!({ "position": 0 })),
+    )
+    .await;
+    assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
+
+    let (_, list) = call(Method::GET, docs.clone(), &member, None).await;
+    assert_eq!(titles(&list), ["Mid", "Alpha"]);
+    h.cleanup().await;
+}

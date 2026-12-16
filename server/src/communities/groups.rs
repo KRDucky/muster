@@ -16,7 +16,7 @@ use crate::{
 };
 
 const MAX_GROUPS: i64 = 50;
-pub(super) const MAX_POSITION: i32 = 10_000;
+pub(crate) const MAX_POSITION: i32 = 10_000;
 
 #[derive(Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
