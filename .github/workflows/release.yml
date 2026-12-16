@@ -345,4 +345,5 @@ jobs:
         if: steps.built.outputs.ok == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" dist/*
+        # --clobber: a re-run after a partial upload replaces what is already there.
+        run: gh release upload --clobber "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" dist/*
