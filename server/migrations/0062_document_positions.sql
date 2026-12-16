@@ -9,4 +9,6 @@ FROM (
 ) o
 WHERE d.id = o.id;
 
-CREATE INDEX documents_siblings_idx ON documents (channel_id, parent_id, position);
+-- No new index: the sibling queries filter by parent with IS NOT DISTINCT FROM,
+-- which reaches the index only through channel_id, so documents_channel_idx
+-- serves them (a channel holds at most 1000 documents).
