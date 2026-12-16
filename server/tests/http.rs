@@ -27329,7 +27329,16 @@ async fn forum_pages() {
     assert_eq!(first["items"][0]["pinned"], true);
     assert_eq!(first["items"][1]["title"], "Topic 29");
     let (_, second) = page("2").await;
-    assert_eq!(second["items"].as_array().unwrap().len(), 5);
+    let titles: Vec<_> = second["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["title"].clone())
+        .collect();
+    assert_eq!(
+        titles,
+        ["Topic 05", "Topic 04", "Topic 03", "Topic 02", "Topic 01"].map(|t| json!(t))
+    );
     let (_, beyond) = page("3").await;
     assert_eq!(beyond["items"], json!([]));
     assert_eq!(beyond["pageCount"], 2);

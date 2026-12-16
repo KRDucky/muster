@@ -543,8 +543,9 @@ async fn numbered_topics(
     .bind(channel)
     .fetch_one(&mut *tx)
     .await?;
-    // Per topic on the page, its posts are read through
-    // messages_thread_number_idx (thread_id, post_number).
+    // The page's topics are picked first, so the per-topic subqueries run
+    // for those 25 only (not for every topic OFFSET skips); each reads its
+    // topic's posts through messages_thread_idx.
     let rows: Vec<TopicRow> = sqlx::query_as(concat!(
         "SELECT ",
         thread_columns!(),
@@ -562,13 +563,14 @@ async fn numbered_topics(
            (SELECT min(p.post_number) ",
         unread_posts!("$4"),
         ") AS first_unread_number
-         FROM forum_threads t
+         FROM (SELECT * FROM forum_threads
+               WHERE channel_id = $1 AND ($6::text IS NULL OR $6 = ANY(tags))
+               ORDER BY pinned_at IS NOT NULL DESC, last_activity_at DESC, id DESC
+               LIMIT $2 OFFSET $3) t
          LEFT JOIN forum_thread_reads r ON r.thread_id = t.id AND r.user_id = $4
          LEFT JOIN (SELECT joined_at FROM community_members
                     WHERE community_id = $5 AND user_id = $4) j ON true
-         WHERE t.channel_id = $1 AND ($6::text IS NULL OR $6 = ANY(t.tags))
-         ORDER BY t.pinned_at IS NOT NULL DESC, t.last_activity_at DESC, t.id DESC
-         LIMIT $2 OFFSET $3"
+         ORDER BY t.pinned_at IS NOT NULL DESC, t.last_activity_at DESC, t.id DESC"
     ))
     .bind(channel)
     .bind(TOPICS_PER_PAGE)
