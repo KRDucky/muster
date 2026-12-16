@@ -27097,3 +27097,160 @@ async fn bandwidth_test() {
     assert_error(status, &body, StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     h.cleanup().await;
 }
+
+/// A community with an owner, a member and one forum channel, for the
+/// classic-forum tests: `(owner, member, community, forum)`, tokens first.
+async fn forum_unit(h: &mut Harness, prefix: &str) -> (String, String, String, String) {
+    let (_, owner_name) = h.account(&format!("{prefix}_owner"), false).await;
+    let (_, member_name) = h.account(&format!("{prefix}_member"), false).await;
+    let owner = h.login(&owner_name).await;
+    let member = h.login(&member_name).await;
+    let unit = community(h, &owner, &format!("{prefix} unit")).await;
+    let base = format!("/api/v1/communities/{unit}");
+    let (_, _, invite) = h
+        .call(
+            Method::POST,
+            &format!("{base}/invites"),
+            Some(&owner),
+            Some(json!({ "maxUses": 1 })),
+        )
+        .await;
+    let (status, _, _) = h
+        .call(
+            Method::POST,
+            "/api/v1/communities/join",
+            Some(&member),
+            Some(json!({ "code": invite["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, forum) = h
+        .call(
+            Method::POST,
+            &format!("{base}/channels"),
+            Some(&owner),
+            Some(json!({ "type": "forum", "name": "help" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{forum}");
+    let forum = forum["id"].as_str().unwrap().to_owned();
+    (owner, member, unit, forum)
+}
+
+/// Starts a topic in `forum` as `token`; returns its id.
+async fn start_topic(h: &Harness, token: &str, forum: &str, title: &str) -> String {
+    let (status, _, thread) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/channels/{forum}/threads"),
+            Some(token),
+            Some(json!({ "title": title, "body": format!("{title} body") })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    thread["id"].as_str().unwrap().to_owned()
+}
+
+/// Replies to `thread` as `token`: `(status, post)`.
+async fn reply_to(h: &Harness, token: &str, thread: &str, body: &str) -> (StatusCode, Value) {
+    let (status, _, post) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/threads/{thread}/posts"),
+            Some(token),
+            Some(json!({ "body": body })),
+        )
+        .await;
+    (status, post)
+}
+
+/// The post numbers of `thread`'s first page of posts, in order.
+async fn post_numbers(h: &Harness, token: &str, thread: &str) -> Vec<i64> {
+    let (status, _, page) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/threads/{thread}/posts"),
+            Some(token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|post| post["postNumber"].as_i64().expect("postNumber"))
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn forum_post_numbers() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 9, 89]).await;
+    let (owner, member, _, forum) = forum_unit(&mut h, "fpn").await;
+    let topic = start_topic(&h, &owner, &forum, "Numbers").await;
+    let (status, second) = reply_to(&h, &member, &topic, "two").await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    assert_eq!(second["postNumber"], 2);
+    let (status, _) = reply_to(&h, &member, &topic, "three").await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(post_numbers(&h, &member, &topic).await, [1, 2, 3]);
+
+    // Deleting #2 leaves a gap: numbers are never reused or shifted.
+    let (status, _, _) = h
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/messages/{}", second["id"].as_str().unwrap()),
+            Some(&member),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, fourth) = reply_to(&h, &member, &topic, "four").await;
+    assert_eq!(fourth["postNumber"], 4);
+    assert_eq!(post_numbers(&h, &member, &topic).await, [1, 3, 4]);
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn concurrent_replies_get_distinct_numbers() {
+    let _serial = serial().await;
+    let mut h = Harness::new([127, 0, 9, 90]).await;
+    let (owner, member, _, forum) = forum_unit(&mut h, "fcr").await;
+    let topic = start_topic(&h, &owner, &forum, "Race").await;
+    let replies = (0..8).map(|i| {
+        let token = if i % 2 == 0 { &owner } else { &member };
+        let (h, topic) = (&h, &topic);
+        async move { reply_to(h, token, topic, &format!("reply {i}")).await }
+    });
+    let mut numbers: Vec<i64> = futures_util::future::join_all(replies)
+        .await
+        .into_iter()
+        .map(|(status, post)| {
+            assert_eq!(status, StatusCode::CREATED, "{post}");
+            post["postNumber"].as_i64().unwrap()
+        })
+        .collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, (2..=9).collect::<Vec<_>>());
+
+    // A refused reply (locked topic) takes no number.
+    let (status, _, _) = h
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/threads/{topic}"),
+            Some(&owner),
+            Some(json!({ "locked": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = reply_to(&h, &member, &topic, "too late").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, moderator) = reply_to(&h, &owner, &topic, "closing note").await;
+    assert_eq!(status, StatusCode::CREATED, "{moderator}");
+    assert_eq!(moderator["postNumber"], 10);
+    h.cleanup().await;
+}

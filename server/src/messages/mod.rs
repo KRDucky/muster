@@ -105,6 +105,10 @@ struct Message {
     reply_to_id: Option<Uuid>,
     /// The forum thread of a forum post; `null` for chat messages.
     thread_id: Option<Uuid>,
+    /// A forum post's number in its topic (#1 opens it). Fixed for good:
+    /// deleting a post leaves a gap. Omitted for chat messages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    post_number: Option<i32>,
     thread_reply_count: i64,
     pinned: bool,
     /// In the order each emoji was first added.
@@ -146,7 +150,7 @@ macro_rules! message_columns {
                   THEN jsonb_build_object('id', m.automation_id, 'name', m.automation_name)
              END AS automation,
              m.body, m.markup, m.created_at, m.edited_at,
-             m.reply_to_id, m.thread_id,
+             m.reply_to_id, m.thread_id, m.post_number,
              (SELECT count(*) FROM messages r WHERE r.reply_to_id = m.id) AS thread_reply_count,
              m.pinned_at IS NOT NULL AS pinned,
              (SELECT coalesce(jsonb_agg(jsonb_build_object(
@@ -634,10 +638,26 @@ async fn insert(
     draft: &Draft<'_>,
     key: Option<Uuid>,
 ) -> ApiResult<bool> {
+    // A forum post takes its topic's next number. The update holds the
+    // topic's row until commit, so concurrent replies queue for it; a post
+    // that is rolled back gives its number back with the transaction.
+    let number: Option<i32> = match thread {
+        Some(thread) => Some(
+            sqlx::query_scalar(
+                "UPDATE forum_threads SET last_post_number = last_post_number + 1
+                 WHERE id = $1 RETURNING last_post_number",
+            )
+            .bind(thread)
+            .fetch_one(&mut **tx)
+            .await?,
+        ),
+        None => None,
+    };
     let inserted = sqlx::query(
         "INSERT INTO messages
-             (id, channel_id, thread_id, author_id, body, markup, reply_to_id, idempotency_key)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             (id, channel_id, thread_id, author_id, body, markup, reply_to_id, idempotency_key,
+              post_number)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(id)
     .bind(channel)
@@ -647,6 +667,7 @@ async fn insert(
     .bind(draft.markup)
     .bind(draft.reply_to)
     .bind(key)
+    .bind(number)
     .execute(&mut **tx)
     .await;
     match inserted {
