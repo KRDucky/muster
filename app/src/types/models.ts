@@ -251,6 +251,8 @@ export interface ForumSummary {
 export interface ForumBoardData { forums: ForumSummary[]; newestMemberId: Id | null }
 /** One numbered page of a listing. */
 export interface Paged<T> { items: T[]; page: number; pageCount: number; total: number }
+/** A numbered page of a forum's topics, and every tag used in the forum (the filter's choices, whatever the filter). */
+export interface TopicListing extends Paged<ForumTopic> { tags: string[] }
 /** `authorId` is `null` once the author's account is deleted. */
 export interface ForumThread { id: Id; channelId: Id; title: string; tags: string[]; authorId: Id | null; replyCount: number; lastActivityAt: IsoDateTime; pinned: boolean; locked: boolean }
 /**

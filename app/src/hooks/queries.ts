@@ -42,7 +42,7 @@ export const qk = {
   polls: (ch: Id) => ['polls', ch] as const,
   form: (ch: Id) => ['form', ch] as const,
   thread: (id: Id) => ['thread', id] as const,
-  topics: (ch: Id, page: number) => ['topics', ch, page] as const,
+  topics: (ch: Id, page: number, tag: string | null = null) => ['topics', ch, page, tag] as const,
   topicPage: (id: Id, page: number) => ['topicPage', id, page] as const,
   file: (id: Id) => ['file', id] as const,
   media: (ch: Id, kind?: string) => ['media', ch, kind ?? 'all'] as const,
@@ -77,7 +77,7 @@ export const useSteamFriends = (enabled: boolean) => useQuery({ queryKey: qk.ste
 export const useCommunityKinds = (serverId: Id | undefined) =>
   useQuery({ queryKey: qk.communityKinds(serverId), queryFn: () => services().communities.listKinds(serverId!), enabled: !!serverId, retry: false });
 export const useCommunities = () => useQuery({ queryKey: qk.communities, queryFn: () => services().communities.listMyCommunities() });
-export const useGroups = (c: Id) => useQuery({ queryKey: qk.groups(c), queryFn: () => services().communities.getGroups(c) });
+export const useGroups = (c: Id | null | undefined) => useQuery({ queryKey: qk.groups(c ?? ''), queryFn: () => services().communities.getGroups(c!), enabled: !!c });
 /**
  * Single channels of community `c` that its fresh list no longer has were deleted (by me or anyone):
  * closed ones are dropped, open ones asked again so their panel says the channel is gone.
@@ -144,7 +144,7 @@ export const useForumSummaries = (communityId: Id | null | undefined) => useQuer
 export const useThreads = (ch: Id) => useQuery({ queryKey: qk.threads(ch), queryFn: () => services().collaboration.listThreads(ch) });
 export const useThread = (id: Id) => useQuery({ queryKey: qk.thread(id), queryFn: () => services().collaboration.getThread(id) });
 /** A numbered page of a forum's topics (25 a page). */
-export const useTopics = (ch: Id, page: number) => useQuery({ queryKey: qk.topics(ch, page), queryFn: () => services().collaboration.listTopics(ch, page), placeholderData: keepPreviousData });
+export const useTopics = (ch: Id, page: number, tag: string | null = null) => useQuery({ queryKey: qk.topics(ch, page, tag), queryFn: () => services().collaboration.listTopics(ch, page, tag), placeholderData: keepPreviousData });
 /** A numbered page of a topic's posts (20 a page), with its authors' stats. */
 export const useTopicPage = (id: Id, page: number) => useQuery({ queryKey: qk.topicPage(id, page), queryFn: () => services().collaboration.getTopicPage(id, page), placeholderData: keepPreviousData });
 export const useTasks = (ch: Id | null) => useQuery({ queryKey: qk.tasks(ch), queryFn: () => services().collaboration.listTasks(ch), refetchInterval: 30_000 });

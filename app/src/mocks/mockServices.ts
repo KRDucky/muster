@@ -433,8 +433,10 @@ export function createMockServices(): Services {
         }),
         newestMemberId: null,
       })),
-      listTopics: (cid, page) => call('collaboration', () => {
-        const all = db.threads.filter((t) => t.channelId === cid)
+      listTopics: (cid, page, tag) => call('collaboration', () => {
+        const forum = db.threads.filter((t) => t.channelId === cid);
+        const tags = [...new Set(forum.flatMap((t) => t.tags))].sort();
+        const all = forum.filter((t) => !tag || t.tags.includes(tag))
           .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.lastActivityAt.localeCompare(a.lastActivityAt));
         const items = all.slice((page - 1) * TOPICS_PER_PAGE, page * TOPICS_PER_PAGE).map((t) => {
           const posts = postsOf(t.id);
@@ -445,7 +447,7 @@ export function createMockServices(): Services {
             lastPostNumber: posts.at(-1)?.number ?? 0, lastPosterId: posts.at(-1)?.authorId ?? null, recentRepliers: repliers.slice(0, 3),
             replierCount: repliers.length, unread: first !== null, firstUnreadNumber: first };
         });
-        return { items, page, pageCount: Math.ceil(all.length / TOPICS_PER_PAGE), total: all.length };
+        return { items, tags, page, pageCount: Math.ceil(all.length / TOPICS_PER_PAGE), total: all.length };
       }),
       getTopicPage: (tid, page) => call('collaboration', () => {
         const thread = db.threads.find((t) => t.id === tid) ?? notFound('Thread');

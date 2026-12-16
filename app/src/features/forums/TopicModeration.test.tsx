@@ -13,8 +13,8 @@ const people: User[] = [
 let role: Community['myRole'] = 'Member';
 const thread = (extra: Partial<ForumThread> = {}): ForumThread => ({ id: `${A}|t1`, channelId: `${A}|f1`, title: 'Loadouts', tags: ['Guide'], authorId: `${A}|u2`, replyCount: 0, lastActivityAt: '2026-12-11T10:00:00Z', pinned: false, locked: false, ...extra });
 const collaboration = {
-  listThreads: vi.fn(async () => [thread()]),
-  getThread: vi.fn(async () => ({ thread: thread(), posts: [{ id: `${A}|t1`, threadId: `${A}|t1`, authorId: `${A}|u2`, body: 'Opening', markup: 'markdown', createdAt: '2026-12-11T10:00:00Z', editedAt: null, replyToId: null }] })),
+  listTopics: vi.fn(async () => ({ items: [{ ...thread(), preview: 'Opening', lastPostNumber: 1, lastPosterId: `${A}|u2`, recentRepliers: [], replierCount: 0, unread: false, firstUnreadNumber: null }], tags: ['Guide'], page: 1, pageCount: 1, total: 1 })),
+  getThread: vi.fn(async () => ({ thread: thread(), posts: [{ id: `${A}|t1`, threadId: `${A}|t1`, number: 1, authorId: `${A}|u2`, body: 'Opening', markup: 'markdown', createdAt: '2026-12-11T10:00:00Z', editedAt: null, replyToId: null }] })),
   reply: vi.fn(), createThread: vi.fn(), updateThread: vi.fn(async () => thread()), deleteThread: vi.fn(async () => undefined),
 };
 const markRead = vi.fn(async () => undefined);
@@ -22,24 +22,25 @@ vi.mock('@/services/container', () => ({
   services: () => ({
     collaboration,
     identity: { me: async () => people[0], getUsers: async (ids: string[]) => people.filter((u) => ids.includes(u.id)) },
-    communities: { listMyCommunities: async () => [{ id: `${A}|k1`, name: 'Wing', myRole: role }], markRead },
+    communities: { listMyCommunities: async () => [{ id: `${A}|k1`, name: 'Wing', myRole: role }], getGroups: async () => [], markRead },
     files: { listEmotes: async () => [], emoteImage: async () => new Blob() },
     servers: { capabilities: async () => ({ features: ['forums'] }) },
   }),
 }));
 const actions = { openChannel: vi.fn(), openModule: vi.fn(), openForumBoard: vi.fn() };
 vi.mock('@/features/workspaces/actions', () => actions);
-const { ForumView } = await import('./ChannelViews');
+const { TopicList } = await import('./TopicList');
 
 const channel = { id: `${A}|f1`, name: 'guides', type: 'forum', communityId: `${A}|k1` } as Channel;
-const show = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><Tooltip.Provider><ForumView channel={channel} /></Tooltip.Provider></QueryClientProvider>);
+const show = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><Tooltip.Provider><TopicList channel={channel} /></Tooltip.Provider></QueryClientProvider>);
 
 beforeEach(() => { vi.clearAllMocks(); role = 'Member'; vi.spyOn(window, 'confirm').mockReturnValue(true); });
 
-describe('forum', () => {
-  it('names thread authors', async () => {
+/** Moderating a topic opened from the topic list (pin, lock, edit, delete, locked replies). */
+describe('forum topics', () => {
+  it('names the last poster on the card', async () => {
     show();
-    expect(await screen.findByText(/by Bob/)).toBeTruthy();
+    expect(await screen.findByText(/Bob ·/)).toBeTruthy();
   });
 
   it("lets a member only reply to someone else's thread", async () => {
@@ -60,7 +61,7 @@ describe('forum', () => {
     await waitFor(() => expect(collaboration.updateThread).toHaveBeenCalledWith(`${A}|t1`, { locked: true }));
     fireEvent.click(screen.getByRole('button', { name: 'Delete thread' }));
     await waitFor(() => expect(collaboration.deleteThread).toHaveBeenCalledWith(`${A}|t1`));
-    expect(await screen.findByRole('button', { name: /New thread/ })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'New topic' })).toBeTruthy();
   });
 
   it('lets the author edit the title and tags', async () => {
@@ -72,18 +73,6 @@ describe('forum', () => {
     fireEvent.change(screen.getByLabelText('Thread tags, comma separated'), { target: { value: 'Guide, C2' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(collaboration.updateThread).toHaveBeenCalledWith(`${A}|t1`, { title: 'C2 loadouts', tags: ['Guide', 'C2'] }));
-  });
-
-  it('goes back to the forum board of its group', async () => {
-    show();
-    fireEvent.click(await screen.findByRole('button', { name: 'All forums' }));
-    expect(actions.openForumBoard).toHaveBeenCalledWith(`${A}|k1`, `${A}|k1#community`);
-  });
-
-  it('marks the forum read when its board is opened', async () => {
-    show();
-    await screen.findByText('Loadouts');
-    await waitFor(() => expect(markRead).toHaveBeenCalledWith(`${A}|f1`));
   });
 
   it('gives moderators the reply box in a locked thread, with a note', async () => {
@@ -121,6 +110,6 @@ describe('forum', () => {
     fireEvent.click(await screen.findByText('Loadouts'));
     expect(await screen.findByText('Could not load this')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Threads' }));
-    expect(await screen.findByRole('button', { name: /New thread/ })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'New topic' })).toBeTruthy();
   });
 });

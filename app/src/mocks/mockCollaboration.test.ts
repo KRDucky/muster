@@ -50,4 +50,12 @@ describe('mock forums page and read like the server', () => {
     expect((await collaboration.listTopics('sc-forum', 1)).items.find((t) => t.id === 'f1')).toMatchObject({ unread: false, firstUnreadNumber: null });
     expect(await collaboration.locatePost('fp3')).toEqual({ threadId: 'f1', channelId: 'sc-forum', postNumber: 3, page: 1 });
   });
+
+  it('filters topics by tag across pages and lists every tag', async () => {
+    const { collaboration } = createMockServices();
+    const bugs = await collaboration.listTopics('sc-forum', 1, 'Bug');
+    expect(bugs.items.map((t) => t.id)).toEqual(['f3']);
+    expect(bugs.total).toBe(1);
+    expect(bugs.tags).toEqual(['Bug', 'Guide']);
+  });
 });

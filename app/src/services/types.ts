@@ -1,6 +1,6 @@
 import type {
   AppNotification, Attachment, Availability, Emote, FormDefinition, FormField, FormResponse, CalendarEvent, EventInput, Category, Channel, ChannelType, Community, CommunityKind, DocumentComment, DocumentContent,
-  ChannelPage, DocumentNode, DocumentRevision, DocumentRevisionContent, DocumentStatus, RulesAcceptance, ForumBoardData, ForumPost, ForumPostLocation, ForumThread, ForumTopic, ForumTopicPage, Paged, GameGroup, Id, Instance, LiveStream, MemberApplication, Message, MessageMarkup,
+  ChannelPage, DocumentNode, DocumentRevision, DocumentRevisionContent, DocumentStatus, RulesAcceptance, ForumBoardData, ForumPost, ForumPostLocation, ForumThread, ForumTopicPage, TopicListing, GameGroup, Id, Instance, LiveStream, MemberApplication, Message, MessageMarkup,
   MediaItem, ModerationLogEntry, MyRsvp, Poll, StorageUse, Role, RsvpChoice, RsvpLists, TaskItem, User, VoiceRoom,
 } from '@/types/models';
 import type { RegistrationPolicy, ServerCapabilities, ServerConnectionState } from '@/types/capabilities';
@@ -183,8 +183,8 @@ export interface CollaborationService {
   listThreads(channelId: Id): Promise<ForumThread[]>;
   /** The community's forum board: each forum channel the member can view, with counts, its latest thread and unread; and the newest member. */
   getForumSummaries(communityId: Id): Promise<ForumBoardData>;
-  /** Page `page` (from 1) of a forum's topics, 25 a page, pinned first. */
-  listTopics(channelId: Id, page: number): Promise<Paged<ForumTopic>>;
+  /** Page `page` (from 1) of a forum's topics, 25 a page, pinned first; with `tag`, only topics carrying it (across every page). */
+  listTopics(channelId: Id, page: number, tag?: string | null): Promise<TopicListing>;
   /** Page `page` (from 1) of a topic's posts, 20 a page by number, with their authors' stats. */
   getTopicPage(threadId: Id, page: number): Promise<ForumTopicPage>;
   /** I've read the topic up to post `number`; markers only move forward. */

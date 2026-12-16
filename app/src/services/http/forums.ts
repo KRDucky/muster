@@ -97,10 +97,13 @@ export function createForums(api: ServerApi): Forums {
       if (!isRec(w) || !Array.isArray(w.forums) || !(w.newestMemberId === null || str(w.newestMemberId))) throw unexpected();
       return { forums: w.forums.map((x) => toSummary(origin, x)), newestMemberId: tagOrNull(origin, w.newestMemberId as string | null) };
     },
-    async listTopics(channelId, page) {
+    async listTopics(channelId, page, tag) {
       const { origin, id } = untag(channelId);
-      const { raw: _raw, ...listed } = numberedOf(await api.call(origin, `/channels/${id}/threads`, { query: new URLSearchParams({ page: String(page) }) }), (t) => toTopic(origin, t));
-      return listed;
+      const query = new URLSearchParams({ page: String(page) });
+      if (tag) query.set('tag', tag);
+      const { raw, ...listed } = numberedOf(await api.call(origin, `/channels/${id}/threads`, { query }), (t) => toTopic(origin, t));
+      if (!Array.isArray(raw.tags) || !raw.tags.every(str)) throw unexpected();
+      return { ...listed, tags: raw.tags as string[] };
     },
     async getTopicPage(threadId, page) {
       const { origin, id } = untag(threadId);
