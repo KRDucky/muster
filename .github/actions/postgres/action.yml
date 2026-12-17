@@ -25,7 +25,7 @@ runs:
             image=$candidate
             break
           fi
-          echo "::warning::Could not pull $candidate; trying the next mirror"
+          echo "::warning::Could not pull $candidate"
         done
         if [ -z "$image" ]; then
           echo "::error::No registry served postgres:19"
@@ -36,6 +36,9 @@ runs:
           --env POSTGRES_PASSWORD=ci-only-password "$image"
         # Over TCP: while the image initialises, its temporary server listens on the socket only.
         for attempt in $(seq 1 60); do
+          if [ "$(docker inspect --format '{{.State.Running}}' postgres)" != true ]; then
+            break
+          fi
           if docker exec postgres pg_isready --quiet --host 127.0.0.1 --username muster --dbname "$DATABASE"; then
             echo "PostgreSQL is ready ($image)"
             exit 0
