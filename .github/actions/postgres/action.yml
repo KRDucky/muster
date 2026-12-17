@@ -1,0 +1,49 @@
+name: PostgreSQL for CI
+description: >-
+  Starts PostgreSQL 19 on 127.0.0.1:5432 (user muster). The official image
+  comes from Docker Hub, or from a public mirror of it (Amazon ECR Public,
+  then Google's mirror.gcr.io) when Docker Hub refuses: anonymous pulls
+  from shared runners hit its rate limit.
+inputs:
+  database:
+    description: The database to create.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Start PostgreSQL
+      shell: bash
+      env:
+        DATABASE: ${{ inputs.database }}
+      run: |
+        set -euo pipefail
+        image=""
+        for candidate in docker.io/library/postgres:19 \
+            public.ecr.aws/docker/library/postgres:19 \
+            mirror.gcr.io/library/postgres:19; do
+          if docker pull --quiet "$candidate"; then
+            image=$candidate
+            break
+          fi
+          echo "::warning::Could not pull $candidate"
+        done
+        if [ -z "$image" ]; then
+          echo "::error::No registry served postgres:19"
+          exit 1
+        fi
+        docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
+          --env POSTGRES_DB="$DATABASE" --env POSTGRES_USER=muster \
+          --env POSTGRES_PASSWORD=ci-only-password "$image"
+        # Over TCP: while the image initialises, its temporary server listens on the socket only.
+        for attempt in $(seq 1 60); do
+          if [ "$(docker inspect --format '{{.State.Running}}' postgres)" != true ]; then
+            break
+          fi
+          if docker exec postgres pg_isready --quiet --host 127.0.0.1 --username muster --dbname "$DATABASE"; then
+            echo "PostgreSQL is ready ($image)"
+            exit 0
+          fi
+          sleep 1
+        done
+        docker logs postgres
+        exit 1
