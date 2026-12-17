@@ -23,6 +23,9 @@ export function repliersLine(names: string[], count: number): string {
   return shown.length > 1 ? `${shown[0]} and ${shown[1]}` : shown[0] ?? '';
 }
 
+/** How long a post handed over by a link or a notification waits for its forum to show it. */
+const FOCUS_TTL_MS = 15_000;
+
 /** `seq` tells each opening apart, so a second link into the topic already open starts it afresh. */
 interface Open { threadId: Id; page: number; focusPost?: number; seq?: number }
 
@@ -49,6 +52,8 @@ export function TopicList({ channel }: { channel: Channel }) {
     const take = (focus: UiState['forumFocus']) => {
       if (focus?.channelId !== channel.id) return;
       useUi.getState().set({ forumFocus: null });
+      // Left over from a link that never reached its forum: don't jump there now.
+      if (Date.now() - focus.at > FOCUS_TTL_MS) return;
       setComposing(false);
       setOpen((was) => ({ threadId: focus.threadId, page: focus.page, focusPost: focus.postNumber, seq: (was?.seq ?? 0) + 1 }));
     };

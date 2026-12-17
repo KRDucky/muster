@@ -27881,6 +27881,27 @@ async fn forum_topics_filter_by_tag() {
     assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
     let (_, _, empty) = get("page=1&tag=").await;
     assert_eq!(empty["total"], all["total"], "an empty tag is no filter");
+    // Tags ignore case: a new "bug" takes the forum's "Bug", an old "guide"
+    // (stored before this rule) joins the Guide chip, and filters match either.
+    let (status, _, lower) = h
+        .call(
+            Method::POST,
+            &format!("/api/v1/channels/{forum}/threads"),
+            Some(&owner),
+            Some(json!({ "title": "lower", "tags": ["bug"], "body": "b" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{lower}");
+    assert_eq!(lower["tags"], json!(["Bug"]));
+    sqlx::query("UPDATE forum_threads SET tags = '{guide}' WHERE title = 'T00'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (_, _, bugs) = get("page=1&tag=bug").await;
+    assert_eq!(bugs["total"], 4);
+    assert_eq!(bugs["tags"], json!(["Bug", "Guide"]));
+    let (_, _, guides) = get("page=1&tag=GUIDE").await;
+    assert_eq!(guides["total"], 28);
     let (_, _, none) = get("page=1&tag=Nope").await;
     assert_eq!(
         (none["total"].clone(), none["items"].clone()),

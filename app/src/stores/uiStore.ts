@@ -8,8 +8,11 @@ export interface UiState {
   selectedOccurrence: { eventId: Id; occurrence: string } | null;
   /** The document the documents panels show, with its channel (null when not known, e.g. from a notification). */
   selectedDocument: { id: Id; channelId: Id | null } | null;
-  /** A forum post to show (from a link or a notification): its forum's topic list opens the topic there, then clears it. */
-  forumFocus: { channelId: Id; threadId: Id; page: number; postNumber: number } | null;
+  /**
+   * A forum post to show (from a link or a notification). Its forum's topic list takes and clears it, ignoring one
+   * older than `at` (ms) + a few seconds; openForumPost clears its own if the forum fails to open.
+   */
+  forumFocus: { channelId: Id; threadId: Id; page: number; postNumber: number; at: number } | null;
   paletteOpen: boolean;
   preferencesOpen: boolean;
   toasts: { id: number; text: string }[];

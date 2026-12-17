@@ -106,6 +106,12 @@ impl<T, E> Numbered<T, E> {
 /// A card's preview: the opening post's first line with text in it, without
 /// Markdown markers, cut to `MAX_PREVIEW` characters with an ellipsis.
 fn preview(body: &str) -> String {
+    let own = forum_plain(body, false);
+    let body = if own.trim().is_empty() {
+        forum_plain(body, true)
+    } else {
+        own
+    };
     let line = body
         .lines()
         .map(|line| {
@@ -136,6 +142,48 @@ fn preview(body: &str) -> String {
         let cut: String = line.chars().take(MAX_PREVIEW - 1).collect();
         format!("{}…", cut.trim_end())
     }
+}
+
+/// A post's text without its forum tags: a details block becomes its
+/// summary, a spoiler "(spoiler)", and quotes are left out unless
+/// `keep_quotes` (then only their tags go).
+fn forum_plain(body: &str, keep_quotes: bool) -> String {
+    let mut out = String::new();
+    let mut rest = body;
+    let mut quotes = 0usize;
+    while let Some(at) = rest.find('[') {
+        let (before, tag) = rest.split_at(at);
+        if quotes == 0 {
+            out.push_str(before);
+        }
+        let Some(end) = tag.find(']') else {
+            rest = tag;
+            break;
+        };
+        let name = &tag[1..end];
+        rest = &tag[end + 1..];
+        if name == "quote" || name.starts_with("quote=") {
+            quotes += usize::from(!keep_quotes);
+        } else if name == "/quote" {
+            quotes = quotes.saturating_sub(1);
+        } else if quotes > 0 || name == "/details" {
+        } else if let Some(summary) = name.strip_prefix("details=") {
+            out.push_str(summary.trim_matches('"'));
+            out.push('\n');
+        } else if let Some(close) = (name == "spoiler")
+            .then(|| rest.find("[/spoiler]"))
+            .flatten()
+        {
+            out.push_str("(spoiler)");
+            rest = &rest[close + 10..];
+        } else {
+            out.push_str(&tag[..=end]);
+        }
+    }
+    if quotes == 0 {
+        out.push_str(rest);
+    }
+    out
 }
 
 /// The latest active thread of a forum, on the board.
@@ -363,6 +411,43 @@ fn title_problem(title: &str) -> Option<&'static str> {
         .then_some("1 to 120 characters on one line, without control characters")
 }
 
+/// `tags` spelled as the forum already spells them, ignoring case (a new
+/// "bug" in a forum that has "Bug" becomes "Bug"); the most used spelling wins.
+async fn canonical_tags(
+    conn: &mut PgConnection,
+    channel: Uuid,
+    tags: Vec<String>,
+) -> ApiResult<Vec<String>> {
+    if tags.is_empty() {
+        return Ok(tags);
+    }
+    let known: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT ON (lower(tag)) tag FROM (
+             SELECT tag, count(*) AS uses
+             FROM forum_threads t CROSS JOIN LATERAL unnest(t.tags) AS tag
+             WHERE t.channel_id = $1 AND lower(tag) = ANY($2) GROUP BY tag) spellings
+         ORDER BY lower(tag), uses DESC, tag",
+    )
+    .bind(channel)
+    .bind(
+        tags.iter()
+            .map(|tag| tag.to_lowercase())
+            .collect::<Vec<_>>(),
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(tags
+        .into_iter()
+        .map(|tag| {
+            known
+                .iter()
+                .find(|spelling| spelling.to_lowercase() == tag.to_lowercase())
+                .cloned()
+                .unwrap_or(tag)
+        })
+        .collect())
+}
+
 /// Trimmed, distinct (ignoring case) tags, or what is wrong with them.
 fn checked_tags(tags: &[String]) -> Result<Vec<String>, &'static str> {
     if tags.len() > MAX_TAGS {
@@ -557,16 +642,21 @@ async fn numbered_topics(
     ensure_forum(&access)?;
     let total: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM forum_threads
-         WHERE channel_id = $1 AND ($2::text IS NULL OR $2 = ANY(tags))",
+         WHERE channel_id = $1 AND ($2::text IS NULL OR EXISTS (
+             SELECT 1 FROM unnest(tags) AS x WHERE lower(x) = lower($2)))",
     )
     .bind(channel)
     .bind(tag)
     .fetch_one(&mut *tx)
     .await?;
     let tags: Vec<String> = sqlx::query_scalar(
-        "SELECT coalesce(array_agg(DISTINCT tag ORDER BY tag), '{}')
-         FROM forum_threads t CROSS JOIN LATERAL unnest(t.tags) AS tag
-         WHERE t.channel_id = $1",
+        // One chip per tag whatever its case, spelled as most topics spell it.
+        "SELECT coalesce(array_agg(tag ORDER BY lower(tag)), '{}') FROM (
+             SELECT DISTINCT ON (lower(tag)) tag FROM (
+                 SELECT tag, count(*) AS uses
+                 FROM forum_threads t CROSS JOIN LATERAL unnest(t.tags) AS tag
+                 WHERE t.channel_id = $1 GROUP BY tag) spellings
+             ORDER BY lower(tag), uses DESC, tag) chips",
     )
     .bind(channel)
     .fetch_one(&mut *tx)
@@ -593,7 +683,8 @@ async fn numbered_topics(
            (SELECT count(*) FROM messages q
              WHERE q.thread_id = t.id AND q.post_number <= fu.number) AS first_unread_position
          FROM (SELECT * FROM forum_threads
-               WHERE channel_id = $1 AND ($6::text IS NULL OR $6 = ANY(tags))
+               WHERE channel_id = $1 AND ($6::text IS NULL OR EXISTS (
+                   SELECT 1 FROM unnest(tags) AS x WHERE lower(x) = lower($6)))
                ORDER BY pinned_at IS NOT NULL DESC, last_activity_at DESC, id DESC
                LIMIT $2 OFFSET $3) t
          LEFT JOIN forum_thread_reads r ON r.thread_id = t.id AND r.user_id = $4
@@ -726,6 +817,7 @@ async fn start(
     if !allow_send(session.user_id) {
         return Err(ApiError::rate_limited());
     }
+    let tags = canonical_tags(&mut tx, id, tags).await?;
     let thread_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO forum_threads (id, channel_id, author_id, title, tags)
@@ -835,6 +927,17 @@ async fn update(
     let mut tx = state.db.begin().await?;
     let access = Access::thread(&mut tx, id, session.user_id, Need::Active).await?;
     let (author, _) = lock_thread(&mut tx, id).await?;
+    let tags = match tags {
+        Some(tags) => {
+            let channel: Uuid =
+                sqlx::query_scalar("SELECT channel_id FROM forum_threads WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            Some(canonical_tags(&mut tx, channel, tags).await?)
+        }
+        None => None,
+    };
     let manages = access.may_manage();
     let may_edit = manages || (author == Some(session.user_id) && access.may_post()?);
     let moderates = input.pinned.is_some() || input.locked.is_some();
@@ -1286,6 +1389,26 @@ mod tests {
     fn previews_take_the_first_line_of_text() {
         assert_eq!(preview("## Hello\n\nworld"), "Hello");
         assert_eq!(preview("\n\n> **Quoted** _text_"), "Quoted text");
+        // Forum tags: a quote is someone else's words (the author's own come
+        // first), a details block shows its summary, a spoiler stays hidden.
+        assert_eq!(
+            preview("[quote=\"Ana, post:3\"]\nold words\n[/quote]\nMy reply"),
+            "My reply"
+        );
+        assert_eq!(
+            preview("[quote=\"Ana\"]only a quote[/quote]"),
+            "only a quote"
+        );
+        assert_eq!(preview("[details=\"Specs\"]\nCPU\n[/details]"), "Specs");
+        assert_eq!(
+            preview("Ending: [spoiler]he dies[/spoiler] wow"),
+            "Ending: (spoiler) wow"
+        );
+        // An unclosed spoiler hides nothing: its tag is shown as typed.
+        assert_eq!(
+            preview("Result: [spoiler]42 and more text"),
+            "Result: [spoiler]42 and more text"
+        );
         // Markers inside a word are the word's own.
         assert_eq!(
             preview("Fix my_variable in *config* and `snake_case`"),
