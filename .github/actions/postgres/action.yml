@@ -1,15 +1,12 @@
 name: PostgreSQL for CI
 description: >-
-  Starts PostgreSQL 19 on 127.0.0.1:5432 (user muster). The image comes from
-  Docker Hub, or from this repository's GHCR mirror when Docker Hub refuses
-  (anonymous pulls from shared runners hit its rate limit). The mirror is
-  kept by the "Mirror PostgreSQL image" workflow.
+  Starts PostgreSQL 19 on 127.0.0.1:5432 (user muster). The official image
+  comes from Docker Hub, or from a public mirror of it (Amazon ECR Public,
+  then Google's mirror.gcr.io) when Docker Hub refuses: anonymous pulls
+  from shared runners hit its rate limit.
 inputs:
   database:
     description: The database to create.
-    required: true
-  token:
-    description: A token that can read this repository's packages (GITHUB_TOKEN).
     required: true
 runs:
   using: composite
@@ -18,27 +15,21 @@ runs:
       shell: bash
       env:
         DATABASE: ${{ inputs.database }}
-        TOKEN: ${{ inputs.token }}
-        OWNER: ${{ github.repository_owner }}
       run: |
         set -euo pipefail
-        upstream=docker.io/library/postgres:19
-        mirror="ghcr.io/${OWNER,,}/postgres:19"
         image=""
-        if docker pull --quiet "$upstream"; then
-          image=$upstream
-        else
-          echo "::warning::Docker Hub refused $upstream; using the mirror $mirror"
-          echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin \
-            || echo "::warning::Could not sign in to ghcr.io; trying the mirror anonymously"
-          if docker pull --quiet "$mirror"; then
-            image=$mirror
-          else
-            # The mirror is missing or unreadable: give Docker Hub one more try.
-            sleep 20
-            docker pull --quiet "$upstream"
-            image=$upstream
+        for candidate in docker.io/library/postgres:19 \
+            public.ecr.aws/docker/library/postgres:19 \
+            mirror.gcr.io/library/postgres:19; do
+          if docker pull --quiet "$candidate"; then
+            image=$candidate
+            break
           fi
+          echo "::warning::Could not pull $candidate; trying the next mirror"
+        done
+        if [ -z "$image" ]; then
+          echo "::error::No registry served postgres:19"
+          exit 1
         fi
         docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
           --env POSTGRES_DB="$DATABASE" --env POSTGRES_USER=muster \

@@ -29,9 +29,6 @@ jobs:
       MUSTER_BIND: 127.0.0.1:8781
       MUSTER_STORAGE_BACKEND: fs
       MUSTER_STORAGE_ROOT: ./data/media
-    permissions:
-      contents: read
-      packages: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -39,7 +36,6 @@ jobs:
       - uses: ./.github/actions/postgres
         with:
           database: muster_test
-          token: ${{ secrets.GITHUB_TOKEN }}
       - name: Install pinned Rust toolchain
         run: rustup show
       # mediasoup-sys builds the media worker (C++) with meson and ninja,
@@ -201,9 +197,6 @@ jobs:
     name: Release image
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    permissions:
-      contents: read
-      packages: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -211,7 +204,6 @@ jobs:
       - uses: ./.github/actions/postgres
         with:
           database: muster
-          token: ${{ secrets.GITHUB_TOKEN }}
       - name: Build the server image
         run: docker buildx build --load --build-context app=app -t muster-server:ci server
       - name: Start it with media on and check readiness
