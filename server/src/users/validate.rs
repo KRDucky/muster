@@ -3,12 +3,13 @@
 
 pub type Problems = Vec<(&'static str, &'static str)>;
 
-/// Usernames are stored lowercase; callers normalize before checking.
+/// Usernames keep the case they were chosen in, but are unique ignoring it
+/// (and found ignoring it: sign-in, mentions).
 pub fn username_problem(username: &str) -> Option<&'static str> {
     let valid = (3..=32).contains(&username.len())
         && username
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
     (!valid).then_some("Must be 3 to 32 letters, digits or underscores")
 }
 
@@ -34,7 +35,8 @@ mod tests {
     #[test]
     fn account_field_rules() {
         assert!(username_problem("valid_name_1").is_none());
-        for bad in ["ab", "Upper", "has space", "dash-ed", &"x".repeat(33)] {
+        assert!(username_problem("KRDucky_7").is_none());
+        for bad in ["ab", "Ünïcode", "has space", "dash-ed", &"x".repeat(33)] {
             assert!(username_problem(bad).is_some(), "{bad}");
         }
         assert!(profile_problems("Name", Some("a@b.c")).is_empty());

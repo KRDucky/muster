@@ -6,7 +6,8 @@ import type { ApiProblem } from '@/services/types';
  * The server checks everything again; these rules only spare a round trip.
  */
 
-export const USERNAME_RULE = /^[a-z0-9_]{3,32}$/;
+/** Letters (any case, kept as typed), digits and _; the server treats names differing only in case as the same. */
+export const USERNAME_RULE = /^[A-Za-z0-9_]{3,32}$/;
 export const INVITE_RULE = /^[0-9a-f]{32}$/i;
 export const PASSWORD_MIN = 15;
 export const PASSWORD_MAX_BYTES = 1024;

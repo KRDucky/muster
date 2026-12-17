@@ -194,7 +194,7 @@ function SignInFlow({ serverId, host, invite, onDone }: { serverId: Id; host: st
       {step === 'register' && <>
         <Note>{invite ? `Create an account on ${name} to join. Already have one? Go back and sign in.` : `This account exists only on ${host}. When it is active, Muster signs you in.`}</Note>
         <Field label="Username" autoComplete="username" autoCapitalize="none" spellCheck={false} required
-          hint="3–32 characters: lowercase letters, digits and _" error={fieldError('username') ?? (form.username && !usernameOk ? 'Use 3–32 lowercase letters, digits or _' : null)} {...field('username')} />
+          hint="3–32 characters: letters, digits and _" error={fieldError('username') ?? (form.username && !usernameOk ? 'Use 3–32 letters, digits or _' : null)} {...field('username')} />
         <Field label="Display name" required maxLength={DISPLAY_NAME_MAX} hint="1–80 characters" error={fieldError('displayName')} {...field('displayName')} />
         <Field label="Email (optional)" type="email" autoComplete="email" hint="Muster sends no email. Administrators may use it to reach you." error={fieldError('email')} {...field('email')} />
         <Field label="Password" type="password" autoComplete="new-password" required

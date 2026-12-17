@@ -187,7 +187,7 @@ pub(crate) async fn notify_mentions(
     }
     // `channel_viewers` keeps only members who can view the channel.
     let candidates: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM users WHERE username = ANY($1) AND id <> $2 AND status = 'active'",
+        "SELECT id FROM users WHERE lower(username) = ANY($1) AND id <> $2 AND status = 'active'",
     )
     .bind(&names)
     .bind(author)
