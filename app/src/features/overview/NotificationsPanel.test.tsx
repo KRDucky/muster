@@ -83,7 +83,7 @@ describe('opening a notification', () => {
       openTarget(mention);
       await waitFor(() => expect(openChannel).toHaveBeenCalledWith(`${A}|f1`));
       expect(collaboration.locatePost).toHaveBeenCalledWith(`${A}|p45`);
-      expect(useUi.getState().forumFocus).toEqual({ channelId: `${A}|f1`, threadId: `${A}|t1`, page: 3, postNumber: 45 });
+      expect(useUi.getState().forumFocus).toEqual({ channelId: `${A}|f1`, threadId: `${A}|t1`, page: 3, postNumber: 45, at: expect.any(Number) });
     });
 
     it('opens the topic list and says so when the post was removed', async () => {

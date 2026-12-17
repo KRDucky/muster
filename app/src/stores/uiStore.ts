@@ -9,7 +9,8 @@ export interface UiState {
   /** The document the documents panels show, with its channel (null when not known, e.g. from a notification). */
   selectedDocument: { id: Id; channelId: Id | null } | null;
   /** A forum post to show (from a link or a notification): its forum's topic list opens the topic there, then clears it. */
-  forumFocus: { channelId: Id; threadId: Id; page: number; postNumber: number } | null;
+  /** A post to show in its forum's topic list; `at` (ms) lets a focus nobody took in time be dropped. */
+  forumFocus: { channelId: Id; threadId: Id; page: number; postNumber: number; at: number } | null;
   paletteOpen: boolean;
   preferencesOpen: boolean;
   toasts: { id: number; text: string }[];

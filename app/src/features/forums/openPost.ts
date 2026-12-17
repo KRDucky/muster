@@ -12,9 +12,10 @@ import { problemOf } from '@/lib/problem';
 export async function openForumPost(postId: Id, channelId?: Id) {
   try {
     const at = await services().collaboration.locatePost(postId);
-    useUi.getState().set({ forumFocus: { channelId: at.channelId, threadId: at.threadId, page: at.page, postNumber: at.postNumber } });
+    useUi.getState().set({ forumFocus: { channelId: at.channelId, threadId: at.threadId, page: at.page, postNumber: at.postNumber, at: Date.now() } });
     await openChannel(at.channelId);
   } catch (e) {
+    useUi.getState().set({ forumFocus: null });
     if (channelId) void openChannel(channelId);
     useUi.getState().toast(e instanceof ApiError && e.status === 404 ? 'That post was removed' : problemOf(e));
   }

@@ -1773,19 +1773,22 @@ against the message rate limit.
 - `GET /api/v1/channels/{id}/threads?page=N&tag=T`: the same order in numbered
   pages of 25 (`N` from 1; anything else is `400` on `page`):
   `{ items, tags, page, pageCount, total }`. A page past the last has no
-  `items`. With `tag`, only threads carrying that tag (exact match) are
+  `items`. With `tag`, only threads carrying that tag (ignoring case) are
   listed and counted; an empty `tag` is no filter, and `tag` without
-  `page` is `400`. `tags` is every tag used in the forum, sorted,
-  whatever the filter (the filter's choices).
+  `page` is `400`. `tags` is every tag used in the forum, once
+  whatever its case (in its most used spelling), sorted, whatever the filter
+  (the filter's choices).
   Each item is a thread plus what its card shows: `preview` (the opening
-  post's first line with text, without Markdown markers, at most 140
-  characters, ending `…` when cut), `lastPostNumber`, `lastPosterId`,
+  post's first line with text, without Markdown markers or forum tags: its
+  own words before any it quotes, a details block's summary, a spoiler as
+  "(spoiler)"; at most 140 characters, ending `…` when cut), `lastPostNumber`, `lastPosterId`,
   `recentRepliers` (up to three who replied, the latest first) and
   `replierCount` (everyone who replied, once each).
 - `POST /api/v1/channels/{id}/threads` `{ title, tags?, body, markup? }` →
   `201` thread. `title` is 1–120 characters on one line; at most 5 `tags`,
   each 1–24 characters on one line and distinct ignoring case (both are
-  trimmed). `body` and `markup` are as for messages. Takes an
+  trimmed). A tag the forum already uses in another case takes the forum's
+  spelling (also when a thread's tags are changed). `body` and `markup` are as for messages. Takes an
   `Idempotency-Key` like sending a message: a retry returns the original
   thread with `200`.
 - `GET`, `PATCH`, `DELETE /api/v1/threads/{id}`. `PATCH` takes any of

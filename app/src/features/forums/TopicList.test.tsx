@@ -186,22 +186,30 @@ describe('a post opened from elsewhere', () => {
   beforeEach(() => { vi.clearAllMocks(); pages = { 1: { items: [topic('t1')], tags: [], page: 1, pageCount: 1, total: 1 } }; });
 
   it('opens the topic at its page, at the post (a link or a notification)', async () => {
-    useUi.setState({ forumFocus: { channelId: forum.id, threadId: `${A}|t9`, page: 3, postNumber: 45 } });
+    useUi.setState({ forumFocus: { channelId: forum.id, threadId: `${A}|t9`, page: 3, postNumber: 45, at: Date.now() } });
     show();
     expect((await screen.findByTestId('topic-page')).textContent).toBe(`${A}|t9 page 3 post 45`);
     expect(useUi.getState().forumFocus).toBeNull();
   });
 
   it('opens a second post on the same page of the open topic', async () => {
-    useUi.setState({ forumFocus: { channelId: forum.id, threadId: `${A}|t9`, page: 3, postNumber: 45 } });
+    useUi.setState({ forumFocus: { channelId: forum.id, threadId: `${A}|t9`, page: 3, postNumber: 45, at: Date.now() } });
     show();
     expect((await screen.findByTestId('topic-page')).textContent).toBe(`${A}|t9 page 3 post 45`);
-    act(() => useUi.setState({ forumFocus: { channelId: forum.id, threadId: `${A}|t9`, page: 3, postNumber: 50 } }));
+    act(() => useUi.setState({ forumFocus: { channelId: forum.id, threadId: `${A}|t9`, page: 3, postNumber: 50, at: Date.now() } }));
     expect((await screen.findByTestId('topic-page')).textContent).toBe(`${A}|t9 page 3 post 50`);
   });
 
+  it('drops a focus left over from long ago instead of jumping to it', async () => {
+    useUi.setState({ forumFocus: { channelId: forum.id, threadId: `${A}|t9`, page: 3, postNumber: 45, at: Date.now() - 60_000 } });
+    show();
+    await screen.findByText('Topic t1');
+    expect(screen.queryByTestId('topic-page')).toBeNull();
+    expect(useUi.getState().forumFocus).toBeNull();
+  });
+
   it("leaves another forum's post alone", async () => {
-    useUi.setState({ forumFocus: { channelId: `${A}|f2`, threadId: `${A}|t9`, page: 3, postNumber: 45 } });
+    useUi.setState({ forumFocus: { channelId: `${A}|f2`, threadId: `${A}|t9`, page: 3, postNumber: 45, at: Date.now() } });
     show();
     await screen.findByText('Topic t1');
     expect(screen.queryByTestId('topic-page')).toBeNull();
