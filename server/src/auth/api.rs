@@ -99,7 +99,7 @@ async fn login(
     let account = sqlx::query_as::<_, (Uuid, String, bool)>(
         "SELECT u.id, c.password_hash, u.status = 'pending' FROM users u
          JOIN user_credentials c ON c.user_id = u.id
-         WHERE lower(u.username) = $1 AND u.status IN ('active', 'pending')",
+         WHERE lower(u.username COLLATE \"C\") = $1 AND u.status IN ('active', 'pending')",
     )
     .bind(&username)
     .fetch_optional(&state.db)
