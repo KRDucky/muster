@@ -17,6 +17,14 @@ describe('openForumPost', () => {
     expect(typeof useUi.getState().forumFocus?.at).toBe('number');
   });
 
+  it("a failed open leaves another post's pending focus alone", async () => {
+    const pending = { channelId: `${A}|f2`, threadId: `${A}|t2`, page: 1, postNumber: 2, at: Date.now() };
+    useUi.setState({ forumFocus: pending });
+    locatePost.mockRejectedValueOnce(new Error('server error'));
+    await openForumPost(`${A}|p99`);
+    expect(useUi.getState().forumFocus).toBe(pending);
+  });
+
   it('leaves no focus behind when the forum fails to open', async () => {
     openChannel.mockRejectedValueOnce(new Error('panel failed'));
     await openForumPost(`${A}|p45`);

@@ -170,11 +170,12 @@ fn forum_plain(body: &str, keep_quotes: bool) -> String {
         } else if let Some(summary) = name.strip_prefix("details=") {
             out.push_str(summary.trim_matches('"'));
             out.push('\n');
-        } else if name == "spoiler" {
+        } else if let Some(close) = (name == "spoiler")
+            .then(|| rest.find("[/spoiler]"))
+            .flatten()
+        {
             out.push_str("(spoiler)");
-            rest = rest
-                .find("[/spoiler]")
-                .map_or("", |close| &rest[close + 10..]);
+            rest = &rest[close + 10..];
         } else {
             out.push_str(&tag[..=end]);
         }
@@ -410,7 +411,6 @@ fn title_problem(title: &str) -> Option<&'static str> {
         .then_some("1 to 120 characters on one line, without control characters")
 }
 
-/// Trimmed, distinct (ignoring case) tags, or what is wrong with them.
 /// `tags` spelled as the forum already spells them, ignoring case (a new
 /// "bug" in a forum that has "Bug" becomes "Bug"); the most used spelling wins.
 async fn canonical_tags(
@@ -448,6 +448,7 @@ async fn canonical_tags(
         .collect())
 }
 
+/// Trimmed, distinct (ignoring case) tags, or what is wrong with them.
 fn checked_tags(tags: &[String]) -> Result<Vec<String>, &'static str> {
     if tags.len() > MAX_TAGS {
         return Err("At most 5 tags");
@@ -1402,6 +1403,11 @@ mod tests {
         assert_eq!(
             preview("Ending: [spoiler]he dies[/spoiler] wow"),
             "Ending: (spoiler) wow"
+        );
+        // An unclosed spoiler hides nothing: its tag is shown as typed.
+        assert_eq!(
+            preview("Result: [spoiler]42 and more text"),
+            "Result: [spoiler]42 and more text"
         );
         // Markers inside a word are the word's own.
         assert_eq!(
