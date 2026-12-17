@@ -25,7 +25,8 @@ describe('sign-in form rules', () => {
 
   it('checks usernames like the server', () => {
     expect(USERNAME_RULE.test('kestrel_01')).toBe(true);
-    expect(USERNAME_RULE.test('Kestrel')).toBe(false);
+    expect(USERNAME_RULE.test('Kestrel')).toBe(true);
+    expect(USERNAME_RULE.test('Késtrel')).toBe(false);
     expect(USERNAME_RULE.test('ab')).toBe(false);
   });
 

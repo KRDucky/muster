@@ -57,11 +57,10 @@ pub struct AccountAttempt {
 
 /// Starts a credential check against `account`; `None` means refuse it.
 pub fn account_attempt(account: &str) -> Option<AccountAttempt> {
-    let window = ACCOUNT_FAILURES.take(account.to_owned())?;
-    Some(AccountAttempt {
-        account: account.to_owned(),
-        window,
-    })
+    // One count per account however its name is typed.
+    let account = account.to_ascii_lowercase();
+    let window = ACCOUNT_FAILURES.take(account.clone())?;
+    Some(AccountAttempt { account, window })
 }
 
 impl AccountAttempt {

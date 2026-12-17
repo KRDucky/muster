@@ -198,7 +198,7 @@ impl<'a> NewAccount<'a> {
         message: Option<&'a str>,
     ) -> Self {
         Self {
-            username: username.trim().to_ascii_lowercase(),
+            username: username.trim().to_owned(),
             display_name: display_name.trim(),
             email: email.map(str::trim).filter(|email| !email.is_empty()),
             invite_code: invite_code.map(str::trim).filter(|code| !code.is_empty()),

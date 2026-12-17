@@ -1796,6 +1796,36 @@ fn unique(prefix: &str) -> String {
 
 #[tokio::test]
 #[ignore = "requires a dedicated PostgreSQL test database"]
+async fn usernames_keep_their_case_but_stay_unique_ignoring_it() {
+    let _serial = serial().await;
+    let mut h = Harness::behind([127, 0, 1, 11], "127.0.0.0/8").await;
+    let (_, admin) = h.account("case_admin", true).await;
+    let token = h.login(&admin).await;
+    h.set_policy(&token, "open").await;
+    let name = format!("KrDucky_{}", &Uuid::now_v7().simple().to_string()[24..]);
+
+    let (status, body) = h.register("198.51.100.81", signup(&name, None)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    for taken in [name.to_lowercase(), name.to_uppercase()] {
+        let (status, body) = h.register("198.51.100.82", signup(&taken, None)).await;
+        assert_error(status, &body, StatusCode::CONFLICT, "conflict");
+    }
+    for typed in [name.to_lowercase(), name.to_uppercase(), name.clone()] {
+        let (status, body) = h.try_login(&typed, PASSWORD, Some("198.51.100.83")).await;
+        assert_eq!(status, StatusCode::OK, "{typed}: {body}");
+    }
+    let session = h.login(&name.to_lowercase()).await;
+    let (_, _, me) = h
+        .call(Method::GET, "/api/v1/auth/me", Some(&session), None)
+        .await;
+    assert_eq!(me["username"], name.as_str());
+
+    h.set_policy(&token, "invite").await;
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
 async fn registration_policies_and_invites() {
     let _serial = serial().await;
     let mut h = Harness::behind([127, 0, 1, 10], "127.0.0.0/8").await;
@@ -7981,6 +8011,12 @@ async fn mention_notifications() {
     let member = h.login(&member_name).await;
     let outsider = h.login(&outsider_name).await;
     let address = serve_app(&h).await;
+    // Usernames keep their case; a mention in any case still reaches them.
+    sqlx::query("UPDATE users SET username = upper(username) WHERE id = $1")
+        .bind(member_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
 
     let unit = community(&h, &owner, "Mention Unit").await;
     let base = format!("/api/v1/communities/{unit}");
@@ -18905,7 +18941,8 @@ async fn bot_accounts() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
-    assert_eq!(created["username"], name);
+    // Kept as typed, like people's usernames.
+    assert_eq!(created["username"], name.to_uppercase());
     let bot_id = created["id"].as_str().unwrap().to_owned();
     let bot = created["token"].as_str().unwrap().to_owned();
     assert_eq!(bot.len(), 64);

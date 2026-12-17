@@ -125,7 +125,7 @@ pub(super) async fn create(
     InstanceAdmin(actor): InstanceAdmin,
     Json(input): Json<CreateAccount>,
 ) -> ApiResult<(StatusCode, Json<Created>)> {
-    let username = input.username.trim().to_ascii_lowercase();
+    let username = input.username.trim().to_owned();
     let mut problems = profile_problems(&input.display_name, input.email.as_deref());
     if let Some(problem) = username_problem(&username) {
         problems.push(("username", problem));

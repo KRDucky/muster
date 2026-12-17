@@ -143,7 +143,7 @@ async fn create(
     session: Authenticated,
     Json(input): Json<NewBot>,
 ) -> ApiResult<(StatusCode, Json<WithToken>)> {
-    let username = input.username.trim().to_ascii_lowercase();
+    let username = input.username.trim().to_owned();
     let mut problems = validate::profile_problems(&input.display_name, None);
     if let Some(problem) = validate::username_problem(&username) {
         problems.push(("username", problem));

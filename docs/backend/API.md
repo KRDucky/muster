@@ -365,6 +365,10 @@ means the user can sign in now; `pending` means an administrator must approve
 the account first. Registering never signs the user in; the client calls
 login next.
 
+A `username` is 3–32 ASCII letters, digits or `_`, kept in the case it was
+chosen in (`KRDucky`). Usernames are unique ignoring case (`krducky` is then
+taken, `409`), and sign-in and `@mentions` match them in any case.
+
 The instance's policy is advertised as `registration` in `/api/capabilities`:
 
 | Policy | Without an invite | With a server invite | With a community invite |

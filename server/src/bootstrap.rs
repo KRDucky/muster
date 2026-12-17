@@ -25,7 +25,7 @@ fn read_credentials() -> Result<(String, String)> {
 }
 
 async fn create_first_admin(pool: &PgPool, username: &str, password: String) -> Result<Uuid> {
-    let username = username.trim().to_ascii_lowercase();
+    let username = username.trim().to_owned();
     if let Some(problem) = crate::users::validate::username_problem(&username) {
         anyhow::bail!("Username: {problem}");
     }
