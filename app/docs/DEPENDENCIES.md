@@ -26,4 +26,4 @@ Planned, not yet added: a media adapter behind `MediaService`: mediasoup-client 
 
 Fonts used by the design: Geist and Geist Mono (SIL OFL 1.1). Bundle them locally (`@fontsource/geist`, `@fontsource/geist-mono`) rather than loading from Google Fonts in a desktop app. The HTML prototype uses Material Symbols for icons; this codebase uses Lucide instead, as specified.
 
-All dependencies are permissive or weak-copyleft (MPL-2.0 option for DOMPurify), compatible with AGPL-3.0, MPL-2.0 or Apache-2.0 for the project itself.
+All dependencies are permissive or weak-copyleft (MPL-2.0 option for DOMPurify), compatible with Muster's own licence, AGPL-3.0-or-later.

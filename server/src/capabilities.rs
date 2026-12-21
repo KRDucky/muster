@@ -7,7 +7,7 @@
 //! This sits beside `lib.rs` rather than in `api`, because it reports on
 //! feature modules: `api` itself must not depend on any of them.
 
-use axum::extract::State;
+use axum::{extract::State, response::Redirect};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -87,6 +87,10 @@ pub struct Capabilities {
     /// Whether that community (or any) exists yet.
     has_community: bool,
     limits: Limits,
+    /// The licence of this build, as an SPDX expression.
+    license: &'static str,
+    /// Where users get this build's source code (AGPL-3.0 section 13).
+    source_url: String,
 }
 
 /// Limits the operator set for the whole server.
@@ -135,5 +139,12 @@ pub(crate) async fn capabilities(State(state): State<AppState>) -> ApiResult<Jso
         limits: Limits {
             max_audio_kbps: state.max_audio_kbps,
         },
+        license: env!("CARGO_PKG_LICENSE"),
+        source_url: state.source_url.to_string(),
     }))
+}
+
+/// `GET /source`: sends a browser to this build's source code.
+pub(crate) async fn source(State(state): State<AppState>) -> Redirect {
+    Redirect::temporary(&state.source_url)
 }

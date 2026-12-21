@@ -358,3 +358,21 @@ muster-indexer blocked                       # lists blocks
 muster-indexer remove https://muster.example.org   # unlists once; it may be resubmitted
 ```
 
+
+## Modified versions
+
+Muster is AGPL-3.0-or-later. Running an unmodified release needs nothing from
+you. If you change the code and let other people use that server, section 13 of
+the licence requires you to offer them your version's complete source, at no
+charge:
+
+1. Publish your source, including build and deployment changes, at an address
+   your users can open (a public fork, or a downloadable archive).
+2. Set `MUSTER_SOURCE_URL` to it, ideally to the exact tag or commit you run,
+   for `muster-server` and for `muster-indexer` if you run one.
+
+The clients' account menu, the admin dashboard, `/source` and
+`/api/capabilities` then point there. Unset, they point to the official
+repository, which is right only for unmodified releases. Changing settings
+or your community's content does not modify Muster. If you
+distribute your version, `TRADEMARKS.md` covers what to call it.

@@ -1,7 +1,8 @@
 # Dependency licensing
 
-Muster is MIT-licensed (`LICENSE`). People must be able to self-host, modify,
-fork and redistribute it without obligations beyond MIT's. Dependency choices
+Muster is AGPL-3.0-or-later (`COPYRIGHT.md`). Everything in the build must be
+compatible with that, and nothing may stop people self-hosting, modifying,
+forking or redistributing it (`COMMUNITY_EDITION.md`). Dependency choices
 protect that.
 
 ## Rust crates linked into the server
@@ -16,14 +17,16 @@ root certificate list) and 0BSD.
 One crate has an exception (Weft decision "Server licence and audit policy
 for mediasoup's dependencies", 2026-12-07): `async-oneshot`, a runtime
 dependency of mediasoup, is MPL-2.0. MPL's copyleft covers only that crate's
-own files, which Muster uses unmodified, so Muster stays MIT. Any change to
+own files, which Muster uses unmodified, and it is compatible with the AGPL. Any change to
 those files would have to be published under MPL-2.0. No other MPL crate is
 allowed without its own decision.
 
 - A crate offered under a choice of licences passes if any option is allowed.
   `r-efi`, for example, is `MIT OR Apache-2.0 OR LGPL-2.1-or-later`.
-- Copyleft licences (GPL, AGPL, LGPL-only, MPL-only, SSPL, EUPL) and
-  source-available licences are not allowed in the server binary.
+- Source-available and proprietary licences (SSPL, BUSL and the like) are never
+  allowed. GPL-2.0-only is incompatible with the AGPL.
+- Other copyleft licences (GPL-3.0, AGPL-3.0, LGPL, MPL) are now legally
+  compatible, but stay off the list: allowing one is a separate decision.
 - Adding a licence to `deny.toml` is an architectural decision: record it in
   Weft first, with the crate that needs it and why no permissive alternative works.
 

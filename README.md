@@ -32,6 +32,13 @@ No-install check: `prototype/smoke-test.html` loads the ported sources with Reac
 | [`docs/DEPENDENCIES.md`](docs/DEPENDENCIES.md) | Dependencies and licences for both codebases, fonts and icons |
 | [`app/docs/*`](app/docs/) | Production architecture, decisions, backend/Jitsi/Tauri integration contracts, design tokens |
 
-## Licence
+## Licence and Community Edition
 
-No project licence chosen yet (`UNLICENSED`). All dependencies are MIT/ISC/Apache-2.0/MPL-2.0/OFL and compatible with AGPL-3.0, MPL-2.0 or Apache-2.0; see `docs/DEPENDENCIES.md`.
+Muster is free software under the [GNU AGPL, version 3 or later](LICENSE). It
+comes with no warranty.
+
+- [Community Edition charter](COMMUNITY_EDITION.md): the free, self-hosted Muster is always the complete one, whoever runs the project
+- [Contributing](CONTRIBUTING.md): sign off your commits (DCO); there is no CLA
+- [Governance](GOVERNANCE.md), [name and logo](TRADEMARKS.md), [copyright](COPYRIGHT.md)
+
+If you run a **modified** Muster for other people, set `MUSTER_SOURCE_URL` to where they can get your version's source ([deployment guide](docs/backend/DEPLOYMENT.md#modified-versions)).

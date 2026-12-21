@@ -133,6 +133,7 @@ impl Harness {
             hls: None,
             web_root: None,
             max_audio_kbps: 256,
+            source_url: muster_server::config::parse_source_url(None).unwrap(),
         })
         .await
         .expect("storage");
@@ -520,6 +521,8 @@ async fn capabilities_and_error_envelope() {
     assert_eq!(body["software"], "muster");
     assert_eq!(body["instanceId"], h.instance_id.to_string());
     assert_eq!(body["apiVersions"], json!(["v1"]));
+    assert_eq!(body["license"], "AGPL-3.0-or-later");
+    assert_eq!(body["sourceUrl"], "https://github.com/KRDucky/muster");
     assert!(
         body["features"]
             .as_array()
@@ -27039,6 +27042,23 @@ async fn channel_voice_quality() {
     let (status, body) = put(&text, json!({ "voiceQuality": "low" })).await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "validation_failed");
     assert!(body["fields"]["voiceQuality"].is_string(), "{body}");
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL test database"]
+async fn a_modified_server_offers_its_own_source() {
+    let _serial = serial().await;
+    let url = "https://git.example.org/fork";
+    let h = Harness::build_with([127, 0, 9, 85], "", None, move |state| {
+        state.with_source_url(&url.parse().unwrap())
+    })
+    .await;
+    let (_, _, body) = h.call(Method::GET, "/api/capabilities", None, None).await;
+    assert_eq!(body["sourceUrl"], url);
+    let (status, headers, _) = h.call_raw("/source").await;
+    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(headers[header::LOCATION], url);
     h.cleanup().await;
 }
 

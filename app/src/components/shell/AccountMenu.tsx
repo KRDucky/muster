@@ -1,9 +1,9 @@
 import * as Menu from '@radix-ui/react-dropdown-menu';
-import { Server, Settings, ShieldCheck } from 'lucide-react';
+import { Code, Server, Settings, ShieldCheck } from 'lucide-react';
 import { openModule } from '@/features/workspaces/actions';
 import type { Id } from '@/types/models';
 import { useAccount, useCapabilities, useMe } from '@/hooks/queries';
-import { hasFeature } from '@/types/capabilities';
+import { PROJECT_SOURCE_URL, hasFeature } from '@/types/capabilities';
 import { useUi } from '@/stores/uiStore';
 import { Avatar } from '@/components/ui/primitives';
 
@@ -22,6 +22,7 @@ export function AccountMenu({ serverId }: { serverId: Id | undefined }) {
   const me = useMe(serverId).data;
   const account = useAccount(serverId ?? '').data;
   const dashboard = useAdminDashboard(serverId);
+  const source = useCapabilities(serverId).data?.sourceUrl ?? PROJECT_SOURCE_URL;
   return (
     <Menu.Root>
       <Menu.Trigger className="mu-icon-btn" aria-label="Account menu" style={{ width: 'auto', padding: 2 }}>
@@ -37,6 +38,10 @@ export function AccountMenu({ serverId }: { serverId: Id | undefined }) {
               <a href={dashboard} target="_blank" rel="noopener noreferrer"><ShieldCheck size={15} aria-hidden />Server admin dashboard</a>
             </Menu.Item>
           )}
+          {/* AGPL-3.0 section 13: everyone using the server is offered its source. */}
+          <Menu.Item className="mu-row" asChild>
+            <a href={source} target="_blank" rel="noopener noreferrer"><Code size={15} aria-hidden />Source code (AGPL)</a>
+          </Menu.Item>
         </Menu.Content>
       </Menu.Portal>
     </Menu.Root>

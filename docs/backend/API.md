@@ -23,9 +23,17 @@ implements them, through a recorded Weft decision.
   "signIn": { "steam": false, "keys": true },
   "singleCommunity": true,
   "hasCommunity": false,
-  "limits": { "maxAudioKbps": 256 }
+  "limits": { "maxAudioKbps": 256 },
+  "license": "AGPL-3.0-or-later",
+  "sourceUrl": "https://github.com/KRDucky/muster"
 }
 ```
+
+- `sourceUrl`: where users get the source of the build this server runs
+  (`MUSTER_SOURCE_URL`), which AGPL-3.0 section 13 requires of modified
+  versions. Clients must show it to signed-in users, and follow it only if it
+  is an `http(s)` address. `GET /source` redirects a browser there. Servers
+  before this field send neither it nor `license`.
 
 - `limits.maxAudioKbps`: the highest voice bitrate any community or channel on
   this server may allow (`MUSTER_MAX_AUDIO_KBPS`). Servers before 0.3.1 send no
@@ -153,7 +161,8 @@ may run one. It does not federate: clients use it to find a server's address,
 then connect to that server directly. It follows every convention in this
 document (errors, pagination, JSON). `GET /api/capabilities` on an indexer
 returns `{ "software": "muster-indexer", "version", "apiVersions": ["v1"],
-"features": ["directory", "directory.communities"], "contact" }`; `contact` is where the operator takes
+"features": ["directory", "directory.communities"], "contact", "license",
+"sourceUrl" }`; `contact` is where the operator takes
 abuse reports, or `null`.
 
 **`POST /api/v1/directory/instances`** with `{ "url": "https://muster.example.org" }`

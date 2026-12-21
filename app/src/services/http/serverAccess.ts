@@ -132,6 +132,8 @@ export function capabilitiesFromDocument(doc: InstanceCapabilities): ServerCapab
     features: [...doc.features],
     instance: { ...doc.instance },
     signIn: { ...doc.signIn },
+    // The server chose it, so anything but a web address (javascript: above all) is dropped.
+    ...(typeof doc.sourceUrl === 'string' && /^https?:\/\//i.test(doc.sourceUrl) ? { sourceUrl: doc.sourceUrl } : {}),
   };
 }
 

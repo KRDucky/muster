@@ -72,7 +72,12 @@ export interface ServerCapabilities {
   /** One community per server, created by an administrator; `hasCommunity` once it exists. */
   singleCommunity?: boolean;
   hasCommunity?: boolean;
+  /** Where to get the server's source code; checked to be an http(s) address. */
+  sourceUrl?: string;
 }
+
+/** The unmodified project's source, for servers that don't say where theirs is. */
+export const PROJECT_SOURCE_URL = 'https://github.com/KRDucky/muster';
 
 /** Which capability feature turns each module on (brief, Appendix C). Voice and video need the media engine. */
 export const MODULE_FEATURE: Record<ServerModule, string> = {
