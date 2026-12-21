@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Faithful, runtime-free port of the approved Muster design prototype (React + Vite). Reference implementation, not the production architecture.",
-  "license": "UNLICENSED",
+  "license": "AGPL-3.0-or-later",
   "type": "module",
   "scripts": {
     "dev": "vite",

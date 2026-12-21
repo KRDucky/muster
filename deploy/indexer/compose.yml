@@ -42,6 +42,7 @@ services:
       # submission limit (X-Forwarded-For). Matches the subnet below.
       MUSTER_TRUSTED_PROXIES: 172.30.90.0/24
       MUSTER_INDEXER_CONTACT: ${MUSTER_INDEXER_CONTACT:-}
+      MUSTER_SOURCE_URL: ${MUSTER_SOURCE_URL:-}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8790/health/ready"]
       interval: 30s

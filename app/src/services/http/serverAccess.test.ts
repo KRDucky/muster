@@ -116,6 +116,15 @@ describe('server access', () => {
     expect((await servers.capabilities(OTHER)).limits.maxAudioKbps).toBe(128);
   });
 
+  it("keeps a server's source address only when it is a web address", async () => {
+    const withSource = (sourceUrl: string) => standardServer({ 'GET /api/capabilities': () => json(capabilities(undefined, { sourceUrl })) });
+    const { fetcher } = fakeNetwork({ [ORIGIN]: withSource('https://git.example/fork'), [OTHER]: withSource('javascript:alert(1)') });
+    const { servers } = createServerAccess({ fetcher, primaryOrigin: ORIGIN });
+    expect((await servers.capabilities(ORIGIN)).sourceUrl).toBe('https://git.example/fork');
+    await servers.remember(OTHER);
+    expect((await servers.capabilities(OTHER)).sourceUrl).toBeUndefined();
+  });
+
   it('reports unreachable and incompatible servers', async () => {
     const { fetcher } = fakeNetwork({
       [OTHER]: () => json({ ...capabilities(), apiVersions: ['v2'] }),

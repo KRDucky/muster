@@ -99,4 +99,4 @@ Read `docs/ARCHITECTURE.md` next.
 
 ## License
 
-No license has been chosen yet; `package.json` says `UNLICENSED` until the project picks one (AGPL-3.0, MPL-2.0 and Apache-2.0 are all compatible with the current dependencies; see `docs/DEPENDENCIES.md`).
+AGPL-3.0-or-later, like the rest of Muster; see [`COPYRIGHT.md`](../COPYRIGHT.md).

@@ -86,7 +86,7 @@ jobs:
           mkdir -p "dist/$name/bin"
           install -m 0755 out/muster-server out/muster-indexer "dist/$name/bin/"
           install -m 0755 deploy/install.sh "dist/$name/"
-          install -m 0644 deploy/muster.service deploy/muster.env.example LICENSE "dist/$name/"
+          install -m 0644 deploy/muster.service deploy/muster.env.example LICENSE COPYRIGHT.md "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
       # Every supported distribution, on this architecture: install, start
@@ -289,7 +289,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           name="muster-indexer-deploy-${version}"
           mkdir -p "bundle/muster-indexer"
-          cp deploy/indexer/compose.yml deploy/indexer/Caddyfile deploy/indexer/README.md deploy/indexer/.env.example LICENSE bundle/muster-indexer/
+          cp deploy/indexer/compose.yml deploy/indexer/Caddyfile deploy/indexer/README.md deploy/indexer/.env.example LICENSE COPYRIGHT.md bundle/muster-indexer/
           sed -i "s/^MUSTER_VERSION=.*/MUSTER_VERSION=${version}/" bundle/muster-indexer/.env.example
           tar -C bundle -czf "dist/$name.tar.gz" muster-indexer
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
@@ -299,7 +299,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           name="muster-vps-deploy-${version}"
           mkdir -p "bundle/muster-vps"
-          cp deploy/vps/compose.yml deploy/vps/Caddyfile deploy/vps/README.md deploy/vps/.env.example LICENSE bundle/muster-vps/
+          cp deploy/vps/compose.yml deploy/vps/Caddyfile deploy/vps/README.md deploy/vps/.env.example LICENSE COPYRIGHT.md bundle/muster-vps/
           sed -i "s/^MUSTER_VERSION=.*/MUSTER_VERSION=${version}/" bundle/muster-vps/.env.example
           tar -C bundle -czf "dist/$name.tar.gz" muster-vps
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")

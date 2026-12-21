@@ -1,8 +1,8 @@
 # Dependency licence policy for the Muster server, enforced in CI with
 # `cargo deny check licenses`. Rationale: docs/backend/LICENSING.md.
 #
-# Muster is MIT-licensed and is meant to be self-hosted, forked and
-# redistributed freely. Only permissive licences may be linked into the server.
+# Muster is AGPL-3.0-or-later. Only permissive licences may be linked into the
+# server, so every dependency stays compatible with it.
 # A crate offered under a choice of licences ("MIT OR LGPL-2.1") is accepted
 # when any one of its options is on this list.
 #
@@ -35,6 +35,8 @@ allow = [
 # audit policy for mediasoup's dependencies", 2026-12-07).
 exceptions = [
     # mediasoup's oneshot channel, used unmodified: MPL-2.0's copyleft covers
-    # only this crate's own files, so Muster stays MIT.
+    # only this crate's own files, and MPL-2.0 is compatible with the AGPL.
     { crate = "async-oneshot", allow = ["MPL-2.0"] },
+    # Muster itself; not a licence dependencies may use.
+    { crate = "muster-server", allow = ["AGPL-3.0-or-later"] },
 ]

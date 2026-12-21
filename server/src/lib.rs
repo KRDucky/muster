@@ -111,6 +111,8 @@ pub struct AppState {
     pub(crate) single_community: bool,
     /// The operator's voice bitrate ceiling, in kbps (`MUSTER_MAX_AUDIO_KBPS`).
     pub(crate) max_audio_kbps: u32,
+    /// Where users get this build's source code (`MUSTER_SOURCE_URL`).
+    pub(crate) source_url: Arc<str>,
 }
 
 impl AppState {
@@ -148,6 +150,7 @@ impl AppState {
             listing_changed: Arc::default(),
             single_community: true,
             max_audio_kbps: voice::quality::DEFAULT_CEILING_KBPS,
+            source_url: config::DEFAULT_SOURCE_URL.into(),
         })
     }
 
@@ -241,6 +244,12 @@ impl AppState {
         self
     }
 
+    /// Sets where users get this build's source code (`MUSTER_SOURCE_URL`).
+    pub fn with_source_url(mut self, url: &reqwest::Url) -> Self {
+        self.source_url = url.as_str().into();
+        self
+    }
+
     /// Turns the one-community rule off, for tests that need several
     /// communities. Production always keeps it on.
     #[doc(hidden)]
@@ -271,6 +280,7 @@ pub fn app(state: AppState) -> Router {
         .route("/health/live", get(health::live))
         .route("/health/ready", get(health::ready))
         .route("/api/capabilities", get(capabilities::capabilities))
+        .route("/source", get(capabilities::source))
         .merge(auth::router())
         .merge(
             // Account and identity routes refuse bot tokens.

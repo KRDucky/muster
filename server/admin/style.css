@@ -39,3 +39,5 @@ td button { font-size: .85rem; padding: 6px 8px; }
 .metric-link { background: none; border: 0; padding: 0; color: inherit; text-align: left; text-decoration: underline dotted; }
 .application { font-size: .85rem; opacity: .8; margin-top: 4px; white-space: pre-wrap; }
 td button.danger { background: transparent; color: #f2a7a7; border-color: #f2a7a7; }
+footer { max-width: 1120px; margin: 0 auto; padding: 24px; color: #b0c0c4; font-size: .9rem; }
+footer a { color: #79d9c7; }

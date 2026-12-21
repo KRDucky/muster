@@ -19,6 +19,8 @@ export interface InstanceCapabilities extends Capabilities {
   signIn: { keys: boolean; steam: boolean };
   /** Operator limits; servers before 0.3.1 publish none. */
   limits?: { maxAudioKbps: number };
+  /** Where to get this server's source code (AGPL-3.0 section 13); older servers publish none. */
+  sourceUrl?: string;
 }
 
 export class ApiError extends Error {

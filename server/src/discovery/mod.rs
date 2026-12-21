@@ -76,6 +76,8 @@ pub struct Config {
     pub contact: Option<String>,
     /// Accept `http://` and private addresses. Development and tests only.
     pub allow_local: bool,
+    /// Where users get this build's source code (`MUSTER_SOURCE_URL`).
+    pub source_url: reqwest::Url,
 }
 
 impl Config {
@@ -103,6 +105,9 @@ impl Config {
             )?,
             contact,
             allow_local,
+            source_url: crate::config::parse_source_url(
+                env::var("MUSTER_SOURCE_URL").ok().as_deref(),
+            )?,
         })
     }
 }
@@ -114,6 +119,7 @@ pub struct IndexerState {
     client: reqwest::Client,
     allow_local: bool,
     contact: Option<String>,
+    source_url: Arc<str>,
     trusted_proxies: Arc<[IpNet]>,
     fetch_slots: Arc<Semaphore>,
     submissions: Arc<Limiter<IpAddr>>,
@@ -126,6 +132,7 @@ impl IndexerState {
             client: fetch::client(config.allow_local).context("HTTP client setup failed")?,
             allow_local: config.allow_local,
             contact: config.contact.clone(),
+            source_url: config.source_url.as_str().into(),
             trusted_proxies: config.trusted_proxies.clone().into(),
             fetch_slots: Arc::new(Semaphore::new(FETCH_SLOTS)),
             submissions: Arc::new(Limiter::new(SUBMISSIONS_PER_CLIENT, SUBMISSION_WINDOW)),
@@ -199,6 +206,8 @@ struct Capabilities {
     api_versions: [&'static str; 1],
     features: [&'static str; 2],
     contact: Option<String>,
+    license: &'static str,
+    source_url: String,
 }
 
 async fn capabilities(State(state): State<IndexerState>) -> Json<Capabilities> {
@@ -208,6 +217,8 @@ async fn capabilities(State(state): State<IndexerState>) -> Json<Capabilities> {
         api_versions: ["v1"],
         features: ["directory", "directory.communities"],
         contact: state.contact.clone(),
+        license: env!("CARGO_PKG_LICENSE"),
+        source_url: state.source_url.to_string(),
     })
 }
 

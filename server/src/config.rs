@@ -36,7 +36,12 @@ pub struct Config {
     /// The highest voice bitrate any community or channel may allow, in
     /// kbps (`MUSTER_MAX_AUDIO_KBPS`, default 256: every preset).
     pub max_audio_kbps: u32,
+    /// Where users get this build's source code (`MUSTER_SOURCE_URL`).
+    pub source_url: reqwest::Url,
 }
+
+/// The unmodified project's source, offered unless `MUSTER_SOURCE_URL` is set.
+pub const DEFAULT_SOURCE_URL: &str = "https://github.com/KRDucky/muster";
 
 impl Config {
     pub fn from_env() -> Result<Self> {
@@ -75,6 +80,7 @@ impl Config {
             max_audio_kbps: parse_max_audio_kbps(
                 env::var("MUSTER_MAX_AUDIO_KBPS").ok().as_deref(),
             )?,
+            source_url: parse_source_url(env::var("MUSTER_SOURCE_URL").ok().as_deref())?,
             web_root: env::var("MUSTER_WEB_ROOT")
                 .ok()
                 .map(|value| value.trim().to_owned())
@@ -113,6 +119,25 @@ pub fn parse_max_audio_kbps(value: Option<&str>) -> Result<u32> {
             ),
         },
     }
+}
+
+/// Parses `MUSTER_SOURCE_URL`: an `http(s)://` address, the project's own
+/// repository when unset or empty. AGPL-3.0 section 13 makes whoever runs a
+/// modified Muster offer its users that version's source, so this can be
+/// pointed elsewhere but never turned off.
+pub fn parse_source_url(value: Option<&str>) -> Result<reqwest::Url> {
+    let value = value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_SOURCE_URL);
+    let url = reqwest::Url::parse(value).context("Invalid MUSTER_SOURCE_URL")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        bail!("MUSTER_SOURCE_URL must be an http(s) address without credentials");
+    }
+    Ok(url)
 }
 
 /// Parses `MUSTER_PUBLIC_URL`: an `https://` origin (scheme, host, optional
@@ -168,6 +193,29 @@ mod tests {
         assert!(parse_max_audio_kbps(Some("8")).is_err());
         assert!(parse_max_audio_kbps(Some("600")).is_err());
         assert!(parse_max_audio_kbps(Some("fast")).is_err());
+    }
+
+    #[test]
+    fn source_url_is_never_absent() {
+        for unset in [None, Some(""), Some("  ")] {
+            assert_eq!(
+                parse_source_url(unset).unwrap().as_str(),
+                DEFAULT_SOURCE_URL
+            );
+        }
+        assert_eq!(
+            parse_source_url(Some(" https://git.example.org/fork/tree/v1 "))
+                .unwrap()
+                .as_str(),
+            "https://git.example.org/fork/tree/v1"
+        );
+        for bad in [
+            "off",
+            "javascript:alert(1)",
+            "https://me:pw@git.example.org/fork",
+        ] {
+            assert!(parse_source_url(Some(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

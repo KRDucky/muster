@@ -38,7 +38,7 @@ RUN VITE_API_MODE=http VITE_MUSTER_SERVER= npm run build \
 FROM debian:bookworm-slim
 LABEL org.opencontainers.image.source=https://github.com/KRDucky/muster \
       org.opencontainers.image.description="Muster server, with voice and video (mediasoup) built in" \
-      org.opencontainers.image.licenses=MIT
+      org.opencontainers.image.licenses=AGPL-3.0-or-later
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \

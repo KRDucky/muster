@@ -93,6 +93,7 @@ impl Indexer {
             trusted_proxies: Vec::new(),
             contact: Some("mailto:abuse@directory.example".into()),
             allow_local,
+            source_url: muster_server::config::parse_source_url(None).unwrap(),
         };
         let state = IndexerState::new(db.clone(), &config).unwrap();
         let app = discovery::app(state.clone()).layer(MockConnectInfo(SocketAddr::from((
@@ -210,6 +211,7 @@ async fn instance() -> (String, PgPool) {
         hls: None,
         web_root: None,
         max_audio_kbps: 256,
+        source_url: muster_server::config::parse_source_url(None).unwrap(),
     })
     .await
     .unwrap();
@@ -926,6 +928,7 @@ async fn capabilities_and_probes() {
         json!(["directory", "directory.communities"])
     );
     assert_eq!(body["contact"], "mailto:abuse@directory.example");
+    assert_eq!(body["sourceUrl"], "https://github.com/KRDucky/muster");
     for path in ["/health/live", "/health/ready"] {
         let (status, _) = indexer
             .send(Request::get(path).body(Body::empty()).unwrap())

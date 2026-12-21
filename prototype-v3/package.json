@@ -3,7 +3,7 @@
   "version": "3.0.0",
   "private": true,
   "description": "Runnable port of the Muster v3 client and admin designs (design-source/*.dc.html) to React + Vite. Mock data only: a behaviour and layout reference for app/, not the production architecture.",
-  "license": "UNLICENSED",
+  "license": "AGPL-3.0-or-later",
   "type": "module",
   "scripts": {
     "dev": "vite",

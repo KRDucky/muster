@@ -81,6 +81,15 @@ describe('account menu', () => {
   });
 });
 
+describe('source code offer', () => {
+  it('links to the project when the server names no source of its own', async () => {
+    wrap(<AccountMenu serverId={A} />);
+    fireEvent.pointerDown(await screen.findByRole('button', { name: 'Account menu' }), { button: 0, ctrlKey: false });
+    const item = await screen.findByRole('menuitem', { name: 'Source code (AGPL)' });
+    expect(item.closest('a')?.getAttribute('href')).toBe('https://github.com/KRDucky/muster');
+  });
+});
+
 describe('preset tabs a11y', () => {
   it('preset tabs point at no missing panel', () => {
     useShell.setState({ view: 'community' });

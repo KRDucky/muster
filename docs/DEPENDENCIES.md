@@ -27,6 +27,6 @@ See `app/docs/DEPENDENCIES.md`: React, Dockview, Radix UI, cmdk, Zustand, TanSta
 
 `design-source/support.js` is the Claude Design runtime that the original `.dc.html` files need. Nothing in `prototype/` or `app/` depends on it. Keep it only to open the original files; don't ship it.
 
-## No licence chosen for Muster itself
+## Muster's own licence
 
-Both `package.json` files say `UNLICENSED`. Every dependency above is compatible with AGPL-3.0, MPL-2.0 or Apache-2.0 if the project picks one of those.
+AGPL-3.0-or-later ([`COPYRIGHT.md`](../COPYRIGHT.md)). Every dependency above is compatible with it.
