@@ -1,13 +1,13 @@
 # Muster server architecture
 
 Muster is an independently self-hosted server. Each instance owns its accounts,
-communities and content, and works on its own. There is **no federation**: no
-federated identities, no cross-instance message delivery, no content
-synchronization. The optional discovery indexer (Backend 11) only lists public
+communities and content, and works on its own. There is **no live federation** yet: no federated identities, cross-instance
+message delivery or content synchronization. The optional discovery indexer (Backend 11) only lists public
 metadata that an instance chooses to publish, and clients can always connect to
 a server directly by URL. Optional interoperability between instances
-("Interconnect") is a proposal only, in [INTERCONNECT.md](INTERCONNECT.md);
-none of it is implemented.
+("Interconnect") is in progress, in [INTERCONNECT.md](INTERCONNECT.md).
+The opt-in read-only ActivityPub discovery preview and future public federation
+capability are tracked separately in [ACTIVITYPUB.md](ACTIVITYPUB.md).
 
 The design target is a small VPS: about 1 GB RAM and one vCPU for the core
 server and PostgreSQL. That is a benchmark goal, not a measured result.

@@ -35,6 +35,18 @@ Security advisories are a separate gate: `cargo audit --deny warnings`.
 two "unmaintained" notices on crates mediasoup needs at compile time only
 (same decision); revisit them on each mediasoup upgrade.
 
+## Approved ActivityPub exception (2026-12-24)
+
+The owner approved a narrow exception for the Lemmy
+`activitypub_federation` crate (AGPL-3.0) in Weft decision
+`a2b0ca65-f886-4fcd-a7dc-c9275e7230f4`. The crate's federation machinery is
+preferred to implementing signature formats and delivery protocols ourselves.
+This does not change the general allowlist. The exception must be added to
+`server/deny.toml` in the same change that pins and locks the dependency, after
+reviewing its release, transitive licences and advisories. The read-only
+discovery preview introduces no new dependency and does not need the exception
+in the build yet.
+
 ## Separate services
 
 Components that run as their own process and talk to Muster over the network,

@@ -21,6 +21,12 @@ async fn main() -> Result<()> {
         .init();
 
     let config = config::Config::from_env()?;
+    let activitypub_preview = muster_server::activitypub::Preview::parse(
+        std::env::var("MUSTER_ACTIVITYPUB_PREVIEW_COMMUNITY")
+            .ok()
+            .as_deref(),
+        config.public_url.as_ref(),
+    )?;
 
     let db = PgPoolOptions::new()
         .max_connections(10)
@@ -57,6 +63,7 @@ async fn main() -> Result<()> {
     let mut state = AppState::new(db, storage, instance_id, config.trusted_proxies.clone())
         .await?
         .with_public_url(config.public_url.clone())
+        .with_activitypub_preview(activitypub_preview)
         .with_discord_templates(config.discord_templates.clone())
         .with_calls(config.calls.clone())
         .with_embed_origins(config.embed_origins.clone())
