@@ -4,6 +4,7 @@
 //! route can be exercised by in-process HTTP tests. Module boundaries are
 //! documented in `docs/backend/ARCHITECTURE.md`.
 
+pub mod activitypub;
 mod admin_web;
 pub mod announce;
 pub mod api;
@@ -85,6 +86,8 @@ pub struct AppState {
     /// This server's public origin (`MUSTER_PUBLIC_URL`), without the
     /// trailing slash; sign-in features that name the server need it.
     public_origin: Option<Arc<str>>,
+    /// Explicit opt-in to read-only ActivityPub discovery; not federation yet.
+    activitypub_preview: Option<activitypub::Preview>,
     /// Open realtime connections and their event queues.
     realtime: Arc<realtime::Hub>,
     /// Where Discord templates are fetched from, if anywhere.
@@ -133,6 +136,7 @@ impl AppState {
             dummy_hash: dummy_hash.into(),
             steam: steam::Verifier::new()?,
             public_origin: None,
+            activitypub_preview: None,
             realtime,
             discord: communities::discord::Templates::new(
                 Some(reqwest::Url::parse(
@@ -157,6 +161,12 @@ impl AppState {
     /// Sets the origin clients reach this server at (`MUSTER_PUBLIC_URL`).
     pub fn with_public_url(mut self, url: Option<reqwest::Url>) -> Self {
         self.public_origin = url.map(|url| url.origin().ascii_serialization().into());
+        self
+    }
+
+    /// Configures the opt-in ActivityPub discovery preview.
+    pub fn with_activitypub_preview(mut self, preview: Option<activitypub::Preview>) -> Self {
+        self.activitypub_preview = preview;
         self
     }
 
@@ -303,6 +313,7 @@ pub fn app(state: AppState) -> Router {
         .merge(hls::router())
         .merge(media::router())
         .merge(interconnect::router())
+        .merge(activitypub::router())
         .merge(realtime::router())
         .merge(messages::router())
         .merge(notifications::router())

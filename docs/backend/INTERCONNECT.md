@@ -2,8 +2,9 @@
 
 **Status: Phase 1 in progress.** Only what is marked **Implemented** (or
 **Exists today**, for what predates Interconnect) exists; the rest is the
-approved direction. Muster does not federate; see
-[ARCHITECTURE.md](ARCHITECTURE.md). Each phase starts only with explicit
+approved direction. Muster has no live server-to-server activity delivery; see
+[ARCHITECTURE.md](ARCHITECTURE.md). The separately approved optional public
+ActivityPub capability is tracked in [ACTIVITYPUB.md](ACTIVITYPUB.md). Each phase starts only with explicit
 approval, recorded in Weft. The exact API is in [API.md](API.md).
 
 Interconnect is the working name for optional, selective interoperability
@@ -28,8 +29,9 @@ mandatory central service.
 
 **Non-goals**
 
-- Matrix-, XMPP- or ActivityPub-style full federation, or compatibility with
-  those networks.
+- Matrix- or XMPP-style full federation. Optional public ActivityPub
+  interoperability is a separate capability, not a replacement for native
+  Interconnect or a way to access private communities.
 - Replicating a resource's state to other instances, or merging histories.
 - Ownership failover. If the owner is down, remote access to its resources is
   down.
@@ -65,7 +67,7 @@ Reviewed at `main` `f68c4bd` (Backends 01–08 and 11 merged, 09 in progress).
 | Deletion | Hard deletes (`DELETE`, `ON DELETE CASCADE`). Community deletion gets a 7-day grace period (Backend 09). | Fine when nobody else holds copies. Replication would need tombstones; §5 avoids replication. |
 | Media | Control plane only: the server issues short-lived room tokens and a descriptor `{ provider, url, token, expiresAt, … }` (Backends 12–13, planned). | **Good.** A remote user gets a token from the owning instance like anyone else; media never touches the indexer or another instance. |
 | Outbound HTTP | Only the indexer's manifest fetcher (with SSRF controls). Backend 10 plans outgoing webhooks with HMAC-SHA256, retries and SSRF controls. | **Overlap** with future server-to-server delivery; see §3. |
-| Dependencies | `ed25519-dalek`, `sha2`, `reqwest` (rustls) and `uuid` v7 are already in the tree. Licence policy forbids copyleft in the binary. | Most primitives are present. The policy rules out the main ActivityPub (AGPL-3.0) and XMPP (MPL-2.0) Rust crates. |
+| Dependencies | `ed25519-dalek`, `sha2`, `reqwest` (rustls) and `uuid` v7 are already in the tree. Licence policy requires narrow exceptions for copyleft dependencies. | Most primitives are present. The ActivityPub crate exception was separately approved after AGPL relicensing; XMPP (MPL-2.0) remains outside the policy. |
 
 **Overall:** nothing in the current backend blocks Interconnect, and several
 earlier decisions (client-held keys, origin-bound signatures, Steam as a
@@ -133,7 +135,7 @@ tokens; WebFinger; OpenAPI generation; tombstones and any replication.
 | --- | --- | --- | --- | --- |
 | State model | Every participating server holds a full copy of the room; event graph plus state resolution. | A chat room (MUC) lives on one host; others relay to it. | Actors push activities to inboxes; eventual consistency. | One owner; clients talk to it directly; servers exchange small signed messages. |
 | Fit with "one authoritative owner" | Poor — designed to avoid exactly that. | Good in concept (MUC is owner-hosted). | Poor for chat, voice and permissions. | Exact. |
-| Rust library | `ruma` (MIT): types and signatures for the whole spec. | `xmpp-rs` / `tokio-xmpp`: **MPL-2.0, not allowed** in the server. | `activitypub_federation` (Lemmy): **AGPL-3.0, not allowed**. | Existing crates: `ed25519-dalek`, `reqwest`, `serde_json`; candidate `httpsig` for RFC 9421. |
+| Rust library | `ruma` (MIT): types and signatures for the whole spec. | `xmpp-rs` / `tokio-xmpp`: **MPL-2.0, not allowed** in the server. | `activitypub_federation` (Lemmy): **AGPL-3.0, exception approved subject to verification**. | Existing crates: `ed25519-dalek`, `reqwest`, `serde_json`; candidate `httpsig` for RFC 9421. |
 | Cost | Very high (state resolution, backfill, auth chains). | High (XML streams, s2s TLS/dialback, many XEPs). | Medium-high (JSON-LD, inbox/outbox, legacy signature drafts). | Low; grows per capability. |
 | Reusable parts | Ideas only: server key publication with validity periods. | Ideas only: owner-hosted rooms. | Ideas only: inbox delivery with retries. | — |
 
