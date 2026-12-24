@@ -92,9 +92,8 @@ async fn discovery_requires_explicit_opt_in_and_public_visibility() {
     let enabled = muster_server::app(state.with_activitypub_preview(preview));
 
     let actor_path = format!("/activitypub/communities/{community}");
-    let webfinger_path = format!(
-        "/.well-known/webfinger?resource=acct:community-{community}@muster.example"
-    );
+    let webfinger_path =
+        format!("/.well-known/webfinger?resource=acct:community-{community}@muster.example");
     let foreign_path = format!("/activitypub/communities/{owner}");
     let outbox_path = format!("{actor_path}/outbox");
     let inbox_path = format!("{actor_path}/inbox");
